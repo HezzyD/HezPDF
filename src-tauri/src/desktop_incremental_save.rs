@@ -5,18 +5,53 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 const STARTXREF_TAIL_SCAN_BYTES: u64 = 65_536;
-const RESOURCE_DICT_KEYS: &[&[u8]] = &[
-    b"Font",
-    b"ExtGState",
-    b"XObject",
-    b"ColorSpace",
-    b"Pattern",
-    b"Shading",
-    b"Properties",
-];
+
+struct CachedIncrementalDoc {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    doc: Document,
+}
+
+static CACHED_INCREMENTAL_DOC: OnceLock<Mutex<Option<CachedIncrementalDoc>>> = OnceLock::new();
+
+fn take_cached_doc(
+    path: &PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+) -> Option<Document> {
+    let lock = CACHED_INCREMENTAL_DOC.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    let matches = guard.as_ref().is_some_and(|cached| {
+        cached.path == *path && cached.file_len == file_len && cached.modified == modified
+    });
+    if matches {
+        guard.take().map(|cached| cached.doc)
+    } else {
+        None
+    }
+}
+
+fn store_cached_doc(
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    doc: Document,
+) {
+    let lock = CACHED_INCREMENTAL_DOC.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(CachedIncrementalDoc {
+            path,
+            file_len,
+            modified,
+            doc,
+        });
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +159,7 @@ enum DiskXrefKind {
 
 struct BaseTailInfo {
     orig_len: u64,
+    modified: Option<SystemTime>,
     ends_with_newline: bool,
     prev_startxref: u64,
     disk_xref_kind: DiskXrefKind,
@@ -135,6 +171,7 @@ fn inspect_base_file_tail(path: &PathBuf) -> Result<BaseTailInfo, String> {
         return Err("target-not-a-file".to_string());
     }
     let orig_len = meta.len();
+    let modified = meta.modified().ok();
     if orig_len < 16 {
         return Err("file-too-small".to_string());
     }
@@ -199,6 +236,7 @@ fn inspect_base_file_tail(path: &PathBuf) -> Result<BaseTailInfo, String> {
 
     Ok(BaseTailInfo {
         orig_len,
+        modified,
         ends_with_newline,
         prev_startxref,
         disk_xref_kind,
@@ -370,91 +408,35 @@ fn resolve_page_resources_dict(doc: &Document, page_dict: &Dictionary) -> Result
     Ok(Dictionary::new())
 }
 
-fn deref_dict_from_doc_or_new<'a>(
-    doc: &'a Document,
-    new_objects: &'a BTreeMap<u32, Object>,
-    obj: &'a Object,
-) -> Result<&'a Dictionary, String> {
-    match obj {
-        Object::Dictionary(d) => Ok(d),
-        Object::Reference(id) => {
-            if let Some(Object::Dictionary(d)) = new_objects.get(&id.0) {
-                Ok(d)
-            } else {
-                doc.get_dictionary(*id)
-                    .map_err(|_| "resource-subdict-deref-failed".to_string())
+/// Resolves a page's `/MediaBox` array, walking `/Parent` nodes if inherited.
+fn resolve_page_media_box(doc: &Document, page_dict: &Dictionary) -> Option<Object> {
+    if let Ok(mb_obj) = page_dict.get(b"MediaBox") {
+        if let Ok((_, Object::Array(arr))) = doc.dereference(mb_obj) {
+            if arr.len() == 4 {
+                return Some(Object::Array(arr.clone()));
             }
         }
-        _ => Err("resource-subdict-not-dict".to_string()),
-    }
-}
-
-fn merge_resources(
-    base_doc: &Document,
-    target_res: &mut Dictionary,
-    donor_res_cloned: &Dictionary,
-    new_objects: &BTreeMap<u32, Object>,
-) -> Result<(), String> {
-    for (key, donor_val) in donor_res_cloned.iter() {
-        let key_slice = key.as_slice();
-
-        if key_slice == b"ProcSet" {
-            let donor_names = match donor_val {
-                Object::Array(arr) => arr.clone(),
-                Object::Reference(id) => match new_objects.get(&id.0) {
-                    Some(Object::Array(arr)) => arr.clone(),
-                    _ => return Err("unsupported-donor-procset".to_string()),
-                },
-                _ => return Err("unsupported-donor-procset".to_string()),
-            };
-
-            let mut merged_procset: Vec<Object> = match target_res.get(b"ProcSet") {
-                Ok(existing) => match base_doc.dereference(existing) {
-                    Ok((_, Object::Array(arr))) => arr.clone(),
-                    _ => return Err("unsupported-target-procset".to_string()),
-                },
-                Err(_) => Vec::new(),
-            };
-
-            for name_obj in donor_names {
-                if !merged_procset.contains(&name_obj) {
-                    merged_procset.push(name_obj);
-                }
-            }
-            target_res.set(b"ProcSet", Object::Array(merged_procset));
-            continue;
-        }
-
-        if RESOURCE_DICT_KEYS.contains(&key_slice) {
-            let donor_sub = deref_dict_from_doc_or_new(base_doc, new_objects, donor_val)?;
-            let mut merged_sub = match target_res.get(key_slice) {
-                Ok(existing) => match base_doc.dereference(existing) {
-                    Ok((_, Object::Dictionary(d))) => d.clone(),
-                    Ok((_, Object::Null)) => Dictionary::new(),
-                    _ => return Err("unsupported-target-resource-subdict".to_string()),
-                },
-                Err(_) => Dictionary::new(),
-            };
-
-            for (sub_k, sub_v) in donor_sub.iter() {
-                if merged_sub.has(sub_k.as_slice()) {
-                    return Err("resource-key-collision".to_string());
-                }
-                merged_sub.set(sub_k.clone(), sub_v.clone());
-            }
-
-            target_res.set(key.clone(), Object::Dictionary(merged_sub));
-            continue;
-        }
-
-        // Any other non-standard key in donor /Resources
-        if target_res.has(key_slice) {
-            return Err("resource-key-collision".to_string());
-        }
-        target_res.set(key.clone(), donor_val.clone());
     }
 
-    Ok(())
+    let mut current_parent = page_dict.get(b"Parent").ok().cloned();
+    for _ in 0..32 {
+        let Some(parent_ref) = current_parent else {
+            break;
+        };
+        let Ok((_, Object::Dictionary(parent_dict))) = doc.dereference(&parent_ref) else {
+            break;
+        };
+        if let Ok(mb_obj) = parent_dict.get(b"MediaBox") {
+            if let Ok((_, Object::Array(arr))) = doc.dereference(mb_obj) {
+                if arr.len() == 4 {
+                    return Some(Object::Array(arr.clone()));
+                }
+            }
+        }
+        current_parent = parent_dict.get(b"Parent").ok().cloned();
+    }
+
+    None
 }
 
 /// Extracts non-overlay content items from a target page's `/Contents` entry.
@@ -696,10 +678,13 @@ fn run_incremental_save(
         Err(reason) => return IncrementalSaveResult::fallback(reason),
     };
 
-    // 2. Load base PDF with lopdf
-    let doc = match Document::load(&path) {
-        Ok(d) => d,
-        Err(_) => return IncrementalSaveResult::fallback("lopdf-load-failed"),
+    // 2. Reuse cached lopdf::Document if file metadata matches, otherwise load from disk
+    let mut doc = match take_cached_doc(&path, tail_info.orig_len, tail_info.modified) {
+        Some(cached) => cached,
+        None => match Document::load(&path) {
+            Ok(d) => d,
+            Err(_) => return IncrementalSaveResult::fallback("lopdf-load-failed"),
+        },
     };
 
     if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
@@ -817,97 +802,157 @@ fn run_incremental_save(
                 Err(reason) => return IncrementalSaveResult::fallback(reason),
             };
 
-            for item in donor_content_items {
-                let new_stream_ref = match &item {
-                    Object::Reference(_) => {
-                        let cloned_ref = match deep_clone_object(
-                            d_doc,
-                            &item,
-                            &mut donor_id_map,
-                            &mut next_obj_num,
-                            &mut new_objects,
-                        ) {
-                            Ok(Object::Reference(rid)) => rid,
-                            Ok(_) => return IncrementalSaveResult::fallback("donor-stream-ref-invalid"),
-                            Err(reason) => return IncrementalSaveResult::fallback(reason),
-                        };
-
-                        // Ensure /HezOverlay true is set on the imported stream dict
-                        match new_objects.get_mut(&cloned_ref.0) {
-                            Some(Object::Stream(stream)) => {
-                                stream.dict.set(b"HezOverlay", Object::Boolean(true));
-                                stream
-                                    .dict
-                                    .set(b"Length", Object::Integer(stream.content.len() as i64));
-                            }
-                            _ => return IncrementalSaveResult::fallback("donor-content-not-stream"),
-                        }
-                        Object::Reference(cloned_ref)
-                    }
-                    Object::Stream(_) => {
-                        let cloned_obj = match deep_clone_object(
-                            d_doc,
-                            &item,
-                            &mut donor_id_map,
-                            &mut next_obj_num,
-                            &mut new_objects,
-                        ) {
-                            Ok(o) => o,
-                            Err(reason) => return IncrementalSaveResult::fallback(reason),
-                        };
-                        let Object::Stream(mut stream) = cloned_obj else {
-                            return IncrementalSaveResult::fallback("donor-content-not-stream");
-                        };
-                        stream.dict.set(b"HezOverlay", Object::Boolean(true));
-                        stream
-                            .dict
-                            .set(b"Length", Object::Integer(stream.content.len() as i64));
-                        let new_id = (next_obj_num, 0);
-                        next_obj_num = match next_obj_num.checked_add(1) {
-                            Some(n) => n,
-                            None => return IncrementalSaveResult::fallback("object-id-overflow"),
-                        };
-                        new_objects.insert(new_id.0, Object::Stream(stream));
-                        Object::Reference(new_id)
-                    }
-                    _ => return IncrementalSaveResult::fallback("donor-content-unsupported"),
-                };
-
-                kept_contents.push(new_stream_ref);
-            }
-
-            // Merge donor /Resources into target page's /Resources
-            let donor_res_raw = match resolve_page_resources_dict(d_doc, donor_page_dict) {
-                Ok(d) => d,
-                Err(reason) => return IncrementalSaveResult::fallback(reason),
-            };
-            if !donor_res_raw.is_empty() {
-                let cloned_donor_res_obj = match deep_clone_object(
-                    d_doc,
-                    &Object::Dictionary(donor_res_raw),
-                    &mut donor_id_map,
-                    &mut next_obj_num,
-                    &mut new_objects,
-                ) {
-                    Ok(o) => o,
+            if !donor_content_items.is_empty() {
+                // Deep-clone donor page's /Resources into isolated Form XObject resources
+                let donor_res_raw = match resolve_page_resources_dict(d_doc, donor_page_dict) {
+                    Ok(d) => d,
                     Err(reason) => return IncrementalSaveResult::fallback(reason),
                 };
-                let Object::Dictionary(donor_res_cloned) = cloned_donor_res_obj else {
-                    return IncrementalSaveResult::fallback("donor-resources-not-dict");
+                let donor_res_cloned = if !donor_res_raw.is_empty() {
+                    match deep_clone_object(
+                        d_doc,
+                        &Object::Dictionary(donor_res_raw),
+                        &mut donor_id_map,
+                        &mut next_obj_num,
+                        &mut new_objects,
+                    ) {
+                        Ok(Object::Dictionary(d)) => d,
+                        Ok(_) => return IncrementalSaveResult::fallback("donor-resources-not-dict"),
+                        Err(reason) => return IncrementalSaveResult::fallback(reason),
+                    }
+                } else {
+                    Dictionary::new()
                 };
 
+                // Resolve /MediaBox (donor page -> target page / Parent chain -> US Letter default)
+                let media_box = resolve_page_media_box(d_doc, donor_page_dict)
+                    .or_else(|| resolve_page_media_box(&doc, orig_page_dict))
+                    .unwrap_or_else(|| {
+                        Object::Array(vec![
+                            Object::Integer(0),
+                            Object::Integer(0),
+                            Object::Integer(612),
+                            Object::Integer(792),
+                        ])
+                    });
+
+                // Build isolated Form XObject stream
+                let mut form_stream = if donor_content_items.len() == 1 {
+                    let Ok((_, Object::Stream(src_stream))) =
+                        d_doc.dereference(&donor_content_items[0])
+                    else {
+                        return IncrementalSaveResult::fallback("donor-content-not-stream");
+                    };
+                    let cloned_obj = match deep_clone_object(
+                        d_doc,
+                        &Object::Stream(src_stream.clone()),
+                        &mut donor_id_map,
+                        &mut next_obj_num,
+                        &mut new_objects,
+                    ) {
+                        Ok(o) => o,
+                        Err(reason) => return IncrementalSaveResult::fallback(reason),
+                    };
+                    let Object::Stream(mut stream) = cloned_obj else {
+                        return IncrementalSaveResult::fallback("donor-content-not-stream");
+                    };
+                    stream.dict.remove(b"HezOverlay");
+                    stream
+                } else {
+                    let mut combined: Vec<u8> = Vec::new();
+                    for (idx, item) in donor_content_items.iter().enumerate() {
+                        let Ok((_, Object::Stream(src_stream))) = d_doc.dereference(item) else {
+                            return IncrementalSaveResult::fallback("donor-content-not-stream");
+                        };
+                        let decoded = if src_stream.dict.has(b"Filter") {
+                            match src_stream.decompressed_content() {
+                                Ok(bytes) => bytes,
+                                Err(_) => {
+                                    return IncrementalSaveResult::fallback(
+                                        "donor-stream-decompress-failed",
+                                    );
+                                }
+                            }
+                        } else {
+                            src_stream.content.clone()
+                        };
+                        if idx > 0 && !combined.is_empty() {
+                            combined.push(b'\n');
+                        }
+                        combined.extend_from_slice(&decoded);
+                    }
+                    let mut stream = Stream::new(Dictionary::new(), combined);
+                    if stream.compress().is_err() {
+                        return IncrementalSaveResult::fallback("form-xobject-compress-failed");
+                    }
+                    stream
+                };
+
+                form_stream.dict.set(b"Type", Object::Name(b"XObject".to_vec()));
+                form_stream.dict.set(b"Subtype", Object::Name(b"Form".to_vec()));
+                form_stream.dict.set(b"FormType", Object::Integer(1));
+                form_stream.dict.set(b"BBox", media_box);
+                form_stream
+                    .dict
+                    .set(b"Resources", Object::Dictionary(donor_res_cloned));
+                form_stream
+                    .dict
+                    .set(b"Length", Object::Integer(form_stream.content.len() as i64));
+
+                let form_xobj_id = (next_obj_num, 0);
+                next_obj_num = match next_obj_num.checked_add(1) {
+                    Some(n) => n,
+                    None => return IncrementalSaveResult::fallback("object-id-overflow"),
+                };
+                new_objects.insert(form_xobj_id.0, Object::Stream(form_stream));
+
+                // Register Form XObject in target page's /Resources /XObject under an unused HezOvX{n} name
                 let mut target_res = match resolve_page_resources_dict(&doc, &page_dict) {
                     Ok(d) => d,
                     Err(reason) => return IncrementalSaveResult::fallback(reason),
                 };
+                let mut target_xobjects = match target_res.get(b"XObject") {
+                    Ok(existing) => match doc.dereference(existing) {
+                        Ok((_, Object::Dictionary(d))) => d.clone(),
+                        Ok((_, Object::Null)) => Dictionary::new(),
+                        _ => {
+                            return IncrementalSaveResult::fallback("unsupported-target-xobject-dict");
+                        }
+                    },
+                    Err(_) => Dictionary::new(),
+                };
 
-                if let Err(reason) =
-                    merge_resources(&doc, &mut target_res, &donor_res_cloned, &new_objects)
-                {
-                    return IncrementalSaveResult::fallback(reason);
-                }
+                let mut xobj_num: u32 = 1;
+                let xobj_name = loop {
+                    let candidate = format!("HezOvX{xobj_num}");
+                    if !target_xobjects.has(candidate.as_bytes()) {
+                        break candidate;
+                    }
+                    xobj_num = match xobj_num.checked_add(1) {
+                        Some(n) => n,
+                        None => return IncrementalSaveResult::fallback("xobject-name-overflow"),
+                    };
+                };
 
+                target_xobjects.set(xobj_name.as_bytes(), Object::Reference(form_xobj_id));
+                target_res.set(b"XObject", Object::Dictionary(target_xobjects));
                 page_dict.set(b"Resources", Object::Dictionary(target_res));
+
+                // Create lightweight wrapper content stream marked /HezOverlay true
+                let wrapper_bytes = format!("q /{xobj_name} Do Q\n").into_bytes();
+                let mut wrapper_dict = Dictionary::new();
+                wrapper_dict.set(b"HezOverlay", Object::Boolean(true));
+                wrapper_dict.set(b"Length", Object::Integer(wrapper_bytes.len() as i64));
+                let wrapper_id = (next_obj_num, 0);
+                next_obj_num = match next_obj_num.checked_add(1) {
+                    Some(n) => n,
+                    None => return IncrementalSaveResult::fallback("object-id-overflow"),
+                };
+                new_objects.insert(
+                    wrapper_id.0,
+                    Object::Stream(Stream::new(wrapper_dict, wrapper_bytes)),
+                );
+                kept_contents.push(Object::Reference(wrapper_id));
             }
         }
 
@@ -976,8 +1021,10 @@ fn run_incremental_save(
         tail_buf.extend_from_slice(b"\nendobj\n");
     }
 
+    let final_size: u32;
     if !use_xref_stream {
         // Classic ASCII xref table
+        final_size = next_obj_num;
         let xref_offset = tail_info.orig_len + tail_buf.len() as u64;
         tail_buf.extend_from_slice(b"xref\n");
 
@@ -990,7 +1037,7 @@ fn run_incremental_save(
         }
 
         let mut trailer = Dictionary::new();
-        trailer.set(b"Size", Object::Integer(next_obj_num as i64));
+        trailer.set(b"Size", Object::Integer(final_size as i64));
         trailer.set(b"Root", Object::Reference(root_id));
         trailer.set(b"Prev", Object::Integer(tail_info.prev_startxref as i64));
         if let Ok(info) = doc.trailer.get(b"Info") {
@@ -1010,6 +1057,7 @@ fn run_incremental_save(
             Some(n) => n,
             None => return IncrementalSaveResult::fallback("object-id-overflow"),
         };
+        final_size = new_size;
         let xref_stream_offset = tail_info.orig_len + tail_buf.len() as u64;
         offsets.insert(xref_id, xref_stream_offset);
 
@@ -1063,9 +1111,8 @@ fn run_incremental_save(
         );
     }
 
-    // Drop parsed PDFs before opening the target for writing
+    // Drop donor PDF before opening the target for writing; keep `doc` to update cache on success
     drop(donor_doc);
-    drop(doc);
 
     // 8. Append tail buffer atomically at orig_len with Windows lock check
     let mut file = match OpenOptions::new().write(true).open(&path) {
@@ -1098,6 +1145,24 @@ fn run_incremental_save(
 
     if file.sync_data().is_err() {
         return IncrementalSaveResult::fallback("file-sync-failed");
+    }
+
+    // Close handle before reading updated metadata so Windows mtime matches next save's stat
+    drop(file);
+
+    // 9. Update cached lopdf::Document in-place for instant consecutive saves
+    for (id, obj) in all_objects {
+        doc.objects.insert((id, 0), obj);
+    }
+    doc.max_id = doc.max_id.max(final_size.saturating_sub(1));
+    doc.reference_table.size = doc.reference_table.size.max(final_size);
+    doc.trailer.set(b"Root", Object::Reference(root_id));
+    doc.trailer.set(b"Size", Object::Integer(final_size as i64));
+    doc.trailer
+        .set(b"Prev", Object::Integer(tail_info.prev_startxref as i64));
+
+    if let Ok(new_meta) = std::fs::metadata(&path) {
+        store_cached_doc(path, new_meta.len(), new_meta.modified().ok(), doc);
     }
 
     IncrementalSaveResult::success(tail_buf.len() as u64, start)
@@ -1351,7 +1416,8 @@ mod tests {
         let base_bytes = build_minimal_pdf(false, false);
         std::fs::write(&tmp, &base_bytes).unwrap();
 
-        // Base PDF already has /Font /F1; donor also uses /F1 -> must fall back
+        // Base PDF already has /Font /F1 (Helvetica); donor also uses /F1 (Courier).
+        // Wrapping the donor overlay in an isolated Form XObject avoids any resource collision.
         let donor = build_donor_pdf(b"F1");
         let res = run_incremental_save(
             tmp.to_string_lossy().into_owned(),
@@ -1366,10 +1432,137 @@ mod tests {
             false,
         );
 
-        assert!(!res.ok);
-        assert_eq!(res.fallback_reason.as_deref(), Some("resource-key-collision"));
-        // File must remain completely untouched on fallback
-        assert_eq!(std::fs::read(&tmp).unwrap(), base_bytes);
+        assert!(res.ok, "expected ok with Form XObject isolation, got {:?}", res);
+
+        let reloaded = Document::load(&tmp).unwrap();
+        let page_id = *reloaded.get_pages().get(&1).unwrap();
+        let page_dict = reloaded.get_dictionary(page_id).unwrap();
+
+        // Target page /Resources /Font /F1 must remain untouched (Helvetica)
+        let page_res = resolve_page_resources_dict(&reloaded, page_dict).unwrap();
+        let (_, Object::Dictionary(base_fonts)) =
+            reloaded.dereference(page_res.get(b"Font").unwrap()).unwrap()
+        else {
+            panic!("expected base /Font dictionary");
+        };
+        let (_, Object::Dictionary(base_f1)) =
+            reloaded.dereference(base_fonts.get(b"F1").unwrap()).unwrap()
+        else {
+            panic!("expected base /F1 font");
+        };
+        assert_eq!(base_f1.get(b"BaseFont").unwrap(), &Object::Name(b"Helvetica".to_vec()));
+
+        // Isolated Form XObject /HezOvX1 must hold the donor's /Font /F1 (Courier)
+        let (_, Object::Dictionary(xobjects)) =
+            reloaded.dereference(page_res.get(b"XObject").unwrap()).unwrap()
+        else {
+            panic!("expected /XObject dictionary");
+        };
+        let (_, Object::Stream(form_xobj)) =
+            reloaded.dereference(xobjects.get(b"HezOvX1").unwrap()).unwrap()
+        else {
+            panic!("expected /HezOvX1 Form XObject stream");
+        };
+        assert_eq!(form_xobj.dict.get(b"Subtype").unwrap(), &Object::Name(b"Form".to_vec()));
+        let (_, Object::Dictionary(form_res)) =
+            reloaded.dereference(form_xobj.dict.get(b"Resources").unwrap()).unwrap()
+        else {
+            panic!("expected Form XObject /Resources");
+        };
+        let (_, Object::Dictionary(form_fonts)) =
+            reloaded.dereference(form_res.get(b"Font").unwrap()).unwrap()
+        else {
+            panic!("expected Form XObject /Font");
+        };
+        let (_, Object::Dictionary(donor_f1)) =
+            reloaded.dereference(form_fonts.get(b"F1").unwrap()).unwrap()
+        else {
+            panic!("expected donor /F1 font");
+        };
+        assert_eq!(donor_f1.get(b"BaseFont").unwrap(), &Object::Name(b"Courier".to_vec()));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn incremental_save_consecutive_saves_preserve_latest_state() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hezpdf_inc_consecutive_{}.pdf",
+            std::process::id()
+        ));
+        let base_bytes = build_minimal_pdf(false, false);
+        std::fs::write(&tmp, &base_bytes).unwrap();
+
+        // Save #1
+        let donor1 = build_donor_pdf(b"F1");
+        let res1 = run_incremental_save(
+            tmp.to_string_lossy().into_owned(),
+            1,
+            vec![1],
+            vec![DonorPageMapping {
+                target_page_number: 1,
+                donor_page_index: 0,
+            }],
+            donor1,
+            r#"{"save":1,"markups":["a"]}"#.to_string(),
+            false,
+        );
+        assert!(res1.ok, "save #1 failed: {:?}", res1);
+
+        // Save #2 (hits CACHED_INCREMENTAL_DOC)
+        let donor2 = build_donor_pdf(b"F1");
+        let res2 = run_incremental_save(
+            tmp.to_string_lossy().into_owned(),
+            1,
+            vec![1],
+            vec![DonorPageMapping {
+                target_page_number: 1,
+                donor_page_index: 0,
+            }],
+            donor2,
+            r#"{"save":2,"markups":["a","b"]}"#.to_string(),
+            true,
+        );
+        assert!(res2.ok, "save #2 failed: {:?}", res2);
+
+        let reloaded = Document::load(&tmp).unwrap();
+        assert_eq!(reloaded.get_pages().len(), 1);
+
+        // Latest /HezProject must be Save #2's JSON and /AcroForm cleared
+        let catalog = reloaded.catalog().unwrap();
+        assert!(!catalog.has(b"AcroForm"));
+        let (_, Object::Stream(hez_stream)) =
+            reloaded.dereference(catalog.get(b"HezProject").unwrap()).unwrap()
+        else {
+            panic!("HezProject is not a stream");
+        };
+        assert_eq!(
+            String::from_utf8(hez_stream.decompressed_content().unwrap()).unwrap(),
+            r#"{"save":2,"markups":["a","b"]}"#
+        );
+
+        // Exactly one /HezOverlay true wrapper stream must remain, invoking /HezOvX2
+        let page_id = *reloaded.get_pages().get(&1).unwrap();
+        let page_dict = reloaded.get_dictionary(page_id).unwrap();
+        let Object::Array(contents) = page_dict.get(b"Contents").unwrap() else {
+            panic!("expected /Contents array");
+        };
+        let overlay_streams: Vec<&Stream> = contents
+            .iter()
+            .filter_map(|item| {
+                if is_hez_overlay_object(&reloaded, item).is_some() {
+                    if let Ok((_, Object::Stream(s))) = reloaded.dereference(item) {
+                        return Some(s);
+                    }
+                }
+                None
+            })
+            .collect();
+        assert_eq!(overlay_streams.len(), 1);
+        assert_eq!(
+            std::str::from_utf8(&overlay_streams[0].content).unwrap(),
+            "q /HezOvX2 Do Q\n"
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }
