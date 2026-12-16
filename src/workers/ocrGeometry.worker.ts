@@ -1866,7 +1866,7 @@ async function detectPageOrientationOnnx(params: {
     height,
     ORIENTATION_DET_MAX_SIDE,
     {
-      thresh: 0.26,
+      thresh: 0.3,
       minBoxScore: 0.42,
     }
   );
@@ -1914,6 +1914,21 @@ async function detectPageOrientationOnnx(params: {
   let boxes90: DetectedTextBox[] | null = null;
   let lastEval0: OrientationEvalCandidate | null = null;
   let lastEval90: OrientationEvalCandidate | null = null;
+  const samplesByAngle: Partial<
+    Record<
+      0 | 90 | 180 | 270,
+      Array<{
+        x0: number;
+        y0: number;
+        bw: number;
+        bh: number;
+        cropSrcW: number;
+        scaledW: number;
+        text: string;
+        conf: number;
+      }>
+    >
+  > = {};
   const isCleanHorizSample = (b: DetectedTextBox, strictHeight: boolean) => {
     const bw = b.x1 - b.x0;
     const bh = b.y1 - b.y0;
@@ -1947,7 +1962,7 @@ async function detectPageOrientationOnnx(params: {
         rot.height,
         ORIENTATION_DET_MAX_SIDE,
         {
-          thresh: 0.26,
+          thresh: 0.3,
           minBoxScore: 0.42,
         }
       );
@@ -1962,13 +1977,27 @@ async function detectPageOrientationOnnx(params: {
       strictBoxes.length >= 2 ? strictBoxes : boxes.filter((b) => isCleanHorizSample(b, false));
 
     const maxReasonableLineH = Math.max(48, Math.round(rot.height * 0.045));
-    const wideSingleLineBoxes = baseEligibleBoxes.filter((b) => {
+    const sortedHeights = baseEligibleBoxes
+      .map((b) => Math.max(1, b.y1 - b.y0))
+      .sort((a, b) => a - b);
+    const typicalLineH =
+      sortedHeights.length === 0
+        ? 16
+        : sortedHeights.length < 4
+        ? sortedHeights[Math.floor(sortedHeights.length / 2)]
+        : sortedHeights[Math.min(sortedHeights.length - 1, Math.floor(sortedHeights.length * 0.35))];
+    const mergedLineCutoff = Math.max(typicalLineH * 1.55, typicalLineH + 8);
+
+    const singleLineBoxes = baseEligibleBoxes.filter((b) => b.y1 - b.y0 <= mergedLineCutoff);
+    const heightFilteredBoxes = singleLineBoxes.length >= 3 ? singleLineBoxes : baseEligibleBoxes;
+    const wideSingleLineBoxes = heightFilteredBoxes.filter((b) => {
       const bw = b.x1 - b.x0;
       const bh = b.y1 - b.y0;
       return bw / Math.max(1, bh) >= 1.65;
     });
     const eligibleBoxes =
-      wideSingleLineBoxes.length >= 3 ? wideSingleLineBoxes : baseEligibleBoxes;
+      wideSingleLineBoxes.length >= 3 ? wideSingleLineBoxes : heightFilteredBoxes;
+    const heightFitDenom = Math.max(8, typicalLineH * 0.6);
     const sampleBoxes = eligibleBoxes
       .sort((a, b) => {
         const aw = a.x1 - a.x0;
@@ -1981,17 +2010,19 @@ async function detectPageOrientationOnnx(params: {
         const bLinePenalty = bAspect > 26 ? 0.65 : 1;
         const aTallPenalty = ah > maxReasonableLineH ? 0.35 : 1;
         const bTallPenalty = bh > maxReasonableLineH ? 0.35 : 1;
+        const aHeightFit = 1 / (1 + Math.abs(ah - typicalLineH) / heightFitDenom);
+        const bHeightFit = 1 / (1 + Math.abs(bh - typicalLineH) / heightFitDenom);
         const aRank =
           Math.min(aw, 420) *
-          Math.min(ah, 44) *
-          Math.min(3.5, aAspect) *
+          aHeightFit *
+          Math.min(4.0, aAspect) *
           aLinePenalty *
           aTallPenalty *
           Math.max(0.5, a.score);
         const bRank =
           Math.min(bw, 420) *
-          Math.min(bh, 44) *
-          Math.min(3.5, bAspect) *
+          bHeightFit *
+          Math.min(4.0, bAspect) *
           bLinePenalty *
           bTallPenalty *
           Math.max(0.5, b.score);
@@ -2000,6 +2031,7 @@ async function detectPageOrientationOnnx(params: {
       .slice(0, ORIENTATION_SAMPLE_LIMIT);
 
     if (sampleBoxes.length === 0) {
+      samplesByAngle[deltaDeg] = [];
       return {
         deltaDeg,
         score: 0,
@@ -2067,7 +2099,7 @@ async function detectPageOrientationOnnx(params: {
       }
       const recW = Math.ceil(scaledW / 32) * 32;
       const resized = resizeRgbaBilinear(cropRgba, cropSrcW, bh, scaledW, targetRecH);
-      return { scaledW, recW, resized };
+      return { x0: box.x0, y0: box.y0, bw, bh, cropSrcW, scaledW, recW, resized };
     });
 
     const maxBatchW = Math.max(...prepSamples.map((s) => s.recW));
@@ -2099,9 +2131,39 @@ async function detectPageOrientationOnnx(params: {
     let totalAlphaLetters = 0;
     let totalAlphaNum = 0;
 
-    const scoreDecoded = (logits: Float32Array, steps: number, vocabSize: number) => {
+    const sampleLogs: Array<{
+      x0: number;
+      y0: number;
+      bw: number;
+      bh: number;
+      cropSrcW: number;
+      scaledW: number;
+      text: string;
+      conf: number;
+    }> = [];
+    samplesByAngle[deltaDeg] = sampleLogs;
+
+    const scoreDecoded = (
+      logits: Float32Array,
+      steps: number,
+      vocabSize: number,
+      sampleIndex: number
+    ) => {
       const extracted = extractCropSpacingCandidates(logits, steps, vocabSize, dict);
       const text = extracted.transitions.map((t) => t.ch).join('').trim();
+      const sampleMeta = prepSamples[sampleIndex];
+      if (sampleMeta) {
+        sampleLogs.push({
+          x0: sampleMeta.x0,
+          y0: sampleMeta.y0,
+          bw: sampleMeta.bw,
+          bh: sampleMeta.bh,
+          cropSrcW: sampleMeta.cropSrcW,
+          scaledW: sampleMeta.scaledW,
+          text,
+          conf: Number(extracted.confidence.toFixed(3)),
+        });
+      }
       if (!text) return;
       const alphaNum = (text.match(/[A-Za-z0-9]/g) || []).length;
       const letters = (text.match(/[A-Za-z]/g) || []).length;
@@ -2173,11 +2235,18 @@ async function detectPageOrientationOnnx(params: {
         const rawOut = outTensor.data as Float32Array;
         const itemStride = steps * vocabSize;
         for (let bIdx = 0; bIdx < bSize; bIdx++) {
-          scoreDecoded(rawOut.subarray(bIdx * itemStride, (bIdx + 1) * itemStride), steps, vocabSize);
+          scoreDecoded(
+            rawOut.subarray(bIdx * itemStride, (bIdx + 1) * itemStride),
+            steps,
+            vocabSize,
+            bIdx
+          );
         }
       }
     } catch {
-      for (const s of prepSamples) {
+      sampleLogs.length = 0;
+      for (let bIdx = 0; bIdx < prepSamples.length; bIdx++) {
+        const s = prepSamples[bIdx];
         const plane = targetRecH * s.recW;
         const recData = new Float32Array(3 * plane);
         for (let y = 0; y < targetRecH; y++) {
@@ -2195,7 +2264,7 @@ async function detectPageOrientationOnnx(params: {
         const steps = outTensor.dims[1] ?? 0;
         const vocabSize = outTensor.dims[2] ?? 0;
         if (steps > 0 && vocabSize > 0) {
-          scoreDecoded(outTensor.data as Float32Array, steps, vocabSize);
+          scoreDecoded(outTensor.data as Float32Array, steps, vocabSize, bIdx);
         }
       }
     }
@@ -2301,6 +2370,23 @@ async function detectPageOrientationOnnx(params: {
       avgConf: c.avgConf,
       sampleCount: c.sampleCount,
     }));
+
+  console.info(
+    '[OrientDebug][Worker]',
+    JSON.stringify({
+      raster: { width, height },
+      boxes0Count: boxes0.length,
+      horizCount,
+      vertCount,
+      horizWeight: Math.round(horizWeight),
+      vertWeight: Math.round(vertWeight),
+      layoutHint,
+      candidates,
+      evaluated: evaluatedResults,
+      samplesByAngle,
+      selection,
+    })
+  );
 
   return {
     recommendedDeltaDeg: selection.recommendedDeltaDeg,

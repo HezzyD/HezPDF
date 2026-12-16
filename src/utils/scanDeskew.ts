@@ -1134,8 +1134,8 @@ export async function restorePdfPageFromSnapshot(
 }
 
 export const ORIENTATION_DET_MAX_SIDE = 480;
-export const ORIENTATION_SAMPLE_LIMIT = 4;
-export const ORIENTATION_CROP_MAX_W = 288;
+export const ORIENTATION_SAMPLE_LIMIT = 8;
+export const ORIENTATION_CROP_MAX_W = 480;
 
 export interface OrientationEvalCandidate {
   deltaDeg: 0 | 90 | 180 | 270;

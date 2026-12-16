@@ -763,6 +763,8 @@ export function useRotationAndScanFix({
     let workingOcrMeta = { ...batchPreOcrMeta };
     let workingDetectedLines = { ...batchPreDetectedLines };
     let coarseRotatedCount = 0;
+    let confirmedUprightCount = 0;
+    let lowConfidenceOrientCount = 0;
     let liveStraightenedCount = 0;
     let colorCleanedCount = 0;
     let colorCleanedOnlyCount = 0;
@@ -921,6 +923,14 @@ export function useRotationAndScanFix({
             const tCoarseStart = performance.now();
             const orient = await engine.detectPageOrientation(transient.page, abortCtrl.signal);
             if (abortCtrl.signal.aborted) break;
+            console.info('[OrientDebug][Page]', {
+              pageNumber: pNum,
+              pdfPageRotate: transient.page.rotate,
+              recommendedDeltaDeg: orient.recommendedDeltaDeg,
+              confidence: orient.confidence,
+              reason: orient.reason,
+              checkedOrientations: orient.checkedOrientations,
+            });
             if (orient.recommendedDeltaDeg !== 0) {
               coarseDelta = orient.recommendedDeltaDeg;
               const doc = await ensureWorkingPdfDoc();
@@ -962,6 +972,16 @@ export function useRotationAndScanFix({
               transient = await loadSingleCoarseRotatedPage(doc, pNum);
               pageLoadMs += Math.round(performance.now() - tCoarseReload);
             } else {
+              const isConfirmedUpright =
+                orient.confidence >= 0.55 &&
+                !/insufficient|could not determine|low text confidence|uncertain/i.test(
+                  orient.reason || ''
+                );
+              if (isConfirmedUpright) {
+                confirmedUprightCount++;
+              } else {
+                lowConfidenceOrientCount++;
+              }
               coarseOrientMs += Math.round(performance.now() - tCoarseStart);
             }
           }
@@ -1751,19 +1771,59 @@ export function useRotationAndScanFix({
             : `Auto-rotated ${coarseRotatedCount} page(s); fine skew was below ${SKEW_DEADBAND_DEG}°.`
         );
       } else if (options.skipFineDeskew) {
-        showToast(
-          effectiveColorMode !== 'none'
-            ? 'Pages already appear clean and upright.'
-            : 'Page orientation already appears upright.'
-        );
+        if (options.detectCoarseFirst && lowConfidenceOrientCount > 0 && confirmedUprightCount === 0) {
+          showToast(
+            sortedPages.length > 1
+              ? 'Orientation uncertain (low text confidence) — pages left unchanged.'
+              : 'Orientation uncertain (low text confidence) — left unchanged.'
+          );
+        } else if (
+          options.detectCoarseFirst &&
+          lowConfidenceOrientCount > 0 &&
+          confirmedUprightCount > 0
+        ) {
+          showToast(
+            `Confirmed ${confirmedUprightCount} page(s) upright; ${lowConfidenceOrientCount} page(s) had low confidence and were left unchanged.`
+          );
+        } else if (effectiveColorMode !== 'none') {
+          showToast(
+            sortedPages.length > 1
+              ? 'Pages confirmed clean and upright — no rotation needed.'
+              : 'Page confirmed clean and upright — no rotation needed.'
+          );
+        } else {
+          showToast(
+            sortedPages.length > 1
+              ? 'Pages confirmed upright — no rotation needed.'
+              : 'Page confirmed upright — no rotation needed.'
+          );
+        }
       } else {
-        showToast(
-          options.detectCoarseFirst
-            ? `Page orientation is upright and skew is below ${SKEW_DEADBAND_DEG}°.`
-            : sortedPages.length > 1
-            ? `All pages have skew below ${SKEW_DEADBAND_DEG}° — already straight.`
-            : `Skew is below ${SKEW_DEADBAND_DEG}° — page already appears straight.`
-        );
+        if (options.detectCoarseFirst) {
+          if (lowConfidenceOrientCount > 0 && confirmedUprightCount === 0) {
+            showToast(
+              sortedPages.length > 1
+                ? `Orientation uncertain (low text confidence) and skew is below ${SKEW_DEADBAND_DEG}° — pages left unchanged.`
+                : `Orientation uncertain (low text confidence) and skew is below ${SKEW_DEADBAND_DEG}° — left unchanged.`
+            );
+          } else if (lowConfidenceOrientCount > 0 && confirmedUprightCount > 0) {
+            showToast(
+              `Confirmed ${confirmedUprightCount} page(s) upright, ${lowConfidenceOrientCount} page(s) had low confidence, and skew is below ${SKEW_DEADBAND_DEG}°.`
+            );
+          } else {
+            showToast(
+              sortedPages.length > 1
+                ? `Pages confirmed upright and skew is below ${SKEW_DEADBAND_DEG}°.`
+                : `Page confirmed upright and skew is below ${SKEW_DEADBAND_DEG}°.`
+            );
+          }
+        } else {
+          showToast(
+            sortedPages.length > 1
+              ? `All pages have skew below ${SKEW_DEADBAND_DEG}° — already straight.`
+              : `Skew is below ${SKEW_DEADBAND_DEG}° — page already appears straight.`
+          );
+        }
       }
 
       return {
