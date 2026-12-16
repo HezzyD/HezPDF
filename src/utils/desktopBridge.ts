@@ -269,6 +269,33 @@ export interface HezPdfDesktopBridge {
   ) => Promise<Uint8Array>;
   deletePdfPagesNative?: (bytes: Uint8Array, pageNumbers: number[]) => Promise<Uint8Array>;
   reorderPdfPagesNative?: (bytes: Uint8Array, newOrderOldPages: number[]) => Promise<Uint8Array>;
+  structuralRotateDoc?: (params: {
+    docKey: string;
+    nextRevision: number;
+    undoSnapshotKey?: string | null;
+    pageNumbers: number[];
+    deltaDegrees: number;
+  }) => Promise<number>;
+  structuralDeleteDoc?: (params: {
+    docKey: string;
+    nextRevision: number;
+    undoSnapshotKey?: string | null;
+    pageNumbers: number[];
+  }) => Promise<number>;
+  structuralReorderDoc?: (params: {
+    docKey: string;
+    nextRevision: number;
+    undoSnapshotKey?: string | null;
+    newOrder: number[];
+  }) => Promise<number>;
+  structuralRestoreSnapshot?: (params: {
+    docKey: string;
+    nextRevision: number;
+    restoreSnapshotKey: string;
+    saveCurrentAsKey?: string | null;
+  }) => Promise<boolean>;
+  structuralGetDocBytes?: (docKey: string) => Promise<Uint8Array>;
+  structuralDeleteSnapshots?: (snapshotKeys: string[]) => Promise<void>;
   saveFileAsDialog?: (options: {
     defaultName: string;
     defaultDir?: string;

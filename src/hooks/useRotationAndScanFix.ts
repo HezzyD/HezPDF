@@ -43,6 +43,8 @@ import {
 } from '../utils/pdfOperations';
 import { clearBlueprintSheetMetaCache } from '../utils/blueprintSheetIndex';
 import { clearPageDataHubRevision } from '../utils/pageDataHub';
+import { getDesktopBridge } from '../utils/desktopBridge';
+import { makeUndoBlobKey } from '../utils/undoBlobStore';
 import {
   cloneImportedPageGroupsSnapshot,
   clonePageQueuesSnapshot,
@@ -130,7 +132,8 @@ export interface UseRotationAndScanFixParams {
   pushStructuralUndoPoint: (params: {
     tabId: string;
     label: string;
-    preBytes: Uint8Array;
+    preBytes?: Uint8Array | null;
+    rustSnapshotKey?: string | null;
     cacheOp: StructuralCacheOp;
     preAnnotations: PdfAnnotation[];
     prePageQueues: PageQueue[];
@@ -143,6 +146,9 @@ export interface UseRotationAndScanFixParams {
     preDetectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   }) => Promise<StructuralUndoPayload | null>;
   rollbackStructuralUndoPoint: (tabId: string | null, blobKey: string | null) => void;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
+  markTabRustDocAhead?: (tabId: string) => void;
+  bgSanitizePromisesRef?: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
 }
 
 export function useRotationAndScanFix({
@@ -201,6 +207,9 @@ export function useRotationAndScanFix({
   awaitTabSanitizationIfPending,
   pushStructuralUndoPoint,
   rollbackStructuralUndoPoint,
+  ensureTabBytesSyncedFromRust,
+  markTabRustDocAhead,
+  bgSanitizePromisesRef,
 }: UseRotationAndScanFixParams) {
   const [deskewDiagnosticsByTab, setDeskewDiagnosticsByTab] = useState<
     Record<string, Record<number, DeskewRunDiagnostics>>
@@ -253,7 +262,155 @@ export function useRotationAndScanFix({
     );
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'rotating pages');
+      // Yield one animation frame so the activity spinner paints immediately before mutating
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+      // Fast Rust-resident in-place rotation (zero 101 MB IPC, zero OPFS writes)
+      const desktop = getDesktopBridge();
+      const hasPendingSanitize = Boolean(
+        activeDocTabId && bgSanitizePromisesRef?.current[activeDocTabId]
+      );
+      if (
+        activeDocTabId &&
+        !hasPendingSanitize &&
+        pageRenderCache.isPdfiumAvailable() &&
+        desktop?.structuralRotateDoc
+      ) {
+        const undoBlobKey = makeUndoBlobKey(activeDocTabId);
+        const expectedNextRev = pageRenderCache.getTabRevision(activeDocTabId) + 1;
+        let rustSucceeded = false;
+        try {
+          await desktop.structuralRotateDoc({
+            docKey: activeDocTabId,
+            nextRevision: expectedNextRev,
+            undoSnapshotKey: undoBlobKey,
+            pageNumbers: targetPages,
+            deltaDegrees: delta,
+          });
+          rustSucceeded = true;
+        } catch (rustErr) {
+          console.warn('[HezPDF] structuralRotateDoc failed, falling back to bytes path:', rustErr);
+        }
+        if (rustSucceeded) {
+          pushedUndo = await pushStructuralUndoPoint({
+            tabId: activeDocTabId,
+            label: targetPages.length === 1 ? 'Rotate Page' : `Rotate ${targetPages.length} Pages`,
+            rustSnapshotKey: undoBlobKey,
+            cacheOp: { kind: 'rotate', pages: [...targetPages] },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: targetPages[0] ?? currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+          const nextAnnots = rotateAnnotationsForPages(annotationsRef.current, targetPages, delta, {
+            recalculateMeasureText: measureSettings.recalculateOnRotate,
+            defaultMeasureSettings: measureSettings,
+            pageDimensions: pageDimensionsRef.current,
+          });
+          const normDelta = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
+          const swapsAxes = Math.abs(delta % 180) === 90 || normDelta === 90 || normDelta === 270;
+          const immediateDims: Record<number, PageDimension> = { ...pageDimensionsRef.current };
+          targetPages.forEach((p) => {
+            const existing = immediateDims[p];
+            if (!existing) return;
+            immediateDims[p] = {
+              ...existing,
+              width: swapsAxes ? existing.height : existing.width,
+              height: swapsAxes ? existing.width : existing.height,
+              rotation: (((existing.rotation + normDelta) % 360) + 360) % 360,
+            };
+          });
+          pageDimensionsRef.current = immediateDims;
+          setPageDimensions(immediateDims);
+          setAnnotations(nextAnnots);
+          setOcrBlocks((prev) => prev.filter((b) => !targetSet.has(b.pageNumber)));
+          setOcrPageMeta((prev) => {
+            const copy = { ...prev };
+            targetPages.forEach((p) => delete copy[p]);
+            return copy;
+          });
+          setDetectedLinesByPage((prev) => {
+            const copy = { ...prev };
+            targetPages.forEach((p) => delete copy[p]);
+            return copy;
+          });
+          setSearchMatches([]);
+
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.applyStructuralCacheTransform(
+            activeDocTabId,
+            { kind: 'rotate', pages: targetPages },
+            'forward'
+          );
+          const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+          pageRenderCache.markPdfiumDocRegisteredExternally(activeDocTabId, nextRev);
+          markTabRustDocAhead?.(activeDocTabId);
+          clearBlueprintSheetMetaCache(activeDocTabId);
+          clearPageDataHubRevision(activeDocTabId, nextRev);
+          invalidateDocSnapTargets(activeDocTabId);
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+
+          setDocTabs((prevTabs) =>
+            prevTabs.map((t) => {
+              if (t.id !== activeDocTabId) return t;
+              const nextOcrMeta = { ...t.ocrPageMeta };
+              const nextDetectedLines = { ...t.detectedLinesByPage };
+              targetPages.forEach((p) => {
+                delete nextOcrMeta[p];
+                delete nextDetectedLines[p];
+              });
+              return {
+                ...t,
+                pdfDoc: null,
+                pdfDocRevision: nextRev,
+                annotations: nextAnnots,
+                pageDimensions: { ...t.pageDimensions, ...immediateDims },
+                ocrBlocks: t.ocrBlocks.filter((b) => !targetSet.has(b.pageNumber)),
+                ocrPageMeta: nextOcrMeta,
+                detectedLinesByPage: nextDetectedLines,
+                searchMatches: [],
+              };
+            })
+          );
+
+          const tabHist = (pageTransformHistoryByTabRef.current[activeDocTabId] ??= {});
+          const normManual = (((Math.round(delta / 90) * 90) % 360) + 360) % 360;
+          targetPages.forEach((p) => {
+            const prevHist = tabHist[p] || {
+              coarseDeg: 0,
+              manualDeg: 0,
+              isDeskewed: false,
+              isColorCleaned: false,
+            };
+            tabHist[p] = {
+              ...prevHist,
+              manualDeg: (((prevHist.manualDeg + normManual) % 360) + 360) % 360,
+            };
+          });
+          setPageTransformRevision((n) => n + 1);
+
+          if (toastLabel) {
+            showToast(toastLabel);
+          } else if (targetPages.length === 1) {
+            showToast(`Rotated Page ${targetPages[0]} by ${delta > 0 ? `+${delta}` : delta}°`);
+          } else {
+            showToast(
+              `Rotated ${targetPages.length} page(s) by ${delta > 0 ? `+${delta}` : delta}°`
+            );
+          }
+          return true;
+        }
+      }
+
+      const freshBytes =
+        (await awaitTabSanitizationIfPending(activeDocTabId, 'rotating pages')) ??
+        (ensureTabBytesSyncedFromRust ? await ensureTabBytesSyncedFromRust(activeDocTabId) : null);
       if (!freshBytes) return false;
       if (activeDocTabId) {
         pushedUndo = await pushStructuralUndoPoint({
@@ -272,8 +429,6 @@ export function useRotationAndScanFix({
           preDetectedLinesByPage: detectedLinesByPageRef.current,
         });
       }
-      // Yield one animation frame so the BackgroundActivityPill paints before pdf-lib runs
-      await new Promise<void>((r) => requestAnimationFrame(() => r()));
       const next = await rotatePdfPages(freshBytes, targetPages, delta);
       const nextAnnots = rotateAnnotationsForPages(annotationsRef.current, targetPages, delta, {
         recalculateMeasureText: measureSettings.recalculateOnRotate,

@@ -77,7 +77,9 @@ import {
   deleteUndoBlob,
   deleteUndoBlobs,
   getUndoBlob,
+  isRustUndoSnapshot,
   makeUndoBlobKey,
+  markRustUndoSnapshot,
   putUndoBlob,
 } from '../utils/undoBlobStore';
 import { reorderAnnotations } from '../utils/pdfOperations';
@@ -214,6 +216,8 @@ export interface UseAnnotationActionsParams {
   savedTextModalOpen: boolean;
   showToast: (msg: string) => void;
   delegatesRef: React.MutableRefObject<AnnotationActionsDelegates | null>;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
+  markTabRustDocAhead?: (tabId: string) => void;
 }
 
 export function useAnnotationActions(params: UseAnnotationActionsParams) {
@@ -283,6 +287,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     savedTextModalOpen,
     showToast,
     delegatesRef,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
   } = params;
 
   // Annotations & multi-selection + rich text inline selection
@@ -594,7 +600,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     async (pushParams: {
       tabId: string;
       label: string;
-      preBytes: Uint8Array;
+      preBytes?: Uint8Array | null;
+      rustSnapshotKey?: string | null;
       cacheOp: StructuralCacheOp;
       preAnnotations: PdfAnnotation[];
       prePageQueues: PageQueue[];
@@ -611,6 +618,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         tabId,
         label,
         preBytes,
+        rustSnapshotKey,
         cacheOp,
         preAnnotations,
         prePageQueues,
@@ -623,16 +631,23 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         preDetectedLinesByPage,
         detachedSourceRestore,
       } = pushParams;
-      if (!tabId || !preBytes || preBytes.byteLength === 0) return null;
+      if (!tabId) return null;
 
-      const blobKey = makeUndoBlobKey(tabId);
-      let persistFailed = false;
-      await putUndoBlob(blobKey, preBytes, () => {
-        persistFailed = true;
-      });
-      if (persistFailed) {
-        showToast('Could not save undo snapshot (storage quota exceeded).');
-        return null;
+      let blobKey: string;
+      if (rustSnapshotKey) {
+        blobKey = rustSnapshotKey;
+        markRustUndoSnapshot(blobKey);
+      } else {
+        if (!preBytes || preBytes.byteLength === 0) return null;
+        blobKey = makeUndoBlobKey(tabId);
+        let persistFailed = false;
+        await putUndoBlob(blobKey, preBytes, () => {
+          persistFailed = true;
+        });
+        if (persistFailed) {
+          showToast('Could not save undo snapshot (storage quota exceeded).');
+          return null;
+        }
       }
 
       const payload: StructuralUndoPayload = {
@@ -805,8 +820,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     async (direction: 'undo' | 'redo'): Promise<boolean> => {
       const delegates = delegatesRef.current;
       const tabId = activeDocTabIdRef.current;
-      const currentBytes = pdfBytesRef.current;
-      if (!tabId || !currentBytes || !delegates) return false;
+      if (!tabId || !delegates) return false;
 
       const isUndo = direction === 'undo';
       const sourceStack = isUndo ? undoStackRef.current : redoStackRef.current;
@@ -815,6 +829,228 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       if (!isStructuralUndoPayload(entry)) return false;
 
       setStructuralUndoStatus(isUndo ? `Undoing ${entry.label}...` : `Redoing ${entry.label}...`);
+
+      // Instant Rust-resident structural undo/redo path (zero 101 MB IPC / zero OPFS reads or writes)
+      const desktop = getDesktopBridge();
+      if (isRustUndoSnapshot(entry.blobKey) && desktop?.structuralRestoreSnapshot) {
+        const oppositeBlobKey = makeUndoBlobKey(tabId);
+        const expectedNextRev = pageRenderCache.getTabRevision(tabId) + 1;
+        let restored = false;
+        try {
+          restored = await desktop.structuralRestoreSnapshot({
+            docKey: tabId,
+            nextRevision: expectedNextRev,
+            restoreSnapshotKey: entry.blobKey,
+            saveCurrentAsKey: oppositeBlobKey,
+          });
+        } catch (err) {
+          console.warn('[HezPDF] structuralRestoreSnapshot failed:', err);
+          restored = false;
+        }
+        if (!restored) {
+          showToast(
+            `Could not ${isUndo ? 'undo' : 'redo'} "${entry.label}" — snapshot is no longer available.`
+          );
+          return false;
+        }
+        if (activeDocTabIdRef.current !== tabId) {
+          void desktop.structuralDeleteSnapshots?.([oppositeBlobKey]).catch(() => {});
+          return false;
+        }
+
+        releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+        await pageRenderCache.applyStructuralCacheTransform(
+          tabId,
+          entry.cacheOp,
+          isUndo ? 'reverse' : 'forward'
+        );
+        const nextRev = pageRenderCache.getTabRevision(tabId);
+        markRustUndoSnapshot(oppositeBlobKey);
+        pageRenderCache.markPdfiumDocRegisteredExternally(tabId, nextRev);
+        markTabRustDocAhead?.(tabId);
+
+        clearPageDataHubRevision(tabId, nextRev);
+        invalidateDocSnapTargets(tabId);
+        if (
+          entry.cacheOp.kind === 'delete' ||
+          entry.cacheOp.kind === 'insert' ||
+          entry.cacheOp.kind === 'reorder' ||
+          entry.cacheOp.kind === 'rotate' ||
+          viewModeRef.current === 'blueprint'
+        ) {
+          clearBlueprintSheetMetaCache(tabId);
+        }
+        getOcrGeometryEngine().clearDocCache(tabId);
+
+        const oppositePayload: StructuralUndoPayload = {
+          kind: 'structural',
+          label: entry.label,
+          blobKey: oppositeBlobKey,
+          cacheOp: entry.cacheOp,
+          annotations: annotationsRef.current.map(cloneAnnotationDeep),
+          pageQueues: clonePageQueuesSnapshot(delegates.pageQueuesRef.current),
+          activePageQueueId: delegates.activePageQueueIdRef.current,
+          focusPage: currentPageRef.current,
+          pageDimensions: { ...pageDimensionsRef.current },
+          importedPageGroups: cloneImportedPageGroupsSnapshot(importedPageGroupsRef.current),
+          ocrBlocks: [...delegates.ocrBlocksRef.current],
+          ocrPageMeta: { ...delegates.ocrPageMetaRef.current },
+          detectedLinesByPage: { ...delegates.detectedLinesByPageRef.current },
+          detachedSourceRestore: null,
+        };
+
+        if (isUndo) {
+          const nextUndo = undoStackRef.current.slice(0, -1);
+          const { nextStack: nextRedo, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
+            [oppositePayload, ...redoStackRef.current],
+            'newest'
+          );
+          if (evictedBlobKeys.length > 0) {
+            void deleteUndoBlobs(evictedBlobKeys);
+          }
+          if (evictedTransferPaths.length > 0) {
+            for (const p of evictedTransferPaths) {
+              void desktop?.deleteTransferFile?.(p);
+            }
+          }
+          undoStackRef.current = nextUndo;
+          redoStackRef.current = nextRedo;
+          setUndoStackState(nextUndo);
+          setRedoStackState(nextRedo);
+        } else {
+          const nextRedo = redoStackRef.current.slice(1);
+          const { nextStack: nextUndo, evictedBlobKeys, evictedTransferPaths } = trimUndoRedoStack(
+            [...undoStackRef.current, oppositePayload],
+            'oldest'
+          );
+          if (evictedBlobKeys.length > 0) {
+            void deleteUndoBlobs(evictedBlobKeys);
+          }
+          if (evictedTransferPaths.length > 0) {
+            for (const p of evictedTransferPaths) {
+              void desktop?.deleteTransferFile?.(p);
+            }
+          }
+          undoStackRef.current = nextUndo;
+          redoStackRef.current = nextRedo;
+          setUndoStackState(nextUndo);
+          setRedoStackState(nextRedo);
+        }
+
+        let totalPages = Math.max(1, numPagesRef.current);
+        if (entry.cacheOp.kind === 'delete') {
+          totalPages = isUndo
+            ? totalPages + entry.cacheOp.deletedPages.length
+            : Math.max(1, totalPages - entry.cacheOp.deletedPages.length);
+        } else if (entry.cacheOp.kind === 'insert') {
+          totalPages = isUndo
+            ? Math.max(1, totalPages - entry.cacheOp.insertedCount)
+            : totalPages + entry.cacheOp.insertedCount;
+        }
+        const clampedFocusPage = Math.max(
+          1,
+          Math.min(totalPages, entry.focusPage || currentPageRef.current || 1)
+        );
+        const needsJump =
+          currentPageRef.current > totalPages || !isPageVisibleInViewport(clampedFocusPage);
+
+        numPagesRef.current = totalPages;
+        setPdfDoc(null);
+        setPdfDocRevision(nextRev);
+        setNumPages(totalPages);
+
+        applyRestoredAnnotationsState(entry.annotations);
+
+        const restoredQueues = sanitizePageQueues(entry.pageQueues || []);
+        delegates.setPageQueues(restoredQueues);
+        const validActiveQueue =
+          entry.activePageQueueId && restoredQueues.some((q) => q.id === entry.activePageQueueId)
+            ? entry.activePageQueueId
+            : restoredQueues[0]?.id ?? null;
+        delegates.setActivePageQueueId(validActiveQueue);
+
+        if (entry.pageDimensions) {
+          pageDimensionsRef.current = { ...entry.pageDimensions };
+          setPageDimensions({ ...entry.pageDimensions });
+        }
+        const nextGroups = entry.importedPageGroups
+          ? normalizeImportedPageGroups(
+              entry.importedPageGroups,
+              totalPages,
+              fileNameRef.current || 'Document.pdf'
+            )
+          : normalizeImportedPageGroups(
+              importedPageGroupsRef.current,
+              totalPages,
+              fileNameRef.current || 'Document.pdf'
+            );
+        importedPageGroupsRef.current = nextGroups;
+        setImportedPageGroups(nextGroups);
+        if (entry.ocrBlocks) {
+          delegates.setOcrBlocks([...entry.ocrBlocks]);
+        }
+        if (entry.ocrPageMeta) {
+          delegates.setOcrPageMeta({ ...entry.ocrPageMeta });
+        }
+        if (entry.detectedLinesByPage) {
+          delegates.setDetectedLinesByPage({ ...entry.detectedLinesByPage });
+        }
+        delegates.setSearchMatches([]);
+
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  pdfDoc: null,
+                  pdfDocRevision: nextRev,
+                  numPages: totalPages,
+                  annotations: entry.annotations,
+                  ...(entry.pageDimensions ? { pageDimensions: { ...entry.pageDimensions } } : {}),
+                  importedPageGroups: nextGroups,
+                  pageQueues: restoredQueues,
+                  activePageQueueId: validActiveQueue,
+                  ...(entry.ocrBlocks ? { ocrBlocks: [...entry.ocrBlocks] } : {}),
+                  ...(entry.ocrPageMeta ? { ocrPageMeta: { ...entry.ocrPageMeta } } : {}),
+                  ...(entry.detectedLinesByPage
+                    ? { detectedLinesByPage: { ...entry.detectedLinesByPage } }
+                    : {}),
+                  searchMatches: [],
+                }
+              : t
+          )
+        );
+
+        if (needsJump) {
+          setCurrentPage(clampedFocusPage);
+          delegates.setVirtualWindow({
+            start: Math.max(1, clampedFocusPage - 2),
+            end: Math.min(totalPages, clampedFocusPage + 2),
+          });
+          window.requestAnimationFrame(() => {
+            if (activeDocTabIdRef.current === tabId) {
+              jumpToPageRef.current(clampedFocusPage, {
+                skipHistory: true,
+                totalPagesOverride: totalPages,
+              });
+            }
+          });
+        } else {
+          delegates.setVirtualWindow((prev) => ({
+            start: Math.max(1, Math.min(prev.start, totalPages)),
+            end: Math.max(1, Math.min(prev.end, totalPages)),
+          }));
+        }
+
+        // Delete consumed Rust snapshot key
+        void deleteUndoBlob(entry.blobKey);
+        return true;
+      }
+
+      const currentBytes =
+        (ensureTabBytesSyncedFromRust ? await ensureTabBytesSyncedFromRust(tabId) : null) ??
+        pdfBytesRef.current;
+      if (!currentBytes) return false;
 
       const targetBytes = await getUndoBlob(entry.blobKey);
       if (!targetBytes || targetBytes.byteLength === 0) {
@@ -1103,8 +1339,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setPdfBytes,
       setPdfDoc,
       setPdfDocRevision,
+      setDocTabs,
       showToast,
       viewModeRef,
+      ensureTabBytesSyncedFromRust,
+      markTabRustDocAhead,
     ]
   );
 

@@ -36,7 +36,7 @@ import { PdfPasswordCancelledError } from '../utils/pdfSanitizer';
 import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
-import { deleteUndoBlobs } from '../utils/undoBlobStore';
+import { deleteUndoBlobs, makeUndoBlobKey } from '../utils/undoBlobStore';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import {
   deletePdfPages,
@@ -203,7 +203,8 @@ export interface UseStructuralPageOpsParams {
   pushStructuralUndoPoint: (params: {
     tabId: string;
     label: string;
-    preBytes: Uint8Array;
+    preBytes?: Uint8Array | null;
+    rustSnapshotKey?: string | null;
     cacheOp: StructuralCacheOp;
     preAnnotations: PdfAnnotation[];
     prePageQueues: PageQueue[];
@@ -247,6 +248,9 @@ export interface UseStructuralPageOpsParams {
     }
   ) => ExportDiagnosticReport;
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
+  markTabRustDocAhead?: (tabId: string) => void;
+  bgSanitizePromisesRef?: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
 }
 
 export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
@@ -342,6 +346,9 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     triggerDownload,
     buildExportDiagnosticReport,
     setNativeDialogOverlay,
+    ensureTabBytesSyncedFromRust,
+    markTabRustDocAhead,
+    bgSanitizePromisesRef,
   } = params;
 
   const shiftAuxiliaryMetadataOnInsert = (
@@ -1462,11 +1469,134 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     );
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
-      // Yield one animation frame so button spinner and BackgroundActivityPill paint before pdf-lib runs
+      // Yield one animation frame so button spinner and BackgroundActivityPill paint before mutating
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'deleting pages');
-      if (!freshBytes) return;
+
       const prevTotal = Math.max(1, numPages);
+      // Fast Rust-resident in-place page deletion (zero 101 MB IPC, zero OPFS writes)
+      const desktop = getDesktopBridge();
+      const hasPendingSanitize = Boolean(
+        activeDocTabId && bgSanitizePromisesRef?.current[activeDocTabId]
+      );
+      if (
+        activeDocTabId &&
+        !hasPendingSanitize &&
+        pageRenderCache.isPdfiumAvailable() &&
+        desktop?.structuralDeleteDoc
+      ) {
+        const undoBlobKey = makeUndoBlobKey(activeDocTabId);
+        const expectedNextRev = pageRenderCache.getTabRevision(activeDocTabId) + 1;
+        let rustSucceeded = false;
+        let rustNextPageCount = 0;
+        try {
+          rustNextPageCount = await desktop.structuralDeleteDoc({
+            docKey: activeDocTabId,
+            nextRevision: expectedNextRev,
+            undoSnapshotKey: undoBlobKey,
+            pageNumbers: sortedTargets,
+          });
+          rustSucceeded = true;
+        } catch (rustErr) {
+          console.warn('[HezPDF] structuralDeleteDoc failed, falling back to bytes path:', rustErr);
+        }
+        if (rustSucceeded) {
+          const nextTotal =
+            typeof rustNextPageCount === 'number' && rustNextPageCount >= 1
+              ? rustNextPageCount
+              : Math.max(1, prevTotal - sortedTargets.length);
+          pushedUndo = await pushStructuralUndoPoint({
+            tabId: activeDocTabId,
+            label: sortedTargets.length === 1 ? 'Delete Page' : 'Delete Pages',
+            rustSnapshotKey: undoBlobKey,
+            cacheOp: { kind: 'delete', deletedPages: sortedTargets },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: sortedTargets[0] ?? currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+
+          const targetSet = new Set(sortedTargets);
+          setAnnotations((prev) =>
+            prev
+              .filter((a) => !targetSet.has(a.pageNumber))
+              .map((a) => {
+                const deletedBefore = sortedTargets.filter((t) => t < a.pageNumber).length;
+                return deletedBefore > 0 ? { ...a, pageNumber: a.pageNumber - deletedBefore } : a;
+              })
+          );
+          setOcrBlocks((prev) =>
+            prev
+              .filter((b) => !targetSet.has(b.pageNumber))
+              .map((b) => {
+                const deletedBefore = sortedTargets.filter((t) => t < b.pageNumber).length;
+                return deletedBefore > 0 ? { ...b, pageNumber: b.pageNumber - deletedBefore } : b;
+              })
+          );
+          setOcrPageMeta((prev) =>
+            shiftRecordOnDelete(prev, sortedTargets, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
+          );
+          setDetectedLinesByPage((prev) => shiftRecordOnDelete(prev, sortedTargets));
+          setSelectedAnnotationIds([]);
+          const nextDims = shiftRecordOnDelete(
+            pageDimensionsRef.current,
+            sortedTargets,
+            (d, nextNum) => ({ ...d, pageNumber: nextNum })
+          );
+          pageDimensionsRef.current = nextDims;
+          setPageDimensions(nextDims);
+          setImportedPageGroups((prev) =>
+            shiftPageGroupsOnDelete(prev, sortedTargets, fileName || 'Document.pdf', prevTotal)
+          );
+          setPageQueues((prev) => shiftPageQueuesOnDelete(prev, sortedTargets));
+          shiftAuxiliaryMetadataOnDelete(activeDocTabId, sortedTargets);
+
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.applyStructuralCacheTransform(
+            activeDocTabId,
+            { kind: 'delete', deletedPages: sortedTargets },
+            'forward'
+          );
+          const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+          pageRenderCache.markPdfiumDocRegisteredExternally(activeDocTabId, nextRev);
+          markTabRustDocAhead?.(activeDocTabId);
+          clearBlueprintSheetMetaCache(activeDocTabId);
+          clearPageDataHubRevision(activeDocTabId, nextRev);
+          invalidateDocSnapTargets(activeDocTabId);
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setNumPages(nextTotal);
+          const clampedCurrent = Math.max(1, Math.min(nextTotal, currentPageRef.current));
+          if (clampedCurrent !== currentPageRef.current) {
+            setCurrentPage(clampedCurrent);
+          }
+          setDocTabs((prevTabs) =>
+            prevTabs.map((t) =>
+              t.id === activeDocTabId
+                ? {
+                    ...t,
+                    pdfDoc: null,
+                    pdfDocRevision: nextRev,
+                    numPages: nextTotal,
+                    pageDimensions: nextDims,
+                  }
+                : t
+            )
+          );
+          setPageModalMode(null);
+          showToast(`Deleted ${sortedTargets.length} page(s).`);
+          return;
+        }
+      }
+
+      const freshBytes =
+        (await awaitTabSanitizationIfPending(activeDocTabId, 'deleting pages')) ??
+        (ensureTabBytesSyncedFromRust ? await ensureTabBytesSyncedFromRust(activeDocTabId) : null);
+      if (!freshBytes) return;
       if (activeDocTabId) {
         pushedUndo = await pushStructuralUndoPoint({
           tabId: activeDocTabId,
@@ -2475,9 +2605,131 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     cancelOcrJobForTab(activeDocTabId);
     if (activeDocTabId) getOcrGeometryEngine().clearDocCache(activeDocTabId);
     setIsBusy(true);
+    setPageOpActivityStatus('Reordering pages...');
     let pushedUndo: StructuralUndoPayload | null = null;
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'reordering pages');
+      // Yield one animation frame so activity spinner paints immediately before mutating
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+      // Fast Rust-resident in-place page reorder (zero 101 MB IPC, zero OPFS writes)
+      const desktop = getDesktopBridge();
+      const hasPendingSanitize = Boolean(
+        activeDocTabId && bgSanitizePromisesRef?.current[activeDocTabId]
+      );
+      if (
+        activeDocTabId &&
+        !hasPendingSanitize &&
+        pageRenderCache.isPdfiumAvailable() &&
+        desktop?.structuralReorderDoc
+      ) {
+        const undoBlobKey = makeUndoBlobKey(activeDocTabId);
+        const expectedNextRev = pageRenderCache.getTabRevision(activeDocTabId) + 1;
+        let rustSucceeded = false;
+        try {
+          await desktop.structuralReorderDoc({
+            docKey: activeDocTabId,
+            nextRevision: expectedNextRev,
+            undoSnapshotKey: undoBlobKey,
+            newOrder: newOrderOldPages,
+          });
+          rustSucceeded = true;
+        } catch (rustErr) {
+          console.warn('[HezPDF] structuralReorderDoc failed, falling back to bytes path:', rustErr);
+        }
+        if (rustSucceeded) {
+          pushedUndo = await pushStructuralUndoPoint({
+            tabId: activeDocTabId,
+            label: 'Reorder Pages',
+            rustSnapshotKey: undoBlobKey,
+            cacheOp: { kind: 'reorder', newOrderFromOld: [...newOrderOldPages] },
+            preAnnotations: annotationsRef.current,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: currentPageRef.current,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: currentGroups,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+
+          const pageMap = new Map<number, number>();
+          newOrderOldPages.forEach((oldPage, idx) => {
+            pageMap.set(oldPage, idx + 1);
+          });
+
+          setAnnotations((prev) =>
+            prev.map((a) => ({
+              ...a,
+              pageNumber: pageMap.get(a.pageNumber) ?? a.pageNumber,
+            }))
+          );
+          setOcrBlocks((prev) =>
+            prev.map((b) => ({
+              ...b,
+              pageNumber: pageMap.get(b.pageNumber) ?? b.pageNumber,
+            }))
+          );
+          setOcrPageMeta((prev) =>
+            remapRecordOnPageMap(prev, pageMap, (m, nextNum) => ({ ...m, pageNumber: nextNum }))
+          );
+          setDetectedLinesByPage((prev) => remapRecordOnPageMap(prev, pageMap));
+          const nextDims = remapRecordOnPageMap(
+            pageDimensionsRef.current,
+            pageMap,
+            (d, nextNum) => ({ ...d, pageNumber: nextNum })
+          );
+          pageDimensionsRef.current = nextDims;
+          setPageDimensions(nextDims);
+
+          const nextGroups = remapPageGroupsOnReorder(
+            reorderedGroups,
+            newOrderOldPages,
+            fileName || 'Document.pdf',
+            prevTotal
+          );
+          setImportedPageGroups(nextGroups);
+          setPageQueues((prev) => remapPageQueuesOnReorder(prev, pageMap));
+          remapAuxiliaryMetadataOnReorder(activeDocTabId, pageMap);
+          setSelectedAnnotationIds([]);
+
+          const nextCurrentPage = pageMap.get(currentPage) ?? 1;
+          setCurrentPage(nextCurrentPage);
+
+          releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
+          await pageRenderCache.applyStructuralCacheTransform(
+            activeDocTabId,
+            { kind: 'reorder', newOrderFromOld: newOrderOldPages },
+            'forward'
+          );
+          const nextRev = pageRenderCache.getTabRevision(activeDocTabId);
+          pageRenderCache.markPdfiumDocRegisteredExternally(activeDocTabId, nextRev);
+          markTabRustDocAhead?.(activeDocTabId);
+          clearBlueprintSheetMetaCache(activeDocTabId);
+          clearPageDataHubRevision(activeDocTabId, nextRev);
+          invalidateDocSnapTargets(activeDocTabId);
+          setPdfDoc(null);
+          setPdfDocRevision(nextRev);
+          setDocTabs((prevTabs) =>
+            prevTabs.map((t) =>
+              t.id === activeDocTabId
+                ? {
+                    ...t,
+                    pdfDoc: null,
+                    pdfDocRevision: nextRev,
+                    pageDimensions: nextDims,
+                  }
+                : t
+            )
+          );
+          showToast(toastMessage(nextGroups));
+          return;
+        }
+      }
+
+      const freshBytes =
+        (await awaitTabSanitizationIfPending(activeDocTabId, 'reordering pages')) ??
+        (ensureTabBytesSyncedFromRust ? await ensureTabBytesSyncedFromRust(activeDocTabId) : null);
       if (!freshBytes) return;
       if (activeDocTabId) {
         pushedUndo = await pushStructuralUndoPoint({
@@ -2581,6 +2833,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       console.error('Reorder page groups failed:', err);
       showToast('Could not reorder page groups.');
     } finally {
+      setPageOpActivityStatus(null);
       setIsBusy(false);
     }
   };

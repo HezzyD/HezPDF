@@ -369,7 +369,7 @@ class PageRenderCacheManager {
     string,
     {
       revision: number;
-      mode: 'path' | 'bytes';
+      mode: 'path' | 'bytes' | 'external';
       path?: string;
       bytesRef?: Uint8Array;
       ready: boolean;
@@ -484,7 +484,8 @@ class PageRenderCacheManager {
     if (
       existing &&
       existing.revision === revision &&
-      ((existing.mode === 'path' && existing.ready) ||
+      ((existing.mode === 'external' && existing.ready) ||
+        (existing.mode === 'path' && existing.ready) ||
         (existing.mode === mode &&
           ((mode === 'path' && existing.path === trimmedPath) ||
             (mode === 'bytes' && existing.bytesRef === bytes))))
@@ -550,6 +551,21 @@ class PageRenderCacheManager {
       revision,
       mode: 'path',
       path: trimmedPath,
+      ready: true,
+      promise: Promise.resolve(true),
+    });
+  }
+
+  public markPdfiumDocRegisteredExternally(docKey: string, revision: number): void {
+    if (!docKey || !Number.isFinite(revision) || revision <= 0) return;
+    this.pdfiumAvailable = true;
+    const currentRev = this.tabRevisionById.get(docKey) ?? 0;
+    if (revision >= currentRev) {
+      this.tabRevisionById.set(docKey, revision);
+    }
+    this.pdfiumRegisteredDocs.set(docKey, {
+      revision,
+      mode: 'external',
       ready: true,
       promise: Promise.resolve(true),
     });
