@@ -35,7 +35,7 @@ import { normalizeImportedPageGroups } from './pageGroups';
 import { sanitizePageQueues } from './pageQueues';
 import { ingestPdfAnnotations } from './pdfIngestion';
 import { deduplicateIccProfiles, pruneUnreferencedObjects } from './pdfCompression';
-import { flattenAnnotationsToPdf, writeAcroFormFieldsToPdf } from './pdfOperations';
+import { applyFlattenedAnnotationsToDoc, writeAcroFormFieldsToPdf } from './pdfOperations';
 import {
   createPdfJsLoadingTask,
   ensurePdfJsWorkerConfigured,
@@ -58,6 +58,8 @@ export const HEZ_OVERLAY_KEY = 'HezOverlay';
 const HEZ_MAGIC = 'HEZPDF_PROJECT';
 const HEZ_VERSION = 1;
 const HEZ_SCHEMA_VERSION = 2;
+
+const verifiedCleanBaseBytes = new WeakSet<Uint8Array>();
 
 export interface HezOriginalPagesDelta {
   attachmentName: string | null;
@@ -1080,48 +1082,44 @@ export async function exportPdfWithHezProject(params: {
     `Starting HezPDF export for "${fileName}" (${annotations.length} annotation(s), flattenFormFields=${flattenFormFields})`
   );
 
-  // Ensure workingPdfBytes is normalized BEFORE drawing reversible /HezOverlay streams
-  let cleanWorkingBytes = workingPdfBytes;
+  // Load workingPdfBytes ONCE into outDoc (normalizing via 3-tier sanitization funnel only if needed)
+  log(`Loading working PDF (${workingPdfBytes.byteLength} bytes) for single-pass HezPDF export`);
+  let outDoc: PDFDocument;
   try {
-    const probe = await PDFDocument.load(cleanWorkingBytes, {
+    const loaded = await PDFDocument.load(workingPdfBytes, {
       ignoreEncryption: false,
       throwOnInvalidObject: false,
       updateMetadata: false,
     });
-    if (probe.isEncrypted || probe.getPageCount() === 0) {
+    if (loaded.isEncrypted || loaded.getPageCount() === 0) {
       throw new Error('Working PDF is encrypted or invalid during export.');
     }
+    outDoc = loaded;
   } catch {
     log('Normalizing working PDF via 3-tier sanitization funnel before drawing overlay streams');
-    const sanitized = await sanitizeAndNormalizePdf(cleanWorkingBytes);
-    cleanWorkingBytes = sanitized.cleanPdfBytes;
+    const sanitized = await sanitizeAndNormalizePdf(workingPdfBytes);
+    outDoc = await PDFDocument.load(sanitized.cleanPdfBytes, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
   }
 
   const annotationsToFlatten = flattenFormFields
     ? annotations
     : annotations.filter((a) => !isFormFieldType(a.type));
 
-  // Draw reversible visual appearances into newly appended `/HezOverlay true` content streams
-  const visualOverlayBytes =
-    annotationsToFlatten.length > 0
-      ? await flattenAnnotationsToPdf(
-          cleanWorkingBytes,
-          annotationsToFlatten,
-          userModifications.measureSettings,
-          stepLogs,
-          exportSanitizationOut,
-          { tagAsHezOverlay: true }
-        )
-      : cleanWorkingBytes;
-
-  log(`Loading PDF (${visualOverlayBytes.byteLength} bytes) to write /HezProject catalog stream`);
-  const outDoc = await PDFDocument.load(visualOverlayBytes, {
-    ignoreEncryption: false,
-    throwOnInvalidObject: false,
-    updateMetadata: false,
-  });
-
-  if (annotationsToFlatten.length === 0) {
+  // Draw reversible visual appearances directly into newly appended `/HezOverlay true` content streams
+  if (annotationsToFlatten.length > 0) {
+    await applyFlattenedAnnotationsToDoc(
+      outDoc,
+      annotationsToFlatten,
+      userModifications.measureSettings,
+      stepLogs,
+      exportSanitizationOut,
+      { tagAsHezOverlay: true }
+    );
+  } else {
     // Defensively strip any stale /HezOverlay streams when saving with zero flattened annotations
     stripHezOverlayStreams(outDoc);
   }
@@ -1232,23 +1230,34 @@ export async function exportPdfWithHezProject(params: {
 
   // Safe lossless cleanup on normal save: strip embedded page thumbnails and private app bloat
   // while preserving /HezProject, /HezOverlay, annotations/forms, outlines, tags, user attachments, and metadata/XMP.
-  outDoc.catalog.delete(PDFName.of('PieceInfo'));
-  outDoc.catalog.delete(PDFName.of('SpiderInfo'));
-  for (const page of outDoc.getPages()) {
-    page.node.delete(PDFName.of('Thumb'));
-    page.node.delete(PDFName.of('PieceInfo'));
-    page.node.delete(PDFName.of('SpiderInfo'));
-  }
-  for (const [, obj] of outDoc.context.enumerateIndirectObjects()) {
-    if (!(obj instanceof PDFStream)) continue;
-    const subtype = resolvePdfObj(outDoc, obj.dict.get(PDFName.of('Subtype')));
-    if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
-      obj.dict.delete(PDFName.of('PieceInfo'));
-      obj.dict.delete(PDFName.of('SpiderInfo'));
+  // Skip the full-object-graph scan on subsequent saves of a base PDF already verified clean.
+  if (!verifiedCleanBaseBytes.has(workingPdfBytes)) {
+    let hadBloat = false;
+    if (outDoc.catalog.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+    if (outDoc.catalog.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+    for (const page of outDoc.getPages()) {
+      if (page.node.delete(PDFName.of('Thumb'))) hadBloat = true;
+      if (page.node.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+      if (page.node.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+    }
+    for (const [, obj] of outDoc.context.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFStream)) continue;
+      const subtype = resolvePdfObj(outDoc, obj.dict.get(PDFName.of('Subtype')));
+      if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
+        if (obj.dict.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+        if (obj.dict.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+      }
+    }
+    const iccDedup = deduplicateIccProfiles(outDoc);
+    if (iccDedup.removedCount > 0) hadBloat = true;
+    const objCountBeforePrune = outDoc.context.enumerateIndirectObjects().length;
+    pruneUnreferencedObjects(outDoc);
+    const objCountAfterPrune = outDoc.context.enumerateIndirectObjects().length;
+    if (objCountAfterPrune < objCountBeforePrune) hadBloat = true;
+    if (!hadBloat) {
+      verifiedCleanBaseBytes.add(workingPdfBytes);
     }
   }
-  deduplicateIccProfiles(outDoc);
-  pruneUnreferencedObjects(outDoc);
 
   const finalBytes = await outDoc.save({
     useObjectStreams: true,

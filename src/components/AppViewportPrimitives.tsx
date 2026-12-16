@@ -177,6 +177,7 @@ export interface BackgroundActivityPillHostProps {
   activeTabId: string | null;
   hasDocument: boolean;
   sanitizeProgress: BackgroundSanitizeProgress | null;
+  saveActivity?: { active: boolean; fileName: string } | null;
   structuralUndoStatus?: string | null;
   isCachePaused?: boolean;
   onToggleCachePaused?: () => void;
@@ -195,6 +196,7 @@ export const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProp
     activeTabId,
     hasDocument,
     sanitizeProgress,
+    saveActivity = null,
     structuralUndoStatus = null,
     isCachePaused,
     onToggleCachePaused,
@@ -278,6 +280,7 @@ export const BackgroundActivityPillHost: React.FC<BackgroundActivityPillHostProp
           sanitizeProgress={sanitizeProgress}
           cacheProgress={cacheProgress}
           snapProgress={snapProgress}
+          saveActivity={saveActivity}
           memoryBreakdown={memoryBreakdown}
           onResetGpuCrashCap={onResetGpuCrashCap ? handleResetGpuCap : undefined}
           hasDocument={hasDocument}

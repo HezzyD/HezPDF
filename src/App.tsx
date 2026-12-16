@@ -10054,6 +10054,7 @@ export default function App() {
   };
 
   const {
+    saveUiState,
     triggerDownload,
     buildExportDiagnosticReport,
     handleConfirmCloseSaveAll,
@@ -14963,6 +14964,7 @@ export default function App() {
         openElsewherePaths={openElsewherePaths}
         generalSettings={generalSettings}
         isBusy={isBusy}
+        saveUiState={saveUiState}
         isRenderingExactPrint={isRenderingExactPrint}
         deskewJobsByTab={deskewJobsByTab}
         pdfDoc={pdfDoc}
@@ -15665,11 +15667,7 @@ export default function App() {
                 <div
                   style={{ transformOrigin: 'top left' }}
                   className={`w-full flex flex-col items-center justify-start gap-6 ${
-                    fitMode === 'fit-width'
-                      ? pageSizePillPrefs.showFirstAndLast
-                        ? 'px-2 py-8'
-                        : 'p-2'
-                      : 'p-12'
+                    fitMode === 'fit-width' ? 'px-2 py-6' : 'px-12 py-6'
                   }`}
                 >
                   {(() => {
@@ -16309,6 +16307,11 @@ export default function App() {
               hasDocument={Boolean(pdfDoc || numPages > 0)}
               sanitizeProgress={
                 activeDocTabId ? bgSanitizeProgressByTab[activeDocTabId] ?? null : null
+              }
+              saveActivity={
+                saveUiState.showPill
+                  ? { active: true, fileName: saveUiState.fileName }
+                  : null
               }
               structuralUndoStatus={
                 structuralUndoStatus || rotationActivityStatus || pageOpActivityStatus

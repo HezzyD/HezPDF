@@ -39,6 +39,11 @@ export interface TopHeaderAndTabStripProps {
   openElsewherePaths: Set<string>;
   generalSettings: GeneralAppSettings;
   isBusy: boolean;
+  saveUiState?: {
+    phase: 'idle' | 'saving' | 'saved';
+    fileName: string;
+    showPill: boolean;
+  };
   isRenderingExactPrint: boolean;
   deskewJobsByTab: Record<string, DeskewJobState>;
   pdfDoc: PDFDocumentProxy | null;
@@ -134,6 +139,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     openElsewherePaths,
     generalSettings,
     isBusy,
+    saveUiState,
     isRenderingExactPrint,
     deskewJobsByTab,
     pdfDoc,
@@ -479,7 +485,13 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               !activeDocTabId
             }
             onClick={() => void handleSavePdf()}
-            title="Save (Ctrl+S)"
+            title={
+              saveUiState?.phase === 'saving'
+                ? 'Saving…'
+                : saveUiState?.phase === 'saved'
+                ? 'Saved'
+                : 'Save (Ctrl+S)'
+            }
             aria-label="Save"
             className={`flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0 ${
               isFormMode
@@ -487,7 +499,13 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 : 'text-slate-200 hover:bg-slate-800 hover:text-white'
             }`}
           >
-            <Save className="w-[18px] h-[18px]" />
+            {saveUiState?.phase === 'saving' ? (
+              <Loader2 className="w-[18px] h-[18px] animate-spin" />
+            ) : saveUiState?.phase === 'saved' ? (
+              <Check className="w-[18px] h-[18px] text-emerald-400" />
+            ) : (
+              <Save className="w-[18px] h-[18px]" />
+            )}
           </button>
           <button
             type="button"

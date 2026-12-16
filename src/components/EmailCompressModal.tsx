@@ -1364,6 +1364,17 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     });
   };
 
+  const trimmedCustomRange = customRangeInput.trim();
+  const parsedCustomPages = useMemo(
+    () =>
+      trimmedCustomRange
+        ? Array.from(new Set(parsePageRange(trimmedCustomRange, activeTarget.numPages))).sort(
+            (a, b) => a - b
+          )
+        : [],
+    [trimmedCustomRange, activeTarget.numPages]
+  );
+
   const handleSelectScopeCustom = () => {
     const trimmed = customRangeInput.trim();
     if (!trimmed) {
@@ -5414,7 +5425,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           </button>
                         ))}
 
-                        {/* These pages: inline range input + Enter/arrow trigger */}
+                        {/* These pages: inline range input + embedded arrow & live Gmail-style suggestion */}
                         <div
                           className={`rounded-lg border px-3.5 py-3 space-y-2 ${
                             (step1HasPreselection || Boolean(editingAttachmentId)) &&
@@ -5424,7 +5435,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                           }`}
                         >
                           <div className="text-xs font-semibold text-slate-900">These pages:</div>
-                          <div className="flex items-center gap-2">
+                          <div className="relative">
                             <input
                               type="text"
                               value={customRangeInput}
@@ -5440,17 +5451,46 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                               }}
                               placeholder="1-3, 5"
                               aria-label="Specific pages to send"
-                              className="flex-1 px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
+                              className="w-full pl-2.5 pr-9 py-1.5 text-xs font-mono border border-slate-300 rounded-md bg-white focus:outline-none focus:border-blue-500"
                             />
                             <button
                               type="button"
                               onClick={handleSelectScopeCustom}
                               aria-label="Send entered pages"
-                              className="inline-flex items-center justify-center px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                              className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded transition-colors ${
+                                parsedCustomPages.length > 0
+                                  ? 'text-slate-500 hover:text-blue-600 hover:bg-slate-100 cursor-pointer'
+                                  : 'text-slate-300 cursor-default'
+                              }`}
                             >
                               <ArrowRight className="w-4 h-4" />
                             </button>
                           </div>
+                          {trimmedCustomRange.length > 0 &&
+                            (parsedCustomPages.length > 0 ? (
+                              <button
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={handleSelectScopeCustom}
+                                className="w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-md border border-slate-200 bg-slate-50 hover:border-blue-300 hover:bg-blue-50/70 text-left transition-colors cursor-pointer group"
+                              >
+                                <span className="text-xs text-slate-700 group-hover:text-blue-800 truncate">
+                                  Use pages &quot;{trimmedCustomRange}&quot;
+                                  <span className="ml-1.5 text-[11px] text-slate-400 tabular-nums">
+                                    ({parsedCustomPages.length}{' '}
+                                    {parsedCustomPages.length === 1 ? 'page' : 'pages'})
+                                  </span>
+                                </span>
+                                <span className="text-[10px] font-medium text-slate-400 group-hover:text-blue-600 shrink-0 tracking-wide">
+                                  Press ENTER
+                                </span>
+                              </button>
+                            ) : (
+                              <div className="px-2.5 py-1.5 rounded-md border border-amber-200/80 bg-amber-50/60 text-[11px] text-amber-800">
+                                No valid pages found in &quot;{trimmedCustomRange}&quot; (1–
+                                {activeTarget.numPages})
+                              </div>
+                            ))}
                         </div>
                       </div>
 
