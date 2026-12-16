@@ -122,7 +122,10 @@ pub async fn desktop_read_file_bytes(path: String) -> Result<tauri::ipc::Respons
 
 /// Writes raw binary request body bytes to the percent-decoded `x-file-path` header target.
 #[tauri::command]
-pub async fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+pub async fn desktop_write_file_bytes(
+    render_state: tauri::State<'_, crate::desktop_render::RenderEngineState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
     let raw_header = request
         .headers()
         .get("x-file-path")
@@ -137,6 +140,8 @@ pub async fn desktop_write_file_bytes(request: tauri::ipc::Request<'_>) -> Resul
             return Err("Expected raw binary body for desktop_write_file_bytes".to_string());
         }
     };
+
+    render_state.detach_path_snapshots_before_overwrite(Path::new(&path_str));
 
     tauri::async_runtime::spawn_blocking(move || {
         let path = Path::new(&path_str);

@@ -1852,6 +1852,61 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     return res instanceof Uint8Array ? res : new Uint8Array(res);
   }
 
+  async function structuralRotateDoc(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_structural_rotate_doc', {
+      docKey: String(p.docKey),
+      nextRevision: Number(p.nextRevision) >>> 0,
+      undoSnapshotKey: p.undoSnapshotKey != null ? String(p.undoSnapshotKey) : null,
+      pageNumbers: Array.isArray(p.pageNumbers) ? p.pageNumbers.map((n) => Number(n) >>> 0) : [],
+      deltaDegrees: Math.trunc(Number(p.deltaDegrees) || 0),
+    });
+  }
+
+  async function structuralDeleteDoc(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_structural_delete_doc', {
+      docKey: String(p.docKey),
+      nextRevision: Number(p.nextRevision) >>> 0,
+      undoSnapshotKey: p.undoSnapshotKey != null ? String(p.undoSnapshotKey) : null,
+      pageNumbers: Array.isArray(p.pageNumbers) ? p.pageNumbers.map((n) => Number(n) >>> 0) : [],
+    });
+  }
+
+  async function structuralReorderDoc(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_structural_reorder_doc', {
+      docKey: String(p.docKey),
+      nextRevision: Number(p.nextRevision) >>> 0,
+      undoSnapshotKey: p.undoSnapshotKey != null ? String(p.undoSnapshotKey) : null,
+      newOrder: Array.isArray(p.newOrder) ? p.newOrder.map((n) => Number(n) >>> 0) : [],
+    });
+  }
+
+  async function structuralRestoreSnapshot(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_structural_restore_snapshot', {
+      docKey: String(p.docKey),
+      nextRevision: Number(p.nextRevision) >>> 0,
+      restoreSnapshotKey: String(p.restoreSnapshotKey),
+      saveCurrentAsKey: p.saveCurrentAsKey != null ? String(p.saveCurrentAsKey) : null,
+    });
+  }
+
+  async function structuralGetDocBytes(docKey) {
+    const res = await tauriInvoke('desktop_structural_get_doc_bytes', {
+      docKey: String(docKey),
+    });
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+  }
+
+  async function structuralDeleteSnapshots(snapshotKeys) {
+    const list = Array.isArray(snapshotKeys) ? snapshotKeys.map(String) : [];
+    await tauriInvoke('desktop_structural_delete_snapshots', {
+      snapshotKeys: list,
+    });
+  }
+
   async function saveFileAsDialog(options) {
     const opts = options || {};
     const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
@@ -2709,6 +2764,12 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     rotatePdfPagesNative,
     deletePdfPagesNative,
     reorderPdfPagesNative,
+    structuralRotateDoc,
+    structuralDeleteDoc,
+    structuralReorderDoc,
+    structuralRestoreSnapshot,
+    structuralGetDocBytes,
+    structuralDeleteSnapshots,
     saveFileAsDialog,
     pickSavePathDialog,
     pickFolderDialog,
@@ -2955,6 +3016,12 @@ pub fn run() {
             desktop_structural::desktop_rotate_pdf_pages,
             desktop_structural::desktop_delete_pdf_pages,
             desktop_structural::desktop_reorder_pdf_pages,
+            desktop_structural::desktop_structural_rotate_doc,
+            desktop_structural::desktop_structural_delete_doc,
+            desktop_structural::desktop_structural_reorder_doc,
+            desktop_structural::desktop_structural_restore_snapshot,
+            desktop_structural::desktop_structural_get_doc_bytes,
+            desktop_structural::desktop_structural_delete_snapshots,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,

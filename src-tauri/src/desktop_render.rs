@@ -23,7 +23,7 @@ pub const SEARCH_INDEX_PROGRESS_EVENT: &str = "search-index-progress";
 
 const TEMP_RENDER_DIR_NAME: &str = "HezPDF-Render";
 const TEMP_CLEAN_HEZ_DIR_NAME: &str = "hezpdf-clean";
-const INLINE_BYTES_THRESHOLD: usize = 8 * 1024 * 1024; // 8 MiB
+pub(crate) const INLINE_BYTES_THRESHOLD: usize = 8 * 1024 * 1024; // 8 MiB
 const MIN_CACHE_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
 const MAX_CACHE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024; // 1024 MiB (startup auto-scale cap)
 const MAX_DYNAMIC_CACHE_BUDGET_BYTES: u64 = 4096 * 1024 * 1024; // 4096 MiB (4 GiB user-configured cap)
@@ -35,7 +35,20 @@ const MAX_BG_L2_QUEUE: usize = 32;
 const SEARCH_INDEX_BATCH_PAGES: usize = 16;
 const MAX_SEARCH_MATCHES: usize = 5000;
 
-static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
+pub(crate) static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let norm_a = a.to_string_lossy().replace('/', r"\");
+        let norm_b = b.to_string_lossy().replace('/', r"\");
+        norm_a.eq_ignore_ascii_case(&norm_b)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
 
 pub fn temp_render_dir() -> PathBuf {
     std::env::temp_dir().join(TEMP_RENDER_DIR_NAME)
@@ -389,7 +402,7 @@ pub struct ExtractHezProjectResult {
 }
 
 #[derive(Clone)]
-enum DocSource {
+pub(crate) enum DocSource {
     Path(PathBuf),
     InlineBytes(Arc<Vec<u8>>),
     TempFile(PathBuf),
@@ -1367,6 +1380,7 @@ pub struct RenderEngineState {
     foreground_workers: u32,
     background_workers: u32,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
+    undo_snapshots: Arc<Mutex<HashMap<String, (String, DocSource)>>>,
     cache: Arc<Mutex<RustRenderCache>>,
     search_index_cache: Arc<Mutex<HashMap<(String, u32), Vec<Option<PageSearchIndex>>>>>,
     search_prewarm_in_flight: Arc<Mutex<HashSet<(String, u32)>>>,
@@ -1387,6 +1401,7 @@ impl RenderEngineState {
             (hw.total_ram_bytes / 4).clamp(MIN_CACHE_BUDGET_BYTES, MAX_CACHE_BUDGET_BYTES);
 
         let docs = Arc::new(RwLock::new(HashMap::new()));
+        let undo_snapshots = Arc::new(Mutex::new(HashMap::new()));
         let cache = Arc::new(Mutex::new(RustRenderCache::new(cache_budget_bytes)));
         let search_index_cache = Arc::new(Mutex::new(HashMap::new()));
         let search_prewarm_in_flight = Arc::new(Mutex::new(HashSet::new()));
@@ -1414,6 +1429,7 @@ impl RenderEngineState {
                     foreground_workers: 0,
                     background_workers: 0,
                     docs,
+                    undo_snapshots,
                     cache,
                     search_index_cache,
                     search_prewarm_in_flight,
@@ -1497,6 +1513,7 @@ impl RenderEngineState {
             foreground_workers,
             background_workers,
             docs,
+            undo_snapshots,
             cache,
             search_index_cache,
             search_prewarm_in_flight,
@@ -1531,7 +1548,160 @@ impl RenderEngineState {
         }
     }
 
-    fn register_doc(&self, doc_key: String, revision: u32, source: DocSource) -> Result<(), String> {
+    fn is_temp_path_referenced(&self, path: &Path) -> bool {
+        if let Ok(guard) = self.docs.read() {
+            if guard
+                .values()
+                .any(|d| matches!(&d.source, DocSource::TempFile(p) if paths_match(p, path)))
+            {
+                return true;
+            }
+        }
+        if let Ok(guard) = self.undo_snapshots.lock() {
+            if guard
+                .values()
+                .any(|(_, src)| matches!(src, DocSource::TempFile(p) if paths_match(p, path)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn get_doc_source(&self, doc_key: &str) -> Result<DocSource, String> {
+        let guard = self
+            .docs
+            .read()
+            .map_err(|_| "Document registry lock poisoned".to_string())?;
+        guard
+            .get(doc_key)
+            .map(|d| d.source.clone())
+            .ok_or_else(|| format!("Document '{doc_key}' is not registered"))
+    }
+
+    pub(crate) fn save_undo_snapshot(
+        &self,
+        snapshot_key: String,
+        doc_key: String,
+        source: DocSource,
+    ) -> Result<(), String> {
+        let replaced_temp = {
+            let mut guard = self
+                .undo_snapshots
+                .lock()
+                .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
+            guard
+                .insert(snapshot_key, (doc_key, source))
+                .and_then(|(_, old_src)| match old_src {
+                    DocSource::TempFile(p) => Some(p),
+                    _ => None,
+                })
+        };
+
+        if let Some(old_path) = replaced_temp {
+            if !self.is_temp_path_referenced(&old_path) {
+                remove_temp_file_best_effort(old_path);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn take_or_get_undo_snapshot(
+        &self,
+        snapshot_key: &str,
+    ) -> Result<Option<DocSource>, String> {
+        let guard = self
+            .undo_snapshots
+            .lock()
+            .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
+        Ok(guard.get(snapshot_key).map(|(_, src)| src.clone()))
+    }
+
+    pub(crate) fn delete_undo_snapshots(&self, snapshot_keys: &[String]) {
+        let mut candidate_temps = Vec::new();
+        if let Ok(mut guard) = self.undo_snapshots.lock() {
+            for key in snapshot_keys {
+                if let Some((_, DocSource::TempFile(p))) = guard.remove(key) {
+                    candidate_temps.push(p);
+                }
+            }
+        }
+        for path in candidate_temps {
+            if !self.is_temp_path_referenced(&path) {
+                remove_temp_file_best_effort(path);
+            }
+        }
+    }
+
+    pub(crate) fn clear_undo_snapshots_for_doc(&self, doc_key: &str) {
+        let mut candidate_temps = Vec::new();
+        if let Ok(mut guard) = self.undo_snapshots.lock() {
+            guard.retain(|_, (owner_doc_key, src)| {
+                if owner_doc_key == doc_key {
+                    if let DocSource::TempFile(p) = src {
+                        candidate_temps.push(p.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for path in candidate_temps {
+            if !self.is_temp_path_referenced(&path) {
+                remove_temp_file_best_effort(path);
+            }
+        }
+    }
+
+    pub(crate) fn detach_path_snapshots_before_overwrite(&self, target_path: &Path) {
+        let has_matching = self
+            .undo_snapshots
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .any(|(_, src)| matches!(src, DocSource::Path(p) if paths_match(p, target_path)))
+            })
+            .unwrap_or(false);
+
+        if !has_matching || !target_path.is_file() {
+            return;
+        }
+
+        let dir = temp_render_dir();
+        if !dir.exists() && std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let seq = NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed);
+        let copy_path = dir.join(format!("snap_{seq}.pdf"));
+        if std::fs::copy(target_path, &copy_path).is_err() {
+            let _ = std::fs::remove_file(&copy_path);
+            return;
+        }
+
+        let mut updated_any = false;
+        if let Ok(mut guard) = self.undo_snapshots.lock() {
+            for (_, src) in guard.values_mut() {
+                if matches!(src, DocSource::Path(p) if paths_match(p, target_path)) {
+                    *src = DocSource::TempFile(copy_path.clone());
+                    updated_any = true;
+                }
+            }
+        }
+
+        if !updated_any {
+            let _ = std::fs::remove_file(&copy_path);
+        }
+    }
+
+    pub(crate) fn register_doc(
+        &self,
+        doc_key: String,
+        revision: u32,
+        source: DocSource,
+    ) -> Result<(), String> {
         let old_doc = {
             let mut guard = self
                 .docs
@@ -1549,7 +1719,9 @@ impl RenderEngineState {
 
         if let Some(prev) = old_doc {
             if let DocSource::TempFile(old_path) = prev.source {
-                let _ = std::fs::remove_file(old_path);
+                if !self.is_temp_path_referenced(&old_path) {
+                    remove_temp_file_best_effort(old_path);
+                }
             }
         }
 
@@ -1595,9 +1767,13 @@ impl RenderEngineState {
             guard.remove(doc_key)
         };
 
+        self.clear_undo_snapshots_for_doc(doc_key);
+
         if let Some(prev) = removed {
             if let DocSource::TempFile(old_path) = prev.source {
-                remove_temp_file_best_effort(old_path);
+                if !self.is_temp_path_referenced(&old_path) {
+                    remove_temp_file_best_effort(old_path);
+                }
             }
         }
 

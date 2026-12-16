@@ -1170,6 +1170,7 @@ fn run_incremental_save(
 
 #[tauri::command]
 pub async fn desktop_incremental_save_pdf(
+    render_state: tauri::State<'_, crate::desktop_render::RenderEngineState>,
     file_path: String,
     expected_page_count: u32,
     dirty_page_numbers: Vec<u32>,
@@ -1182,6 +1183,8 @@ pub async fn desktop_incremental_save_pdf(
         Ok(b) => b,
         Err(reason) => return Ok(IncrementalSaveResult::fallback(reason)),
     };
+
+    render_state.detach_path_snapshots_before_overwrite(std::path::Path::new(&file_path));
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         run_incremental_save(
