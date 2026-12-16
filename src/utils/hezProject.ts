@@ -10,6 +10,7 @@ import {
   PDFStream,
   PDFString,
   decodePDFRawStream,
+  degrees,
 } from 'pdf-lib';
 import {
   DistanceScale,
@@ -1128,10 +1129,23 @@ export async function exportPdfWithHezProject(params: {
   stripExistingHezAttachments(outDoc);
   void originalRawPdfBytes;
 
-  const sanitizedAnnotations = annotations.map((a) => {
-    if (!a.text && (!a.runs || a.runs.length === 0)) return a;
-    const san = sanitizeAnnotationContent(a);
-    return san.changed ? { ...a, text: san.text, runs: san.runs } : a;
+  const { sanitizedAnnotations, payload } = buildHezProjectPayloadData({
+    fileName,
+    numPages: outDoc.getPageCount(),
+    annotations,
+    ocrBlocks,
+    ocrPageMeta,
+    detectedLinesByPage,
+    importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
+    printMarginSettings,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
+    userModifications,
+    flattenFormFields,
   });
 
   if (!flattenFormFields) {
@@ -1147,6 +1161,101 @@ export async function exportPdfWithHezProject(params: {
     // Ensure any stale /AcroForm /Fields or widgets are cleared when saving flattened
     await writeAcroFormFieldsToPdf(outDoc, [], stepLogs, pageTabOrders, calculationOrder);
   }
+
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const hezStream = outDoc.context.flateStream(jsonBytes);
+  // Mark the indirect stream dict itself so /HezProject stays visible in uncompressed
+  // raw bytes even when outDoc.save({ useObjectStreams: true }) compresses the catalog.
+  hezStream.dict.set(PDFName.of(HEZ_CATALOG_KEY), PDFBool.True);
+  const hezStreamRef = outDoc.context.register(hezStream);
+  outDoc.catalog.set(PDFName.of(HEZ_CATALOG_KEY), hezStreamRef);
+
+  // Safe lossless cleanup on normal save: strip embedded page thumbnails and private app bloat
+  // while preserving /HezProject, /HezOverlay, annotations/forms, outlines, tags, user attachments, and metadata/XMP.
+  // Skip the full-object-graph scan on subsequent saves of a base PDF already verified clean.
+  if (!verifiedCleanBaseBytes.has(workingPdfBytes)) {
+    let hadBloat = false;
+    if (outDoc.catalog.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+    if (outDoc.catalog.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+    for (const page of outDoc.getPages()) {
+      if (page.node.delete(PDFName.of('Thumb'))) hadBloat = true;
+      if (page.node.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+      if (page.node.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+    }
+    for (const [, obj] of outDoc.context.enumerateIndirectObjects()) {
+      if (!(obj instanceof PDFStream)) continue;
+      const subtype = resolvePdfObj(outDoc, obj.dict.get(PDFName.of('Subtype')));
+      if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
+        if (obj.dict.delete(PDFName.of('PieceInfo'))) hadBloat = true;
+        if (obj.dict.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+      }
+    }
+    const iccDedup = deduplicateIccProfiles(outDoc);
+    if (iccDedup.removedCount > 0) hadBloat = true;
+    const objCountBeforePrune = outDoc.context.enumerateIndirectObjects().length;
+    pruneUnreferencedObjects(outDoc);
+    const objCountAfterPrune = outDoc.context.enumerateIndirectObjects().length;
+    if (objCountAfterPrune < objCountBeforePrune) hadBloat = true;
+    if (!hadBloat) {
+      verifiedCleanBaseBytes.add(workingPdfBytes);
+    }
+  }
+
+  const finalBytes = await outDoc.save({
+    useObjectStreams: true,
+    updateFieldAppearances: false,
+  });
+  console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);
+  return finalBytes;
+}
+
+interface BuildHezProjectPayloadInput {
+  fileName: string;
+  numPages: number;
+  annotations: PdfAnnotation[];
+  ocrBlocks: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  importedPageGroups?: ImportedPageGroup[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
+  userModifications: HezUserModifications;
+  flattenFormFields?: boolean;
+}
+
+function buildHezProjectPayloadData(input: BuildHezProjectPayloadInput): {
+  sanitizedAnnotations: PdfAnnotation[];
+  payload: HezProjectPayload;
+} {
+  const {
+    fileName,
+    numPages,
+    annotations,
+    ocrBlocks,
+    ocrPageMeta,
+    detectedLinesByPage,
+    importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
+    printMarginSettings,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
+    userModifications,
+    flattenFormFields = true,
+  } = input;
+
+  const sanitizedAnnotations = annotations.map((a) => {
+    if (!a.text && (!a.runs || a.runs.length === 0)) return a;
+    const san = sanitizeAnnotationContent(a);
+    return san.changed ? { ...a, text: san.text, runs: san.runs } : a;
+  });
 
   const payloadAnnotations = flattenFormFields
     ? sanitizedAnnotations
@@ -1164,7 +1273,7 @@ export async function exportPdfWithHezProject(params: {
       text: a.text || '',
     }));
 
-  const origPageCount = outDoc.getPageCount();
+  const origPageCount = Math.max(1, numPages);
   const resolvedPageQueues = sanitizePageQueues(
     pageQueues ?? userModifications.pageQueues ?? [],
     origPageCount
@@ -1220,51 +1329,148 @@ export async function exportPdfWithHezProject(params: {
     },
   };
 
-  const jsonBytes = new TextEncoder().encode(JSON.stringify(payload));
-  const hezStream = outDoc.context.flateStream(jsonBytes);
-  // Mark the indirect stream dict itself so /HezProject stays visible in uncompressed
-  // raw bytes even when outDoc.save({ useObjectStreams: true }) compresses the catalog.
-  hezStream.dict.set(PDFName.of(HEZ_CATALOG_KEY), PDFBool.True);
-  const hezStreamRef = outDoc.context.register(hezStream);
-  outDoc.catalog.set(PDFName.of(HEZ_CATALOG_KEY), hezStreamRef);
+  return { sanitizedAnnotations, payload };
+}
 
-  // Safe lossless cleanup on normal save: strip embedded page thumbnails and private app bloat
-  // while preserving /HezProject, /HezOverlay, annotations/forms, outlines, tags, user attachments, and metadata/XMP.
-  // Skip the full-object-graph scan on subsequent saves of a base PDF already verified clean.
-  if (!verifiedCleanBaseBytes.has(workingPdfBytes)) {
-    let hadBloat = false;
-    if (outDoc.catalog.delete(PDFName.of('PieceInfo'))) hadBloat = true;
-    if (outDoc.catalog.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
-    for (const page of outDoc.getPages()) {
-      if (page.node.delete(PDFName.of('Thumb'))) hadBloat = true;
-      if (page.node.delete(PDFName.of('PieceInfo'))) hadBloat = true;
-      if (page.node.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
+export interface IncrementalHezSavePayloadResult {
+  donorPdfBytes: Uint8Array;
+  donorPageMap: Array<{ targetPageNumber: number; donorPageIndex: number }>;
+  hezProjectJson: string;
+}
+
+export async function buildIncrementalHezSavePayload(params: {
+  dirtyPageNumbers: number[];
+  pageDimensions: Record<number, { width: number; height: number; rotation?: number }>;
+  annotations: PdfAnnotation[];
+  ocrBlocks: OcrResultBlock[];
+  ocrPageMeta?: Record<number, OcrPageState>;
+  detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
+  importedPageGroups?: ImportedPageGroup[];
+  pageQueues?: PageQueue[];
+  activePageQueueId?: string | null;
+  printHistory?: PrintHistoryEntry[];
+  printMarginSettings?: DocumentPrintMarginSettings;
+  pageTabOrders?: Record<number, PageTabOrderMode>;
+  calculationOrder?: string[];
+  hasCustomFormJs?: boolean;
+  userModifications: HezUserModifications;
+  fileName: string;
+  numPages: number;
+  stepLogs?: string[];
+  exportSanitizationOut?: ExportSanitizationSummary;
+}): Promise<IncrementalHezSavePayloadResult> {
+  const {
+    dirtyPageNumbers,
+    pageDimensions,
+    annotations,
+    ocrBlocks,
+    ocrPageMeta,
+    detectedLinesByPage,
+    importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
+    printMarginSettings,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
+    userModifications,
+    fileName,
+    numPages,
+    stepLogs,
+    exportSanitizationOut,
+  } = params;
+
+  const { payload } = buildHezProjectPayloadData({
+    fileName,
+    numPages,
+    annotations,
+    ocrBlocks,
+    ocrPageMeta,
+    detectedLinesByPage,
+    importedPageGroups,
+    pageQueues,
+    activePageQueueId,
+    printHistory,
+    printMarginSettings,
+    pageTabOrders,
+    calculationOrder,
+    hasCustomFormJs,
+    userModifications,
+    flattenFormFields: true,
+  });
+
+  const hezProjectJson = JSON.stringify(payload);
+  const safeNumPages = Math.max(1, numPages);
+  const dirtyPageSet = new Set(
+    dirtyPageNumbers
+      .map((p) => Math.floor(p))
+      .filter((p) => Number.isFinite(p) && p >= 1 && p <= safeNumPages)
+  );
+
+  const dirtyPagesWithAnnots = new Set<number>();
+  for (const annot of annotations) {
+    if (dirtyPageSet.has(annot.pageNumber)) {
+      dirtyPagesWithAnnots.add(annot.pageNumber);
     }
-    for (const [, obj] of outDoc.context.enumerateIndirectObjects()) {
-      if (!(obj instanceof PDFStream)) continue;
-      const subtype = resolvePdfObj(outDoc, obj.dict.get(PDFName.of('Subtype')));
-      if (subtype instanceof PDFName && subtype.decodeText() === 'Form') {
-        if (obj.dict.delete(PDFName.of('PieceInfo'))) hadBloat = true;
-        if (obj.dict.delete(PDFName.of('SpiderInfo'))) hadBloat = true;
-      }
-    }
-    const iccDedup = deduplicateIccProfiles(outDoc);
-    if (iccDedup.removedCount > 0) hadBloat = true;
-    const objCountBeforePrune = outDoc.context.enumerateIndirectObjects().length;
-    pruneUnreferencedObjects(outDoc);
-    const objCountAfterPrune = outDoc.context.enumerateIndirectObjects().length;
-    if (objCountAfterPrune < objCountBeforePrune) hadBloat = true;
-    if (!hadBloat) {
-      verifiedCleanBaseBytes.add(workingPdfBytes);
+  }
+  const targetPages = Array.from(dirtyPagesWithAnnots).sort((a, b) => a - b);
+
+  if (targetPages.length === 0) {
+    return {
+      donorPdfBytes: new Uint8Array(0),
+      donorPageMap: [],
+      hezProjectJson,
+    };
+  }
+
+  const donorDoc = await PDFDocument.create();
+  const donorPageMap: Array<{ targetPageNumber: number; donorPageIndex: number }> = [];
+  const targetToDonorPageNumber = new Map<number, number>();
+
+  for (let donorPageIndex = 0; donorPageIndex < targetPages.length; donorPageIndex++) {
+    const targetPageNumber = targetPages[donorPageIndex];
+    const dim = pageDimensions[targetPageNumber];
+    const pageWidth = dim && Number.isFinite(dim.width) && dim.width > 0 ? dim.width : 612;
+    const pageHeight = dim && Number.isFinite(dim.height) && dim.height > 0 ? dim.height : 792;
+    const pageRotation =
+      dim && typeof dim.rotation === 'number' && Number.isFinite(dim.rotation) ? dim.rotation : 0;
+    const blankPage = donorDoc.addPage([pageWidth, pageHeight]);
+    blankPage.setRotation(degrees(pageRotation));
+    donorPageMap.push({ targetPageNumber, donorPageIndex });
+    targetToDonorPageNumber.set(targetPageNumber, donorPageIndex + 1);
+  }
+
+  const remappedAnnotations: PdfAnnotation[] = [];
+  for (const annot of annotations) {
+    const mappedPageNumber = targetToDonorPageNumber.get(annot.pageNumber);
+    if (mappedPageNumber !== undefined) {
+      remappedAnnotations.push({
+        ...annot,
+        pageNumber: mappedPageNumber,
+      });
     }
   }
 
-  const finalBytes = await outDoc.save({
-    useObjectStreams: true,
+  await applyFlattenedAnnotationsToDoc(
+    donorDoc,
+    remappedAnnotations,
+    userModifications.measureSettings,
+    stepLogs,
+    exportSanitizationOut,
+    { tagAsHezOverlay: true }
+  );
+
+  const donorPdfBytes = await donorDoc.save({
+    useObjectStreams: false,
     updateFieldAppearances: false,
   });
-  console.debug(`[HezPDF] Saved .hez project (${sanitizedAnnotations.length} annotations)`);
-  return finalBytes;
+
+  return {
+    donorPdfBytes,
+    donorPageMap,
+    hezProjectJson,
+  };
 }
 
 export async function loadPdfOrHezProject(
