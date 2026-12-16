@@ -686,7 +686,8 @@ function hasVerticalGridlineBetween(
   x2: number,
   yTop: number,
   yBottom: number,
-  verticalLines?: ColumnVerticalGridLine[]
+  verticalLines?: ColumnVerticalGridLine[],
+  minHeightPt = 24
 ): boolean {
   if (!verticalLines || verticalLines.length === 0) return false;
   const lo = Math.min(x1, x2);
@@ -695,6 +696,7 @@ function hasVerticalGridlineBetween(
   const midY = (yTop + yBottom) / 2;
   for (let i = 0; i < verticalLines.length; i++) {
     const vl = verticalLines[i];
+    if (vl.bottom - vl.top < minHeightPt) continue;
     if (vl.x > lo + 0.5 && vl.x < hi - 0.5 && vl.top <= midY + 2 && vl.bottom >= midY - 2) {
       return true;
     }
@@ -872,7 +874,8 @@ export function filterAtomsIntersectingRect(
       if (finalEnd < finalStart) continue;
       const effOrigLeft = resolveUnbrokenTokenOrigLeft(i, a);
       const hardCross =
-        Boolean(a.isSpillover) || (effOrigLeft < rLeft - 1.2 * fontH && origRight > rLeft);
+        Boolean(a.isSpillover) ||
+        (effOrigLeft < rLeft - Math.max(14, 1.8 * fontH) && origRight > rLeft);
       capturedByIdx.set(i, {
         idx: i,
         atom: a,
@@ -909,18 +912,21 @@ export function filterAtomsIntersectingRect(
       continue;
     }
 
-    // Evaluate single-token left-edge crossing BEFORE any whole-word expansion
+    // Compute and store pre-expansion spillover metadata BEFORE whole-word expansion so
+    // annotateRowSpilloverVerdicts still knows the token's true unclipped left edge.
     const effOrigLeft = resolveUnbrokenTokenOrigLeft(i, a);
     const isHardLeftEdgeCross =
-      Boolean(a.isSpillover) || (effOrigLeft < rLeft - 1.2 * fontH && origRight > rLeft);
+      Boolean(a.isSpillover) ||
+      (effOrigLeft < rLeft - Math.max(14, 1.8 * fontH) && origRight > rLeft);
 
-    // Expand to whole-word boundaries within the same word atom (only for non-spillover words,
-    // and never expanding across a vertical table gridline).
-    if (wholeWords && !isHardLeftEdgeCross) {
+    // When wholeWords is enabled, ALWAYS expand any partially captured token to its full
+    // whitespace-delimited bounds (stopping at whitespace, "|", "\t", or a real vertical
+    // column divider >= 24pt tall). Spillover rows are still dropped cleanly at the row level.
+    if (wholeWords) {
       while (finalStart > 0 && !isWholeWordDelimiter(str[finalStart - 1])) {
         const prevCharCenterX = a.left + ((finalStart - 0.5) / len) * spanW;
         const curCharCenterX = a.left + ((finalStart + 0.5) / len) * spanW;
-        if (hasVerticalGridlineBetween(prevCharCenterX, curCharCenterX, a.top, a.bottom, verticalLines)) {
+        if (hasVerticalGridlineBetween(prevCharCenterX, curCharCenterX, a.top, a.bottom, verticalLines, 24)) {
           break;
         }
         finalStart--;
@@ -928,7 +934,7 @@ export function filterAtomsIntersectingRect(
       while (finalEnd + 1 < len && !isWholeWordDelimiter(str[finalEnd + 1])) {
         const curCharCenterX = a.left + ((finalEnd + 0.5) / len) * spanW;
         const nextCharCenterX = a.left + ((finalEnd + 1.5) / len) * spanW;
-        if (hasVerticalGridlineBetween(curCharCenterX, nextCharCenterX, a.top, a.bottom, verticalLines)) {
+        if (hasVerticalGridlineBetween(curCharCenterX, nextCharCenterX, a.top, a.bottom, verticalLines, 24)) {
           break;
         }
         finalEnd++;
@@ -947,27 +953,39 @@ export function filterAtomsIntersectingRect(
 
   // Whole Words pass across immediately touching spans on the same baseline (gap <= 0.32 * fontHeight),
   // handling slight PDF kerning around hyphens/slashes/mixed alphanumeric characters inside model numbers,
-  // while never expanding spillover words and never crossing whitespace, hard delimiters, or vertical gridlines.
+  // stopping immediately at whitespace, hard delimiters ("|", "\t"), or real vertical column dividers >= 24pt tall.
   if (wholeWords && capturedByIdx.size > 0) {
-    const mergeSlice = (idx: number, atom: ColumnTextAtom, start: number, end: number) => {
+    const mergeSlice = (
+      idx: number,
+      atom: ColumnTextAtom,
+      start: number,
+      end: number,
+      inheritedSpillover = false,
+      inheritedOrigLeft?: number
+    ) => {
       if (end < start) return;
       const existing = capturedByIdx.get(idx);
+      const atomOrigLeft = atom.origLeft ?? atom.left;
+      const nextOrigLeft =
+        inheritedOrigLeft !== undefined ? Math.min(inheritedOrigLeft, atomOrigLeft) : atomOrigLeft;
       if (existing) {
         existing.start = Math.min(existing.start, start);
         existing.end = Math.max(existing.end, end);
+        existing.effectiveOrigLeft = Math.min(existing.effectiveOrigLeft, nextOrigLeft);
+        if (inheritedSpillover) existing.isSpillover = true;
       } else {
         capturedByIdx.set(idx, {
           idx,
           atom,
           start,
           end,
-          isSpillover: false,
-          effectiveOrigLeft: atom.origLeft ?? atom.left,
+          isSpillover: inheritedSpillover,
+          effectiveOrigLeft: nextOrigLeft,
         });
       }
     };
 
-    const seedEntries = Array.from(capturedByIdx.values()).filter((e) => !e.isSpillover);
+    const seedEntries = Array.from(capturedByIdx.values());
     for (let s = 0; s < seedEntries.length; s++) {
       const seed = seedEntries[s];
       const seedAtom = seed.atom;
@@ -1016,7 +1034,14 @@ export function filterAtomsIntersectingRect(
           while (wordStart > 0 && !isWholeWordDelimiter(prevStr[wordStart - 1])) {
             wordStart--;
           }
-          mergeSlice(prev.idx, prev.atom, wordStart, prevLen - 1);
+          mergeSlice(
+            prev.idx,
+            prev.atom,
+            wordStart,
+            prevLen - 1,
+            seed.isSpillover,
+            seed.effectiveOrigLeft
+          );
           if (wordStart > 0 || prev.atom.precededBySpace) break;
           curAtom = prev.atom;
         }
@@ -1040,7 +1065,8 @@ export function filterAtomsIntersectingRect(
               next.atom.left + 0.5,
               curAtom.top,
               curAtom.bottom,
-              verticalLines
+              verticalLines,
+              24
             )
           ) {
             break;
@@ -1053,7 +1079,14 @@ export function filterAtomsIntersectingRect(
           while (wordEnd + 1 < nextLen && !isWholeWordDelimiter(nextStr[wordEnd + 1])) {
             wordEnd++;
           }
-          mergeSlice(next.idx, next.atom, 0, wordEnd);
+          mergeSlice(
+            next.idx,
+            next.atom,
+            0,
+            wordEnd,
+            seed.isSpillover,
+            seed.effectiveOrigLeft
+          );
           if (wordEnd < nextLen - 1 || next.atom.followedBySpace) break;
           curAtom = next.atom;
         }
@@ -1407,12 +1440,14 @@ function annotateRowSpilloverVerdicts(
     fontH: number;
     signalA: boolean;
     signalB1: boolean;
+    signalB1GridlineX: number | null;
     signalC: boolean;
     crossedVerticalGridline: boolean;
     isHardSpillover: boolean;
     isBorderCrossing: boolean;
     phraseLeftBoundPt: number;
     firstOrigLeft: number;
+    lastOrigRight: number;
     prevWordRight: number | null;
   }
 
@@ -1423,8 +1458,12 @@ function annotateRowSpilloverVerdicts(
     const fontH = getRowFontHeightPt(row);
     const atoms = row.capturedAtoms ?? [];
     const firstAtom = atoms[0];
+    const lastAtom = atoms.length > 0 ? atoms[atoms.length - 1] : undefined;
     const firstOrigLeft = firstAtom ? firstAtom.origLeft ?? firstAtom.left : row.leftPt ?? boxLeft;
     const firstOrigRight = firstAtom ? firstAtom.origRight ?? firstAtom.right : row.rightPt ?? boxLeft;
+    const lastOrigRight = lastAtom
+      ? lastAtom.origRight ?? lastAtom.right
+      : row.rightPt ?? firstOrigRight;
 
     // Collect all page word atoms sharing this row's Y-baseline
     const sameLinePageAtoms: ColumnTextAtom[] = [];
@@ -1435,30 +1474,27 @@ function annotateRowSpilloverVerdicts(
       }
     }
 
-    // Signal (a): Hard single-token left-edge crossing
-    let signalA = false;
-    for (let k = 0; k < atoms.length; k++) {
-      const ca = atoms[k];
-      const oL = ca.origLeft ?? ca.left;
-      const oR = ca.origRight ?? ca.right;
-      if (ca.isSpillover || (oL < boxLeft - 1.2 * fontH && oR > boxLeft)) {
-        signalA = true;
-        break;
-      }
-    }
+    // Signal (a): Hard single-token left-edge crossing evaluated on the row's leading atom.
+    // Requires the leading token to originate meaningfully left of boxLeft (>= max(14pt, 1.8*fontH))
+    // so slightly clipping 1-2 characters off a normal column word does not nuke the row.
+    const rowRightExtent = Math.max(firstOrigRight, lastOrigRight, row.rightPt ?? firstOrigRight);
+    const signalA =
+      Boolean(firstAtom) &&
+      firstOrigLeft < boxLeft - Math.max(14, 1.8 * fontH) &&
+      rowRightExtent > boxLeft;
 
-    // Signal (b1): Hard single-token vertical gridline crossing near/inside the box's left edge
-    // ONLY when a single continuous non-whitespace word atom physically starts left of vl.x - 1.5
-    // and extends right of vl.x + 1.5 into the box.
+    // Signal (b1): Hard single-token vertical gridline crossing strictly near the box's left edge.
+    // Require a meaningful column-divider vertical span >= max(24pt, 2.2 * fontH) and keep maxLineX
+    // tight near boxLeft (never reaching deep inside the column).
     let signalB1 = false;
+    let signalB1GridlineX: number | null = null;
+    const minDividerH = Math.max(24, fontH * 2.2);
     const minLineX = boxLeft - Math.max(10, 1.2 * fontH);
-    const maxLineX = Math.min(
-      boxRight - 2,
-      boxLeft + Math.min(Math.max(18, 2.2 * fontH), boxWidth * 0.35)
-    );
+    const maxLineX = Math.min(boxRight - 2, boxLeft + Math.min(8, boxWidth * 0.12));
     if (verticalLines && verticalLines.length > 0 && atoms.length > 0) {
       for (let v = 0; v < verticalLines.length; v++) {
         const vl = verticalLines[v];
+        if (vl.bottom - vl.top < minDividerH) continue;
         if (vl.x < minLineX || vl.x > maxLineX) continue;
         if (vl.top > row.yPt + 2 || vl.bottom < row.yPt - 2) continue;
 
@@ -1468,6 +1504,7 @@ function annotateRowSpilloverVerdicts(
           const oR = ca.origRight ?? ca.right;
           if (oL < vl.x - 1.5 && oR > vl.x + 1.5 && oR > boxLeft) {
             signalB1 = true;
+            signalB1GridlineX = vl.x;
             break;
           }
         }
@@ -1493,7 +1530,7 @@ function annotateRowSpilloverVerdicts(
     const prevWordLeft = prevWord !== null ? (prevWord.origLeft ?? prevWord.left) : null;
     const prevWordRight = prevWord !== null ? (prevWord.origRight ?? prevWord.right) : null;
 
-    // Check whether a vertical gridline lies between prevWord.right and firstOrigLeft
+    // Check whether a real vertical column divider (>= minDividerH) lies between prevWord.right and firstOrigLeft
     let hasSeparatingGridline = false;
     if (
       prevWordLeft !== null &&
@@ -1503,6 +1540,7 @@ function annotateRowSpilloverVerdicts(
     ) {
       for (let v = 0; v < verticalLines.length; v++) {
         const vl = verticalLines[v];
+        if (vl.bottom - vl.top < minDividerH) continue;
         if (vl.top > row.yPt + 2 || vl.bottom < row.yPt - 2) continue;
         if (
           vl.x >= prevWordRight - 1.5 &&
@@ -1556,12 +1594,14 @@ function annotateRowSpilloverVerdicts(
       fontH,
       signalA,
       signalB1,
+      signalB1GridlineX,
       signalC,
       crossedVerticalGridline,
       isHardSpillover,
       isBorderCrossing,
       phraseLeftBoundPt,
       firstOrigLeft,
+      lastOrigRight,
       prevWordRight,
     };
   }
@@ -1590,6 +1630,77 @@ function annotateRowSpilloverVerdicts(
       info.signalC = false;
       info.crossedVerticalGridline = false;
       info.isBorderCrossing = false;
+    }
+  }
+
+  // Hard-Reject Protection via Tri-Anchor X-Edge Lock:
+  // Use unclipped token bounds (firstOrigLeft, lastOrigRight, center) so a clipped spillover URL
+  // at boxLeft cannot masquerade as a left-aligned column row, while true aligned column rows
+  // (e.g. right-aligned prices "16.049063", "80.378958" or left-aligned model codes "630X246")
+  // matching the locked column anchor within 4pt are protected from Signal (a) / Signal (b1).
+  if (gateInfos.length >= 2) {
+    const nonCrossingPool = gateInfos.filter((g) => !g.isBorderCrossing);
+    const lockPool = nonCrossingPool.length >= 3 ? nonCrossingPool : gateInfos;
+
+    const getOrigAnchorVal = (
+      info: RowGateInfo,
+      kind: 'left' | 'right' | 'center'
+    ): number => {
+      if (kind === 'left') return info.firstOrigLeft;
+      if (kind === 'right') return info.lastOrigRight;
+      return (info.firstOrigLeft + info.lastOrigRight) / 2;
+    };
+
+    const evalProtectionAnchor = (kind: 'left' | 'right' | 'center') => {
+      const poolVals = lockPool.map((g) => getOrigAnchorVal(g, kind));
+      const median = computeMedian(poolVals, 0);
+      const poolDevs = poolVals.map((v) => Math.abs(v - median));
+      const medianDev = computeMedian(poolDevs, Infinity);
+      let poolWithin4 = 0;
+      for (let i = 0; i < poolDevs.length; i++) {
+        if (poolDevs[i] <= 4) poolWithin4++;
+      }
+      let allWithin4 = 0;
+      for (let i = 0; i < gateInfos.length; i++) {
+        if (Math.abs(getOrigAnchorVal(gateInfos[i], kind) - median) <= 4) {
+          allWithin4++;
+        }
+      }
+      return {
+        kind,
+        median,
+        medianDev,
+        poolWithin4Count: poolWithin4,
+        poolWithin4Ratio: poolWithin4 / poolVals.length,
+        allWithin4Count: allWithin4,
+        allWithin4Ratio: allWithin4 / gateInfos.length,
+      };
+    };
+
+    const protectionCandidates = (['left', 'right', 'center'] as const)
+      .map(evalProtectionAnchor)
+      .filter((a) => a.poolWithin4Count >= 2 && a.poolWithin4Ratio >= 0.6 && a.allWithin4Ratio >= 0.6);
+
+    if (protectionCandidates.length > 0) {
+      protectionCandidates.sort((a, b) => {
+        if (Math.abs(b.allWithin4Ratio - a.allWithin4Ratio) > 0.05) {
+          return b.allWithin4Ratio - a.allWithin4Ratio;
+        }
+        return a.medianDev - b.medianDev || b.poolWithin4Ratio - a.poolWithin4Ratio;
+      });
+      const guardAnchor = protectionCandidates[0];
+      for (let r = 0; r < gateInfos.length; r++) {
+        const info = gateInfos[r];
+        if (!info.isHardSpillover) continue;
+        const rowVal = getOrigAnchorVal(info, guardAnchor.kind);
+        if (Math.abs(rowVal - guardAnchor.median) <= 4) {
+          info.signalA = false;
+          info.signalB1 = false;
+          info.signalB1GridlineX = null;
+          info.isHardSpillover = false;
+          info.isBorderCrossing = info.signalC;
+        }
+      }
     }
   }
 
@@ -1741,7 +1852,12 @@ function annotateRowSpilloverVerdicts(
     }
 
     if (info.isHardSpillover) {
-      const reason = info.signalB1 ? 'hard-gridline-token' : 'hard-single-token';
+      const reason =
+        info.signalB1 && info.signalB1GridlineX !== null
+          ? `hard-gridline-token@x=${(Math.round(info.signalB1GridlineX * 10) / 10).toFixed(1)}`
+          : info.signalB1
+          ? 'hard-gridline-token'
+          : 'hard-single-token';
       info.row.isSpilloverRow = true;
       info.row.spilloverReason = reason;
       droppedSummary.push({ text: info.row.rawText, reason });
