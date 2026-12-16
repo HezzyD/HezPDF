@@ -336,7 +336,12 @@ export function useRotationAndScanFix({
             useDiskPath: false,
           });
         }
-        freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, targetPages, next);
+        const pagesNeedingDims = skipEagerPdfJs
+          ? targetPages.filter((p) => !immediateDims[p])
+          : targetPages;
+        if (pagesNeedingDims.length > 0) {
+          freshDims = await readFreshPageDimensionsFromDoc(reloadedDoc, pagesNeedingDims, next);
+        }
       }
       const mergedDims: Record<number, PageDimension> = {
         ...immediateDims,

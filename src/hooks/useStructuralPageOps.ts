@@ -1487,7 +1487,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       const next = await deletePdfPages(freshBytes, sortedTargets);
       let nextOriginal = next;
       const curOrigBytes = originalRawPdfBytesRef.current;
-      if (curOrigBytes) {
+      if (curOrigBytes && curOrigBytes !== freshBytes) {
         try {
           nextOriginal = await deletePdfPages(curOrigBytes, sortedTargets);
         } catch {
@@ -2499,7 +2499,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       const nextBytes = await reorderPdfPages(freshBytes, newOrderOldPages);
       let nextOriginal = nextBytes;
       const curOrigBytes = originalRawPdfBytesRef.current;
-      if (curOrigBytes) {
+      if (curOrigBytes && curOrigBytes !== freshBytes) {
         try {
           nextOriginal = await reorderPdfPages(curOrigBytes, newOrderOldPages);
         } catch {
