@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   sanitizeUndoStackForHandoff,
   serializeDetachedTabState,
@@ -224,6 +224,66 @@ export function useSaveExportAndEmail({
   setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
+  const [saveUiState, setSaveUiState] = useState<{
+    phase: 'idle' | 'saving' | 'saved';
+    fileName: string;
+    showPill: boolean;
+  }>({
+    phase: 'idle',
+    fileName: '',
+    showPill: false,
+  });
+  const savePillDelayTimerRef = useRef<number | null>(null);
+  const saveSavedResetTimerRef = useRef<number | null>(null);
+
+  const clearSaveUiTimers = useCallback(() => {
+    if (savePillDelayTimerRef.current !== null) {
+      window.clearTimeout(savePillDelayTimerRef.current);
+      savePillDelayTimerRef.current = null;
+    }
+    if (saveSavedResetTimerRef.current !== null) {
+      window.clearTimeout(saveSavedResetTimerRef.current);
+      saveSavedResetTimerRef.current = null;
+    }
+  }, []);
+
+  const beginSaveUi = useCallback(
+    (targetFileName: string) => {
+      clearSaveUiTimers();
+      setSaveUiState({ phase: 'saving', fileName: targetFileName, showPill: false });
+      savePillDelayTimerRef.current = window.setTimeout(() => {
+        savePillDelayTimerRef.current = null;
+        setSaveUiState((prev) => (prev.phase === 'saving' ? { ...prev, showPill: true } : prev));
+      }, 250);
+    },
+    [clearSaveUiTimers]
+  );
+
+  const markSaveUiSaved = useCallback(
+    (targetFileName: string, resetDelayMs = 1500) => {
+      clearSaveUiTimers();
+      setSaveUiState({ phase: 'saved', fileName: targetFileName, showPill: false });
+      saveSavedResetTimerRef.current = window.setTimeout(() => {
+        saveSavedResetTimerRef.current = null;
+        setSaveUiState((prev) =>
+          prev.phase === 'saved' ? { phase: 'idle', fileName: '', showPill: false } : prev
+        );
+      }, resetDelayMs);
+    },
+    [clearSaveUiTimers]
+  );
+
+  const resetSaveUi = useCallback(() => {
+    clearSaveUiTimers();
+    setSaveUiState({ phase: 'idle', fileName: '', showPill: false });
+  }, [clearSaveUiTimers]);
+
+  useEffect(() => {
+    return () => {
+      clearSaveUiTimers();
+    };
+  }, [clearSaveUiTimers]);
+
   // Download helper
   const triggerDownload = (bytes: Uint8Array, outName: string) => {
     const copy = new Uint8Array(bytes.byteLength);
@@ -949,7 +1009,8 @@ export function useSaveExportAndEmail({
     verb: 'Exported' | 'Saved',
     outName: string,
     sanitizationSummary: ExportSanitizationSummary,
-    flattenFormFields = true
+    flattenFormFields = true,
+    options?: { suppressRoutineToast?: boolean }
   ) => {
     if (
       sanitizationSummary.allStrippedOutliers.length > 0 ||
@@ -959,6 +1020,8 @@ export function useSaveExportAndEmail({
       setExportSanitizationNotice(sanitizationSummary);
     }
     const layoutWarnCount = sanitizationSummary.layoutWarnings?.length ?? 0;
+    const hasSanitizationWarnings =
+      sanitizationSummary.totalAffectedAnnotations > 0 || layoutWarnCount > 0;
     if (!flattenFormFields) {
       showToast('Saved as fillable form (form fields kept interactive)');
     } else if (layoutWarnCount > 0) {
@@ -967,6 +1030,8 @@ export function useSaveExportAndEmail({
           layoutWarnCount === 1 ? '' : 's'
         } exceeded box or page bounds.`
       );
+    } else if (options?.suppressRoutineToast && !hasSanitizationWarnings) {
+      return;
     } else {
       showToast(`${verb} ${outName} with embedded .hez project state`);
     }
@@ -1059,14 +1124,18 @@ export function useSaveExportAndEmail({
 
         const picked = await pickPromise;
         if (!picked) {
+          resetSaveUi();
           return { saved: false };
         }
+        const nextName = picked.fileName || suggestedName;
+        beginSaveUi(nextName);
         setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
         const buildResult = await buildPromise;
         if (!buildResult.ok) {
           throw buildResult.error;
         }
         if (!buildResult.value) {
+          resetSaveUi();
           return { saved: false };
         }
         const { outBytes, sanitizationSummary, flattenFormFields } = buildResult.value;
@@ -1075,7 +1144,6 @@ export function useSaveExportAndEmail({
         );
         await desktop.saveFileInPlace(picked.filePath, outBytes);
 
-        const nextName = picked.fileName || suggestedName;
         const now = Date.now();
         if (activeDocTabIdRef.current === tabId) {
           fileNameRef.current = nextName;
@@ -1098,6 +1166,7 @@ export function useSaveExportAndEmail({
           return nextTabs;
         });
         markTabClean(tabId);
+        markSaveUiSaved(nextName, 1500);
         notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
@@ -1107,6 +1176,7 @@ export function useSaveExportAndEmail({
         };
       } catch (err) {
         console.error(err);
+        resetSaveUi();
         setExportDiagnostic(
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
@@ -1126,10 +1196,14 @@ export function useSaveExportAndEmail({
     // Native desktop Save As fallback path (progressive enhancement)
     if (desktop?.saveFileAsDialog) {
       setIsBusy(true);
+      beginSaveUi(suggestedName);
       const stepLogs: string[] = [];
       try {
         const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
-        if (!freshBytes) return { saved: false };
+        if (!freshBytes) {
+          resetSaveUi();
+          return { saved: false };
+        }
         const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
           suggestedName,
           stepLogs,
@@ -1150,6 +1224,7 @@ export function useSaveExportAndEmail({
           setNativeDialogOverlay?.(null);
         }
         if (!savedResult) {
+          resetSaveUi();
           return { saved: false };
         }
         const nextName = savedResult.name || suggestedName;
@@ -1175,6 +1250,7 @@ export function useSaveExportAndEmail({
           return nextTabs;
         });
         markTabClean(tabId);
+        markSaveUiSaved(nextName, 1500);
         notifyExportSanitizationAndToast('Saved', nextName, sanitizationSummary, flattenFormFields);
         return {
           saved: true,
@@ -1184,6 +1260,7 @@ export function useSaveExportAndEmail({
         };
       } catch (err) {
         console.error(err);
+        resetSaveUi();
         setExportDiagnostic(
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
@@ -1227,12 +1304,16 @@ export function useSaveExportAndEmail({
       }
     }
 
+    const outName = pickedHandle?.name || suggestedName;
     setIsBusy(true);
+    beginSaveUi(outName);
     const stepLogs: string[] = [];
     try {
       const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
-      if (!freshBytes) return { saved: false };
-      const outName = pickedHandle?.name || suggestedName;
+      if (!freshBytes) {
+        resetSaveUi();
+        return { saved: false };
+      }
       const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
         outName,
         stepLogs,
@@ -1252,6 +1333,7 @@ export function useSaveExportAndEmail({
         triggerDownload(outBytes, outName);
       }
       markTabClean(tabId);
+      markSaveUiSaved(outName, 1500);
       notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
       return {
         saved: true,
@@ -1261,6 +1343,7 @@ export function useSaveExportAndEmail({
       };
     } catch (err) {
       console.error(err);
+      resetSaveUi();
       setExportDiagnostic(
         buildExportDiagnosticReport('export-pdf', err, stepLogs, {
           fileName: fileName || 'document.pdf',
@@ -1961,17 +2044,41 @@ export function useSaveExportAndEmail({
     const tabId = activeDocTabId;
     const desktop = getDesktopBridge();
     const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+    const isDirty = Boolean(dirtyTabIdsRef.current[tabId]);
+    const hasExplicitFlattenOption = options?.flattenFormFields !== undefined;
+    const hasDesktopInPlaceTarget = Boolean(desktop?.saveFileInPlace && activeTab?.filePath);
+    const existingHandle = savedFileHandleByTabRef.current[tabId];
+
+    // Short-circuit clean saves when the tab already has a known save target
+    if (
+      !isDirty &&
+      !hasExplicitFlattenOption &&
+      (hasDesktopInPlaceTarget || Boolean(existingHandle))
+    ) {
+      const resolvedName =
+        activeTab?.fileName || existingHandle?.name || fileName || 'document.pdf';
+      markSaveUiSaved(resolvedName, 1400);
+      return {
+        saved: true,
+        fileName: resolvedName,
+        filePath: activeTab?.filePath ?? null,
+      };
+    }
 
     // Native desktop in-place overwrite when the tab has a known filePath
     if (desktop?.saveFileInPlace && activeTab?.filePath) {
+      const outName =
+        activeTab.fileName ||
+        resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
       setIsBusy(true);
+      beginSaveUi(outName);
       const stepLogs: string[] = [];
       try {
         const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
-        if (!freshBytes) return { saved: false };
-        const outName =
-          activeTab.fileName ||
-          resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
+        if (!freshBytes) {
+          resetSaveUi();
+          return { saved: false };
+        }
         const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
           outName,
           stepLogs,
@@ -1983,7 +2090,10 @@ export function useSaveExportAndEmail({
         );
         await desktop.saveFileInPlace(activeTab.filePath, outBytes);
         markTabClean(tabId);
-        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
+        markSaveUiSaved(outName, 1500);
+        notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields, {
+          suppressRoutineToast: true,
+        });
         return {
           saved: true,
           fileName: outName,
@@ -1992,6 +2102,7 @@ export function useSaveExportAndEmail({
         };
       } catch (err) {
         console.error(err);
+        resetSaveUi();
         setExportDiagnostic(
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
@@ -2015,19 +2126,22 @@ export function useSaveExportAndEmail({
       return handleSaveAsPdf(options);
     }
 
-    const existingHandle = savedFileHandleByTabRef.current[tabId];
     if (!existingHandle) {
       return handleSaveAsPdf(options);
     }
 
+    const outName =
+      existingHandle.name ||
+      resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
     setIsBusy(true);
+    beginSaveUi(outName);
     const stepLogs: string[] = [];
     try {
       const freshBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
-      if (!freshBytes) return { saved: false };
-      const outName =
-        existingHandle.name ||
-        resolveOutputPdfFilename(generalSettings.saveAsFilenameTemplate, fileName, '{name}');
+      if (!freshBytes) {
+        resetSaveUi();
+        return { saved: false };
+      }
       const { outBytes, sanitizationSummary, flattenFormFields } = await buildExportPdfBytes(
         outName,
         stepLogs,
@@ -2051,7 +2165,10 @@ export function useSaveExportAndEmail({
         }
       }
       markTabClean(tabId);
-      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields);
+      markSaveUiSaved(outName, 1500);
+      notifyExportSanitizationAndToast('Saved', outName, sanitizationSummary, flattenFormFields, {
+        suppressRoutineToast: true,
+      });
       return {
         saved: true,
         fileName: outName,
@@ -2060,6 +2177,7 @@ export function useSaveExportAndEmail({
       };
     } catch (err) {
       console.error(err);
+      resetSaveUi();
       setExportDiagnostic(
         buildExportDiagnosticReport('export-pdf', err, stepLogs, {
           fileName: fileName || 'document.pdf',
@@ -2399,6 +2517,7 @@ export function useSaveExportAndEmail({
   };
 
   return {
+    saveUiState,
     triggerDownload,
     buildExportDiagnosticReport,
     buildExportPdfBytes,

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Pause, Play, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, Pause, Play, X } from 'lucide-react';
 import {
   BackgroundPageCacheProgress,
   BackgroundSanitizeProgress,
@@ -17,6 +17,7 @@ export interface BackgroundActivityPillProps {
   sanitizeProgress: BackgroundSanitizeProgress | null;
   cacheProgress: BackgroundPageCacheProgress | null;
   snapProgress: BackgroundSnapIndexProgress | null;
+  saveActivity?: { active: boolean; fileName: string } | null;
   memoryBreakdown?: MemoryBreakdownSnapshot | null;
   onResetGpuCrashCap?: () => void;
   hasDocument: boolean;
@@ -103,6 +104,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
     sanitizeProgress,
     cacheProgress,
     snapProgress,
+    saveActivity = null,
     memoryBreakdown = null,
     onResetGpuCrashCap,
     hasDocument,
@@ -208,8 +210,9 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
       }
     }
 
-    const activeTaskCount = activeTaskRows.length;
-    const hasActiveWork = showSanitizing || showCaching || showSnapping;
+    const isSaving = Boolean(saveActivity?.active);
+    const activeTaskCount = activeTaskRows.length + (isSaving ? 1 : 0);
+    const hasActiveWork = isSaving || showSanitizing || showCaching || showSnapping;
     const isVisible =
       hasDocument &&
       (hasActiveWork || hasSanitizeError || isCachePaused || manualOpen || autoVisible);
@@ -764,7 +767,7 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
           </div>
         )}
 
-        {hasActiveWork && activeTaskRows.length > 0 ? (
+        {hasActiveWork && (isSaving || activeTaskRows.length > 0) ? (
           <div
             onPointerDown={handlePillPointerDown}
             style={{
@@ -785,6 +788,24 @@ export const BackgroundActivityPill: React.FC<BackgroundActivityPillProps> = Rea
               title="Click to inspect details, or drag to reposition"
               className="flex-1 min-w-0 divide-y divide-slate-100 text-left cursor-grab active:cursor-grabbing"
             >
+              {isSaving && (
+                <div className="px-3 py-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 shrink-0">
+                      <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
+                      <span>Saving…</span>
+                    </span>
+                    {saveActivity?.fileName && (
+                      <span
+                        className="text-[11px] text-slate-500 truncate"
+                        title={saveActivity.fileName}
+                      >
+                        {saveActivity.fileName}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
               {activeTaskRows.map((row) => (
                 <div key={row.id} className="px-3 py-2">
                   <div className="flex items-center justify-between gap-2">

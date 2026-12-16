@@ -974,23 +974,23 @@ function drawPdfLineCap(
 }
 
 /**
- * Flattens all interactive annotations, drawings, textboxes, measurements,
- * checkmarks, form fields, and signatures permanently into the PDF pages.
+ * Draws flattened interactive annotations, drawings, textboxes, measurements,
+ * checkmarks, form fields, and signatures directly onto an already-loaded PDFDocument
+ * without performing extra PDFDocument.load() or pdfDoc.save() round-trips.
  */
-export async function flattenAnnotationsToPdf(
-  pdfBytes: Uint8Array,
+export async function applyFlattenedAnnotationsToDoc(
+  pdfDoc: PDFDocument,
   annotations: PdfAnnotation[],
   defaultMeasureSettings?: MeasureSettings,
   stepLogs?: string[],
   exportSanitizationOut?: ExportSanitizationSummary,
   options?: { tagAsHezOverlay?: boolean }
-): Promise<Uint8Array> {
+): Promise<void> {
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
   };
 
-  log(`Loading working PDF (${pdfBytes.byteLength} bytes) for flattening ${annotations.length} annotation(s)`);
-  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  log(`Flattening ${annotations.length} annotation(s) onto loaded PDFDocument`);
   const tagAsHezOverlay = Boolean(options?.tagAsHezOverlay);
 
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
@@ -4370,6 +4370,35 @@ export async function flattenAnnotationsToPdf(
     }
   }
 
+  log('All annotations flattened onto PDFDocument');
+}
+
+/**
+ * Flattens all interactive annotations, drawings, textboxes, measurements,
+ * checkmarks, form fields, and signatures permanently into the PDF pages.
+ */
+export async function flattenAnnotationsToPdf(
+  pdfBytes: Uint8Array,
+  annotations: PdfAnnotation[],
+  defaultMeasureSettings?: MeasureSettings,
+  stepLogs?: string[],
+  exportSanitizationOut?: ExportSanitizationSummary,
+  options?: { tagAsHezOverlay?: boolean }
+): Promise<Uint8Array> {
+  const log = (msg: string) => {
+    if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
+  };
+
+  log(`Loading working PDF (${pdfBytes.byteLength} bytes) for flattening ${annotations.length} annotation(s)`);
+  const pdfDoc = await loadNormalizedPdfDocument(pdfBytes);
+  await applyFlattenedAnnotationsToDoc(
+    pdfDoc,
+    annotations,
+    defaultMeasureSettings,
+    stepLogs,
+    exportSanitizationOut,
+    options
+  );
   log('All annotations flattened; serializing output PDF bytes');
   return pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }

@@ -6340,6 +6340,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   >(null);
 
   const lastSelectionAnchorIdRef = useRef<string | null>(null);
+  const lastMovedAnnotsRef = useRef<{ ids: Set<string>; at: number } | null>(null);
   const dragActionRef = useRef<{
     kind: 'move' | 'resize';
     targetId: string;
@@ -6349,7 +6350,41 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     origById: Record<string, PdfAnnotation>;
     hasRecordedHistory: boolean;
     collapseToTargetOnUp?: boolean;
+    movePhase?: 'pending' | 'armed' | 'moving';
+    downClientX?: number;
+    downClientY?: number;
+    thresholdPx?: number;
+    armTimerId?: number | null;
   } | null>(null);
+  const clearDragArmTimer = useCallback((drag?: { armTimerId?: number | null } | null) => {
+    const target = drag ?? dragActionRef.current;
+    if (target && target.armTimerId != null) {
+      window.clearTimeout(target.armTimerId);
+      target.armTimerId = null;
+    }
+  }, []);
+  const resolveMoveDragThresholds = useCallback(
+    (targetId: string, wasAlreadySelected: boolean): { thresholdPx: number; armDelayMs: number } => {
+      const recentMove =
+        lastMovedAnnotsRef.current &&
+        performance.now() - lastMovedAnnotsRef.current.at <= 3000
+          ? lastMovedAnnotsRef.current
+          : null;
+      if (recentMove && recentMove.ids.has(targetId)) {
+        return { thresholdPx: 2, armDelayMs: 100 };
+      }
+      if (wasAlreadySelected || Boolean(recentMove)) {
+        return { thresholdPx: 3, armDelayMs: 160 };
+      }
+      return { thresholdPx: 4, armDelayMs: 240 };
+    },
+    []
+  );
+  useEffect(() => {
+    return () => {
+      clearDragArmTimer();
+    };
+  }, [clearDragArmTimer]);
   const textEditHistoryRecordedRef = useRef<string | null>(null);
 
   const pageAnnotations = useMemo(
@@ -13562,7 +13597,28 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const dxPt = xPt - drag.startXPt;
         const dyPt = yPt - drag.startYPt;
 
-        if (!drag.hasRecordedHistory && Math.hypot(dxPt, dyPt) < 0.25) {
+        if (drag.kind === 'move') {
+          if (drag.movePhase === 'pending') {
+            const screenDistPx = Math.hypot(
+              e.clientX - (drag.downClientX ?? e.clientX),
+              e.clientY - (drag.downClientY ?? e.clientY)
+            );
+            if (screenDistPx < (drag.thresholdPx ?? 4)) {
+              return;
+            }
+            clearDragArmTimer(drag);
+            drag.movePhase = 'moving';
+          } else if (drag.movePhase === 'armed') {
+            const screenDistPx = Math.hypot(
+              e.clientX - (drag.downClientX ?? e.clientX),
+              e.clientY - (drag.downClientY ?? e.clientY)
+            );
+            if (screenDistPx < 1) {
+              return;
+            }
+            drag.movePhase = 'moving';
+          }
+        } else if (!drag.hasRecordedHistory && Math.hypot(dxPt, dyPt) < 0.25) {
           return;
         }
 
@@ -14458,9 +14514,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const handleWindowPointerUp = (e: PointerEvent) => {
       if (dragActionRef.current) {
         const drag = dragActionRef.current;
-        if (drag.kind === 'move' && drag.collapseToTargetOnUp && !drag.hasRecordedHistory) {
-          onSelectAnnotations([drag.targetId]);
-          lastSelectionAnchorIdRef.current = drag.targetId;
+        clearDragArmTimer(drag);
+        if (drag.kind === 'move') {
+          if (drag.movePhase === 'moving') {
+            lastMovedAnnotsRef.current = {
+              ids: new Set(Object.keys(drag.origById)),
+              at: performance.now(),
+            };
+          } else if (drag.collapseToTargetOnUp && !drag.hasRecordedHistory) {
+            onSelectAnnotations([drag.targetId]);
+            lastSelectionAnchorIdRef.current = drag.targetId;
+          }
         } else if (drag.kind === 'resize') {
           const updated = pageAnnotations.find((a) => a.id === drag.targetId);
           if (updated && updated.stampId) {
@@ -15141,6 +15205,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const handleWindowPointerCancel = () => {
+      if (dragActionRef.current) {
+        const drag = dragActionRef.current;
+        clearDragArmTimer(drag);
+        if (drag.kind === 'move' && drag.movePhase === 'moving') {
+          lastMovedAnnotsRef.current = {
+            ids: new Set(Object.keys(drag.origById)),
+            at: performance.now(),
+          };
+        }
+        dragActionRef.current = null;
+        setSnapGuides([]);
+        clearMarginSnapInteraction();
+      }
       if (drawDraft && drawDraft.kind === 'column-select') {
         setSnapGuides([]);
         clearMarginSnapInteraction();
@@ -16032,6 +16109,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       onHandInteractionTarget?.('annotation');
     }
 
+    const wasAlreadySelected = selectedSet.has(annot.id);
     const isMod = (e.ctrlKey || e.metaKey) && !e.altKey;
     const isShiftAdd = e.shiftKey && !e.altKey;
     let nextSelected: string[];
@@ -16040,7 +16118,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (isMod) {
       // Ctrl/Cmd+click: toggle item in/out of selection; do NOT start drag if toggled off
       lastSelectionAnchorIdRef.current = annot.id;
-      if (selectedSet.has(annot.id)) {
+      if (wasAlreadySelected) {
         nextSelected = selectedAnnotationIds.filter((id) => id !== annot.id);
         onSelectAnnotations(nextSelected);
         return;
@@ -16050,11 +16128,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     } else if (isShiftAdd) {
       // Shift+click: add item to selection without discarding existing selection
       lastSelectionAnchorIdRef.current = annot.id;
-      nextSelected = selectedSet.has(annot.id)
+      nextSelected = wasAlreadySelected
         ? selectedAnnotationIds
         : [...selectedAnnotationIds, annot.id];
       onSelectAnnotations(nextSelected);
-    } else if (selectedSet.has(annot.id)) {
+    } else if (wasAlreadySelected) {
       // Plain click on an already-selected annotation: keep group intact for dragging; collapse on pointer-up if not moved
       nextSelected = selectedAnnotationIds;
       collapseToTargetOnUp = selectedAnnotationIds.length > 1;
@@ -16077,7 +16155,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     });
 
-    dragActionRef.current = {
+    clearDragArmTimer();
+    const { thresholdPx, armDelayMs } = resolveMoveDragThresholds(annot.id, wasAlreadySelected);
+    const nextDrag: NonNullable<typeof dragActionRef.current> = {
       kind: 'move',
       targetId: annot.id,
       startXPt: xPt,
@@ -16085,13 +16165,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       origById,
       hasRecordedHistory: false,
       collapseToTargetOnUp,
+      movePhase: 'pending',
+      downClientX: e.clientX,
+      downClientY: e.clientY,
+      thresholdPx,
+      armTimerId: null,
     };
+    nextDrag.armTimerId = window.setTimeout(() => {
+      if (dragActionRef.current === nextDrag && nextDrag.movePhase === 'pending') {
+        nextDrag.movePhase = 'armed';
+        nextDrag.armTimerId = null;
+      }
+    }, armDelayMs);
+    dragActionRef.current = nextDrag;
   };
 
   const startResizeHandle = (e: React.PointerEvent, annot: PdfAnnotation, handle: HandleDir) => {
     if (e.button !== 0 || inspectorPickActive || shouldBypassAnnotationHit(annot)) return;
     if (!isFormMode && isFormFieldType(annot.type)) return;
     e.stopPropagation();
+    clearDragArmTimer();
     const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
     dragActionRef.current = {
       kind: 'resize',
