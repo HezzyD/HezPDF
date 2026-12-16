@@ -5,6 +5,7 @@ mod desktop_incremental_save;
 mod desktop_ocr;
 mod desktop_print;
 mod desktop_render;
+mod desktop_structural;
 mod pdfium_worker;
 mod tab_detach_ghost;
 
@@ -1817,6 +1818,40 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     };
   }
 
+  async function rotatePdfPagesNative(bytes, pageNumbers, deltaDegrees) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    const list = Array.isArray(pageNumbers) ? pageNumbers : [];
+    const res = await tauriInvoke('desktop_rotate_pdf_pages', payload, {
+      headers: {
+        'x-page-numbers': list.join(','),
+        'x-delta-degrees': String(deltaDegrees),
+      },
+    });
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+  }
+
+  async function deletePdfPagesNative(bytes, pageNumbers) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    const list = Array.isArray(pageNumbers) ? pageNumbers : [];
+    const res = await tauriInvoke('desktop_delete_pdf_pages', payload, {
+      headers: {
+        'x-page-numbers': list.join(','),
+      },
+    });
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+  }
+
+  async function reorderPdfPagesNative(bytes, newOrderOldPages) {
+    const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+    const list = Array.isArray(newOrderOldPages) ? newOrderOldPages : [];
+    const res = await tauriInvoke('desktop_reorder_pdf_pages', payload, {
+      headers: {
+        'x-new-order': list.join(','),
+      },
+    });
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+  }
+
   async function saveFileAsDialog(options) {
     const opts = options || {};
     const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
@@ -2671,6 +2706,9 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     readFileFromPath,
     saveFileInPlace,
     incrementalSavePdf,
+    rotatePdfPagesNative,
+    deletePdfPagesNative,
+    reorderPdfPagesNative,
     saveFileAsDialog,
     pickSavePathDialog,
     pickFolderDialog,
@@ -2914,6 +2952,9 @@ pub fn run() {
             desktop_fs::desktop_read_file_bytes,
             desktop_fs::desktop_write_file_bytes,
             desktop_incremental_save::desktop_incremental_save_pdf,
+            desktop_structural::desktop_rotate_pdf_pages,
+            desktop_structural::desktop_delete_pdf_pages,
+            desktop_structural::desktop_reorder_pdf_pages,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,
