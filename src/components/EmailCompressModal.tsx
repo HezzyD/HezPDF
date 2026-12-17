@@ -75,7 +75,8 @@ export interface EmailOpenTabOption {
   id: string;
   fileName: string;
   filePath?: string | null;
-  pdfBytes: Uint8Array;
+  pdfBytes: Uint8Array | null;
+  fileSizeBytes?: number;
   annotations: PdfAnnotation[];
   defaultMeasureSettings?: MeasureSettings;
   currentPage: number;
@@ -120,7 +121,8 @@ export interface EmailCompressModalProps {
   activeTabId: string;
   fileName: string;
   filePath?: string | null;
-  sourcePdfBytes: Uint8Array;
+  sourcePdfBytes: Uint8Array | null;
+  sourceFileSizeBytes?: number;
   annotations: PdfAnnotation[];
   defaultMeasureSettings?: MeasureSettings;
   currentPage: number;
@@ -172,7 +174,8 @@ interface TargetDocDescriptor {
   isPrimary: boolean;
   originalFileName: string;
   originalFilePath: string | null;
-  pdfBytes: Uint8Array;
+  pdfBytes: Uint8Array | null;
+  fileSizeBytes?: number;
   annotations: PdfAnnotation[];
   defaultMeasureSettings?: MeasureSettings;
   currentPage: number;
@@ -747,6 +750,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   fileName,
   filePath,
   sourcePdfBytes,
+  sourceFileSizeBytes,
   annotations,
   defaultMeasureSettings,
   currentPage,
@@ -796,6 +800,11 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
     setPrimaryDocHasIngested(hasIngestedAnnotations);
   }, [hasIngestedAnnotations]);
 
+  const getTargetSizeBytes = (
+    bytes: Uint8Array | null | undefined,
+    fallbackSize?: number
+  ): number => bytes?.byteLength ?? fallbackSize ?? 0;
+
   const primaryTargetDescriptor = useMemo<TargetDocDescriptor>(
     () => ({
       tabId: activeTabId,
@@ -803,6 +812,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       originalFileName: primaryDocName,
       originalFilePath: primaryDocPath,
       pdfBytes: sourcePdfBytes,
+      fileSizeBytes: sourceFileSizeBytes,
       annotations,
       defaultMeasureSettings,
       currentPage,
@@ -821,6 +831,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       primaryDocName,
       primaryDocPath,
       sourcePdfBytes,
+      sourceFileSizeBytes,
       annotations,
       defaultMeasureSettings,
       currentPage,
@@ -843,6 +854,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       originalFileName: tab.fileName || 'Document.pdf',
       originalFilePath: tab.filePath ?? null,
       pdfBytes: tab.pdfBytes,
+      fileSizeBytes: tab.fileSizeBytes,
       annotations: tab.annotations,
       defaultMeasureSettings: tab.defaultMeasureSettings ?? defaultMeasureSettings,
       currentPage: Math.max(1, tab.currentPage || 1),
@@ -926,7 +938,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
       savedBytes: null,
       annotations,
       defaultMeasureSettings,
-      originalSizeBytes: sourcePdfBytes.byteLength,
+      originalSizeBytes: getTargetSizeBytes(sourcePdfBytes, sourceFileSizeBytes),
     },
   ]);
   const [showAddSourceChoices, setShowAddSourceChoices] = useState<boolean>(false);
@@ -1236,7 +1248,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
               savedBytes: existingPrimary?.savedBytes ?? null,
               annotations: target.annotations,
               defaultMeasureSettings: target.defaultMeasureSettings,
-              originalSizeBytes: target.pdfBytes.byteLength,
+              originalSizeBytes: getTargetSizeBytes(target.pdfBytes, target.fileSizeBytes),
             };
             return [nextPrimary, ...others];
           });
@@ -1614,7 +1626,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           defaultMeasureSettings: activeTarget.defaultMeasureSettings,
           originalSizeBytes: res.savedBytes
             ? res.savedBytes.byteLength
-            : activeTarget.pdfBytes.byteLength,
+            : getTargetSizeBytes(activeTarget.pdfBytes, activeTarget.fileSizeBytes),
         };
 
         if (savedDir) setStep2Folder(savedDir);
@@ -1776,7 +1788,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           defaultMeasureSettings: activeTarget.defaultMeasureSettings,
           originalSizeBytes: res.savedBytes
             ? res.savedBytes.byteLength
-            : activeTarget.pdfBytes.byteLength,
+            : getTargetSizeBytes(activeTarget.pdfBytes, activeTarget.fileSizeBytes),
         };
 
         if (
@@ -1892,7 +1904,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           savedBytes: null,
           annotations: activeTarget.annotations,
           defaultMeasureSettings: activeTarget.defaultMeasureSettings,
-          originalSizeBytes: activeTarget.pdfBytes.byteLength,
+          originalSizeBytes: getTargetSizeBytes(activeTarget.pdfBytes, activeTarget.fileSizeBytes),
         });
       } else {
         const pages = Array.isArray(activeScope.pages) ? activeScope.pages : [activeTarget.currentPage];
@@ -3076,6 +3088,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             ? formatTrimmedDisplayFilePath(effectiveSavedPath, effectiveSavedDir, item.name)
             : item.name;
           let rawBytes = item.savedBytes ?? item.workingBytes ?? null;
+          if (!rawBytes && item.tabId && onEnsureTabBytesSynced) {
+            rawBytes = await onEnsureTabBytesSynced(item.tabId);
+          }
           if (!rawBytes && item.browserFile) {
             rawBytes = new Uint8Array(await item.browserFile.arrayBuffer());
           }
@@ -3609,6 +3624,9 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             });
           } else {
             let rawBytes = item.savedBytes ?? item.workingBytes ?? null;
+            if (!rawBytes && item.tabId && onEnsureTabBytesSynced) {
+              rawBytes = await onEnsureTabBytesSynced(item.tabId);
+            }
             if (!rawBytes && item.browserFile) {
               rawBytes = new Uint8Array(await item.browserFile.arrayBuffer());
             }
@@ -3829,7 +3847,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
               savedBytes: null,
               annotations,
               defaultMeasureSettings,
-              originalSizeBytes: sourcePdfBytes.byteLength,
+              originalSizeBytes: getTargetSizeBytes(sourcePdfBytes, sourceFileSizeBytes),
             },
             ...itemsToUse.filter((a) => !a.isPrimary),
           ];
@@ -4576,6 +4594,14 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             if (loaded?.bytes) return loaded.bytes;
           } catch {
             // ignore read error
+          }
+        }
+        if (att.tabId && onEnsureTabBytesSynced) {
+          try {
+            const synced = await onEnsureTabBytesSynced(att.tabId);
+            if (synced) return synced;
+          } catch {
+            // ignore sync error
           }
         }
         if (att.browserFile) {
@@ -5371,7 +5397,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                         <p className="text-xs text-slate-500 mt-0.5 truncate">
                           {activeTarget.originalFileName} · {activeTarget.numPages} pages ·{' '}
                           <span className="font-mono tabular-nums">
-                            {formatMb(activeTarget.pdfBytes.byteLength)}
+                            {formatMb(getTargetSizeBytes(activeTarget.pdfBytes, activeTarget.fileSizeBytes))}
                           </span>
                         </p>
                       </div>
@@ -5994,7 +6020,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                       </div>
                                     </div>
                                     <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
-                                      {formatMb(tab.pdfBytes.byteLength)}
+                                      {formatMb(getTargetSizeBytes(tab.pdfBytes, tab.fileSizeBytes))}
                                     </span>
                                   </button>
                                 ))

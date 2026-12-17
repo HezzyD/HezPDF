@@ -1224,6 +1224,7 @@ export interface PdfDocumentTab {
   id: string;
   fileName: string;
   filePath?: string | null;
+  diskFileSizeBytes?: number;
   originalRawPdfBytes: Uint8Array | null;
   pdfBytes: Uint8Array | null;
   annotations: PdfAnnotation[];

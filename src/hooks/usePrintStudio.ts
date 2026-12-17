@@ -318,7 +318,6 @@ export function usePrintStudio({
         tabId: activeDocTabId,
         revision: pdfDocRevisionRef.current,
       }) ||
-      !pdfBytes ||
       !activeDocTabId ||
       isBusy ||
       isRenderingExactPrint ||
@@ -350,7 +349,7 @@ export function usePrintStudio({
     settings: PrintSettings;
     customPaperSizes: PrintCustomPaperSize[];
   }) => {
-    if (!pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isRenderingExactPrint) return;
     const printTargetTabId = activeDocTabId;
     const desktop = getDesktopBridge();
     const isNativeDesktopPrint = Boolean(desktop?.printPdfNative && settings.printerName);
