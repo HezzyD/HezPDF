@@ -38,11 +38,115 @@ import {
   type NormRect,
 } from '../components/PrintStudioModal';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
-import { getDesktopBridge } from '../utils/desktopBridge';
+import { getDesktopBridge, type DesktopNativePrintResult } from '../utils/desktopBridge';
 import { buildNativePrintPdfBytes } from '../utils/nativePrintPdf';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
 import { savePersistedTabState, type TabScopedUiState } from '../utils/appHelpers';
+
+type PrintProgressStage = 'preparing' | 'waiting-printer' | 'spooling';
+
+interface NativePrintProgressPayload {
+  current?: number;
+  total?: number;
+  stage?: PrintProgressStage;
+}
+
+async function subscribeToNativePrintProgress(
+  onProgress: (payload: NativePrintProgressPayload) => void
+): Promise<(() => void) | null> {
+  const handleEvent = (
+    event: { payload?: NativePrintProgressPayload } | NativePrintProgressPayload
+  ) => {
+    const payload =
+      event && typeof event === 'object' && 'payload' in event && event.payload
+        ? event.payload
+        : (event as NativePrintProgressPayload | undefined);
+    if (payload && typeof payload === 'object') {
+      onProgress(payload);
+    }
+  };
+
+  try {
+    const eventPkg = '@tauri-apps/api/event';
+    const eventMod = (await import(/* @vite-ignore */ eventPkg)) as {
+      listen?: (
+        event: string,
+        handler: (evt: { payload: NativePrintProgressPayload }) => void
+      ) => Promise<() => void>;
+    };
+    if (typeof eventMod?.listen === 'function') {
+      return await eventMod.listen('hezpdf://print-progress', handleEvent);
+    }
+  } catch {
+    // Browser mode or @tauri-apps/api/event unavailable
+  }
+
+  try {
+    const tauriGlobal = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen?: (
+              event: string,
+              handler: (evt: { payload: NativePrintProgressPayload }) => void
+            ) => Promise<() => void>;
+          };
+        };
+      }
+    ).__TAURI__;
+    if (typeof tauriGlobal?.event?.listen === 'function') {
+      return await tauriGlobal.event.listen('hezpdf://print-progress', handleEvent);
+    }
+  } catch {
+    // Fall through to Tauri v2 raw IPC fallback
+  }
+
+  try {
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+          transformCallback?: (
+            callback: (payload: unknown) => void,
+            once?: boolean
+          ) => number;
+          unregisterCallback?: (id: number) => void;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    if (
+      typeof internals?.invoke === 'function' &&
+      typeof internals?.transformCallback === 'function'
+    ) {
+      const handlerId = internals.transformCallback((evt) => {
+        handleEvent(evt as { payload?: NativePrintProgressPayload });
+      }, false);
+      const eventId = await internals.invoke<number>('plugin:event|listen', {
+        event: 'hezpdf://print-progress',
+        target: { kind: 'Any' },
+        handler: handlerId,
+      });
+      return () => {
+        try {
+          internals.unregisterCallback?.(handlerId);
+        } catch {
+          // ignore
+        }
+        void internals
+          .invoke?.('plugin:event|unlisten', {
+            event: 'hezpdf://print-progress',
+            eventId,
+          })
+          .catch(() => undefined);
+      };
+    }
+  } catch {
+    // Non-Tauri environment
+  }
+
+  return null;
+}
 
 export interface UsePrintStudioParams {
   printModalOpen: boolean;
@@ -123,9 +227,11 @@ export function usePrintStudio({
   const isPrintModalVisibleOnActiveTabRef = useRef<boolean>(false);
   isPrintModalVisibleOnActiveTabRef.current = isPrintModalVisibleOnActiveTab;
 
-  const [printProgress, setPrintProgress] = useState<{ current: number; total: number } | null>(
-    null
-  );
+  const [printProgress, setPrintProgress] = useState<{
+    current: number;
+    total: number;
+    stage?: PrintProgressStage;
+  } | null>(null);
   const [isRenderingExactPrint, setIsRenderingExactPrint] = useState<boolean>(false);
   const printAbortControllerRef = useRef<AbortController | null>(null);
   const printSettingsByTabRef = useRef<Record<string, PrintSettings>>({});
@@ -450,32 +556,83 @@ export function usePrintStudio({
           return;
         }
 
-        const printResult = await desktop.printPdfNative({
-          pdfBytes: built.pdfBytes,
-          jobName: fileName || 'Document.pdf',
-          printerName: settings.printerName,
-          copies: Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))),
-          collate: settings.collate ?? true,
-          duplex: settings.duplex ?? 'none',
-          ...(settings.paperTray ? { paperTray: settings.paperTray } : {}),
-          paperWidthIn: Number(built.firstPaperWIn.toFixed(4)),
-          paperHeightIn: Number(built.firstPaperHIn.toFixed(4)),
-          landscape: built.firstPaperWIn > built.firstPaperHIn,
-          choosePaperSourceByPdfSize: Boolean(settings.choosePaperSourceByPdfSize),
-          printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
-          printAsImageDpi: built.resolvedNumericDpi,
+        setPrintProgress({
+          current: 0,
+          total: built.sheetCount,
+          stage: 'waiting-printer',
         });
 
-        if (printResult?.dispatched === true) {
-          recordPrintHistoryEntry(
-            built.firstPaperWIn,
-            built.firstPaperHIn,
-            built.firstPageScalePct
-          );
-          setPrintModalOpenForTab(printTargetTabId, false);
-          showToast(`Sent to ${settings.printerName}`);
-        } else if (printResult?.error) {
-          showToast(`Print failed: ${printResult.error}`);
+        let unlistenPrintProgress: (() => void) | null = null;
+        const handleAbortNativePrint = () => {
+          void desktop.cancelPrintPdfNative?.();
+        };
+        signal.addEventListener('abort', handleAbortNativePrint, { once: true });
+
+        try {
+          unlistenPrintProgress = await subscribeToNativePrintProgress((payload) => {
+            if (signal.aborted) return;
+            setPrintProgress({
+              current: typeof payload.current === 'number' ? payload.current : 0,
+              total:
+                typeof payload.total === 'number' && payload.total > 0
+                  ? payload.total
+                  : built.sheetCount,
+              stage: payload.stage,
+            });
+          });
+
+          if (signal.aborted) {
+            return;
+          }
+
+          let printResult: DesktopNativePrintResult;
+          try {
+            printResult = await desktop.printPdfNative({
+              pdfBytes: built.pdfBytes,
+              jobName: fileName || 'Document.pdf',
+              printerName: settings.printerName,
+              copies: Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))),
+              collate: settings.collate ?? true,
+              duplex: settings.duplex ?? 'none',
+              ...(settings.paperTray ? { paperTray: settings.paperTray } : {}),
+              paperWidthIn: Number(built.firstPaperWIn.toFixed(4)),
+              paperHeightIn: Number(built.firstPaperHIn.toFixed(4)),
+              landscape: built.firstPaperWIn > built.firstPaperHIn,
+              choosePaperSourceByPdfSize: Boolean(settings.choosePaperSourceByPdfSize),
+              printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
+              printAsImageDpi: built.resolvedNumericDpi,
+            });
+          } catch (printErr) {
+            const errMsg = printErr instanceof Error ? printErr.message : String(printErr ?? '');
+            if (signal.aborted || errMsg.includes('print-cancelled')) {
+              return;
+            }
+            throw printErr;
+          }
+
+          if (signal.aborted || printResult?.cancelled) {
+            return;
+          }
+          if (printResult?.dispatched === true) {
+            recordPrintHistoryEntry(
+              built.firstPaperWIn,
+              built.firstPaperHIn,
+              built.firstPageScalePct
+            );
+            setPrintModalOpenForTab(printTargetTabId, false);
+            showToast(`Sent to ${settings.printerName}`);
+          } else if (printResult?.error && !printResult.error.includes('print-cancelled')) {
+            showToast(`Print failed: ${printResult.error}`);
+          }
+        } finally {
+          signal.removeEventListener('abort', handleAbortNativePrint);
+          if (unlistenPrintProgress) {
+            try {
+              unlistenPrintProgress();
+            } catch {
+              // ignore unlisten errors
+            }
+          }
         }
         return;
       }

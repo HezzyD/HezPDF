@@ -3281,7 +3281,11 @@ export interface PrintStudioModalProps {
   openAdvancedNonce?: number;
   initialFocusSection?: 'margins' | null;
   isPreparing: boolean;
-  progress: { current: number; total: number } | null;
+  progress: {
+    current: number;
+    total: number;
+    stage?: 'preparing' | 'waiting-printer' | 'spooling';
+  } | null;
   onCancelPrepare: () => void;
   getMainViewportSnapshot?: () => MainViewportSnapshot | null;
   onPrint: (params: {
@@ -7539,7 +7543,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           <span className="flex items-center gap-1.5 font-medium">
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                             <span>
-                              Preparing page {progressCurrent} / {progressTotal}...
+                              {progress?.stage === 'waiting-printer'
+                                ? 'Waiting for printer...'
+                                : progress?.stage === 'spooling'
+                                ? `Sending page ${progressCurrent} / ${progressTotal} to printer...`
+                                : `Preparing page ${progressCurrent} / ${progressTotal}...`}
                             </span>
                           </span>
                           <span className="font-mono tabular-nums text-[11px] text-slate-500">
