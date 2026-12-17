@@ -2298,14 +2298,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       signal: AbortSignal;
       onProgress: (progress: SplitExportProgress) => void;
     }): Promise<SplitExportResult> => {
-      const freshBytes = await awaitTabSanitizationIfPending(
-        activeDocTabId,
-        'exporting individual PDFs'
-      );
-      if (!freshBytes) {
-        return { cancelled: true, exportedCount: 0, mode: 'none' };
-      }
-
       const activeTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
       const desktop = getDesktopBridge();
 
@@ -2325,19 +2317,6 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           return { cancelled: true, exportedCount: 0, mode: 'tauri' };
         }
 
-        const workingDoc = await PDFDocument.load(freshBytes, { ignoreEncryption: true });
-        let rawDoc: PDFDocument | null = null;
-        if (originalRawPdfBytes && originalRawPdfBytes !== freshBytes) {
-          try {
-            rawDoc = await PDFDocument.load(originalRawPdfBytes, { ignoreEncryption: true });
-          } catch {
-            rawDoc = null;
-          }
-        }
-        const rawPageCountMatches = Boolean(
-          rawDoc && rawDoc.getPageCount() === workingDoc.getPageCount()
-        );
-
         const annotationsByPageMap = new Map<number, PdfAnnotation[]>();
         for (const ann of annotations) {
           const list = annotationsByPageMap.get(ann.pageNumber);
@@ -2350,6 +2329,258 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           if (list) list.push(blk);
           else ocrBlocksByPageMap.set(blk.pageNumber, [blk]);
         }
+
+        const hasDivergedRawBytes = Boolean(
+          originalRawPdfBytes && originalRawPdfBytes !== pdfBytes
+        );
+        const canUseRustBatchExport = Boolean(
+          activeDocTabId &&
+            !bgSanitizePromisesRef?.current[activeDocTabId] &&
+            pageRenderCache.isPdfiumAvailable() &&
+            desktop.structuralBatchExportToDir &&
+            desktop.structuralExtractDoc &&
+            !hasDivergedRawBytes
+        );
+
+        if (canUseRustBatchExport && activeDocTabId) {
+          try {
+            type PreparedSplitEntry = {
+              entry: SplitExportEntry;
+              entryPages: number[];
+            };
+            const cleanEntries: PreparedSplitEntry[] = [];
+            const richEntries: PreparedSplitEntry[] = [];
+
+            for (const entry of exportParams.entries) {
+              const entryPages =
+                entry.pages && entry.pages.length > 0 ? entry.pages : [entry.pageNumber];
+              const hasRichData =
+                exportParams.includeMarkups &&
+                entryPages.some((p) => {
+                  const pageAnnots = annotationsByPageMap.get(p);
+                  if (pageAnnots && pageAnnots.length > 0) return true;
+                  const pageOcr = ocrBlocksByPageMap.get(p);
+                  if (pageOcr && pageOcr.length > 0) return true;
+                  if (ocrPageMeta?.[p]) return true;
+                  const pageLines = detectedLinesByPage?.[p];
+                  if (pageLines && pageLines.length > 0) return true;
+                  return false;
+                });
+              if (hasRichData) {
+                richEntries.push({ entry, entryPages });
+              } else {
+                cleanEntries.push({ entry, entryPages });
+              }
+            }
+
+            const totalEntries = exportParams.entries.length;
+            let cleanCount = 0;
+            let richCount = 0;
+
+            if (exportParams.signal.aborted) {
+              return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+            }
+
+            // Step A: Clean entries directly in Rust (zero 101 MB IPC, zero JS pdf-lib)
+            if (cleanEntries.length > 0) {
+              exportParams.onProgress({
+                current: 1,
+                total: totalEntries,
+                fileName: cleanEntries[0].entry.fileName,
+                pageNumber: cleanEntries[0].entryPages[0],
+              });
+
+              const batchRes = await desktop.structuralBatchExportToDir!({
+                docKey: activeDocTabId,
+                outputDir: folderPath,
+                entries: cleanEntries.map((item) => ({
+                  fileName: item.entry.fileName,
+                  pages: item.entryPages,
+                })),
+              });
+              cleanCount =
+                typeof batchRes?.exportedCount === 'number' &&
+                Number.isFinite(batchRes.exportedCount)
+                  ? batchRes.exportedCount
+                  : cleanEntries.length;
+
+              const lastClean = cleanEntries[cleanEntries.length - 1];
+              exportParams.onProgress({
+                current: Math.min(totalEntries, Math.max(1, cleanCount)),
+                total: totalEntries,
+                fileName: lastClean.entry.fileName,
+                pageNumber: lastClean.entryPages[0],
+              });
+
+              if (exportParams.signal.aborted) {
+                return { cancelled: true, exportedCount: cleanCount, mode: 'tauri' };
+              }
+            }
+
+            // Step B: Rich entries via tiny Rust-extracted buffers + exportPdfWithHezProject, streamed to disk
+            for (let idx = 0; idx < richEntries.length; idx++) {
+              if (exportParams.signal.aborted) {
+                return {
+                  cancelled: true,
+                  exportedCount: cleanCount + richCount,
+                  mode: 'tauri',
+                };
+              }
+              const { entry, entryPages } = richEntries[idx];
+              exportParams.onProgress({
+                current: Math.min(totalEntries, cleanCount + idx + 1),
+                total: totalEntries,
+                fileName: entry.fileName,
+                pageNumber: entryPages[0],
+              });
+
+              const groupWorkingBytes = await desktop.structuralExtractDoc!({
+                docKey: activeDocTabId,
+                pageNumbers: entryPages,
+              });
+
+              if (exportParams.signal.aborted) {
+                return {
+                  cancelled: true,
+                  exportedCount: cleanCount + richCount,
+                  mode: 'tauri',
+                };
+              }
+
+              const remappedAnnots: PdfAnnotation[] = [];
+              const remappedOcrBlocks: OcrResultBlock[] = [];
+              const remappedOcrMeta: Record<number, OcrPageState> = {};
+              const remappedDetectedLines: Record<number, VectorLineSnapTarget[]> = {};
+              const remappedDims: Record<number, PageDimension> = {};
+              const seenAnnotIds = new Set<string>();
+              const seenOcrIds = new Set<string>();
+              let hasOcrMeta = false;
+              let hasDetectedLines = false;
+
+              entryPages.forEach((origP, pageIdx) => {
+                const newPage = pageIdx + 1;
+                const pageAnnots = annotationsByPageMap.get(origP);
+                if (pageAnnots) {
+                  for (const ann of pageAnnots) {
+                    const nextId = seenAnnotIds.has(ann.id) ? `${ann.id}__p${newPage}` : ann.id;
+                    seenAnnotIds.add(nextId);
+                    remappedAnnots.push({ ...ann, id: nextId, pageNumber: newPage });
+                  }
+                }
+                const pageOcr = ocrBlocksByPageMap.get(origP);
+                if (pageOcr) {
+                  for (const blk of pageOcr) {
+                    const nextId = seenOcrIds.has(blk.id) ? `${blk.id}__p${newPage}` : blk.id;
+                    seenOcrIds.add(nextId);
+                    remappedOcrBlocks.push({ ...blk, id: nextId, pageNumber: newPage });
+                  }
+                }
+                const pageOcrState = ocrPageMeta?.[origP];
+                if (pageOcrState) {
+                  remappedOcrMeta[newPage] = { ...pageOcrState };
+                  hasOcrMeta = true;
+                }
+                const pageLines = detectedLinesByPage?.[origP];
+                if (pageLines && pageLines.length > 0) {
+                  remappedDetectedLines[newPage] = pageLines;
+                  hasDetectedLines = true;
+                }
+                const dim = pageDimensions[origP];
+                if (dim) {
+                  remappedDims[newPage] = { ...dim };
+                }
+              });
+
+              const outBytes = await exportPdfWithHezProject({
+                originalRawPdfBytes: groupWorkingBytes,
+                workingPdfBytes: groupWorkingBytes,
+                fileName: entry.fileName,
+                annotations: remappedAnnots,
+                ocrBlocks: remappedOcrBlocks,
+                ocrPageMeta: hasOcrMeta ? remappedOcrMeta : undefined,
+                detectedLinesByPage: hasDetectedLines ? remappedDetectedLines : undefined,
+                userModifications: {
+                  currentPage: 1,
+                  scale: 1,
+                  fitMode: 'fit-page',
+                  zoomMode: 'fit-page',
+                  scrollLeft: 0,
+                  scrollTop: 0,
+                  pageDimensions: remappedDims,
+                  distanceScale: { ...distanceScale },
+                  measureSettings: { ...measureSettings },
+                  modifiedAt: Date.now(),
+                },
+              });
+
+              if (exportParams.signal.aborted) {
+                return {
+                  cancelled: true,
+                  exportedCount: cleanCount + richCount,
+                  mode: 'tauri',
+                };
+              }
+
+              await desktop.writeFilesToFolder(folderPath, [
+                { name: entry.fileName, bytes: outBytes },
+              ]);
+              richCount += 1;
+              await new Promise<void>((r) => window.setTimeout(r, 0));
+            }
+
+            const totalExported = cleanCount + richCount;
+            const folderLabel =
+              folderPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || folderPath;
+            const pdfLabel = `${totalExported} PDF${totalExported === 1 ? '' : 's'}`;
+            showToast(
+              `Exported ${pdfLabel} to "${folderLabel}".`,
+              desktop.revealInExplorer
+                ? {
+                    label: 'Open Folder',
+                    onClick: () => {
+                      void desktop.revealInExplorer?.(folderPath);
+                    },
+                  }
+                : null
+            );
+            return {
+              cancelled: false,
+              exportedCount: totalExported,
+              mode: 'tauri',
+              folderName: folderLabel,
+            };
+          } catch (rustErr) {
+            console.warn(
+              '[HezPDF] Rust-resident batch export failed, falling back to JS export:',
+              rustErr
+            );
+          }
+        }
+
+        const sanitizedBytes = await awaitTabSanitizationIfPending(
+          activeDocTabId,
+          'exporting individual PDFs'
+        );
+        const syncedBytes = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(activeDocTabId)
+          : null;
+        const freshBytes = syncedBytes ?? sanitizedBytes;
+        if (!freshBytes) {
+          return { cancelled: true, exportedCount: 0, mode: 'tauri' };
+        }
+
+        const workingDoc = await PDFDocument.load(freshBytes, { ignoreEncryption: true });
+        let rawDoc: PDFDocument | null = null;
+        if (originalRawPdfBytes && originalRawPdfBytes !== freshBytes) {
+          try {
+            rawDoc = await PDFDocument.load(originalRawPdfBytes, { ignoreEncryption: true });
+          } catch {
+            rawDoc = null;
+          }
+        }
+        const rawPageCountMatches = Boolean(
+          rawDoc && rawDoc.getPageCount() === workingDoc.getPageCount()
+        );
 
         const extractPagesFromLoadedDoc = async (
           srcDoc: PDFDocument,
@@ -2524,6 +2755,18 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         };
       }
 
+      const sanitizedBytes = await awaitTabSanitizationIfPending(
+        activeDocTabId,
+        'exporting individual PDFs'
+      );
+      const syncedBytes = ensureTabBytesSyncedFromRust
+        ? await ensureTabBytesSyncedFromRust(activeDocTabId)
+        : null;
+      const freshBytes = syncedBytes ?? sanitizedBytes;
+      if (!freshBytes) {
+        return { cancelled: true, exportedCount: 0, mode: 'none' };
+      }
+
       const result = await exportIndividualPdfs({
         workingPdfBytes: freshBytes,
         originalRawPdfBytes,
@@ -2574,14 +2817,18 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       activeDocTabId,
       annotations,
       awaitTabSanitizationIfPending,
+      bgSanitizePromisesRef,
       detectedLinesByPage,
       distanceScale,
+      ensureTabBytesSyncedFromRust,
       fileName,
       measureSettings,
       ocrBlocks,
       ocrPageMeta,
       originalRawPdfBytes,
       pageDimensions,
+      pdfBytes,
+      setNativeDialogOverlay,
       showToast,
     ]
   );
