@@ -296,6 +296,25 @@ export interface HezPdfDesktopBridge {
   }) => Promise<boolean>;
   structuralGetDocBytes?: (docKey: string) => Promise<Uint8Array>;
   structuralDeleteSnapshots?: (snapshotKeys: string[]) => Promise<void>;
+  structuralExtractDoc?: (params: {
+    docKey: string;
+    pageNumbers: number[];
+  }) => Promise<Uint8Array>;
+  structuralInsertBlankDoc?: (params: {
+    docKey: string;
+    nextRevision: number;
+    undoSnapshotKey?: string | null;
+    insertAtPage: number;
+    widthPt: number;
+    heightPt: number;
+  }) => Promise<{ byteLen: number; totalPages: number; insertedPageCount: number }>;
+  structuralInsertDoc?: (params: {
+    docKey: string;
+    nextRevision: number;
+    undoSnapshotKey?: string | null;
+    insertAtPage: number;
+    pdfBuffers: Uint8Array[];
+  }) => Promise<{ byteLen: number; totalPages: number; insertedPageCount: number }>;
   saveFileAsDialog?: (options: {
     defaultName: string;
     defaultDir?: string;
