@@ -16791,6 +16791,7 @@ export default function App() {
             onSaveAllPages={handleSaveEmailAllPages}
             onSaveExtractedPages={handleSaveEmailExtractedPages}
             onSaveCompressedCopy={handleSaveCompressedCopy}
+            onEnsureTabBytesSynced={ensureTabBytesSyncedFromRust}
             pageCacheBudgetMb={effectiveRamBudgetMb}
             onClose={() => setEmailModalOpenForTab(tab.id, false)}
             onToast={showToast}

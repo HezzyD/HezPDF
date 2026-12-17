@@ -15305,6 +15305,7 @@ function buildCompressedCopyFileName(fileName: string): string {
 
 export const CompressPdfModal: React.FC<{
   sourcePdfBytes: Uint8Array;
+  docKey?: string | null;
   fileName: string;
   annotations: PdfAnnotation[];
   defaultMeasureSettings?: MeasureSettings;
@@ -15312,6 +15313,7 @@ export const CompressPdfModal: React.FC<{
   onSaveCompressedCopy: (compressedBytes: Uint8Array, suggestedFileName: string) => Promise<boolean>;
 }> = ({
   sourcePdfBytes,
+  docKey,
   fileName,
   annotations,
   defaultMeasureSettings,
@@ -15374,6 +15376,7 @@ export const CompressPdfModal: React.FC<{
       // Always compress from original working PDF bytes (never re-compress previous output)
       const res = await compressPdfDocument({
         pdfBytes: sourcePdfBytes,
+        docKey,
         level,
         annotations,
         defaultMeasureSettings,

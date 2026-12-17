@@ -161,6 +161,7 @@ export interface EmailCompressModalProps {
     suggestedFileName: string,
     defaultDir?: string
   ) => Promise<boolean>;
+  onEnsureTabBytesSynced?: (tabId: string | null) => Promise<Uint8Array | null>;
   pageCacheBudgetMb?: number;
   onClose: () => void;
   onToast?: (message: string) => void;
@@ -764,6 +765,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   onSaveAllPages,
   onSaveExtractedPages,
   onSaveCompressedCopy,
+  onEnsureTabBytesSynced,
   pageCacheBudgetMb = 512,
   onClose,
   onToast,
@@ -2713,7 +2715,23 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           continue;
         }
 
+        const itemAnnotations = item.annotations ?? [];
+        const isWholeTabDoc =
+          (item.kind === 'primary-pdf' || item.kind === 'tab-pdf') &&
+          Boolean(item.tabId) &&
+          (!item.scope || item.scope.kind === 'all' || item.scope.pages === 'all');
+        const targetTabId = isWholeTabDoc ? item.tabId ?? null : null;
+        const canUseNativeDocCompression = Boolean(
+          targetTabId && itemAnnotations.length === 0 && desktop?.compressPdfDocNative
+        );
+
         let srcBytes = item.workingBytes ?? item.savedBytes ?? null;
+        if (targetTabId && !canUseNativeDocCompression && onEnsureTabBytesSynced) {
+          const synced = await onEnsureTabBytesSynced(targetTabId);
+          if (synced && synced.byteLength > 0) {
+            srcBytes = synced;
+          }
+        }
         if (!srcBytes && item.savedPath && desktop?.readFileFromPath) {
           const loaded = await desktop.readFileFromPath(item.savedPath);
           if (loaded?.bytes) {
@@ -2727,8 +2745,13 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
         const res = await compressPdfDocument({
           pdfBytes: srcBytes,
+          docKey: targetTabId,
+          resolveFallbackBytes:
+            canUseNativeDocCompression && targetTabId && onEnsureTabBytesSynced
+              ? () => onEnsureTabBytesSynced(targetTabId)
+              : undefined,
           level,
-          annotations: item.annotations ?? [],
+          annotations: itemAnnotations,
           defaultMeasureSettings: item.defaultMeasureSettings ?? defaultMeasureSettings,
           grayscale: level === 'strong' ? grayscale : false,
           removeAttachments: true,
@@ -2797,7 +2820,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
 
       return { pdfResults, imageResults };
     },
-    [desktop, defaultMeasureSettings]
+    [desktop, defaultMeasureSettings, onEnsureTabBytesSynced]
   );
 
   const computeTotalBytesWithResults = useCallback(
