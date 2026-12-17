@@ -2899,6 +2899,9 @@ export default function App() {
     printHistoryRef,
     setPrintHistory,
     setDocTabs,
+    pageDimensions,
+    bgSanitizePromisesRef,
+    ensureTabBytesSyncedFromRust,
     awaitTabSanitizationIfPending,
     showToast,
   });
