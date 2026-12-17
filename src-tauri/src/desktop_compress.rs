@@ -1,9 +1,10 @@
 use crate::desktop_render::{DocSource, RenderEngineState};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use image::imageops::{resize, FilterType};
-use image::{GrayImage, ImageFormat, RgbImage};
+use image::ImageFormat;
 use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
@@ -1164,6 +1165,50 @@ struct ImageReplacement {
     smask_update: Option<(ObjectId, bool, Vec<u8>)>,
 }
 
+fn resize_raw_pixels(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    channels: usize,
+) -> Result<Vec<u8>, String> {
+    let pixel_type = match channels {
+        1 => PixelType::U8,
+        3 => PixelType::U8x3,
+        other => return Err(format!("Unsupported channel count for resize: {other}")),
+    };
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(channels))
+        .ok_or_else(|| "Source image dimensions overflow".to_string())?;
+    if src.len() < expected {
+        return Err("Source pixel buffer shorter than expected".to_string());
+    }
+    let src_image = ImageRef::new(src_w, src_h, &src[..expected], pixel_type)
+        .map_err(|e| format!("Failed to create source ImageRef: {e}"))?;
+    let mut dst_image = Image::new(dst_w, dst_h, pixel_type);
+    let mut resizer = Resizer::new();
+    let options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilterType::Bilinear));
+    resizer
+        .resize(&src_image, &mut dst_image, Some(&options))
+        .map_err(|e| format!("SIMD resize failed: {e}"))?;
+    Ok(dst_image.into_vec())
+}
+
+fn rgb_to_luma(rgb: &[u8]) -> Vec<u8> {
+    let px_count = rgb.len() / 3;
+    let mut out = Vec::with_capacity(px_count);
+    for chunk in rgb.chunks_exact(3) {
+        let r = chunk[0] as u32;
+        let g = chunk[1] as u32;
+        let b = chunk[2] as u32;
+        out.push(((77 * r + 150 * g + 29 * b + 128) >> 8) as u8);
+    }
+    out
+}
+
 fn process_image_candidate(
     cand: &ImageCandidate,
     threshold_ppi: f64,
@@ -1197,53 +1242,50 @@ fn process_image_candidate(
     }
 
     let out_grayscale = force_grayscale || cand.channels == 1;
+    let out_channels: usize = if out_grayscale { 1 } else { 3 };
     let was_color = cand.channels == 3;
 
-    // Decode main image pixels
-    let (mut rgb_img, mut gray_img): (Option<RgbImage>, Option<GrayImage>) = match cand.filter {
+    // Decode main image pixels and convert RGB -> 1-channel luma BEFORE resizing
+    let (mut raw_pixels, mut cur_w, mut cur_h): (Vec<u8>, u32, u32) = match cand.filter {
         ImageFilterKind::Dct => {
-            let dyn_img = image::load_from_memory_with_format(&cand.content, ImageFormat::Jpeg).ok()?;
+            let dyn_img =
+                image::load_from_memory_with_format(&cand.content, ImageFormat::Jpeg).ok()?;
+            let dw = dyn_img.width();
+            let dh = dyn_img.height();
+            if dw == 0 || dh == 0 {
+                return None;
+            }
             if out_grayscale {
-                (None, Some(dyn_img.to_luma8()))
+                (dyn_img.to_luma8().into_raw(), dw, dh)
             } else {
-                (Some(dyn_img.to_rgb8()), None)
+                (dyn_img.to_rgb8().into_raw(), dw, dh)
             }
         }
         ImageFilterKind::Flate => {
             let inflated = inflate_zlib(&cand.content).ok()?;
             let parms = cand.flate_parms?;
             let pixels = undo_predictor(inflated, parms, h as usize).ok()?;
-            if cand.channels == 1 {
-                (None, GrayImage::from_raw(w, h, pixels))
-            } else if out_grayscale {
-                let rgb = RgbImage::from_raw(w, h, pixels)?;
-                let gray = image::DynamicImage::ImageRgb8(rgb).to_luma8();
-                (None, Some(gray))
+            if cand.channels == 3 && out_grayscale {
+                (rgb_to_luma(&pixels), w, h)
             } else {
-                (RgbImage::from_raw(w, h, pixels), None)
+                (pixels, w, h)
             }
         }
         ImageFilterKind::Raw => {
-            let expected = (w as usize).checked_mul(h as usize)?.checked_mul(cand.channels)?;
+            let expected = (w as usize)
+                .checked_mul(h as usize)?
+                .checked_mul(cand.channels)?;
             if cand.content.len() < expected {
                 return None;
             }
-            let pixels = cand.content[..expected].to_vec();
-            if cand.channels == 1 {
-                (None, GrayImage::from_raw(w, h, pixels))
-            } else if out_grayscale {
-                let rgb = RgbImage::from_raw(w, h, pixels)?;
-                let gray = image::DynamicImage::ImageRgb8(rgb).to_luma8();
-                (None, Some(gray))
+            let slice = &cand.content[..expected];
+            if cand.channels == 3 && out_grayscale {
+                (rgb_to_luma(slice), w, h)
             } else {
-                (RgbImage::from_raw(w, h, pixels), None)
+                (slice.to_vec(), w, h)
             }
         }
     };
-
-    if rgb_img.is_none() && gray_img.is_none() {
-        return None;
-    }
 
     // If downsampling, check if paired SMask needs resizing too
     let mut smask_update: Option<(ObjectId, bool, Vec<u8>)> = None;
@@ -1272,68 +1314,56 @@ fn process_image_candidate(
             };
 
             if let Some(pixels) = smask_pixels {
-                if let Some(smask_img) = GrayImage::from_raw(smask.width, smask.height, pixels) {
-                    let resized_smask = resize(&smask_img, target_w, target_h, FilterType::Triangle);
-                    if let Ok(compressed_smask) = deflate_zlib(resized_smask.as_raw(), 6) {
+                if let Ok(resized_smask) =
+                    resize_raw_pixels(&pixels, smask.width, smask.height, target_w, target_h, 1)
+                {
+                    if let Ok(compressed_smask) = deflate_zlib(&resized_smask, 4) {
                         orig_smask_len = smask.content.len();
                         smask_update = Some((smask.obj_id, smask.shared, compressed_smask));
                     } else {
-                        // Cannot compress SMask: abort downsampling to keep dimensions matched
                         did_downsample = false;
-                        target_w = w;
-                        target_h = h;
+                        target_w = cur_w;
+                        target_h = cur_h;
                     }
                 } else {
                     did_downsample = false;
-                    target_w = w;
-                    target_h = h;
+                    target_w = cur_w;
+                    target_h = cur_h;
                 }
             } else {
                 // Unsupported SMask: do not downsample main image
                 did_downsample = false;
-                target_w = w;
-                target_h = h;
+                target_w = cur_w;
+                target_h = cur_h;
             }
         }
     }
 
-    // Resize main image if still downsampling
-    if did_downsample {
-        if let Some(ref img) = gray_img {
-            gray_img = Some(resize(img, target_w, target_h, FilterType::Triangle));
-        } else if let Some(ref img) = rgb_img {
-            rgb_img = Some(resize(img, target_w, target_h, FilterType::Triangle));
-        }
+    // Resize main image via SIMD fast_image_resize if still downsampling
+    if did_downsample && (target_w != cur_w || target_h != cur_h) {
+        raw_pixels =
+            resize_raw_pixels(&raw_pixels, cur_w, cur_h, target_w, target_h, out_channels).ok()?;
+        cur_w = target_w;
+        cur_h = target_h;
+    }
+
+    if cur_w > u16::MAX as u32 || cur_h > u16::MAX as u32 {
+        return None;
     }
 
     // Encode to JPEG via jpeg_encoder
     let mut jpeg_bytes = Vec::new();
     let encoder = JpegEncoder::new(&mut jpeg_bytes, jpeg_quality);
-    let (final_w, final_h, encode_ok) = if let Some(ref img) = gray_img {
-        let fw = img.width();
-        let fh = img.height();
-        (
-            fw,
-            fh,
-            encoder
-                .encode(img.as_raw(), fw as u16, fh as u16, ColorType::Luma)
-                .is_ok(),
-        )
-    } else if let Some(ref img) = rgb_img {
-        let fw = img.width();
-        let fh = img.height();
-        (
-            fw,
-            fh,
-            encoder
-                .encode(img.as_raw(), fw as u16, fh as u16, ColorType::Rgb)
-                .is_ok(),
-        )
+    let color_type = if out_grayscale {
+        ColorType::Luma
     } else {
-        return None;
+        ColorType::Rgb
     };
-
-    if !encode_ok || jpeg_bytes.is_empty() {
+    if encoder
+        .encode(&raw_pixels, cur_w as u16, cur_h as u16, color_type)
+        .is_err()
+        || jpeg_bytes.is_empty()
+    {
         return None;
     }
 
@@ -1348,8 +1378,8 @@ fn process_image_candidate(
 
     Some(ImageReplacement {
         obj_id: cand.obj_id,
-        new_width: final_w,
-        new_height: final_h,
+        new_width: cur_w,
+        new_height: cur_h,
         is_grayscale: out_grayscale,
         jpeg_bytes,
         smask_update,
@@ -1590,6 +1620,13 @@ fn step4_evaluate_and_compress_images(
         };
     }
 
+    // Sort largest images first (LPT scheduling) so dynamic work-stealing doesn't tail-stall
+    candidates.sort_unstable_by(|a, b| {
+        let area_a = (a.width as u64).saturating_mul(a.height as u64);
+        let area_b = (b.width as u64).saturating_mul(b.height as u64);
+        area_b.cmp(&area_a)
+    });
+
     let max_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -1778,6 +1815,10 @@ fn compute_size_breakdown(doc: &Document) -> SizeBreakdown {
             _ => continue,
         };
         let obj_type = dict.get(b"Type").ok().and_then(|o| o.as_name().ok());
+        let obj_subtype = dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok());
+        if matches!(obj, Object::Stream(_)) && obj_subtype == Some(b"Form") {
+            content_stream_ids.insert(obj_id);
+        }
         match obj_type {
             Some(b"Font") => {
                 font_related_ids.insert(obj_id);
@@ -1848,11 +1889,16 @@ fn compute_size_breakdown(doc: &Document) -> SizeBreakdown {
     breakdown
 }
 
-pub fn compress_lopdf_document(
+struct CompressStageTimings {
+    imgs_ms: u128,
+    save_ms: u128,
+}
+
+fn compress_lopdf_document_inner(
     mut doc: Document,
     opts: CompressOptions,
     fallback_original_size: u64,
-) -> Result<(Vec<u8>, CompressResultMeta), String> {
+) -> Result<(Vec<u8>, CompressResultMeta, CompressStageTimings), String> {
     if doc.is_encrypted() {
         return Err("encrypted-pdf".to_string());
     }
@@ -1876,9 +1922,17 @@ pub fn compress_lopdf_document(
     step3_icc_profile_handling(&mut doc, level);
 
     // Step 4: SMask-aware image evaluation & downsampling (Basic & Strong only)
+    #[cfg(debug_assertions)]
+    let imgs_start = Instant::now();
     let img_stats = step4_evaluate_and_compress_images(&mut doc, level, opts.grayscale);
+    #[cfg(debug_assertions)]
+    let imgs_ms = imgs_start.elapsed().as_millis();
+    #[cfg(not(debug_assertions))]
+    let imgs_ms = 0u128;
 
-    // Step 5: Prune, compress streams, tally sizeBreakdown, and save modern
+    // Step 5: Prune, compress streams, tally sizeBreakdown BEFORE save_modern, then pack
+    #[cfg(debug_assertions)]
+    let save_start = Instant::now();
     doc.prune_objects();
     doc.compress();
 
@@ -1890,6 +1944,10 @@ pub fn compress_lopdf_document(
         doc.save_to(&mut out)
             .map_err(|e| format!("Failed to serialize compressed PDF: {e}"))?;
     }
+    #[cfg(debug_assertions)]
+    let save_ms = save_start.elapsed().as_millis();
+    #[cfg(not(debug_assertions))]
+    let save_ms = 0u128;
 
     let original_size = opts.original_size.unwrap_or(fallback_original_size);
     let compressed_size = out.len() as u64;
@@ -1897,7 +1955,7 @@ pub fn compress_lopdf_document(
     let meta = CompressResultMeta {
         original_size,
         compressed_size,
-        max_input_ppi: img_stats.max_input_ppi,
+        max_input_ppi: img_stats.max_input_ppi.round(),
         target_ppi,
         jpeg_quality,
         grayscale_applied: opts.grayscale && level != CompressLevel::Lossless,
@@ -1912,6 +1970,16 @@ pub fn compress_lopdf_document(
         size_breakdown,
     };
 
+    Ok((out, meta, CompressStageTimings { imgs_ms, save_ms }))
+}
+
+#[allow(dead_code)]
+pub fn compress_lopdf_document(
+    doc: Document,
+    opts: CompressOptions,
+    fallback_original_size: u64,
+) -> Result<(Vec<u8>, CompressResultMeta), String> {
+    let (out, meta, _) = compress_lopdf_document_inner(doc, opts, fallback_original_size)?;
     Ok((out, meta))
 }
 
@@ -1981,23 +2049,36 @@ pub async fn desktop_compress_pdf_doc(
         original_size,
     };
 
-    let (pdf_bytes, meta) = tauri::async_runtime::spawn_blocking(move || {
+    let (pdf_bytes, meta, load_ms, timings) = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        let load_start = Instant::now();
         let (doc, fallback_size) = load_lopdf_and_size_from_source(&source)?;
-        compress_lopdf_document(doc, opts, fallback_size)
+        #[cfg(debug_assertions)]
+        let load_ms = load_start.elapsed().as_millis();
+        #[cfg(not(debug_assertions))]
+        let load_ms = 0u128;
+
+        let (out, meta, timings) = compress_lopdf_document_inner(doc, opts, fallback_size)?;
+        Ok::<_, String>((out, meta, load_ms, timings))
     })
     .await
     .map_err(|e| format!("Failed to join compress_pdf_doc task: {e}"))??;
 
     #[cfg(debug_assertions)]
     eprintln!(
-        "[HezPDF][Compress] doc level={} orig={:.2}MB -> out={:.2}MB ({}/{} imgs) in {}ms",
+        "[HezPDF][Compress] doc level={} orig={:.2}MB -> out={:.2}MB ({}/{} imgs) total={}ms (load={}ms imgs={}ms save={}ms)",
         level,
         meta.original_size as f64 / (1024.0 * 1024.0),
         meta.compressed_size as f64 / (1024.0 * 1024.0),
         meta.images_compressed,
         meta.images_evaluated,
-        start.elapsed().as_millis()
+        start.elapsed().as_millis(),
+        load_ms,
+        timings.imgs_ms,
+        timings.save_ms,
     );
+    #[cfg(not(debug_assertions))]
+    let _ = (load_ms, timings.imgs_ms, timings.save_ms);
 
     frame_compress_response(&meta, pdf_bytes)
 }
@@ -2040,24 +2121,37 @@ pub async fn desktop_compress_pdf_bytes(
     };
 
     let fallback_size = bytes.len() as u64;
-    let (pdf_bytes, meta) = tauri::async_runtime::spawn_blocking(move || {
+    let (pdf_bytes, meta, load_ms, timings) = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(debug_assertions)]
+        let load_start = Instant::now();
         let doc = Document::load_mem(&bytes)
             .map_err(|e| format!("Failed to load PDF bytes: {e}"))?;
-        compress_lopdf_document(doc, opts, fallback_size)
+        #[cfg(debug_assertions)]
+        let load_ms = load_start.elapsed().as_millis();
+        #[cfg(not(debug_assertions))]
+        let load_ms = 0u128;
+
+        let (out, meta, timings) = compress_lopdf_document_inner(doc, opts, fallback_size)?;
+        Ok::<_, String>((out, meta, load_ms, timings))
     })
     .await
     .map_err(|e| format!("Failed to join compress_pdf_bytes task: {e}"))??;
 
     #[cfg(debug_assertions)]
     eprintln!(
-        "[HezPDF][Compress] bytes level={} orig={:.2}MB -> out={:.2}MB ({}/{} imgs) in {}ms",
+        "[HezPDF][Compress] bytes level={} orig={:.2}MB -> out={:.2}MB ({}/{} imgs) total={}ms (load={}ms imgs={}ms save={}ms)",
         level,
         meta.original_size as f64 / (1024.0 * 1024.0),
         meta.compressed_size as f64 / (1024.0 * 1024.0),
         meta.images_compressed,
         meta.images_evaluated,
-        start.elapsed().as_millis()
+        start.elapsed().as_millis(),
+        load_ms,
+        timings.imgs_ms,
+        timings.save_ms,
     );
+    #[cfg(not(debug_assertions))]
+    let _ = (load_ms, timings.imgs_ms, timings.save_ms);
 
     frame_compress_response(&meta, pdf_bytes)
 }
