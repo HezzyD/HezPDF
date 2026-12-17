@@ -61,33 +61,54 @@ export function measureModalNaturalHeight(
   useFallbackFloor = false
 ): number {
   if (!el) return fallbackHeight;
-  const prevHeight = el.style.height;
-  const prevMaxHeight = el.style.maxHeight;
-  el.style.height = 'auto';
-  el.style.maxHeight = 'none';
 
-  const rect = el.getBoundingClientRect();
-  let naturalH = Math.max(rect.height, el.scrollHeight);
-
+  const savedScrolls: Array<[HTMLElement, number, number]> = [];
+  if (el.scrollTop !== 0 || el.scrollLeft !== 0) {
+    savedScrolls.push([el, el.scrollTop, el.scrollLeft]);
+  }
   const nodes = el.querySelectorAll<HTMLElement>('*');
-  let maxInnerOverflow = 0;
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
-    const overflow = node.scrollHeight - node.clientHeight;
-    if (overflow > maxInnerOverflow) {
-      const cs = window.getComputedStyle(node);
-      if (
-        (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
-        (cs.maxHeight === 'none' || cs.maxHeight === '')
-      ) {
-        maxInnerOverflow = overflow;
-      }
+    if (node.scrollTop !== 0 || node.scrollLeft !== 0) {
+      savedScrolls.push([node, node.scrollTop, node.scrollLeft]);
     }
   }
-  naturalH = Math.max(naturalH, rect.height + maxInnerOverflow);
 
-  el.style.height = prevHeight;
-  el.style.maxHeight = prevMaxHeight;
+  const prevHeight = el.style.height;
+  const prevMaxHeight = el.style.maxHeight;
+  let naturalH = 0;
+
+  try {
+    el.style.height = 'auto';
+    el.style.maxHeight = 'none';
+
+    const rect = el.getBoundingClientRect();
+    naturalH = Math.max(rect.height, el.scrollHeight);
+
+    let maxInnerOverflow = 0;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const overflow = node.scrollHeight - node.clientHeight;
+      if (overflow > maxInnerOverflow) {
+        const cs = window.getComputedStyle(node);
+        if (
+          (cs.overflowY === 'auto' || cs.overflowY === 'scroll') &&
+          (cs.maxHeight === 'none' || cs.maxHeight === '')
+        ) {
+          maxInnerOverflow = overflow;
+        }
+      }
+    }
+    naturalH = Math.max(naturalH, rect.height + maxInnerOverflow);
+  } finally {
+    el.style.height = prevHeight;
+    el.style.maxHeight = prevMaxHeight;
+    for (let i = 0; i < savedScrolls.length; i++) {
+      const [node, savedTop, savedLeft] = savedScrolls[i];
+      node.scrollTop = savedTop;
+      node.scrollLeft = savedLeft;
+    }
+  }
 
   if (useFallbackFloor) {
     return Math.ceil(Math.max(naturalH, fallbackHeight));

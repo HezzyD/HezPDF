@@ -14,6 +14,8 @@ export interface AppUpdateState {
   pendingVersion: string | null;
   currentVersion: string | null;
   errorMessage: string | null;
+  isRechecking?: boolean;
+  recheckMessage?: string | null;
 }
 
 interface TauriUpdateHandle {
@@ -273,6 +275,8 @@ let updateState: AppUpdateState = {
   pendingVersion: null,
   currentVersion: null,
   errorMessage: null,
+  isRechecking: false,
+  recheckMessage: null,
 };
 
 let stagedUpdate: TauriUpdateHandle | null = null;
@@ -338,11 +342,14 @@ export async function refreshCurrentAppVersion(): Promise<string | null> {
 
 export async function checkAndStageUpdateSilently(options?: {
   manual?: boolean;
+  force?: boolean;
 }): Promise<boolean> {
   if (!isTauriRuntime()) return false;
 
+  const isForce = Boolean(options?.force);
+
   // Already downloaded and waiting for restart/exit
-  if (stagedUpdate && updateState.status === 'ready') {
+  if (stagedUpdate && updateState.status === 'ready' && !isForce) {
     return true;
   }
 
@@ -351,12 +358,77 @@ export async function checkAndStageUpdateSilently(options?: {
   }
 
   const isManual = Boolean(options?.manual);
+  const isRecheckWithStaged = Boolean(isForce && stagedUpdate && updateState.status === 'ready');
 
   inFlightCheckPromise = (async () => {
     void refreshCurrentAppVersion();
+
+    if (isRecheckWithStaged && stagedUpdate) {
+      const currentStaged = stagedUpdate;
+      emitState({
+        status: 'ready',
+        pendingVersion: currentStaged.version,
+        isRechecking: true,
+        recheckMessage: null,
+        errorMessage: null,
+      });
+
+      try {
+        const update = await checkForTauriUpdate();
+
+        if (update && update.version && update.version !== currentStaged.version) {
+          if (update.currentVersion && !updateState.currentVersion) {
+            emitState({ currentVersion: update.currentVersion });
+          }
+
+          await update.download();
+
+          if (typeof currentStaged.close === 'function') {
+            try {
+              await currentStaged.close();
+            } catch {
+              // ignore cleanup errors on superseded staged update
+            }
+          }
+
+          stagedUpdate = update;
+          emitState({
+            status: 'ready',
+            pendingVersion: update.version,
+            isRechecking: false,
+            recheckMessage: `Updated staged build to v${update.version}`,
+            errorMessage: null,
+          });
+          return true;
+        }
+
+        emitState({
+          status: 'ready',
+          pendingVersion: currentStaged.version,
+          isRechecking: false,
+          recheckMessage: `v${currentStaged.version} is already the latest available`,
+          errorMessage: null,
+        });
+        return true;
+      } catch {
+        emitState({
+          status: 'ready',
+          pendingVersion: currentStaged.version,
+          isRechecking: false,
+          recheckMessage: 'Unable to check right now — staged update is still ready',
+          errorMessage: null,
+        });
+        return false;
+      } finally {
+        inFlightCheckPromise = null;
+      }
+    }
+
     emitState({
       status: 'checking',
       errorMessage: null,
+      isRechecking: false,
+      recheckMessage: null,
     });
 
     try {
@@ -367,6 +439,8 @@ export async function checkAndStageUpdateSilently(options?: {
           status: 'up-to-date',
           pendingVersion: null,
           errorMessage: null,
+          isRechecking: false,
+          recheckMessage: null,
         });
         return false;
       }
@@ -379,6 +453,8 @@ export async function checkAndStageUpdateSilently(options?: {
         status: 'downloading',
         pendingVersion: update.version,
         errorMessage: null,
+        isRechecking: false,
+        recheckMessage: null,
       });
 
       // Download quietly in the background without triggering an immediate install/restart
@@ -389,6 +465,8 @@ export async function checkAndStageUpdateSilently(options?: {
         status: 'ready',
         pendingVersion: update.version,
         errorMessage: null,
+        isRechecking: false,
+        recheckMessage: null,
       });
       return true;
     } catch (err) {
@@ -399,12 +477,16 @@ export async function checkAndStageUpdateSilently(options?: {
             err instanceof Error && err.message
               ? err.message
               : 'Unable to check for updates right now.',
+          isRechecking: false,
+          recheckMessage: null,
         });
       } else {
         // Silent background check: swallow network/offline errors with zero UI disruption
         emitState({
           status: stagedUpdate ? 'ready' : 'idle',
           errorMessage: null,
+          isRechecking: false,
+          recheckMessage: null,
         });
       }
       return false;

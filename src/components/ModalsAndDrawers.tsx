@@ -4753,7 +4753,7 @@ export const SnapSettingsModal: React.FC<{
                         installs automatically when you close HezPDF
                       </span>
                     </div>
-                    <div>
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={restartingForUpdate}
@@ -4763,7 +4763,7 @@ export const SnapSettingsModal: React.FC<{
                             setRestartingForUpdate(false);
                           });
                         }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
                       >
                         {restartingForUpdate ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -4774,7 +4774,33 @@ export const SnapSettingsModal: React.FC<{
                           {restartingForUpdate ? 'Restarting...' : 'Restart & Update Now'}
                         </span>
                       </button>
+
+                      <button
+                        type="button"
+                        disabled={restartingForUpdate || Boolean(appUpdateState.isRechecking)}
+                        onClick={() => {
+                          void checkAndStageUpdateSilently({ manual: true, force: true });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 disabled:opacity-60 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+                      >
+                        {appUpdateState.isRechecking ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                            <span>Checking...</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Check again</span>
+                          </>
+                        )}
+                      </button>
                     </div>
+                    {appUpdateState.recheckMessage && (
+                      <div className="text-[11px] text-slate-600">
+                        {appUpdateState.recheckMessage}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2.5">
