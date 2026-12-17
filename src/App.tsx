@@ -2865,6 +2865,7 @@ export default function App() {
     isPrintModalVisibleOnActiveTabRef,
     printProgress,
     isRenderingExactPrint,
+    isCancellingPrint,
     printAbortControllerRef,
     printSettingsByTabRef,
     activePrintSettings,
@@ -16928,6 +16929,7 @@ export default function App() {
         openAdvancedNonce={printStudioAdvancedNonce}
         initialFocusSection={printStudioFocusSection}
         isPreparing={isRenderingExactPrint}
+        isCancelling={isCancellingPrint}
         progress={printProgress}
         onCancelPrepare={handleCancelHtmlPrint}
         getMainViewportSnapshot={getMainViewportSnapshot}

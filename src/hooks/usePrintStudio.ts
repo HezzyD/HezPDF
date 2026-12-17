@@ -233,6 +233,7 @@ export function usePrintStudio({
     stage?: PrintProgressStage;
   } | null>(null);
   const [isRenderingExactPrint, setIsRenderingExactPrint] = useState<boolean>(false);
+  const [isCancellingPrint, setIsCancellingPrint] = useState<boolean>(false);
   const printAbortControllerRef = useRef<AbortController | null>(null);
   const printSettingsByTabRef = useRef<Record<string, PrintSettings>>({});
   const [activePrintSettings, setActivePrintSettings] = useState<PrintSettings>(() =>
@@ -326,7 +327,11 @@ export function usePrintStudio({
   };
 
   const handleCancelHtmlPrint = useCallback(() => {
-    printAbortControllerRef.current?.abort();
+    if (printAbortControllerRef.current) {
+      setIsCancellingPrint(true);
+      printAbortControllerRef.current.abort();
+    }
+    void getDesktopBridge()?.cancelPrintPdfNative?.();
   }, []);
 
   // Universal memory-safe HTML-iframe canvas print pipeline (always opens native OS Print dialog, even when browser is set to "Download PDFs")
@@ -376,6 +381,7 @@ export function usePrintStudio({
     printAbortControllerRef.current = controller;
     const { signal } = controller;
 
+    setIsCancellingPrint(false);
     setIsRenderingExactPrint(true);
     setPrintProgress({ current: 0, total: targetPages.length });
 
@@ -1328,6 +1334,7 @@ export function usePrintStudio({
         printAbortControllerRef.current = null;
       }
       setIsRenderingExactPrint(false);
+      setIsCancellingPrint(false);
       setPrintProgress(null);
     }
   };
@@ -1337,6 +1344,7 @@ export function usePrintStudio({
     isPrintModalVisibleOnActiveTabRef,
     printProgress,
     isRenderingExactPrint,
+    isCancellingPrint,
     printAbortControllerRef,
     printSettingsByTabRef,
     activePrintSettings,
