@@ -60,6 +60,7 @@ import {
   type PrintAsImageRememberScope,
   getEffectivePrintAsImagePreference,
   loadCustomPrintPaperSizes,
+  loadLastUsedPrintSettings,
   loadNamedPrintPresets,
   loadPrintDefaults,
   saveCustomPrintPaperSizes,
@@ -80,7 +81,12 @@ import {
 import { ModalResizeHandles } from '../hooks/useModalResize';
 import { getViewportAndRibbonBounds } from '../utils/uiSnapRegistry';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
-import { type DesktopPrinterInfo, getDesktopBridge } from '../utils/desktopBridge';
+import {
+  type DesktopPrinterInfo,
+  fetchDesktopPrinters,
+  getCachedDesktopPrinters,
+  getDesktopBridge,
+} from '../utils/desktopBridge';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 
 export const PRINTABLE_MARGIN_IN = 0.18;
@@ -3358,12 +3364,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 }) => {
   const printMarginSettings = printMarginSettingsProp ?? DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS;
   const advancedMarginSectionRef = useRef<HTMLDivElement | null>(null);
+  const presetsSectionRef = useRef<HTMLElement | null>(null);
   const narrowScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const leftSettingsScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<{ narrow: number; leftPane: number }>({
     narrow: 0,
     leftPane: 0,
   });
+  const suppressScrollSaveRef = useRef<boolean>(false);
   const handledAdvancedNonceRef = useRef<number>(openAdvancedNonce);
   const modeKey = isBlueprintMode ? 'blueprint' : 'default';
 
@@ -3419,15 +3427,27 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (leftSettingsScrollRef.current) {
       savedScrollTopRef.current.leftPane = leftSettingsScrollRef.current.scrollTop;
     }
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    suppressScrollSaveRef.current = true;
   }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
-    if (isNarrowLayout && narrowScrollContainerRef.current) {
-      narrowScrollContainerRef.current.scrollTop = savedScrollTopRef.current.narrow;
-    } else if (!isNarrowLayout && leftSettingsScrollRef.current) {
-      leftSettingsScrollRef.current.scrollTop = savedScrollTopRef.current.leftPane;
-    }
+    const restoreScroll = () => {
+      if (isNarrowLayout && narrowScrollContainerRef.current) {
+        narrowScrollContainerRef.current.scrollTop = savedScrollTopRef.current.narrow;
+      } else if (!isNarrowLayout && leftSettingsScrollRef.current) {
+        leftSettingsScrollRef.current.scrollTop = savedScrollTopRef.current.leftPane;
+      }
+    };
+    restoreScroll();
+    const rafId = requestAnimationFrame(() => {
+      restoreScroll();
+      suppressScrollSaveRef.current = false;
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
   }, [isPreparing, isCancelling]);
 
   const queuesWithPages = useMemo(
@@ -3439,6 +3459,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const [namedPresets, setNamedPresets] = useState<NamedPrintPreset[]>(() =>
     loadNamedPrintPresets()
   );
+  const [lastUsedSettings, setLastUsedSettings] = useState<PrintSettings | null>(() =>
+    loadLastUsedPrintSettings(modeKey)
+  );
+  const [defaultBaselineVersion, setDefaultBaselineVersion] = useState<number>(0);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('__default__');
   const [savingPresetOpen, setSavingPresetOpen] = useState<boolean>(false);
   const [presetNameDraft, setPresetNameDraft] = useState<string>('');
@@ -3466,7 +3490,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   // Native desktop printer discovery state (progressive enhancement; empty in browser mode)
   const desktopBridge = getDesktopBridge();
   const hasDesktopNativePrint = Boolean(desktopBridge?.printPdfNative);
-  const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinterInfo[]>([]);
+  const [desktopPrinters, setDesktopPrinters] = useState<DesktopPrinterInfo[]>(
+    () => getCachedDesktopPrinters() ?? []
+  );
+  const [loadingDesktopPrinters, setLoadingDesktopPrinters] = useState<boolean>(false);
   const lastSyncedPrinterRef = useRef<string>('');
   const [printAsImageRememberScope, setPrintAsImageRememberScope] =
     useState<PrintAsImageRememberScope>('job');
@@ -3530,6 +3557,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      suppressScrollSaveRef.current = false;
       savedScrollTopRef.current = { narrow: 0, leftPane: 0 };
       setEnlargedOpen(false);
       setRegionPickerOpen(false);
@@ -3545,6 +3573,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     wasOpenRef.current = true;
 
     setNamedPresets(loadNamedPrintPresets());
+    setLastUsedSettings(loadLastUsedPrintSettings(modeKey));
+    setDefaultBaselineVersion((v) => v + 1);
     setCustomPaperSizes(loadCustomPrintPaperSizes());
     setSelectedPresetId('__default__');
     setPresetsOpen(false);
@@ -3620,34 +3650,68 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
   }, [settings.copies]);
 
-  // Fetch native desktop printers when Print Studio opens (if desktop bridge provides listPrinters)
+  // Fetch native desktop printers when Print Studio opens (stale-while-revalidate over module cache)
   useEffect(() => {
     if (!open) {
       lastSyncedPrinterRef.current = '';
+      setLoadingDesktopPrinters(false);
       return;
     }
     lastSyncedPrinterRef.current = '';
     const desktop = getDesktopBridge();
     if (!desktop?.listPrinters) {
       setDesktopPrinters([]);
+      setLoadingDesktopPrinters(false);
       return;
     }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const list = await desktop.listPrinters!();
-        if (cancelled) return;
-        const valid = Array.isArray(list)
-          ? list.filter((p) => p && typeof p.name === 'string' && p.name.trim().length > 0)
-          : [];
-        setDesktopPrinters(valid);
-      } catch (err) {
-        if (!cancelled) {
-          console.warn('Desktop listPrinters failed:', err);
-          setDesktopPrinters([]);
+
+    const arePrinterListsEqual = (
+      a: DesktopPrinterInfo[],
+      b: DesktopPrinterInfo[]
+    ): boolean => {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        const pa = a[i];
+        const pb = b[i];
+        if (
+          pa.name !== pb.name ||
+          pa.isDefault !== pb.isDefault ||
+          pa.supportsDuplex !== pb.supportsDuplex ||
+          JSON.stringify(pa.hardwareMarginIn ?? null) !==
+            JSON.stringify(pb.hardwareMarginIn ?? null) ||
+          JSON.stringify(pa.trays ?? null) !== JSON.stringify(pb.trays ?? null) ||
+          JSON.stringify(pa.paperSizes ?? null) !== JSON.stringify(pb.paperSizes ?? null)
+        ) {
+          return false;
         }
       }
-    })();
+      return true;
+    };
+
+    let cancelled = false;
+    const cached = getCachedDesktopPrinters();
+    if (cached && cached.length > 0) {
+      setDesktopPrinters((prev) => (arePrinterListsEqual(prev, cached) ? prev : cached));
+      setLoadingDesktopPrinters(false);
+      void (async () => {
+        const fresh = await fetchDesktopPrinters({ forceRefresh: true });
+        if (cancelled) return;
+        setDesktopPrinters((prev) => (arePrinterListsEqual(prev, fresh) ? prev : fresh));
+      })();
+    } else {
+      setLoadingDesktopPrinters(true);
+      void (async () => {
+        try {
+          const list = await fetchDesktopPrinters(cached ? { forceRefresh: true } : undefined);
+          if (cancelled) return;
+          setDesktopPrinters((prev) => (arePrinterListsEqual(prev, list) ? prev : list));
+        } finally {
+          if (!cancelled) {
+            setLoadingDesktopPrinters(false);
+          }
+        }
+      })();
+    }
     return () => {
       cancelled = true;
     };
@@ -3661,6 +3725,111 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
     return desktopPrinters.find((p) => p.isDefault) ?? desktopPrinters[0] ?? null;
   }, [desktopPrinters, settings.printerName]);
+
+  useEffect(() => {
+    if (!open) return;
+    setLastUsedSettings(loadLastUsedPrintSettings(modeKey));
+  }, [open, modeKey, isPreparing]);
+
+  const savedDefaultBaseline = useMemo<PrintSettings>(() => {
+    void defaultBaselineVersion;
+    void open;
+    return loadPrintDefaults(modeKey);
+  }, [modeKey, open, defaultBaselineVersion]);
+
+  const systemDefaultPrinterName = useMemo<string>(() => {
+    if (desktopPrinters.length === 0) return '';
+    return (desktopPrinters.find((p) => p.isDefault) ?? desktopPrinters[0])?.name ?? '';
+  }, [desktopPrinters]);
+
+  const isDefaultModified = useMemo<boolean>(() => {
+    if (selectedPresetId !== '__default__') return false;
+    const base = savedDefaultBaseline;
+    const cur = settings;
+
+    if (cur.scope !== base.scope) return true;
+    if (
+      cur.scope === 'custom' &&
+      base.scope === 'custom' &&
+      (cur.customRange || '').trim() !== (base.customRange || '').trim()
+    ) {
+      return true;
+    }
+    if (cur.paperSizeId !== base.paperSizeId) return true;
+    if (Boolean(cur.choosePaperSourceByPdfSize) !== Boolean(base.choosePaperSourceByPdfSize)) {
+      return true;
+    }
+    const curPlacement = cur.pagePlacement ?? (cur.autoCenter ? 'center' : 'top-left');
+    const basePlacement = base.pagePlacement ?? (base.autoCenter ? 'center' : 'top-left');
+    if (curPlacement !== basePlacement) return true;
+    if (cur.scaleMode !== base.scaleMode) return true;
+    if (Math.abs((cur.customScalePct ?? 100) - (base.customScalePct ?? 100)) > 0.0005) {
+      return true;
+    }
+    if (Boolean(cur.consistentScaleAcrossPages) !== Boolean(base.consistentScaleAcrossPages)) {
+      return true;
+    }
+    if (cur.printWhat !== base.printWhat) return true;
+    if (cur.subset !== base.subset) return true;
+    if (Boolean(cur.reversePages) !== Boolean(base.reversePages)) return true;
+    if (Boolean(cur.grayscale) !== Boolean(base.grayscale)) return true;
+    if (Boolean(cur.blackAndWhite) !== Boolean(base.blackAndWhite)) return true;
+    if (Boolean(cur.fitToContent) !== Boolean(base.fitToContent)) return true;
+    if (Boolean(cur.tileLargePages) !== Boolean(base.tileLargePages)) return true;
+    if (Math.abs((cur.tileOverlapIn ?? 0.25) - (base.tileOverlapIn ?? 0.25)) > 0.0005) {
+      return true;
+    }
+    if (Math.abs((cur.printerMarginIn ?? 0.18) - (base.printerMarginIn ?? 0.18)) > 0.0005) {
+      return true;
+    }
+    if (Boolean(cur.autoRotate) !== Boolean(base.autoRotate)) return true;
+    if (cur.orientation !== base.orientation) return true;
+    if (Boolean(cur.bleedMarks) !== Boolean(base.bleedMarks)) return true;
+    if (cur.printAsImageDpi !== base.printAsImageDpi) return true;
+    if ((cur.copies ?? 1) !== (base.copies ?? 1)) return true;
+    if ((cur.collate ?? true) !== (base.collate ?? true)) return true;
+    if ((cur.duplex ?? 'none') !== (base.duplex ?? 'none')) return true;
+    if ((cur.paperTray ?? '') !== (base.paperTray ?? '')) return true;
+
+    const effectivePrinterName = cur.printerName?.trim() || selectedDesktopPrinter?.name || '';
+    const basePrinterName = base.printerName?.trim() || '';
+    const isPrinterInstalled = (name: string) =>
+      desktopPrinters.length === 0 || desktopPrinters.some((p) => p.name === name);
+    if (basePrinterName && isPrinterInstalled(basePrinterName)) {
+      if (effectivePrinterName && effectivePrinterName !== basePrinterName) {
+        return true;
+      }
+    } else {
+      const lastUsedPrinter = lastUsedSettings?.printerName?.trim() || '';
+      const initialAutoPrinter =
+        (lastUsedPrinter && isPrinterInstalled(lastUsedPrinter) ? lastUsedPrinter : '') ||
+        systemDefaultPrinterName ||
+        '';
+      if (
+        effectivePrinterName &&
+        initialAutoPrinter &&
+        effectivePrinterName !== initialAutoPrinter
+      ) {
+        return true;
+      }
+    }
+
+    const expectedPrintAsImage =
+      typeof base.printAsImage === 'boolean'
+        ? base.printAsImage
+        : getEffectivePrintAsImagePreference(effectivePrinterName || undefined).enabled;
+    if (Boolean(cur.printAsImage) !== expectedPrintAsImage) return true;
+
+    return false;
+  }, [
+    selectedPresetId,
+    savedDefaultBaseline,
+    settings,
+    desktopPrinters,
+    selectedDesktopPrinter,
+    lastUsedSettings,
+    systemDefaultPrinterName,
+  ]);
 
   // Dynamically sync hardware margins, paper tray validity, and duplex whenever the active printer changes
   useEffect(() => {
@@ -5286,14 +5455,37 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     setScaleFromPrintRegion(false);
     if (presetId === '__default__') {
       const defaults = loadPrintDefaults(modeKey);
+      const fallbackPrinterName = !defaults.printerName?.trim()
+        ? loadLastUsedPrintSettings(modeKey)?.printerName?.trim() || undefined
+        : undefined;
       onChangeSettings({
         ...defaults,
+        ...(fallbackPrinterName ? { printerName: fallbackPrinterName } : {}),
         printRegion: settings.printRegion ?? defaults.printRegion ?? null,
         selectedQueueId:
           defaults.selectedQueueId ||
           (activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
             ? activePageQueueId
             : queuesWithPages[0]?.id ?? ''),
+      });
+      return;
+    }
+    if (presetId === '__last_used__') {
+      const lastUsed = loadLastUsedPrintSettings(modeKey);
+      if (!lastUsed) {
+        setSelectedPresetId('__default__');
+        return;
+      }
+      setLastUsedSettings(lastUsed);
+      onChangeSettings({
+        ...lastUsed,
+        printRegion: lastUsed.printRegion ?? settings.printRegion ?? null,
+        selectedQueueId:
+          lastUsed.selectedQueueId && queuesWithPages.some((q) => q.id === lastUsed.selectedQueueId)
+            ? lastUsed.selectedQueueId
+            : activePageQueueId && queuesWithPages.some((q) => q.id === activePageQueueId)
+            ? activePageQueueId
+            : queuesWithPages[0]?.id ?? '',
       });
       return;
     }
@@ -5323,7 +5515,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   };
 
   const handleDeleteSelectedPreset = () => {
-    if (selectedPresetId === '__default__') return;
+    if (selectedPresetId === '__default__' || selectedPresetId === '__last_used__') return;
     const next = namedPresets.filter((p) => p.id !== selectedPresetId);
     setNamedPresets(next);
     saveNamedPrintPresets(next);
@@ -5331,9 +5523,26 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   };
 
   const handleSetAsDefault = () => {
-    savePrintDefaults(modeKey, settings);
+    const effectiveSettings =
+      selectedDesktopPrinter && !settings.printerName
+        ? { ...settings, printerName: selectedDesktopPrinter.name }
+        : settings;
+    savePrintDefaults(modeKey, effectiveSettings);
+    setDefaultBaselineVersion((v) => v + 1);
     setDefaultSavedToast(true);
     window.setTimeout(() => setDefaultSavedToast(false), 1800);
+  };
+
+  const handleOpenSavePresetFromFooter = () => {
+    setLeftPaneView('settings');
+    setPresetsOpen(true);
+    setSavingPresetOpen(true);
+    setPresetNameDraft('');
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        presetsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    });
   };
 
   // Custom Paper Size handlers (shared between main Print Studio modal and PrintRegionPickerOverlay)
@@ -5476,6 +5685,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               <div
                 ref={narrowScrollContainerRef}
                 onScroll={(e) => {
+                  if (suppressScrollSaveRef.current) return;
                   if (isNarrowLayout) {
                     savedScrollTopRef.current.narrow = e.currentTarget.scrollTop;
                   }
@@ -5490,6 +5700,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 <div
                   ref={leftSettingsScrollRef}
                   onScroll={(e) => {
+                    if (suppressScrollSaveRef.current) return;
                     if (!isNarrowLayout) {
                       savedScrollTopRef.current.leftPane = e.currentTarget.scrollTop;
                     }
@@ -5651,24 +5862,38 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     </div>
                   ) : (
                     <>
-                  {/* 0. Native Desktop Printer Section (shown ONLY when desktop bridge returns printers) */}
-                  {desktopPrinters.length > 0 && (
+                  {/* 0. Native Desktop Printer Section (rendered immediately on desktop to avoid layout shift) */}
+                  {(hasDesktopNativePrint || desktopPrinters.length > 0) && (
                     <section className="space-y-2 pb-3.5 border-b border-slate-100">
                       <div className="text-xs font-semibold text-slate-800">Printer</div>
                       {/* Row 1: Printer selector + Properties... */}
                       <div className="flex items-center gap-1.5">
                         <select
-                          value={selectedDesktopPrinter?.name ?? ''}
-                          disabled={isPreparing}
+                          value={
+                            desktopPrinters.length > 0
+                              ? selectedDesktopPrinter?.name ?? ''
+                              : '__placeholder__'
+                          }
+                          disabled={isPreparing || desktopPrinters.length === 0}
                           onChange={(e) => handleSelectDesktopPrinter(e.target.value)}
                           aria-label="Printer"
-                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500"
+                          className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-500"
                         >
-                          {desktopPrinters.map((printer) => (
-                            <option key={printer.name} value={printer.name}>
-                              {printer.isDefault ? `${printer.name} (Default)` : printer.name}
+                          {desktopPrinters.length > 0 ? (
+                            desktopPrinters.map((printer) => (
+                              <option key={printer.name} value={printer.name}>
+                                {printer.isDefault ? `${printer.name} (Default)` : printer.name}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="__placeholder__">
+                              {loadingDesktopPrinters
+                                ? settings.printerName
+                                  ? `${settings.printerName} (Loading...)`
+                                  : 'Loading printers...'
+                                : 'No printers found'}
                             </option>
-                          ))}
+                          )}
                         </select>
                         <button
                           type="button"
@@ -5763,7 +5988,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   )}
 
                   {/* 1. Presets (Collapsed by default, matching Advanced accordion style) */}
-                  <section className="space-y-2 pb-3 border-b border-slate-100">
+                  <section
+                    ref={presetsSectionRef}
+                    className="space-y-2 pb-3 border-b border-slate-100"
+                  >
                     <button
                       type="button"
                       onClick={() => setPresetsOpen((v) => !v)}
@@ -5791,23 +6019,29 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             <option value="__default__">
                               Default ({isBlueprintMode ? 'Blueprint' : 'Standard'})
                             </option>
+                            <option value="__last_used__" disabled={!lastUsedSettings}>
+                              {lastUsedSettings
+                                ? 'Last Used Settings'
+                                : 'Last Used Settings (none yet)'}
+                            </option>
                             {namedPresets.map((preset) => (
                               <option key={preset.id} value={preset.id}>
                                 {preset.name}
                               </option>
                             ))}
                           </select>
-                          {selectedPresetId !== '__default__' && (
-                            <button
-                              type="button"
-                              onClick={handleDeleteSelectedPreset}
-                              title="Delete selected preset"
-                              aria-label="Delete selected preset"
-                              className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          {selectedPresetId !== '__default__' &&
+                            selectedPresetId !== '__last_used__' && (
+                              <button
+                                type="button"
+                                onClick={handleDeleteSelectedPreset}
+                                title="Delete selected preset"
+                                aria-label="Delete selected preset"
+                                className="p-1.5 rounded-md border border-slate-200 text-slate-500 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                         </div>
 
                         <div className="flex items-center gap-1.5">
@@ -7269,8 +7503,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     )}
                   </section>
 
-                  {/* Subtle OS Dialog Note (hidden when native desktop printers are available) */}
-                  {desktopPrinters.length === 0 && (
+                  {/* Subtle OS Dialog Note (hidden on desktop native print or when desktop printers are available) */}
+                  {!hasDesktopNativePrint && desktopPrinters.length === 0 && (
                     <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
                       Printer, copies, and duplex are selected in the system print dialog.
                     </p>
@@ -7633,42 +7867,71 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={onClose}
-                          className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={resolvedPages.length === 0}
-                          onClick={() => {
-                            snapshotModalScrollPositions();
-                            const effectiveSettings =
-                              selectedDesktopPrinter && !settings.printerName
-                                ? { ...settings, printerName: selectedDesktopPrinter.name }
-                                : settings;
-                            onPrint({
-                              pages: rawRangePages,
-                              settings: effectiveSettings,
-                              customPaperSizes: allPaperSizesForCalc,
-                            });
-                          }}
-                          className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                          <span>
-                            Print (
-                            {isTiledOutput
-                              ? `${totalOutputSheets} sheets`
-                              : `${resolvedPages.length} ${
-                                  resolvedPages.length === 1 ? 'page' : 'pages'
-                                }`}
-                            )
-                          </span>
-                        </button>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {isDefaultModified ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={handleOpenSavePresetFromFooter}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                <BookmarkPlus className="w-3.5 h-3.5 text-slate-600" />
+                                <span>Save Preset</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleSetAsDefault}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200/80 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                <span>Set as Default</span>
+                              </button>
+                            </>
+                          ) : defaultSavedToast ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              <span>Saved!</span>
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resolvedPages.length === 0}
+                            onClick={() => {
+                              snapshotModalScrollPositions();
+                              const effectiveSettings =
+                                selectedDesktopPrinter && !settings.printerName
+                                  ? { ...settings, printerName: selectedDesktopPrinter.name }
+                                  : settings;
+                              onPrint({
+                                pages: rawRangePages,
+                                settings: effectiveSettings,
+                                customPaperSizes: allPaperSizesForCalc,
+                              });
+                            }}
+                            className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>
+                              Print (
+                              {isTiledOutput
+                                ? `${totalOutputSheets} sheets`
+                                : `${resolvedPages.length} ${
+                                    resolvedPages.length === 1 ? 'page' : 'pages'
+                                  }`}
+                              )
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>

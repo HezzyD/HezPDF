@@ -351,6 +351,7 @@ import {
   type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
+  prefetchDesktopPrinters,
   startCurrentWindowDragging,
 } from './utils/desktopBridge';
 import { buildTabDetachGhostBitmap } from './utils/tabDetachSnapshot';
@@ -2906,6 +2907,45 @@ export default function App() {
     awaitTabSanitizationIfPending,
     showToast,
   });
+
+  // Lazy idle pre-warm of desktop printer catalog so Print Studio opens without delay
+  // while never competing with cold launch or initial blueprint rendering.
+  useEffect(() => {
+    let idleId: number | null = null;
+    let fallbackTimerId: number | null = null;
+    const delayTimerId = window.setTimeout(() => {
+      const ric = (
+        window as unknown as {
+          requestIdleCallback?: (cb: () => void) => number;
+        }
+      ).requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(() => {
+          idleId = null;
+          prefetchDesktopPrinters();
+        });
+      } else {
+        fallbackTimerId = window.setTimeout(() => {
+          fallbackTimerId = null;
+          prefetchDesktopPrinters();
+        }, 0);
+      }
+    }, 3000);
+    return () => {
+      window.clearTimeout(delayTimerId);
+      if (fallbackTimerId !== null) {
+        window.clearTimeout(fallbackTimerId);
+      }
+      if (idleId !== null) {
+        const cic = (
+          window as unknown as { cancelIdleCallback?: (id: number) => void }
+        ).cancelIdleCallback;
+        if (typeof cic === 'function') {
+          cic(idleId);
+        }
+      }
+    };
+  }, []);
 
   // Lightweight localStorage persistence for desktop tab file paths (never writes in browser or secondary window mode)
   const TAB_FILE_PATHS_STORAGE_KEY = 'hezpdf_desktop_tab_file_paths_v1';

@@ -15,7 +15,9 @@ import type {
 } from '../types/pdf';
 import {
   getDefaultPrintSettingsForMode,
+  loadLastUsedPrintSettings,
   loadPrintDefaults,
+  saveLastUsedPrintSettings,
 } from '../utils/settingsPersistence';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { formatPageRange, normalizeQueuePages } from '../utils/pageQueues';
@@ -277,6 +279,9 @@ export function usePrintStudio({
     }
     const mode = viewModeRef.current;
     const loaded = loadPrintDefaults(mode);
+    const fallbackLastUsedPrinter = !loaded.printerName?.trim()
+      ? loadLastUsedPrintSettings(mode)?.printerName?.trim() || undefined
+      : undefined;
     const nonEmptyQueues = pageQueues.filter((q) => q.pages.length > 0);
     const preferredQueueId =
       activePageQueueId && nonEmptyQueues.some((q) => q.id === activePageQueueId)
@@ -285,6 +290,7 @@ export function usePrintStudio({
     const clampedCurrent = Math.min(Math.max(1, currentPage), Math.max(1, numPages));
     return {
       ...loaded,
+      ...(fallbackLastUsedPrinter ? { printerName: fallbackLastUsedPrinter } : {}),
       selectedQueueId:
         loaded.selectedQueueId && nonEmptyQueues.some((q) => q.id === loaded.selectedQueueId)
           ? loaded.selectedQueueId
@@ -375,6 +381,8 @@ export function usePrintStudio({
         ? [Math.min(Math.max(1, settings.printRegion.pageNumber), pageCount)]
         : applyPrintSubsetAndReverse(validPages, settings.subset, settings.reversePages);
     if (targetPages.length === 0) return;
+
+    saveLastUsedPrintSettings(viewModeRef.current, settings);
 
     printAbortControllerRef.current?.abort();
     const controller = new AbortController();

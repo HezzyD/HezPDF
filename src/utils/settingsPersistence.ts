@@ -1644,6 +1644,8 @@ export function savePageQueueHotkeys(keys: string[]): void {
 const PRINT_STORAGE_KEYS = {
   defaultModeDefaults: 'hezpdf_print_defaults_default_v1',
   blueprintModeDefaults: 'hezpdf_print_defaults_blueprint_v1',
+  defaultModeLastUsed: 'hezpdf_print_last_used_default_v1',
+  blueprintModeLastUsed: 'hezpdf_print_last_used_blueprint_v1',
   namedPresets: 'hezpdf_print_presets_v1',
   customPapers: 'hezpdf_print_custom_papers_v1',
   printAsImagePrefs: 'hezpdf_print_as_image_prefs_v1',
@@ -1927,6 +1929,33 @@ function sanitizePrintSettings(
         : fallback.orientation,
     bleedMarks: typeof raw.bleedMarks === 'boolean' ? raw.bleedMarks : fallback.bleedMarks,
     printAsImageDpi: dpi,
+    ...(typeof raw.printerName === 'string' && raw.printerName.trim()
+      ? { printerName: raw.printerName.trim() }
+      : typeof fallback.printerName === 'string' && fallback.printerName.trim()
+      ? { printerName: fallback.printerName.trim() }
+      : {}),
+    ...(typeof raw.copies === 'number' && Number.isFinite(raw.copies)
+      ? { copies: Math.max(1, Math.min(999, Math.round(raw.copies))) }
+      : typeof fallback.copies === 'number' && Number.isFinite(fallback.copies)
+      ? { copies: Math.max(1, Math.min(999, Math.round(fallback.copies))) }
+      : {}),
+    ...(typeof raw.collate === 'boolean'
+      ? { collate: raw.collate }
+      : typeof fallback.collate === 'boolean'
+      ? { collate: fallback.collate }
+      : {}),
+    ...(raw.duplex === 'none' || raw.duplex === 'long-edge' || raw.duplex === 'short-edge'
+      ? { duplex: raw.duplex }
+      : fallback.duplex === 'none' ||
+        fallback.duplex === 'long-edge' ||
+        fallback.duplex === 'short-edge'
+      ? { duplex: fallback.duplex }
+      : {}),
+    ...(typeof raw.paperTray === 'string' && raw.paperTray.trim()
+      ? { paperTray: raw.paperTray.trim() }
+      : typeof fallback.paperTray === 'string' && fallback.paperTray.trim()
+      ? { paperTray: fallback.paperTray.trim() }
+      : {}),
     ...(typeof raw.printAsImage === 'boolean' ? { printAsImage: raw.printAsImage } : {}),
   };
 }
@@ -1935,6 +1964,12 @@ function getPrintDefaultsKeyForMode(mode: DocumentViewMode): string {
   return mode === 'blueprint'
     ? PRINT_STORAGE_KEYS.blueprintModeDefaults
     : PRINT_STORAGE_KEYS.defaultModeDefaults;
+}
+
+function getPrintLastUsedKeyForMode(mode: DocumentViewMode): string {
+  return mode === 'blueprint'
+    ? PRINT_STORAGE_KEYS.blueprintModeLastUsed
+    : PRINT_STORAGE_KEYS.defaultModeLastUsed;
 }
 
 export function hasSavedPrintDefaults(mode: DocumentViewMode): boolean {
@@ -1955,6 +1990,20 @@ export function loadPrintDefaults(mode: DocumentViewMode): PrintSettings {
 export function savePrintDefaults(mode: DocumentViewMode, settings: PrintSettings): void {
   const fallback = getDefaultPrintSettingsForMode(mode);
   safeWriteJson(getPrintDefaultsKeyForMode(mode), sanitizePrintSettings(settings, fallback));
+}
+
+export function loadLastUsedPrintSettings(mode: DocumentViewMode): PrintSettings | null {
+  const saved = safeReadJson<Partial<PrintSettings>>(getPrintLastUsedKeyForMode(mode));
+  if (!saved || typeof saved !== 'object') {
+    return null;
+  }
+  const fallback = getDefaultPrintSettingsForMode(mode);
+  return sanitizePrintSettings(saved, fallback);
+}
+
+export function saveLastUsedPrintSettings(mode: DocumentViewMode, settings: PrintSettings): void {
+  const fallback = getDefaultPrintSettingsForMode(mode);
+  safeWriteJson(getPrintLastUsedKeyForMode(mode), sanitizePrintSettings(settings, fallback));
 }
 
 export function loadNamedPrintPresets(): NamedPrintPreset[] {
