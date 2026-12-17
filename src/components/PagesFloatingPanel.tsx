@@ -313,6 +313,14 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   const onResizeRef = useRef(onResize);
   onResizeRef.current = onResize;
 
+  const [blueprintReorderMode, setBlueprintReorderMode] = useState(false);
+  const showBlueprintSheetList = isBlueprintMode && !blueprintReorderMode;
+
+  // Always default Blueprint Reorder mode to OFF on tab/mode/visibility changes
+  useEffect(() => {
+    setBlueprintReorderMode(false);
+  }, [activeDocTabId, isBlueprintMode, open, isCollapsed]);
+
   const totalBlueprintPages = Math.max(0, numPages ?? pdfDoc?.numPages ?? 0);
   const blueprintPageNumbers = useMemo(
     () =>
@@ -475,19 +483,19 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
   const lastThumbByBaseKeyRef = useRef<Record<string, CachedGroupThumbnail>>({});
 
-  // Auto-split single multi-page group ONLY when Pages panel opens in Default Mode
+  // Auto-split single multi-page group when Pages panel shows the draggable page-card list
   useEffect(() => {
-    if (!open || isCollapsed || isBlueprintMode || isBusy) return;
+    if (!open || isCollapsed || showBlueprintSheetList || isBusy) return;
     if (groups.length === 1 && groups[0].pageCount > 1) {
       onAutoSplitSingleGroupRef.current?.();
     }
-  }, [open, isCollapsed, isBlueprintMode, isBusy, activeDocTabId, groups]);
+  }, [open, isCollapsed, showBlueprintSheetList, isBusy, activeDocTabId, groups]);
 
   // Clear multi-select on tab/mode change or close
   useEffect(() => {
     setSelectedVisualIds(new Set());
     lastSelectedVisualIdxRef.current = null;
-  }, [activeDocTabId, isBlueprintMode, open]);
+  }, [activeDocTabId, showBlueprintSheetList, open]);
 
   const annotationsByPage = useMemo(() => {
     const map = new Map<number, PdfAnnotation[]>();
@@ -672,8 +680,8 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, [open, isCollapsed, selectedVisualIds.size, contextMenu]);
 
   const hasMultiPageGroup = useMemo(
-    () => !isBlueprintMode && groups.some((g) => g.pageCount > 1),
-    [isBlueprintMode, groups]
+    () => !showBlueprintSheetList && groups.some((g) => g.pageCount > 1),
+    [showBlueprintSheetList, groups]
   );
 
   const handleToggleStackExpand = (stackId: string) => {
@@ -712,9 +720,9 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     return () => window.removeEventListener('resize', handleWindowResize);
   }, [open]);
 
-  // Render and cache lightweight top-25% thumbnails (PDF page + live annotations) in Default Mode
+  // Render and cache lightweight top-25% thumbnails (PDF page + live annotations) in card/reorder list view
   useEffect(() => {
-    if (!open || isCollapsed || isBlueprintMode || !isPdfDocReady) return;
+    if (!open || isCollapsed || showBlueprintSheetList || !isPdfDocReady) return;
 
     const missing = cardMetaList.filter(
       (item): item is typeof item & { firstPage: number; cacheKey: string } =>
@@ -902,7 +910,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, [
     open,
     isCollapsed,
-    isBlueprintMode,
+    showBlueprintSheetList,
     pdfDoc,
     isPdfDocReady,
     pdfDocRevision,
@@ -931,7 +939,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       if (!container) return;
 
       let targetEl: HTMLDivElement | null = null;
-      if (isBlueprintMode) {
+      if (showBlueprintSheetList) {
         targetEl = blueprintCardRefs.current[currentPage] ?? null;
       } else {
         const activeGroup = groupsRef.current.find((g) => g.pageNumbers.includes(currentPage));
@@ -945,7 +953,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
       const tRect = targetEl.getBoundingClientRect();
       const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
 
-      if (isBlueprintMode && pendingTopAlignPageRef.current === currentPage) {
+      if (showBlueprintSheetList && pendingTopAlignPageRef.current === currentPage) {
         pendingTopAlignPageRef.current = null;
         if (pendingTopAlignClearTimerRef.current !== null) {
           window.clearTimeout(pendingTopAlignClearTimerRef.current);
@@ -980,7 +988,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
     }
 
     centerActiveItem();
-  }, [currentPage, open, isCollapsed, isBlueprintMode, activeDocTabId]);
+  }, [currentPage, open, isCollapsed, showBlueprintSheetList, activeDocTabId]);
 
   // Blueprint Mode: revoke L2 preview object URLs cleanly by scope prefix (safe across tab/revision swaps)
   useEffect(() => {
@@ -1203,7 +1211,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
   // Blueprint Mode Stage 1: async L3 OPFS lookup for currently visible pages missing an L2 RAM blob
   useEffect(() => {
-    if (!open || isCollapsed || !isBlueprintMode || visibleBlueprintPages.length === 0) return;
+    if (!open || isCollapsed || !showBlueprintSheetList || visibleBlueprintPages.length === 0) return;
     let cancelled = false;
 
     const missingOpfsPages = visibleBlueprintPages.filter((pageNum) => {
@@ -1248,7 +1256,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, [
     open,
     isCollapsed,
-    isBlueprintMode,
+    showBlueprintSheetList,
     visibleBlueprintPages,
     cacheTabId,
     activeDocTabId,
@@ -1260,7 +1268,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   // Blueprint Mode Stage 2: ultra-lazy crisp 200x150 PDF.js bottom-right 4" x 3" upgrade
   // ONLY runs after the Pages panel has been completely stationary for >= 900ms and yields to main-viewport renders
   useEffect(() => {
-    if (!open || isCollapsed || !isBlueprintMode || !pdfDoc || !isPdfDocReady) return;
+    if (!open || isCollapsed || !showBlueprintSheetList || !pdfDoc || !isPdfDocReady) return;
     if (visibleBlueprintPages.length === 0) return;
     if (isPanelScrollingRef.current) return;
 
@@ -1418,7 +1426,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
   }, [
     open,
     isCollapsed,
-    isBlueprintMode,
+    showBlueprintSheetList,
     pdfDoc,
     isPdfDocReady,
     pdfDocRevision,
@@ -2024,7 +2032,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
-              {!isBlueprintMode && !isCollapsed && selectedVisualIds.size >= 2 && onLinkGroupIds && (
+              {!showBlueprintSheetList && !isCollapsed && selectedVisualIds.size >= 2 && onLinkGroupIds && (
                 <button
                   type="button"
                   disabled={isBusy}
@@ -2037,7 +2045,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                   <span>Stack ({selectedVisualIds.size})</span>
                 </button>
               )}
-              {!isBlueprintMode && !isCollapsed && hasMultiPageGroup && onSplitAllGroups && (
+              {!showBlueprintSheetList && !isCollapsed && hasMultiPageGroup && onSplitAllGroups && (
                 <button
                   type="button"
                   disabled={isBusy}
@@ -2129,8 +2137,8 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
               }
               className="flex-1 min-h-0 flex flex-col bg-white border-x border-b border-slate-300 rounded-b-lg shadow-2xl overflow-hidden"
             >
-              {/* Pinned Blueprint Discipline Quick-Jump Strip (Blueprint Mode only, once sheet numbers exist) */}
-              {isBlueprintMode && disciplineButtons.length > 0 && (
+              {/* Pinned Blueprint Discipline Quick-Jump Strip (Blueprint Sheet List only, once sheet numbers exist) */}
+              {showBlueprintSheetList && disciplineButtons.length > 0 && (
                 <div
                   data-blueprint-discipline-bar="true"
                   className="shrink-0 flex items-start justify-between gap-1.5 px-2 py-1.5 bg-slate-50/95 border-b border-slate-200"
@@ -2230,11 +2238,17 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                 </div>
               )}
 
+              {isBlueprintMode && blueprintReorderMode && (
+                <div className="shrink-0 px-2.5 py-1.5 bg-sky-50/90 border-b border-sky-200/80 text-[11px] text-sky-900">
+                  Drag pages to reorder sheets. Right-click any page to turn off Drag to Reorder.
+                </div>
+              )}
+
               <div
                 ref={listScrollRef}
                 className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5"
               >
-                {isBlueprintMode ? (
+                {showBlueprintSheetList ? (
                   displayedBlueprintPageNumbers.length === 0 ? (
                     <div className="py-6 text-center text-xs text-slate-400">
                       {showMatchesOnly ? 'No matching sheets.' : 'No document pages loaded.'}
@@ -2305,7 +2319,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                               effectiveQueues.length > 1
                                 ? Math.min(180, 56 + (effectiveQueues.length - 1) * 28)
                                 : 42;
-                            const menuH = 224 + extraQueueH;
+                            const menuH = 256 + extraQueueH;
                             const clampedX = Math.max(
                               8,
                               Math.min(e.clientX, window.innerWidth - menuW - 8)
@@ -3338,6 +3352,28 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                     >
                       <FolderOutput className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                       <span>Export Each Page as PDF...</span>
+                    </button>
+                  )}
+                  {isBlueprintMode && totalPagesCount > 1 && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setContextMenu(null);
+                        setBlueprintReorderMode((prev) => !prev);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 text-left hover:bg-slate-100 hover:text-slate-950 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      <ArrowUpDown
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          blueprintReorderMode ? 'text-sky-600' : 'text-slate-500'
+                        }`}
+                      />
+                      <span>
+                        {blueprintReorderMode
+                          ? 'Turn Off Drag to Reorder'
+                          : 'Turn On Drag to Reorder'}
+                      </span>
                     </button>
                   )}
 

@@ -743,6 +743,8 @@ export default function App() {
   const viewModeRef = useRef<DocumentViewMode>(viewMode);
   viewModeRef.current = viewMode;
   const [viewModeUserOverridden, setViewModeUserOverridden] = useState<boolean>(false);
+  const viewModeUserOverriddenRef = useRef<boolean>(viewModeUserOverridden);
+  viewModeUserOverriddenRef.current = viewModeUserOverridden;
   const [previousViewMode, setPreviousViewMode] = useState<'default' | 'blueprint' | undefined>(
     undefined
   );
@@ -3249,9 +3251,10 @@ export default function App() {
         tab.previousViewMode === 'default' || tab.previousViewMode === 'blueprint'
           ? tab.previousViewMode
           : undefined;
+      viewModeUserOverriddenRef.current = resolvedUserOverridden;
+      setViewModeUserOverridden(resolvedUserOverridden);
       viewModeRef.current = resolvedViewMode;
       setViewMode(resolvedViewMode);
-      setViewModeUserOverridden(resolvedUserOverridden);
       previousViewModeRef.current = resolvedPreviousViewMode;
       setPreviousViewMode(resolvedPreviousViewMode);
       const resolvedOtherMarkupsMode: FormModeOtherMarkupsMode =
@@ -3942,10 +3945,18 @@ export default function App() {
 
   // Auto-detect Blueprint Mode for large-format sheets (> 9" x 14.5" / 648pt x 1044pt) unless user overrode mode
   useEffect(() => {
-    if (!activeDocTabId || isHydratingTabRef.current || viewModeUserOverridden) return;
+    if (
+      !activeDocTabId ||
+      isHydratingTabRef.current ||
+      viewModeUserOverridden ||
+      viewModeUserOverriddenRef.current
+    ) {
+      return;
+    }
     if (viewMode === 'blueprint' || viewMode === 'form') return;
     if (hasBlueprintPageDimensions(pageDimensions)) {
       const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
+      if (existingTab?.viewModeUserOverridden) return;
       const bpBundle = loadMeasureBundleForMode('blueprint');
       const nextDistScale =
         existingTab?.hasHezDistanceScale && existingTab.distanceScale
@@ -4041,9 +4052,10 @@ export default function App() {
               );
         previousViewModeRef.current = savedPrevMode;
         setPreviousViewMode(savedPrevMode);
+        viewModeUserOverriddenRef.current = true;
+        setViewModeUserOverridden(true);
         viewModeRef.current = 'form';
         setViewMode('form');
-        setViewModeUserOverridden(true);
         if (targetTabId) {
           setDocTabs((prev) =>
             prev.map((t) =>
@@ -4093,9 +4105,10 @@ export default function App() {
       }
 
       const nonFormModeChanged = nextMode !== priorNonFormMode;
+      viewModeUserOverriddenRef.current = true;
+      setViewModeUserOverridden(true);
       viewModeRef.current = nextMode;
       setViewMode(nextMode);
-      setViewModeUserOverridden(true);
       previousViewModeRef.current = nextMode;
       setPreviousViewMode(nextMode);
 
@@ -8462,10 +8475,13 @@ export default function App() {
                             : {}),
                           ...(!hasDetachedState &&
                           uModFast?.viewMode &&
-                          !existingTabStage1.viewModeUserOverridden
+                          !existingTabStage1.viewModeUserOverridden &&
+                          (activeDocTabIdRef.current !== tabId || !viewModeUserOverriddenRef.current)
                             ? {
                                 viewMode: uModFast.viewMode,
-                                viewModeUserOverridden: Boolean(uModFast.viewModeUserOverridden),
+                                viewModeUserOverridden: Boolean(
+                                  uModFast.viewModeUserOverridden || uModFast.viewMode === 'default'
+                                ),
                                 previousViewMode: uModFast.previousViewMode,
                               }
                             : {}),
@@ -8550,12 +8566,32 @@ export default function App() {
                             if (uModFast?.measureSettings) {
                               setMeasureSettings(uModFast.measureSettings);
                             }
-                            if (uModFast?.viewMode && !viewModeUserOverridden) {
+                            if (
+                              uModFast?.viewMode &&
+                              !existingTabStage1.viewModeUserOverridden &&
+                              !viewModeUserOverriddenRef.current
+                            ) {
+                              const restoredOverride = Boolean(
+                                uModFast.viewModeUserOverridden || uModFast.viewMode === 'default'
+                              );
+                              viewModeUserOverriddenRef.current = restoredOverride;
+                              setViewModeUserOverridden(restoredOverride);
                               viewModeRef.current = uModFast.viewMode;
                               setViewMode(uModFast.viewMode);
-                              setViewModeUserOverridden(Boolean(uModFast.viewModeUserOverridden));
                               previousViewModeRef.current = uModFast.previousViewMode;
                               setPreviousViewMode(uModFast.previousViewMode);
+                              setDocTabs((prev) =>
+                                prev.map((t) =>
+                                  t.id === tabId
+                                    ? {
+                                        ...t,
+                                        viewMode: uModFast.viewMode,
+                                        viewModeUserOverridden: restoredOverride,
+                                        previousViewMode: uModFast.previousViewMode,
+                                      }
+                                    : t
+                                )
+                              );
                             }
                           }
                         }
@@ -9245,10 +9281,13 @@ export default function App() {
                         : {}),
                       ...(!hasDetachedStateCaseC &&
                       uModBg?.viewMode &&
-                      !existingTab.viewModeUserOverridden
+                      !existingTab.viewModeUserOverridden &&
+                      (activeDocTabIdRef.current !== tabId || !viewModeUserOverriddenRef.current)
                         ? {
                             viewMode: uModBg.viewMode,
-                            viewModeUserOverridden: Boolean(uModBg.viewModeUserOverridden),
+                            viewModeUserOverridden: Boolean(
+                              uModBg.viewModeUserOverridden || uModBg.viewMode === 'default'
+                            ),
                             previousViewMode: uModBg.previousViewMode,
                           }
                         : {}),
@@ -9354,12 +9393,32 @@ export default function App() {
                         if (uModBg?.measureSettings) {
                           setMeasureSettings(uModBg.measureSettings);
                         }
-                        if (uModBg?.viewMode && !viewModeUserOverridden) {
+                        if (
+                          uModBg?.viewMode &&
+                          !existingTab.viewModeUserOverridden &&
+                          !viewModeUserOverriddenRef.current
+                        ) {
+                          const restoredOverride = Boolean(
+                            uModBg.viewModeUserOverridden || uModBg.viewMode === 'default'
+                          );
+                          viewModeUserOverriddenRef.current = restoredOverride;
+                          setViewModeUserOverridden(restoredOverride);
                           viewModeRef.current = uModBg.viewMode;
                           setViewMode(uModBg.viewMode);
-                          setViewModeUserOverridden(Boolean(uModBg.viewModeUserOverridden));
                           previousViewModeRef.current = uModBg.previousViewMode;
                           setPreviousViewMode(uModBg.previousViewMode);
+                          setDocTabs((prev) =>
+                            prev.map((t) =>
+                              t.id === tabId
+                                ? {
+                                    ...t,
+                                    viewMode: uModBg.viewMode,
+                                    viewModeUserOverridden: restoredOverride,
+                                    previousViewMode: uModBg.previousViewMode,
+                                  }
+                                : t
+                            )
+                          );
                         }
                       }
                     }
@@ -9560,8 +9619,12 @@ export default function App() {
         const resolvedViewMode = hasDetachedState
           ? restoredTabState?.viewMode
           : uMod?.viewMode;
+        const resolvedViewModeUserOverridden = hasDetachedState
+          ? Boolean(restoredTabState?.viewModeUserOverridden)
+          : Boolean(uMod?.viewModeUserOverridden || uMod?.viewMode === 'default');
         const isInitialBlueprint =
-          resolvedViewMode === 'blueprint' || hasBlueprintPageDimensions(initialPageDimensions);
+          resolvedViewMode === 'blueprint' ||
+          (!resolvedViewModeUserOverridden && hasBlueprintPageDimensions(initialPageDimensions));
         const restoredAnnotations =
           hasDetachedState && Array.isArray(restoredTabState?.annotations)
             ? restoredTabState.annotations
@@ -9679,9 +9742,7 @@ export default function App() {
               ? Boolean(restoredTabState.hasHezDistanceScale)
               : Boolean(isHezRestored && uMod?.distanceScale),
           viewMode: resolvedViewMode,
-          viewModeUserOverridden: hasDetachedState
-            ? Boolean(restoredTabState?.viewModeUserOverridden)
-            : uMod?.viewModeUserOverridden,
+          viewModeUserOverridden: resolvedViewModeUserOverridden,
           previousViewMode: hasDetachedState
             ? restoredTabState?.previousViewMode
             : uMod?.previousViewMode,
