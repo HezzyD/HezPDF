@@ -3281,6 +3281,7 @@ export interface PrintStudioModalProps {
   openAdvancedNonce?: number;
   initialFocusSection?: 'margins' | null;
   isPreparing: boolean;
+  isCancelling?: boolean;
   progress: {
     current: number;
     total: number;
@@ -3348,6 +3349,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   openAdvancedNonce = 0,
   initialFocusSection = null,
   isPreparing,
+  isCancelling = false,
   progress,
   onCancelPrepare,
   getMainViewportSnapshot,
@@ -3356,6 +3358,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 }) => {
   const printMarginSettings = printMarginSettingsProp ?? DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS;
   const advancedMarginSectionRef = useRef<HTMLDivElement | null>(null);
+  const narrowScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const leftSettingsScrollRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTopRef = useRef<{ narrow: number; leftPane: number }>({
+    narrow: 0,
+    leftPane: 0,
+  });
   const handledAdvancedNonceRef = useRef<number>(openAdvancedNonce);
   const modeKey = isBlueprintMode ? 'blueprint' : 'default';
 
@@ -3403,6 +3411,24 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     ro.observe(el);
     return () => ro.disconnect();
   }, [open, modalPanelRef]);
+
+  const snapshotModalScrollPositions = useCallback(() => {
+    if (narrowScrollContainerRef.current) {
+      savedScrollTopRef.current.narrow = narrowScrollContainerRef.current.scrollTop;
+    }
+    if (leftSettingsScrollRef.current) {
+      savedScrollTopRef.current.leftPane = leftSettingsScrollRef.current.scrollTop;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    if (isNarrowLayout && narrowScrollContainerRef.current) {
+      narrowScrollContainerRef.current.scrollTop = savedScrollTopRef.current.narrow;
+    } else if (!isNarrowLayout && leftSettingsScrollRef.current) {
+      leftSettingsScrollRef.current.scrollTop = savedScrollTopRef.current.leftPane;
+    }
+  }, [isPreparing, isCancelling]);
 
   const queuesWithPages = useMemo(
     () => pageQueues.filter((q) => q.pages.length > 0),
@@ -3504,6 +3530,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      savedScrollTopRef.current = { narrow: 0, leftPane: 0 };
       setEnlargedOpen(false);
       setRegionPickerOpen(false);
       setSavingPresetOpen(false);
@@ -5063,6 +5090,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         selectedDesktopPrinter && !settings.printerName
           ? { ...settings, printerName: selectedDesktopPrinter.name }
           : settings;
+      snapshotModalScrollPositions();
       onPrint({
         pages: rawRangePages,
         settings: effectiveSettings,
@@ -5083,6 +5111,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings,
     selectedDesktopPrinter,
     allPaperSizesForCalc,
+    snapshotModalScrollPositions,
     onPrint,
   ]);
 
@@ -5427,9 +5456,17 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={isPreparing ? onCancelPrepare : onClose}
+                  disabled={isPreparing && isCancelling}
+                  onClick={() => {
+                    if (isPreparing) {
+                      snapshotModalScrollPositions();
+                      onCancelPrepare();
+                    } else {
+                      onClose();
+                    }
+                  }}
                   aria-label="Close Print Studio"
-                  className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors cursor-pointer"
+                  className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -5437,6 +5474,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
               {/* Main Responsive Split (2-column >= 780px, single continuous scrollable column < 780px) */}
               <div
+                ref={narrowScrollContainerRef}
+                onScroll={(e) => {
+                  if (isNarrowLayout) {
+                    savedScrollTopRef.current.narrow = e.currentTarget.scrollTop;
+                  }
+                }}
                 className={
                   isNarrowLayout
                     ? 'flex-1 min-h-0 overflow-y-auto flex flex-col bg-white'
@@ -5445,6 +5488,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               >
                 {/* LEFT PANE: Guided 1-Column Settings Stack OR Print History (~380px in 2-col mode) */}
                 <div
+                  ref={leftSettingsScrollRef}
+                  onScroll={(e) => {
+                    if (!isNarrowLayout) {
+                      savedScrollTopRef.current.leftPane = e.currentTarget.scrollTop;
+                    }
+                  }}
                   className={`${
                     isNarrowLayout
                       ? 'w-full shrink-0 border-b border-slate-200 px-4 py-3.5 space-y-4 bg-white'
@@ -7543,7 +7592,9 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           <span className="flex items-center gap-1.5 font-medium">
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                             <span>
-                              {progress?.stage === 'waiting-printer'
+                              {isCancelling
+                                ? 'Cancelling print job...'
+                                : progress?.stage === 'waiting-printer'
                                 ? 'Waiting for printer...'
                                 : progress?.stage === 'spooling'
                                 ? `Sending page ${progressCurrent} / ${progressTotal} to printer...`
@@ -7563,10 +7614,21 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         <div className="flex justify-end">
                           <button
                             type="button"
-                            onClick={onCancelPrepare}
-                            className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                            disabled={isCancelling}
+                            onClick={() => {
+                              snapshotModalScrollPositions();
+                              onCancelPrepare();
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed rounded-md cursor-pointer"
                           >
-                            Cancel
+                            {isCancelling ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Cancelling...</span>
+                              </>
+                            ) : (
+                              'Cancel'
+                            )}
                           </button>
                         </div>
                       </div>
@@ -7583,6 +7645,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           type="button"
                           disabled={resolvedPages.length === 0}
                           onClick={() => {
+                            snapshotModalScrollPositions();
                             const effectiveSettings =
                               selectedDesktopPrinter && !settings.printerName
                                 ? { ...settings, printerName: selectedDesktopPrinter.name }
