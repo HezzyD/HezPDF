@@ -141,11 +141,20 @@ function normalizeNativeSizeBreakdown(
 ): PdfSizeBreakdown {
   const b = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const vectorAndContentBytes = toSafeNonNegNumber(
-    b.vectorAndContentBytes ?? b.vector_and_content_bytes ?? b.contentBytes ?? b.content_bytes,
+    b.vectorAndContentBytes ??
+      b.vector_and_content_bytes ??
+      b.contentStreams ??
+      b.content_streams ??
+      b.contentBytes ??
+      b.content_bytes,
     0
   );
   const imageBytesTotal = toSafeNonNegNumber(
-    b.imageBytesTotal ?? b.image_bytes_total ?? b.imageBytes ?? b.image_bytes,
+    b.imageBytesTotal ??
+      b.image_bytes_total ??
+      b.images ??
+      b.imageBytes ??
+      b.image_bytes,
     0
   );
   const skippedImageCount = toSafeNonNegNumber(
@@ -156,14 +165,38 @@ function normalizeNativeSizeBreakdown(
     b.skippedImageBytes ?? b.skipped_image_bytes,
     0
   );
-  const fontBytes = toSafeNonNegNumber(b.fontBytes ?? b.font_bytes, 0);
+  const fontBytes = toSafeNonNegNumber(b.fontBytes ?? b.font_bytes ?? b.fonts, 0);
+  const attachmentsBytes = toSafeNonNegNumber(
+    b.attachments ?? b.attachmentBytes ?? b.attachment_bytes,
+    0
+  );
+  const metadataBytes = toSafeNonNegNumber(
+    b.metadata ?? b.metadataBytes ?? b.metadata_bytes,
+    0
+  );
 
-  const rawOtherBytes = b.otherBytes ?? b.other_bytes;
+  const rawTargetOther = b.otherBytes ?? b.other_bytes;
+  const rawRustOther = b.other;
   const accounted = vectorAndContentBytes + imageBytesTotal + fontBytes;
-  const otherBytes =
-    typeof rawOtherBytes === 'number' && Number.isFinite(rawOtherBytes) && rawOtherBytes >= 0
-      ? rawOtherBytes
-      : Math.max(0, compressedSize - accounted);
+  const remainderBytes = Math.max(0, compressedSize - accounted);
+  let otherBytes: number;
+  if (
+    typeof rawTargetOther === 'number' &&
+    Number.isFinite(rawTargetOther) &&
+    rawTargetOther >= 0
+  ) {
+    otherBytes = rawTargetOther;
+  } else if (
+    (typeof rawRustOther === 'number' && Number.isFinite(rawRustOther) && rawRustOther >= 0) ||
+    attachmentsBytes > 0 ||
+    metadataBytes > 0
+  ) {
+    const rustOtherSum =
+      toSafeNonNegNumber(rawRustOther, 0) + attachmentsBytes + metadataBytes;
+    otherBytes = Math.max(rustOtherSum, remainderBytes);
+  } else {
+    otherBytes = remainderBytes;
+  }
 
   const skippedImageReasons: Record<string, { count: number; bytes: number }> = {};
   const rawReasons = b.skippedImageReasons ?? b.skipped_image_reasons;
@@ -223,6 +256,9 @@ function normalizeNativeCompressResult(
   const originalSize =
     toSafeNonNegNumber(nativeRes.originalSize, opts.fallbackOriginalSize) ||
     opts.fallbackOriginalSize;
+  const rawMaxInputPpi = Number(nativeRes.maxInputPpi || 0);
+  const maxInputPpi =
+    Number.isFinite(rawMaxInputPpi) && rawMaxInputPpi > 0 ? Math.round(rawMaxInputPpi) : 0;
   const defaultTargetPpi = opts.level === 'basic' ? 175 : opts.level === 'strong' ? 125 : null;
   const defaultJpegQuality = opts.level === 'basic' ? 0.82 : opts.level === 'strong' ? 0.7 : null;
 
@@ -230,7 +266,7 @@ function normalizeNativeCompressResult(
     compressedBytes,
     originalSize,
     compressedSize,
-    maxInputPpi: toSafeNonNegNumber(nativeRes.maxInputPpi, 0),
+    maxInputPpi,
     targetPpi:
       typeof nativeRes.targetPpi === 'number' && Number.isFinite(nativeRes.targetPpi)
         ? nativeRes.targetPpi
@@ -860,7 +896,7 @@ export async function compressPdfDocument(
         level,
         grayscale,
         removeAttachments,
-        originalSize,
+        originalSize: originalSize > 0 ? originalSize : undefined,
       });
       throwIfAborted(signal);
       if (nativeRes?.compressedBytes?.byteLength > 0) {
