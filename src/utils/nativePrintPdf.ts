@@ -6,11 +6,18 @@ import type {
   PageDimension,
   PdfAnnotation,
   PrintCustomPaperSize,
+  PrintMarginSidesIn,
   PrintSettings,
 } from '../types/pdf';
 import { getDesktopBridge } from './desktopBridge';
 import { pageRenderCache } from './pageRenderCache';
+import { ensurePdfJsDoc } from './pdfJsLazyLoader';
 import { flattenAnnotationsToPdf } from './pdfOperations';
+import { normalizePrintMarginSidesIn } from './printMarginSettings';
+import {
+  canUseDesktopPdfiumForPrint,
+  renderPrintPageViaPdfiumToCanvas,
+} from './printPdfiumRender';
 import { drawAnnotationsOnThumbnailCanvas } from './thumbnailAnnotations';
 import {
   applyHighContrastBlackAndWhitePass,
@@ -21,7 +28,6 @@ import {
   computeUniformFitScalePct,
   detectInkBoundingBoxNorm,
   filterAnnotationsForPrintWhat,
-  getSafePrinterMarginIn,
   resolveEffectivePagePlacement,
   resolvePageEffectiveScalePct,
   resolveSheetDimensionsForPageIn,
@@ -35,11 +41,13 @@ export interface BuildNativePrintPdfOptions {
   pdfDoc?: PDFDocumentProxy | null;
   workingPdfBytes?: Uint8Array | null;
   docKey?: string | null;
+  docRevision?: number;
   hasPendingSanitize?: boolean;
   pageDimensions?: Record<number, PageDimension>;
   getWorkingPdfBytes?: () => Promise<Uint8Array | null>;
   targetPages: number[];
   settings: PrintSettings;
+  marginsIn?: PrintMarginSidesIn;
   customPaperSizes: PrintCustomPaperSize[];
   annotations: PdfAnnotation[];
   measureSettings: MeasureSettings;
@@ -115,7 +123,7 @@ function drawCornerMarksOnPdfPage(
   drawYPt: number,
   drawWPt: number,
   drawHPt: number,
-  marginIn: number,
+  marginsIn: PrintMarginSidesIn,
   isTile: boolean
 ): void {
   const markLen = 0.18 * 72;
@@ -124,16 +132,16 @@ function drawCornerMarksOnPdfPage(
   const color = isTile ? rgb(0.2, 0.255, 0.333) : rgb(0, 0, 0);
   const thickness = isTile ? 0.6 : 0.75;
   const x0 = isTile
-    ? marginIn * 72
+    ? marginsIn.left * 72
     : Math.max(0.15 * 72, Math.min(paperWPt - markLen, drawXPt));
   const x1 = isTile
-    ? Math.min(paperWPt - marginIn * 72, drawXPt + drawWPt)
+    ? Math.min(paperWPt - marginsIn.right * 72, drawXPt + drawWPt)
     : Math.min(paperWPt - 0.15 * 72, Math.max(markLen, drawXPt + drawWPt));
   const y0 = isTile
-    ? Math.max(marginIn * 72, drawYPt)
+    ? Math.max(marginsIn.bottom * 72, drawYPt)
     : Math.max(0.15 * 72, Math.min(paperHPt - markLen, drawYPt));
   const y1 = isTile
-    ? paperHPt - marginIn * 72
+    ? paperHPt - marginsIn.top * 72
     : Math.min(paperHPt - 0.15 * 72, Math.max(markLen, drawYPt + drawHPt));
 
   // Top-left
@@ -166,11 +174,13 @@ export async function buildNativePrintPdfBytes(
     pdfDoc,
     workingPdfBytes,
     docKey,
+    docRevision,
     hasPendingSanitize,
     pageDimensions,
     getWorkingPdfBytes,
     targetPages,
     settings,
+    marginsIn,
     customPaperSizes,
     annotations,
     measureSettings,
@@ -181,10 +191,14 @@ export async function buildNativePrintPdfBytes(
   } = options;
 
   const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
-  const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+  const effectiveMarginsIn = normalizePrintMarginSidesIn(
+    marginsIn ?? settings.printerMarginIn,
+    settings.printerMarginIn
+  );
   const pagePlacement = resolveEffectivePagePlacement(settings);
   const isFitScaleMode =
     settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
+  const canUsePdfium = canUseDesktopPdfiumForPrint(docKey, docRevision);
 
   const resolvedNumericDpi =
     settings.printAsImageDpi === 'auto'
@@ -197,8 +211,17 @@ export async function buildNativePrintPdfBytes(
 
   const useRasterPipeline = Boolean(settings.blackAndWhite || settings.grayscale);
 
+  let lazyFallbackPdfDoc: PDFDocumentProxy | null = pdfDoc ?? null;
+  const ensureFallbackPdfDoc = async (): Promise<PDFDocumentProxy | null> => {
+    if (lazyFallbackPdfDoc) return lazyFallbackPdfDoc;
+    if (!docKey) return null;
+    lazyFallbackPdfDoc = await ensurePdfJsDoc(docKey, 'native-print-fit-to-content');
+    return lazyFallbackPdfDoc;
+  };
+
   const detectNormCropForPage = async (
-    page: PDFPageProxy,
+    pageNum: number,
+    page: PDFPageProxy | null,
     baseVp: { width: number; height: number },
     fullDocWIn: number,
     fullDocHIn: number,
@@ -217,22 +240,60 @@ export async function buildNativePrintPdfBytes(
       return { x: 0, y: 0, width: 1, height: 1 };
     }
     const detectCanvas = document.createElement('canvas');
+    let ownedFallbackPage: PDFPageProxy | null = null;
     try {
-      const detectScale = Math.min(1.5, 900 / Math.max(1, baseVp.width, baseVp.height));
-      const detectVp = page.getViewport({ scale: detectScale });
-      detectCanvas.width = Math.max(1, Math.round(detectVp.width));
-      detectCanvas.height = Math.max(1, Math.round(detectVp.height));
+      const detectScale = Math.min(2.0, 1600 / Math.max(1, baseVp.width, baseVp.height));
+      const targetW = Math.max(1, Math.round(baseVp.width * detectScale));
+      const targetH = Math.max(1, Math.round(baseVp.height * detectScale));
+      detectCanvas.width = targetW;
+      detectCanvas.height = targetH;
       const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
       if (dCtx) {
         dCtx.fillStyle = '#ffffff';
         dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
         if (shouldRenderPdfPage) {
-          const dTask = page.render({
-            canvas: detectCanvas,
-            canvasContext: dCtx,
-            viewport: detectVp,
-          });
-          await dTask.promise;
+          const renderedViaPdfium = docKey
+            ? Boolean(
+                await renderPrintPageViaPdfiumToCanvas({
+                  docKey,
+                  docRevision,
+                  pageNumber: pageNum,
+                  fullWidthPx: targetW,
+                  fullHeightPx: targetH,
+                  targetCanvas: detectCanvas,
+                  targetCtx: dCtx,
+                  canvasW: detectCanvas.width,
+                  canvasH: detectCanvas.height,
+                  willReadFrequently: true,
+                  tier: 'l2',
+                  isCancelled: () => signal.aborted,
+                })
+              )
+            : false;
+
+          if (!renderedViaPdfium && !signal.aborted) {
+            let fallbackPage = page;
+            if (!fallbackPage) {
+              const fallbackDoc = await ensureFallbackPdfDoc();
+              if (fallbackDoc && !signal.aborted) {
+                ownedFallbackPage = await fallbackDoc.getPage(pageNum);
+                fallbackPage = ownedFallbackPage;
+              }
+            }
+            if (fallbackPage && !signal.aborted) {
+              const detectVp = fallbackPage.getViewport({ scale: detectScale });
+              detectCanvas.width = Math.max(1, Math.round(detectVp.width));
+              detectCanvas.height = Math.max(1, Math.round(detectVp.height));
+              dCtx.fillStyle = '#ffffff';
+              dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+              const dTask = fallbackPage.render({
+                canvas: detectCanvas,
+                canvasContext: dCtx,
+                viewport: detectVp,
+              });
+              await dTask.promise;
+            }
+          }
         }
         if (!signal.aborted && filteredAnnotations.length > 0) {
           await drawAnnotationsOnThumbnailCanvas({
@@ -256,6 +317,13 @@ export async function buildNativePrintPdfBytes(
     } finally {
       detectCanvas.width = 0;
       detectCanvas.height = 0;
+      if (ownedFallbackPage && (pageNum < virtualWindow.start || pageNum > virtualWindow.end)) {
+        try {
+          ownedFallbackPage.cleanup();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
     }
     return { x: 0, y: 0, width: 1, height: 1 };
   };
@@ -416,12 +484,19 @@ export async function buildNativePrintPdfBytes(
       (settings.scaleMode === 'custom' &&
         Math.abs(computeEffectiveScalePct(settings) - 100) < 0.0005);
 
+    const isCenterWithSymmetricMargins =
+      pagePlacement === 'center' &&
+      Math.abs(effectiveMarginsIn.left - effectiveMarginsIn.right) < 0.0005 &&
+      Math.abs(effectiveMarginsIn.top - effectiveMarginsIn.bottom) < 0.0005;
+
     // Never bypass imposition when any page has /Rotate !== 0 or a non-zero CropBox offset,
-    // or when printing mixed-size pages onto a unified largest-page sheet (choosePaperSourceByPdfSize OFF).
+    // when printing mixed-size pages onto a unified largest-page sheet (choosePaperSourceByPdfSize OFF),
+    // or when asymmetric margins / non-center placement shift the page inside the printable box.
     const isDirectPassThrough =
       !isRegionMode &&
       !settings.fitToContent &&
       !anyPageNeedsNormalization &&
+      isCenterWithSymmetricMargins &&
       (settings.paperSizeId === 'match-pdf' || Boolean(settings.choosePaperSourceByPdfSize)) &&
       (!hasMixedPageSizes || Boolean(settings.choosePaperSourceByPdfSize)) &&
       isFixed100Scale &&
@@ -479,7 +554,7 @@ export async function buildNativePrintPdfBytes(
       });
       uniformFitScalePct = computeUniformFitScalePct(
         uniformEntries,
-        marginIn,
+        effectiveMarginsIn,
         settings.scaleMode === 'reduce-to-fit'
       );
     }
@@ -516,30 +591,46 @@ export async function buildNativePrintPdfBytes(
           width: settings.printRegion.width,
           height: settings.printRegion.height,
         };
-      } else if (settings.fitToContent && pdfDoc) {
-        let pageProxy: PDFPageProxy | null = null;
-        try {
-          pageProxy = await pdfDoc.getPage(pageNum);
-          const baseVp = pageProxy.getViewport({ scale: 1 });
-          const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
-          const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
-            pageAnnots,
-            settings.printWhat
-          );
+      } else if (settings.fitToContent) {
+        const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
+        const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
+          pageAnnots,
+          settings.printWhat
+        );
+        if (!shouldRenderPdfPage || canUsePdfium) {
           normCrop = await detectNormCropForPage(
-            pageProxy,
-            baseVp,
+            pageNum,
+            null,
+            { width: visW, height: visH },
             fullDocWIn,
             fullDocHIn,
             shouldRenderPdfPage,
             filteredAnnotations
           );
-        } finally {
-          if (pageProxy && (pageNum < virtualWindow.start || pageNum > virtualWindow.end)) {
+        } else {
+          const fallbackDoc = await ensureFallbackPdfDoc();
+          if (fallbackDoc && !signal.aborted) {
+            let pageProxy: PDFPageProxy | null = null;
             try {
-              pageProxy.cleanup();
-            } catch {
-              // ignore cleanup errors
+              pageProxy = await fallbackDoc.getPage(pageNum);
+              const baseVp = pageProxy.getViewport({ scale: 1 });
+              normCrop = await detectNormCropForPage(
+                pageNum,
+                pageProxy,
+                baseVp,
+                fullDocWIn,
+                fullDocHIn,
+                shouldRenderPdfPage,
+                filteredAnnotations
+              );
+            } finally {
+              if (pageProxy && (pageNum < virtualWindow.start || pageNum > virtualWindow.end)) {
+                try {
+                  pageProxy.cleanup();
+                } catch {
+                  // ignore cleanup errors
+                }
+              }
             }
           }
         }
@@ -568,7 +659,7 @@ export async function buildNativePrintPdfBytes(
         paperWIn,
         paperHIn,
         settings,
-        marginIn,
+        effectiveMarginsIn,
         uniformFitScalePct
       );
 
@@ -631,7 +722,7 @@ export async function buildNativePrintPdfBytes(
             paperWIn,
             paperHIn,
             settings.tileOverlapIn,
-            marginIn
+            effectiveMarginsIn
           )
         : null;
 
@@ -680,8 +771,8 @@ export async function buildNativePrintPdfBytes(
             const sheet = outPdf.addPage([paperWPt, paperHPt]);
             const drawWPt = tileSliceWIn * 72;
             const drawHPt = tileSliceHIn * 72;
-            const drawXPt = marginIn * 72;
-            const drawYPt = paperHPt - marginIn * 72 - drawHPt;
+            const drawXPt = effectiveMarginsIn.left * 72;
+            const drawYPt = paperHPt - effectiveMarginsIn.top * 72 - drawHPt;
             sheet.drawPage(embeddedTile, {
               x: drawXPt,
               y: drawYPt,
@@ -696,7 +787,7 @@ export async function buildNativePrintPdfBytes(
               drawYPt,
               drawWPt,
               drawHPt,
-              marginIn,
+              effectiveMarginsIn,
               true
             );
             if (tileLabelFont) {
@@ -704,7 +795,7 @@ export async function buildNativePrintPdfBytes(
               sheet.drawText(
                 `Page ${pageNum} - Tile ${tileIndex}/${tileGrid.totalTiles} (R${r + 1}/C${c + 1})`,
                 {
-                  x: Math.max(0.12, marginIn) * 72,
+                  x: Math.max(0.12, effectiveMarginsIn.left) * 72,
                   y: Math.max(4, paperHPt - 0.14 * 72),
                   size: 7,
                   font: tileLabelFont,
@@ -733,9 +824,12 @@ export async function buildNativePrintPdfBytes(
           scaledDocHIn,
           paperWIn,
           paperHIn,
-          pagePlacement
+          pagePlacement,
+          effectiveMarginsIn
         );
         const drawXPt = leftIn * 72;
+        // pdf-lib origin is bottom-left; topIn is measured downward from the top physical edge,
+        // so drawYPt = paperHPt - topIn*72 - drawHPt preserves asymmetric top vs. bottom margins.
         const drawYPt = paperHPt - topIn * 72 - drawHPt;
         sheet.drawPage(embeddedPage, {
           x: drawXPt,
@@ -752,7 +846,7 @@ export async function buildNativePrintPdfBytes(
             drawYPt,
             drawWPt,
             drawHPt,
-            marginIn,
+            effectiveMarginsIn,
             false
           );
         }
@@ -832,7 +926,7 @@ export async function buildNativePrintPdfBytes(
     });
     rasterUniformFitScalePct = computeUniformFitScalePct(
       uniformEntries,
-      marginIn,
+      effectiveMarginsIn,
       settings.scaleMode === 'reduce-to-fit'
     );
   }
@@ -865,6 +959,7 @@ export async function buildNativePrintPdfBytes(
       );
 
       const normCrop = await detectNormCropForPage(
+        pageNum,
         page,
         baseVp,
         fullDocWIn,
@@ -898,7 +993,7 @@ export async function buildNativePrintPdfBytes(
         paperWIn,
         paperHIn,
         settings,
-        marginIn,
+        effectiveMarginsIn,
         rasterUniformFitScalePct
       );
 
@@ -1014,7 +1109,7 @@ export async function buildNativePrintPdfBytes(
             paperWIn,
             paperHIn,
             settings.tileOverlapIn,
-            marginIn
+            effectiveMarginsIn
           )
         : null;
       const paperWPt = paperWIn * 72;
@@ -1083,8 +1178,8 @@ export async function buildNativePrintPdfBytes(
               const sheet = outPdf.addPage([paperWPt, paperHPt]);
               const drawWPt = tileSliceWIn * 72;
               const drawHPt = tileSliceHIn * 72;
-              const drawXPt = marginIn * 72;
-              const drawYPt = paperHPt - marginIn * 72 - drawHPt;
+              const drawXPt = effectiveMarginsIn.left * 72;
+              const drawYPt = paperHPt - effectiveMarginsIn.top * 72 - drawHPt;
               sheet.drawImage(embeddedPng, {
                 x: drawXPt,
                 y: drawYPt,
@@ -1099,7 +1194,7 @@ export async function buildNativePrintPdfBytes(
                 drawYPt,
                 drawWPt,
                 drawHPt,
-                marginIn,
+                effectiveMarginsIn,
                 true
               );
               if (tileLabelFont) {
@@ -1107,7 +1202,7 @@ export async function buildNativePrintPdfBytes(
                 sheet.drawText(
                   `Page ${pageNum} - Tile ${tileIndex}/${tileGrid.totalTiles} (R${r + 1}/C${c + 1})`,
                   {
-                    x: Math.max(0.12, marginIn) * 72,
+                    x: Math.max(0.12, effectiveMarginsIn.left) * 72,
                     y: Math.max(4, paperHPt - 0.14 * 72),
                     size: 7,
                     font: tileLabelFont,
@@ -1135,7 +1230,8 @@ export async function buildNativePrintPdfBytes(
           scaledDocHIn,
           paperWIn,
           paperHIn,
-          pagePlacement
+          pagePlacement,
+          effectiveMarginsIn
         );
         const drawXPt = leftIn * 72;
         const drawYPt = paperHPt - topIn * 72 - drawHPt;
@@ -1154,7 +1250,7 @@ export async function buildNativePrintPdfBytes(
             drawYPt,
             drawWPt,
             drawHPt,
-            marginIn,
+            effectiveMarginsIn,
             false
           );
         }

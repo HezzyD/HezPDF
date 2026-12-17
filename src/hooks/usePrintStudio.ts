@@ -11,6 +11,7 @@ import type {
   PdfDocumentTab,
   PrintCustomPaperSize,
   PrintHistoryEntry,
+  PrintMarginSidesIn,
   PrintSettings,
 } from '../types/pdf';
 import {
@@ -33,7 +34,6 @@ import {
   detectInkBoundingBoxNorm,
   filterAnnotationsForPrintWhat,
   getPaperSpecById,
-  getSafePrinterMarginIn,
   resolveEffectivePagePlacement,
   resolvePageEffectiveScalePct,
   resolveSheetDimensionsForPageIn,
@@ -44,6 +44,11 @@ import { getDesktopBridge, type DesktopNativePrintResult } from '../utils/deskto
 import { buildNativePrintPdfBytes } from '../utils/nativePrintPdf';
 import { pageRenderCache } from '../utils/pageRenderCache';
 import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
+import {
+  DEFAULT_PRINTABLE_MARGIN_IN,
+  normalizePrintMarginSidesIn,
+} from '../utils/printMarginSettings';
+import { canUseDesktopPdfiumForPrint } from '../utils/printPdfiumRender';
 import { savePersistedTabState, type TabScopedUiState } from '../utils/appHelpers';
 
 type PrintProgressStage = 'preparing' | 'waiting-printer' | 'spooling';
@@ -344,10 +349,14 @@ export function usePrintStudio({
     pages,
     settings,
     customPaperSizes,
+    marginsIn,
+    marginSource,
   }: {
     pages: number[];
     settings: PrintSettings;
     customPaperSizes: PrintCustomPaperSize[];
+    marginsIn?: PrintMarginSidesIn;
+    marginSource?: 'printer' | 'custom';
   }) => {
     if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isRenderingExactPrint) return;
     const printTargetTabId = activeDocTabId;
@@ -363,7 +372,13 @@ export function usePrintStudio({
         pageRenderCache.isPdfiumAvailable() &&
         desktop?.structuralExtractDoc
     );
-    const needsPdfJsDoc = !canUseRustPrintFastPath || Boolean(settings.fitToContent);
+    const canUsePdfiumForFitToContent = canUseDesktopPdfiumForPrint(
+      printTargetTabId,
+      pdfDocRevisionRef.current
+    );
+    const needsPdfJsDoc =
+      !canUseRustPrintFastPath ||
+      (Boolean(settings.fitToContent) && !canUsePdfiumForFitToContent);
     const doc = needsPdfJsDoc
       ? pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId, 'print-studio-html-print'))
       : pdfDoc;
@@ -381,7 +396,12 @@ export function usePrintStudio({
         : applyPrintSubsetAndReverse(validPages, settings.subset, settings.reversePages);
     if (targetPages.length === 0) return;
 
-    saveLastUsedPrintSettings(viewModeRef.current, settings);
+    saveLastUsedPrintSettings(
+      viewModeRef.current,
+      marginSource === 'printer'
+        ? { ...settings, printerMarginIn: DEFAULT_PRINTABLE_MARGIN_IN }
+        : settings
+    );
 
     printAbortControllerRef.current?.abort();
     const controller = new AbortController();
@@ -417,7 +437,10 @@ export function usePrintStudio({
     const desiredScale = targetDpi / 72;
     const MAX_SIDE_PX = 4096;
     const MAX_CANVAS_PIXELS = 200_000_000; // safely under Chromium's 268M pixel canvas limit
-    const marginIn = getSafePrinterMarginIn(settings.printerMarginIn);
+    const effectiveMarginsIn = normalizePrintMarginSidesIn(
+      marginsIn ?? settings.printerMarginIn,
+      settings.printerMarginIn
+    );
     const pagePlacement = resolveEffectivePagePlacement(settings);
     const isFitScaleMode =
       settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill';
@@ -547,11 +570,13 @@ export function usePrintStudio({
           pdfDoc: doc,
           workingPdfBytes: eagerWorkingBytes,
           docKey: printTargetTabId,
+          docRevision: pdfDocRevisionRef.current,
           hasPendingSanitize,
           pageDimensions,
           getWorkingPdfBytes: resolveFreshWorkingBytes,
           targetPages,
           settings,
+          marginsIn: effectiveMarginsIn,
           customPaperSizes,
           annotations,
           measureSettings,
@@ -719,7 +744,7 @@ export function usePrintStudio({
         });
         htmlUniformFitScalePct = computeUniformFitScalePct(
           uniformEntries,
-          marginIn,
+          effectiveMarginsIn,
           settings.scaleMode === 'reduce-to-fit'
         );
       }
@@ -760,8 +785,8 @@ export function usePrintStudio({
             const detectCanvas = document.createElement('canvas');
             try {
               const detectScale = Math.min(
-                1.5,
-                900 / Math.max(1, baseVp.width, baseVp.height)
+                2.0,
+                1600 / Math.max(1, baseVp.width, baseVp.height)
               );
               const detectVp = page.getViewport({ scale: detectScale });
               detectCanvas.width = Math.max(1, Math.round(detectVp.width));
@@ -829,7 +854,7 @@ export function usePrintStudio({
             paperWIn,
             paperHIn,
             settings,
-            marginIn,
+            effectiveMarginsIn,
             htmlUniformFitScalePct
           );
           if (renderedPages.length === 0) {
@@ -950,7 +975,7 @@ export function usePrintStudio({
                 paperWIn,
                 paperHIn,
                 settings.tileOverlapIn,
-                marginIn
+                effectiveMarginsIn
               )
             : null;
 
@@ -1156,7 +1181,7 @@ export function usePrintStudio({
         .hez-tile-label {
           position: absolute;
           top: 0.06in;
-          left: ${Math.max(0.12, marginIn).toFixed(4)}in;
+          left: ${Math.max(0.12, effectiveMarginsIn.left).toFixed(4)}in;
           font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
           font-size: 7pt;
           color: #64748b;
@@ -1178,13 +1203,14 @@ export function usePrintStudio({
         img.style.width = `${item.scaledDocWIn.toFixed(4)}in`;
         img.style.height = `${item.scaledDocHIn.toFixed(4)}in`;
         const placementOffset = item.isTile
-          ? { leftIn: marginIn, topIn: marginIn }
+          ? { leftIn: effectiveMarginsIn.left, topIn: effectiveMarginsIn.top }
           : computePagePlacementOffsetIn(
               item.scaledDocWIn,
               item.scaledDocHIn,
               item.paperWIn,
               item.paperHIn,
-              pagePlacement
+              pagePlacement,
+              effectiveMarginsIn
             );
         img.style.left = `${placementOffset.leftIn.toFixed(4)}in`;
         img.style.top = `${placementOffset.topIn.toFixed(4)}in`;
@@ -1192,24 +1218,27 @@ export function usePrintStudio({
 
         if (item.isTile) {
           // Subtle corner alignment / cut marks around the tile printable region
-          const m = marginIn;
-          const tileRight = Math.max(m, item.paperWIn - (m + item.scaledDocWIn));
-          const tileBottom = Math.max(m, item.paperHIn - (m + item.scaledDocHIn));
+          const mLeft = effectiveMarginsIn.left;
+          const mTop = effectiveMarginsIn.top;
+          const mRight = effectiveMarginsIn.right;
+          const mBottom = effectiveMarginsIn.bottom;
+          const tileRight = Math.max(mRight, item.paperWIn - (mLeft + item.scaledDocWIn));
+          const tileBottom = Math.max(mBottom, item.paperHIn - (mTop + item.scaledDocHIn));
           const tileCorners: Array<Record<string, string>> = [
             {
-              left: `${m.toFixed(4)}in`,
-              top: `${m.toFixed(4)}in`,
+              left: `${mLeft.toFixed(4)}in`,
+              top: `${mTop.toFixed(4)}in`,
               borderTop: '0.6pt solid #334155',
               borderLeft: '0.6pt solid #334155',
             },
             {
               right: `${tileRight.toFixed(4)}in`,
-              top: `${m.toFixed(4)}in`,
+              top: `${mTop.toFixed(4)}in`,
               borderTop: '0.6pt solid #334155',
               borderRight: '0.6pt solid #334155',
             },
             {
-              left: `${m.toFixed(4)}in`,
+              left: `${mLeft.toFixed(4)}in`,
               bottom: `${tileBottom.toFixed(4)}in`,
               borderBottom: '0.6pt solid #334155',
               borderLeft: '0.6pt solid #334155',

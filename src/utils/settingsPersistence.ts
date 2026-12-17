@@ -1758,6 +1758,7 @@ const VALID_PRINT_SCALE_MODES = new Set<PrintScaleMode>([
   'custom',
   'reduce-to-fit',
   'expand-to-fill',
+  'fit',
 ]);
 const VALID_PRINT_PAGE_PLACEMENTS = new Set<PrintPagePlacement>([
   'top-left',

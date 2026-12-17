@@ -42,7 +42,10 @@ import {
   rotatePdfPages,
 } from '../utils/pdfOperations';
 import { clearBlueprintSheetMetaCache } from '../utils/blueprintSheetIndex';
-import { clearPageDataHubRevision } from '../utils/pageDataHub';
+import {
+  clearPageDataHubRevision,
+  fetchPageUniversalDataViaDesktop,
+} from '../utils/pageDataHub';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { makeUndoBlobKey } from '../utils/undoBlobStore';
 import {
@@ -836,6 +839,8 @@ export function useRotationAndScanFix({
     coarseRotatedCount: number;
     colorCleanedCount: number;
     cancelled: boolean;
+    workingDimensions: Record<number, PageDimension>;
+    pdfiumSyncedRevision: number | null;
   } | null> => {
     const effectiveColorMode: ScanColorMode = options.colorMode ?? 'auto-clean';
     const tabId = options.explicitContext?.tabId ?? activeDocTabId;
@@ -936,6 +941,7 @@ export function useRotationAndScanFix({
     let skippedDeadbandCount = 0;
     let autoRotatedOnlyCount = 0;
     let sumPageMs = 0;
+    let rustPdfiumSyncedRevision: number | null = null;
     const noticesByPage: Record<number, string> = {};
 
     setDeskewJobsByTab((prev) => ({
@@ -1320,13 +1326,16 @@ export function useRotationAndScanFix({
                   );
                   const nextRev = pageRenderCache.getTabRevision(tabId);
                   if (skipEagerPdfJs) {
-                    await pageRenderCache.registerPdfiumDocument({
+                    const regOk = await pageRenderCache.registerPdfiumDocument({
                       docKey: tabId,
                       revision: nextRev,
                       filePath: null,
                       bytes: commitBytes,
                       useDiskPath: false,
                     });
+                    rustPdfiumSyncedRevision = regOk ? nextRev : null;
+                  } else {
+                    rustPdfiumSyncedRevision = null;
                   }
                   clearPageDataHubRevision(tabId, nextRev);
                   invalidateDocSnapTargets(tabId);
@@ -1720,13 +1729,16 @@ export function useRotationAndScanFix({
                 );
                 const nextRev = pageRenderCache.getTabRevision(tabId);
                 if (skipEagerPdfJs) {
-                  await pageRenderCache.registerPdfiumDocument({
+                  const regOk = await pageRenderCache.registerPdfiumDocument({
                     docKey: tabId,
                     revision: nextRev,
                     filePath: null,
                     bytes: commitBytes,
                     useDiskPath: false,
                   });
+                  rustPdfiumSyncedRevision = regOk ? nextRev : null;
+                } else {
+                  rustPdfiumSyncedRevision = null;
                 }
                 clearPageDataHubRevision(tabId, nextRev);
                 invalidateDocSnapTargets(tabId);
@@ -1990,6 +2002,8 @@ export function useRotationAndScanFix({
         coarseRotatedCount,
         colorCleanedCount,
         cancelled: wasCancelled,
+        workingDimensions,
+        pdfiumSyncedRevision: rustPdfiumSyncedRevision,
       };
     } catch (err) {
       console.error('Auto-rotate / straighten failed:', err);
@@ -2081,6 +2095,7 @@ export function useRotationAndScanFix({
 
     setFixScanModalOpen(false);
     let latestBytes = pdfBytesRef.current ?? pdfBytes;
+    let priorScanFixRes: Awaited<ReturnType<typeof estimateAndStraightenPages>> = null;
 
     if (params.runOrientation || params.runDeskew || effectiveColorMode !== 'none') {
       const res = await estimateAndStraightenPages(targetPages, {
@@ -2090,42 +2105,156 @@ export function useRotationAndScanFix({
       });
       if (!res || res.cancelled) return;
       if (!docTabsRef.current.some((t) => t.id === targetTabId)) return;
+      priorScanFixRes = res;
       latestBytes = res.workingBytes;
     }
 
     if (params.runDetectLines && !params.runDeskew) {
-      if (!docTabsRef.current.some((t) => t.id === targetTabId)) return;
+      const currentTab = docTabsRef.current.find((t) => t.id === targetTabId);
+      if (!currentTab) return;
       setIsBusy(true);
       let tempLoadingTask: ReturnType<typeof createPdfJsLoadingTask> | null = null;
-      try {
-        let docForLines =
-          !params.runOrientation
-            ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId, 'scan-fix-detect-lines'))
-            : null;
-        if (params.runOrientation || !docForLines) {
-          if (!latestBytes) {
-            latestBytes = await awaitTabSanitizationIfPending(targetTabId, 'detecting lines');
+      let fallbackDocPromise: Promise<PDFDocumentProxy | null> | null = null;
+      const didMutateBytesInFixScan = Boolean(
+        priorScanFixRes &&
+          (priorScanFixRes.coarseRotatedCount > 0 ||
+            priorScanFixRes.straightenedCount > 0 ||
+            priorScanFixRes.colorCleanedCount > 0)
+      );
+      const getFallbackDocForLines = (): Promise<PDFDocumentProxy | null> => {
+        if (fallbackDocPromise) return fallbackDocPromise;
+        fallbackDocPromise = (async () => {
+          let docForLines =
+            !params.runOrientation && !didMutateBytesInFixScan
+              ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId, 'scan-fix-detect-lines'))
+              : null;
+          if (params.runOrientation || didMutateBytesInFixScan || !docForLines) {
+            if (!latestBytes) {
+              latestBytes = await awaitTabSanitizationIfPending(targetTabId, 'detecting lines');
+            }
+            if (!latestBytes && ensureTabBytesSyncedFromRust) {
+              latestBytes = await ensureTabBytesSyncedFromRust(targetTabId);
+            }
+            if (!latestBytes) {
+              return null;
+            }
+            tempLoadingTask = createPdfJsLoadingTask(latestBytes);
+            docForLines = await tempLoadingTask.promise;
           }
-          if (!latestBytes) {
+          return docForLines;
+        })();
+        return fallbackDocPromise;
+      };
+
+      try {
+        const desktop = getDesktopBridge();
+        const hasPendingBgSanitize = Boolean(bgSanitizePromisesRef?.current[targetTabId]);
+        const currentTabRev = pageRenderCache.getTabRevision(targetTabId);
+        let pdfiumActiveRevision: number | null = null;
+        if (
+          pageRenderCache.isPdfiumAvailable() &&
+          Boolean(desktop?.renderPageRgba) &&
+          !hasPendingBgSanitize &&
+          currentTabRev > 0
+        ) {
+          if (didMutateBytesInFixScan) {
+            // Prior orientation / color-clean mutated bytes in JS during this Fix Scan run.
+            // Only use native PDFium when estimateAndStraightenPages confirmed synchronous
+            // re-registration of the post-mutation bytes at the exact current tab revision.
+            if (
+              priorScanFixRes?.pdfiumSyncedRevision === currentTabRev &&
+              pageRenderCache.isPdfiumDocRegistered(targetTabId, currentTabRev)
+            ) {
+              pdfiumActiveRevision = currentTabRev;
+            }
+          } else {
+            const registeredRev = pageRenderCache.getPdfiumDocRevision(
+              targetTabId,
+              currentTabRev
+            );
+            if (registeredRev === currentTabRev) {
+              const isReady =
+                pageRenderCache.isPdfiumDocRegistered(targetTabId, currentTabRev) ||
+                ((await pageRenderCache.waitForPdfiumDocRegistered(
+                  targetTabId,
+                  currentTabRev
+                )) &&
+                  pageRenderCache.isPdfiumDocRegistered(targetTabId, currentTabRev));
+              if (isReady) {
+                pdfiumActiveRevision = currentTabRev;
+              }
+            }
+          }
+        }
+
+        const knownNumPages = currentTab.numPages || numPages;
+        let totalDetected = 0;
+        let processedPages = 0;
+
+        if (pdfiumActiveRevision !== null && knownNumPages > 0) {
+          const activeRev = pdfiumActiveRevision;
+          for (const pageNum of targetPages) {
+            if (pageNum < 1 || pageNum > knownNumPages) continue;
+            let pageDim: { width: number; height: number } | null =
+              priorScanFixRes?.workingDimensions?.[pageNum] ??
+              pageDimensionsRef.current[pageNum] ??
+              currentTab.pageDimensions?.[pageNum] ??
+              pageRenderCache.getKnownPageDimensions(targetTabId, pageNum) ??
+              null;
+            if (!pageDim || !(pageDim.width > 0) || !(pageDim.height > 0)) {
+              const universalData = await fetchPageUniversalDataViaDesktop(
+                targetTabId,
+                activeRev,
+                pageNum
+              ).catch(() => null);
+              if (universalData && universalData.width > 0 && universalData.height > 0) {
+                pageDim = { width: universalData.width, height: universalData.height };
+              }
+            }
+            const lines = await getOcrGeometryEngine().detectLines({
+              docKey: targetTabId,
+              pageNumber: pageNum,
+              ...(pageDim && pageDim.width > 0 && pageDim.height > 0
+                ? {
+                    pdfiumSource: {
+                      docKey: targetTabId,
+                      revision: activeRev,
+                      pageIndex: pageNum - 1,
+                      pageWidthPt: pageDim.width,
+                      pageHeightPt: pageDim.height,
+                      tier: 'l2',
+                    },
+                  }
+                : {}),
+              resolveFallbackPage: async () => {
+                const doc = await getFallbackDocForLines();
+                if (!doc || pageNum < 1 || pageNum > doc.numPages) return null;
+                return await doc.getPage(pageNum);
+              },
+              force: true,
+            });
+            handleDetectedRasterLines(pageNum, lines);
+            totalDetected += lines.length;
+            processedPages += 1;
+          }
+        } else {
+          const docForLines = await getFallbackDocForLines();
+          if (!docForLines) {
             showToast('Could not read document bytes for line detection.');
             return;
           }
-          tempLoadingTask = createPdfJsLoadingTask(latestBytes);
-          docForLines = await tempLoadingTask.promise;
-        }
-        let totalDetected = 0;
-        let processedPages = 0;
-        for (const pageNum of targetPages) {
-          if (pageNum < 1 || pageNum > docForLines.numPages) continue;
-          const page = await docForLines.getPage(pageNum);
-          const lines = await getOcrGeometryEngine().detectLines({
-            docKey: targetTabId,
-            page,
-            force: true,
-          });
-          handleDetectedRasterLines(pageNum, lines);
-          totalDetected += lines.length;
-          processedPages += 1;
+          for (const pageNum of targetPages) {
+            if (pageNum < 1 || pageNum > docForLines.numPages) continue;
+            const page = await docForLines.getPage(pageNum);
+            const lines = await getOcrGeometryEngine().detectLines({
+              docKey: targetTabId,
+              page,
+              force: true,
+            });
+            handleDetectedRasterLines(pageNum, lines);
+            totalDetected += lines.length;
+            processedPages += 1;
+          }
         }
         showToast(
           `Detected ${totalDetected} line(s) across ${processedPages} page${
@@ -2136,8 +2265,9 @@ export function useRotationAndScanFix({
         console.error('Line detection failed:', err);
         showToast('Could not detect raster lines on selected pages.');
       } finally {
-        if (tempLoadingTask) {
-          void tempLoadingTask.destroy().catch(() => {});
+        const taskToDestroy = tempLoadingTask as ReturnType<typeof createPdfJsLoadingTask> | null;
+        if (taskToDestroy) {
+          void taskToDestroy.destroy().catch(() => {});
         }
         setIsBusy(false);
       }

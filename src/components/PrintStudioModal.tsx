@@ -89,6 +89,7 @@ import {
 } from '../utils/desktopBridge';
 import { fetchPageUniversalDataViaDesktop, getPageUniversalData } from '../utils/pageDataHub';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
+import { renderPrintPageViaPdfiumToCanvas } from '../utils/printPdfiumRender';
 
 async function tryResolvePdfiumPageDimsPt(
   tabId: string,
@@ -110,115 +111,6 @@ async function tryResolvePdfiumPageDimsPt(
     return { width: desktopData.width, height: desktopData.height };
   }
   return null;
-}
-
-async function tryRenderPdfiumToCanvas(params: {
-  tabId: string;
-  docRevision: number;
-  pageNumber: number;
-  fullWidthPx: number;
-  fullHeightPx: number;
-  clip?: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    dstX?: number;
-    dstY?: number;
-    dstW?: number;
-    dstH?: number;
-  };
-  ctx: CanvasRenderingContext2D;
-  canvasW: number;
-  canvasH: number;
-  tier?: 'fg' | 'l2';
-  isCancelled?: () => boolean;
-}): Promise<boolean> {
-  if (!params.tabId || !pageRenderCache.isPdfiumAvailable()) return false;
-  const desktop = getDesktopBridge();
-  if (!desktop?.renderPageRgba) return false;
-  let bmp: ImageBitmap | null = null;
-  try {
-    let activeRev = pageRenderCache.getPdfiumDocRevision(params.tabId, params.docRevision);
-    const registered =
-      pageRenderCache.isPdfiumDocRegistered(params.tabId, activeRev) ||
-      (await pageRenderCache.waitForPdfiumDocRegistered(params.tabId, activeRev));
-    if (!registered || params.isCancelled?.()) return false;
-    activeRev = pageRenderCache.getPdfiumDocRevision(params.tabId, params.docRevision);
-
-    const fullW = Math.max(1, Math.round(params.fullWidthPx));
-    const fullH = Math.max(1, Math.round(params.fullHeightPx));
-    const clip = params.clip;
-    const clipX = clip ? Math.max(0, Math.min(fullW - 1, Math.floor(clip.x))) : undefined;
-    const clipY = clip ? Math.max(0, Math.min(fullH - 1, Math.floor(clip.y))) : undefined;
-    const clipW =
-      clip && clipX !== undefined
-        ? Math.max(1, Math.min(fullW - clipX, Math.round(clip.w)))
-        : undefined;
-    const clipH =
-      clip && clipY !== undefined
-        ? Math.max(1, Math.min(fullH - clipY, Math.round(clip.h)))
-        : undefined;
-
-    bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
-      docKey: params.tabId,
-      revision: activeRev,
-      pageIndex: Math.max(0, params.pageNumber - 1),
-      widthPx: fullW,
-      heightPx: fullH,
-      ...(clipX !== undefined && clipY !== undefined && clipW !== undefined && clipH !== undefined
-        ? { clipX, clipY, clipW, clipH }
-        : {}),
-      tier: params.tier ?? 'fg',
-    });
-    pageRenderCache.recordPdfiumRender();
-    if (params.isCancelled?.()) return true;
-
-    const isWhiteSentinel = Boolean(
-      clipW !== undefined &&
-        clipH !== undefined &&
-        bmp.width <= 1 &&
-        bmp.height <= 1 &&
-        (clipW > 2 || clipH > 2)
-    );
-    if (!isWhiteSentinel) {
-      const isFullPageBitmap = Boolean(
-        clipX !== undefined &&
-          clipY !== undefined &&
-          clipW !== undefined &&
-          clipH !== undefined &&
-          bmp.width >= fullW - 2 &&
-          bmp.height >= fullH - 2 &&
-          (clipW < fullW - 2 || clipH < fullH - 2)
-      );
-      const srcX = isFullPageBitmap && clipX !== undefined ? clipX : 0;
-      const srcY = isFullPageBitmap && clipY !== undefined ? clipY : 0;
-      const srcW =
-        isFullPageBitmap && clipW !== undefined
-          ? Math.max(1, Math.min(clipW, bmp.width - srcX))
-          : Math.max(1, bmp.width);
-      const srcH =
-        isFullPageBitmap && clipH !== undefined
-          ? Math.max(1, Math.min(clipH, bmp.height - srcY))
-          : Math.max(1, bmp.height);
-      const dstX = clip?.dstX ?? 0;
-      const dstY = clip?.dstY ?? 0;
-      const dstW = clip?.dstW ?? params.canvasW;
-      const dstH = clip?.dstH ?? params.canvasH;
-      params.ctx.drawImage(bmp, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
-    }
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (bmp) {
-      try {
-        bmp.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
 }
 
 export const PRINTABLE_MARGIN_IN = 0.18;
@@ -414,20 +306,35 @@ export function computePagePlacementOffsetIn(
   contentHIn: number,
   paperWIn: number,
   paperHIn: number,
-  placement: PrintPagePlacement
+  placement: PrintPagePlacement,
+  marginsIn?: PrintMarginSidesIn
 ): { leftIn: number; topIn: number } {
-  let leftIn = 0;
+  const m = marginsIn
+    ? normalizeMarginSidesIn(marginsIn)
+    : { top: 0, right: 0, bottom: 0, left: 0 };
+  const printableW = Math.max(0, paperWIn - (m.left + m.right));
+  const printableH = Math.max(0, paperHIn - (m.top + m.bottom));
+
+  let leftIn = m.left;
   if (placement === 'top-center' || placement === 'center' || placement === 'bottom-center') {
-    leftIn = (paperWIn - contentWIn) / 2;
-  } else if (placement === 'top-right' || placement === 'middle-right' || placement === 'bottom-right') {
-    leftIn = paperWIn - contentWIn;
+    leftIn = m.left + (printableW - contentWIn) / 2;
+  } else if (
+    placement === 'top-right' ||
+    placement === 'middle-right' ||
+    placement === 'bottom-right'
+  ) {
+    leftIn = m.left + printableW - contentWIn;
   }
 
-  let topIn = 0;
+  let topIn = m.top;
   if (placement === 'middle-left' || placement === 'center' || placement === 'middle-right') {
-    topIn = (paperHIn - contentHIn) / 2;
-  } else if (placement === 'bottom-left' || placement === 'bottom-center' || placement === 'bottom-right') {
-    topIn = paperHIn - contentHIn;
+    topIn = m.top + (printableH - contentHIn) / 2;
+  } else if (
+    placement === 'bottom-left' ||
+    placement === 'bottom-center' ||
+    placement === 'bottom-right'
+  ) {
+    topIn = m.top + printableH - contentHIn;
   }
 
   return { leftIn, topIn };
@@ -608,8 +515,13 @@ export function resolvePageEffectiveScalePct(
   uniformFitScalePct?: number | null
 ): number {
   if (settings.scaleMode === 'original') return 100;
-  if (settings.scaleMode === 'reduce-to-fit' || settings.scaleMode === 'expand-to-fill') {
+  if (
+    settings.scaleMode === 'reduce-to-fit' ||
+    settings.scaleMode === 'expand-to-fill' ||
+    settings.scaleMode === 'fit'
+  ) {
     if (
+      settings.scaleMode !== 'fit' &&
       settings.consistentScaleAcrossPages &&
       typeof uniformFitScalePct === 'number' &&
       Number.isFinite(uniformFitScalePct) &&
@@ -722,11 +634,18 @@ export function detectInkBoundingBoxNorm(
 
   if (maxX < minX || maxY < minY) return null;
 
-  // Zero-buffer ink bounds clamped strictly to [0, 1] page bounds
-  const nx1 = Math.max(0, Math.min(1, minX / w));
-  const ny1 = Math.max(0, Math.min(1, minY / h));
-  const nx2 = Math.max(nx1, Math.min(1, (maxX + 1) / w));
-  const ny2 = Math.max(ny1, Math.min(1, (maxY + 1) / h));
+  // Add a 4 px safety margin pad around detected ink bounds (clamped to [0, 1])
+  // so thin anti-aliased CAD hairlines and blueprint borders are not shaved off.
+  const padPx = 4;
+  const paddedMinX = Math.max(0, minX - padPx);
+  const paddedMinY = Math.max(0, minY - padPx);
+  const paddedMaxX = Math.min(w, maxX + 1 + padPx);
+  const paddedMaxY = Math.min(h, maxY + 1 + padPx);
+
+  const nx1 = Math.max(0, Math.min(1, paddedMinX / w));
+  const ny1 = Math.max(0, Math.min(1, paddedMinY / h));
+  const nx2 = Math.max(nx1, Math.min(1, paddedMaxX / w));
+  const ny2 = Math.max(ny1, Math.min(1, paddedMaxY / h));
 
   return {
     x: nx1,
@@ -862,8 +781,8 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   docHIn,
   paperWIn,
   paperHIn,
-  printerMarginIn: _printerMarginIn,
-  marginsIn: _marginsIn,
+  printerMarginIn,
+  marginsIn,
   effectiveScalePct,
   pagePlacement,
   grayscale,
@@ -926,12 +845,14 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   const imgWidthPct = (scaledDocWIn / Math.max(0.1, surfaceWIn)) * 100;
   const imgHeightPct = (scaledDocHIn / Math.max(0.1, surfaceHIn)) * 100;
 
+  const effectiveMargins = normalizeMarginSidesIn(marginsIn ?? printerMarginIn);
   const { leftIn: placementLeftIn, topIn: placementTopIn } = computePagePlacementOffsetIn(
     scaledDocWIn,
     scaledDocHIn,
     surfaceWIn,
     surfaceHIn,
-    pagePlacement
+    pagePlacement,
+    showTiledPoster ? undefined : effectiveMargins
   );
   const imgLeftPct = showTiledPoster ? 0 : (placementLeftIn / Math.max(0.1, surfaceWIn)) * 100;
   const imgTopPct = showTiledPoster ? 0 : (placementTopIn / Math.max(0.1, surfaceHIn)) * 100;
@@ -1925,18 +1846,21 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
               if (!ctx) return;
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
-              renderedRegionBase = await tryRenderPdfiumToCanvas({
-                tabId,
-                docRevision,
-                pageNumber,
-                fullWidthPx: targetW,
-                fullHeightPx: targetH,
-                ctx,
-                canvasW: canvas.width,
-                canvasH: canvas.height,
-                tier: 'fg',
-                isCancelled: () => cancelled,
-              });
+              renderedRegionBase = Boolean(
+                await renderPrintPageViaPdfiumToCanvas({
+                  docKey: tabId,
+                  docRevision,
+                  pageNumber,
+                  fullWidthPx: targetW,
+                  fullHeightPx: targetH,
+                  targetCanvas: canvas,
+                  targetCtx: ctx,
+                  canvasW: canvas.width,
+                  canvasH: canvas.height,
+                  tier: 'fg',
+                  isCancelled: () => cancelled,
+                })
+              );
               if (cancelled) return;
               if (renderedRegionBase && filteredAnnotations.length > 0) {
                 await drawAnnotationsOnThumbnailCanvas({
@@ -2196,28 +2120,31 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
             const clipW = Math.max(1, clipRight - clipX);
             const clipH = Math.max(1, clipBottom - clipY);
 
-            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
-              tabId,
-              docRevision,
-              pageNumber,
-              fullWidthPx: fullW,
-              fullHeightPx: fullH,
-              clip: {
-                x: clipX,
-                y: clipY,
-                w: clipW,
-                h: clipH,
-                dstX: clipX - originPtX * renderScale,
-                dstY: clipY - originPtY * renderScale,
-                dstW: clipW,
-                dstH: clipH,
-              },
-              ctx,
-              canvasW,
-              canvasH,
-              tier: 'fg',
-              isCancelled: () => cancelled,
-            });
+            const renderedViaPdfium = Boolean(
+              await renderPrintPageViaPdfiumToCanvas({
+                docKey: tabId,
+                docRevision,
+                pageNumber,
+                fullWidthPx: fullW,
+                fullHeightPx: fullH,
+                clip: {
+                  x: clipX,
+                  y: clipY,
+                  w: clipW,
+                  h: clipH,
+                  dstX: clipX - originPtX * renderScale,
+                  dstY: clipY - originPtY * renderScale,
+                  dstW: clipW,
+                  dstH: clipH,
+                },
+                targetCanvas: tempCanvas,
+                targetCtx: ctx,
+                canvasW,
+                canvasH,
+                tier: 'fg',
+                isCancelled: () => cancelled,
+              })
+            );
             if (cancelled) return;
 
             if (!renderedViaPdfium) {
@@ -3544,6 +3471,8 @@ export interface PrintStudioModalProps {
     pages: number[];
     settings: PrintSettings;
     customPaperSizes: PrintCustomPaperSize[];
+    marginsIn: PrintMarginSidesIn;
+    marginSource?: 'printer' | 'custom';
   }) => void;
   onClose: () => void;
 }
@@ -3881,12 +3810,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     });
   }, [open, openAdvancedNonce, initialFocusSection]);
 
-  // Sync scaleDraft when customScalePct changes externally (preset load, Fit/Expand/Region helpers)
-  useEffect(() => {
-    if (!scaleInputFocusedRef.current) {
-      setScaleDraft(formatScaleNumber(settings.customScalePct));
-    }
-  }, [settings.customScalePct]);
+  // (scaleDraft sync moved below effectiveScalePct declaration so scaleMode === 'fit' tracks dynamic scale)
 
   // Sync copiesDraft when copies changes externally
   useEffect(() => {
@@ -4024,7 +3948,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (Math.abs((cur.tileOverlapIn ?? 0.25) - (base.tileOverlapIn ?? 0.25)) > 0.0005) {
       return true;
     }
-    if (Math.abs((cur.printerMarginIn ?? 0.18) - (base.printerMarginIn ?? 0.18)) > 0.0005) {
+    if (
+      printMarginSettings.source === 'custom' &&
+      Math.abs((cur.printerMarginIn ?? 0.18) - (base.printerMarginIn ?? 0.18)) > 0.0005
+    ) {
       return true;
     }
     if (Boolean(cur.autoRotate) !== Boolean(base.autoRotate)) return true;
@@ -4074,6 +4001,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     selectedDesktopPrinter,
     lastUsedSettings,
     systemDefaultPrinterName,
+    printMarginSettings.source,
   ]);
 
   // Dynamically sync hardware margins, paper tray validity, and duplex whenever the active printer changes
@@ -4860,6 +4788,17 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     ]
   );
 
+  // Sync scaleDraft when customScalePct or dynamic 'fit' scale changes externally
+  useEffect(() => {
+    if (!scaleInputFocusedRef.current) {
+      setScaleDraft(
+        formatScaleNumber(
+          settings.scaleMode === 'fit' ? effectiveScalePct : settings.customScalePct
+        )
+      );
+    }
+  }, [settings.scaleMode, settings.customScalePct, effectiveScalePct]);
+
   const activePageReducePct = useMemo(
     () => computeSinglePageFitScalePct(docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn, true),
     [docWIn, docHIn, paperWIn, paperHIn, resolvedMarginsIn]
@@ -4987,36 +4926,45 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
         const pWIn = Math.max(0.1, baseWidthPt / 72);
         const pHIn = Math.max(0.1, baseHeightPt / 72);
-        const maxSampleSide = 900;
-        const sampleScale = Math.min(1.5, maxSampleSide / Math.max(1, baseWidthPt, baseHeightPt));
+        const maxSampleSide = 1600;
+        const sampleScale = Math.min(2.0, maxSampleSide / Math.max(1, baseWidthPt, baseHeightPt));
         const targetW = Math.max(1, Math.round(baseWidthPt * sampleScale));
         const targetH = Math.max(1, Math.round(baseHeightPt * sampleScale));
 
         if (shouldRenderPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
           try {
             decodedBitmap = await createImageBitmap(cachedBlob);
-            const scaleDown = Math.min(
-              1,
-              maxSampleSide / Math.max(1, decodedBitmap.width, decodedBitmap.height)
-            );
-            canvas.width = Math.max(1, Math.round(decodedBitmap.width * scaleDown));
-            canvas.height = Math.max(1, Math.round(decodedBitmap.height * scaleDown));
-            const ctx = canvas.getContext('2d', { willReadFrequently: true });
-            if (ctx) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-              ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
-              if (filteredAnnotations.length > 0) {
-                await drawAnnotationsOnThumbnailCanvas({
-                  ctx,
-                  pageAnnotations: filteredAnnotations,
-                  canvasWidth: canvas.width,
-                  canvasHeight: canvas.height,
-                  baseWidthPt,
-                  baseHeightPt,
-                  measureSettings,
-                  distanceScale,
-                });
+            const cachedMaxSide = Math.max(decodedBitmap.width, decodedBitmap.height);
+            const targetMaxSide = Math.max(targetW, targetH);
+            if (cachedMaxSide < targetMaxSide * 0.85) {
+              // Cached preview is too low-resolution for thin CAD hairlines; re-render at 1600px cap
+              try {
+                decodedBitmap.close();
+              } catch {
+                // ignore
+              }
+              decodedBitmap = null;
+            } else {
+              const scaleDown = Math.min(1, maxSampleSide / Math.max(1, cachedMaxSide));
+              canvas.width = Math.max(1, Math.round(decodedBitmap.width * scaleDown));
+              canvas.height = Math.max(1, Math.round(decodedBitmap.height * scaleDown));
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
+                if (filteredAnnotations.length > 0) {
+                  await drawAnnotationsOnThumbnailCanvas({
+                    ctx,
+                    pageAnnotations: filteredAnnotations,
+                    canvasWidth: canvas.width,
+                    canvasHeight: canvas.height,
+                    baseWidthPt,
+                    baseHeightPt,
+                    measureSettings,
+                    distanceScale,
+                  });
+                }
               }
             }
           } catch {
@@ -5033,17 +4981,21 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
-              tabId,
-              docRevision,
-              pageNumber: targetPageNum,
-              fullWidthPx: targetW,
-              fullHeightPx: targetH,
-              ctx,
-              canvasW: canvas.width,
-              canvasH: canvas.height,
-              tier: 'l2',
-            });
+            const renderedViaPdfium = Boolean(
+              await renderPrintPageViaPdfiumToCanvas({
+                docKey: tabId,
+                docRevision,
+                pageNumber: targetPageNum,
+                fullWidthPx: targetW,
+                fullHeightPx: targetH,
+                targetCanvas: canvas,
+                targetCtx: ctx,
+                canvasW: canvas.width,
+                canvasH: canvas.height,
+                willReadFrequently: true,
+                tier: 'l2',
+              })
+            );
 
             if (!renderedViaPdfium) {
               if (!page) {
@@ -5282,28 +5234,31 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             const clipW = Math.max(1, clipRight - clipX);
             const clipH = Math.max(1, clipBottom - clipY);
 
-            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
-              tabId,
-              docRevision,
-              pageNumber: activePreviewPage,
-              fullWidthPx: fullW,
-              fullHeightPx: fullH,
-              clip: {
-                x: clipX,
-                y: clipY,
-                w: clipW,
-                h: clipH,
-                dstX: clipX - originXPx,
-                dstY: clipY - originYPx,
-                dstW: clipW,
-                dstH: clipH,
-              },
-              ctx,
-              canvasW: canvas.width,
-              canvasH: canvas.height,
-              tier: 'fg',
-              isCancelled: () => cancelled,
-            });
+            const renderedViaPdfium = Boolean(
+              await renderPrintPageViaPdfiumToCanvas({
+                docKey: tabId,
+                docRevision,
+                pageNumber: activePreviewPage,
+                fullWidthPx: fullW,
+                fullHeightPx: fullH,
+                clip: {
+                  x: clipX,
+                  y: clipY,
+                  w: clipW,
+                  h: clipH,
+                  dstX: clipX - originXPx,
+                  dstY: clipY - originYPx,
+                  dstW: clipW,
+                  dstH: clipH,
+                },
+                targetCanvas: canvas,
+                targetCtx: ctx,
+                canvasW: canvas.width,
+                canvasH: canvas.height,
+                tier: 'fg',
+                isCancelled: () => cancelled,
+              })
+            );
             if (cancelled) return;
 
             if (!renderedViaPdfium) {
@@ -5407,18 +5362,21 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
-              tabId,
-              docRevision,
-              pageNumber: activePreviewPage,
-              fullWidthPx: targetW,
-              fullHeightPx: targetH,
-              ctx,
-              canvasW: canvas.width,
-              canvasH: canvas.height,
-              tier: 'fg',
-              isCancelled: () => cancelled,
-            });
+            const renderedViaPdfium = Boolean(
+              await renderPrintPageViaPdfiumToCanvas({
+                docKey: tabId,
+                docRevision,
+                pageNumber: activePreviewPage,
+                fullWidthPx: targetW,
+                fullHeightPx: targetH,
+                targetCanvas: canvas,
+                targetCtx: ctx,
+                canvasW: canvas.width,
+                canvasH: canvas.height,
+                tier: 'fg',
+                isCancelled: () => cancelled,
+              })
+            );
             if (cancelled) return;
 
             if (!renderedViaPdfium) {
@@ -5603,6 +5561,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         pages: rawRangePages,
         settings: effectiveSettings,
         customPaperSizes: allPaperSizesForCalc,
+        marginsIn: resolvedMarginsIn,
+        marginSource: printMarginSettings.source,
       });
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -5619,6 +5579,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings,
     selectedDesktopPrinter,
     allPaperSizesForCalc,
+    resolvedMarginsIn,
+    printMarginSettings.source,
     snapshotModalScrollPositions,
     onPrint,
   ]);
@@ -5660,25 +5622,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     setScaleFromPrintRegion(false);
     setDetectingInk(true);
     try {
-      const { box, pageWIn, pageHIn } = await sampleInkBoundingBoxForPage(
-        activePreviewPage,
-        settings.printWhat
-      );
+      const { box } = await sampleInkBoundingBoxForPage(activePreviewPage, settings.printWhat);
       const chosenBox: NormRect = box ?? { x: 0, y: 0, width: 1, height: 1 };
       setDetectedInkBox({
         page: activePreviewPage,
         printWhat: settings.printWhat,
         box: chosenBox,
       });
-      const inkWIn = Math.max(0.1, pageWIn * chosenBox.width);
-      const inkHIn = Math.max(0.1, pageHIn * chosenBox.height);
-      const reduceToFitPct = computeFitScalePct(true, pageWIn, pageHIn);
-      const contentFitPct = computeFitScalePct(false, inkWIn, inkHIn);
-      const pct = Number(Math.max(reduceToFitPct, contentFitPct).toFixed(3));
-      setScaleDraft(formatScaleNumber(pct));
       updateSettings({
-        scaleMode: 'custom',
-        customScalePct: pct,
+        scaleMode: 'fit',
         fitToContent: true,
         autoCenter: true,
         pagePlacement: 'center',
@@ -5837,13 +5789,20 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
   };
 
+  const sanitizeSettingsForPersistence = (sourceSettings: PrintSettings): PrintSettings => ({
+    ...sourceSettings,
+    ...(printMarginSettings.source === 'printer'
+      ? { printerMarginIn: DEFAULT_PRINTABLE_MARGIN_IN }
+      : {}),
+  });
+
   const handleConfirmSavePreset = () => {
     const trimmed = presetNameDraft.trim();
     if (!trimmed) return;
     const newPreset: NamedPrintPreset = {
       id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: trimmed,
-      settings: { ...settings },
+      settings: sanitizeSettingsForPersistence(settings),
     };
     const next = [...namedPresets, newPreset];
     setNamedPresets(next);
@@ -5866,7 +5825,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
       selectedDesktopPrinter && !settings.printerName
         ? { ...settings, printerName: selectedDesktopPrinter.name }
         : settings;
-    savePrintDefaults(modeKey, effectiveSettings);
+    savePrintDefaults(modeKey, sanitizeSettingsForPersistence(effectiveSettings));
     setDefaultBaselineVersion((v) => v + 1);
     setDefaultSavedToast(true);
     window.setTimeout(() => setDefaultSavedToast(false), 1800);
@@ -7144,7 +7103,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             type="radio"
                             name="hez-studio-scale"
                             checked={settings.scaleMode === 'custom'}
-                            onChange={() => updateSettings({ scaleMode: 'custom' })}
+                            onChange={() =>
+                              updateSettings({
+                                scaleMode: 'custom',
+                                ...(settings.scaleMode === 'fit'
+                                  ? { customScalePct: effectiveScalePct }
+                                  : {}),
+                              })
+                            }
                             className="accent-blue-600"
                           />
                           <span className="font-medium">Custom Scale</span>
@@ -7238,7 +7204,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             </span>
                             <button
                               type="button"
-                              onClick={() => updateSettings({ fitToContent: false })}
+                              onClick={() =>
+                                updateSettings({
+                                  fitToContent: false,
+                                  ...(settings.scaleMode === 'fit'
+                                    ? { scaleMode: 'reduce-to-fit' }
+                                    : {}),
+                                })
+                              }
                               className="underline hover:text-blue-900 font-medium cursor-pointer"
                             >
                               Reset
@@ -8255,6 +8228,8 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                                 pages: rawRangePages,
                                 settings: effectiveSettings,
                                 customPaperSizes: allPaperSizesForCalc,
+                                marginsIn: resolvedMarginsIn,
+                                marginSource: printMarginSettings.source,
                               });
                             }}
                             className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md shadow-xs disabled:opacity-40 whitespace-nowrap cursor-pointer"
