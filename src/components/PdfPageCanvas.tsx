@@ -287,6 +287,44 @@ interface ZoomTileCacheEntry {
   isInspectPin?: boolean;
 }
 
+function computeEdgeSnappedTileClip(
+  xPt: number,
+  yPt: number,
+  rightPt: number,
+  bottomPt: number,
+  pageWPt: number,
+  pageHPt: number,
+  tileScale: number
+): {
+  fullPageW: number;
+  fullPageH: number;
+  clipX: number;
+  clipY: number;
+  clipW: number;
+  clipH: number;
+  tileW: number;
+  tileH: number;
+} {
+  const fullPageW = Math.max(1, Math.round(pageWPt * tileScale));
+  const fullPageH = Math.max(1, Math.round(pageHPt * tileScale));
+  const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(xPt * tileScale)));
+  const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(yPt * tileScale)));
+  const clipRight = Math.max(clipX + 1, Math.min(fullPageW, Math.round(rightPt * tileScale)));
+  const clipBottom = Math.max(clipY + 1, Math.min(fullPageH, Math.round(bottomPt * tileScale)));
+  const tileW = Math.max(1, clipRight - clipX);
+  const tileH = Math.max(1, clipBottom - clipY);
+  return {
+    fullPageW,
+    fullPageH,
+    clipX,
+    clipY,
+    clipW: tileW,
+    clipH: tileH,
+    tileW,
+    tileH,
+  };
+}
+
 let activeZoomTilesOwnerId: symbol | null = null;
 let activePrefetchOwnerId: symbol | null = null;
 
@@ -7732,14 +7770,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               : rawScale;
           if (tileScale <= adjBaseSafe * 1.02) continue;
 
-          const tileW = Math.max(1, Math.round(item.wPt * tileScale));
-          const tileH = Math.max(1, Math.round(item.hPt * tileScale));
-          const fullPageW = Math.max(1, Math.round(adjBaseW * tileScale));
-          const fullPageH = Math.max(1, Math.round(adjBaseH * tileScale));
-          const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(item.xPt * tileScale)));
-          const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(item.yPt * tileScale)));
-          const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-          const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+          const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+            computeEdgeSnappedTileClip(
+              item.xPt,
+              item.yPt,
+              item.xPt + item.wPt,
+              item.yPt + item.hPt,
+              adjBaseW,
+              adjBaseH,
+              tileScale
+            );
 
           prefetchedTileKeysRef.current.add(`adj:${adjPage}:${item.gx}:${item.gy}`);
           void pageRenderCache.prefetchPdfiumRegion({
@@ -9346,8 +9386,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         reportZoomTilesGpuBytes();
       }
 
+      const maxViewportPhysicalEdge = Math.max(
+        visibleNow.wPt * rawScale,
+        visibleNow.hPt * rawScale,
+        visibleNow.sliceCssW * dpr,
+        visibleNow.sliceCssH * dpr
+      );
+      const tileOverhangPx = Math.max(1280, Math.ceil(TILE_CELL_CSS_PX * dpr * 2));
       const compositeMaxDimPx = pageRenderCache.canUseHighSinglePassCap()
-        ? 4096
+        ? Math.max(4096, Math.min(8192, Math.ceil(maxViewportPhysicalEdge + tileOverhangPx)))
         : MAX_TILE_CANVAS_DIM_PX;
 
       let compMinGx = visMinGx;
@@ -9541,25 +9588,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         for (let i = 0; i < visibleMipmapFallbacks.length; i++) {
           const fb = visibleMipmapFallbacks[i];
           const dx = Math.round((fb.xPt - unionXPt) * compScale);
+          const dxEnd = Math.round((fb.xPt + fb.wPt - unionXPt) * compScale);
           const dy = Math.round((fb.yPt - unionYPt) * compScale);
-          const dw = Math.max(1, Math.round(fb.wPt * compScale));
-          const dh = Math.max(1, Math.round(fb.hPt * compScale));
+          const dyEnd = Math.round((fb.yPt + fb.hPt - unionYPt) * compScale);
+          const dw = Math.max(1, dxEnd - dx);
+          const dh = Math.max(1, dyEnd - dy);
           displayCtx.drawImage(fb.bitmap, dx, dy, dw, dh);
         }
         for (let i = 0; i < visibleInspectFallbacks.length; i++) {
           const insp = visibleInspectFallbacks[i];
           insp.lastUsedAt = nowTs;
           const dx = Math.round((insp.xPt - unionXPt) * compScale);
+          const dxEnd = Math.round((insp.xPt + insp.wPt - unionXPt) * compScale);
           const dy = Math.round((insp.yPt - unionYPt) * compScale);
-          const dw = Math.max(1, Math.round(insp.wPt * compScale));
-          const dh = Math.max(1, Math.round(insp.hPt * compScale));
+          const dyEnd = Math.round((insp.yPt + insp.hPt - unionYPt) * compScale);
+          const dw = Math.max(1, dxEnd - dx);
+          const dh = Math.max(1, dyEnd - dy);
           displayCtx.drawImage(insp.bitmap, dx, dy, dw, dh);
         }
       }
 
-      // 2. Draw freshly rendered 1:1 current-zoom tiles on top
-      displayCtx.imageSmoothingEnabled = true;
-      displayCtx.imageSmoothingQuality = 'low';
+      // 2. Draw freshly rendered current-zoom tiles on top (edge-snapped, 1:1 unsmoothed when exact, high-quality otherwise)
       if (hitEntries.length > 0) {
         pageRenderCache.recordZoomTileGpuHit(hitEntries.length);
       }
@@ -9567,9 +9616,21 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const entry = hitEntries[i];
         entry.lastUsedAt = nowTs;
         const dx = Math.round((entry.xPt - unionXPt) * compScale);
+        const dxEnd = Math.round((entry.xPt + entry.wPt - unionXPt) * compScale);
         const dy = Math.round((entry.yPt - unionYPt) * compScale);
-        const dw = Math.max(1, Math.round(entry.wPt * compScale));
-        const dh = Math.max(1, Math.round(entry.hPt * compScale));
+        const dyEnd = Math.round((entry.yPt + entry.hPt - unionYPt) * compScale);
+        const dw = Math.max(1, dxEnd - dx);
+        const dh = Math.max(1, dyEnd - dy);
+        const isExact1to1 =
+          Math.abs(compScale - entry.tileScale) < 1e-4 &&
+          entry.bitmap.width === dw &&
+          entry.bitmap.height === dh;
+        if (isExact1to1) {
+          displayCtx.imageSmoothingEnabled = false;
+        } else {
+          displayCtx.imageSmoothingEnabled = true;
+          displayCtx.imageSmoothingQuality = 'high';
+        }
         displayCtx.drawImage(entry.bitmap, dx, dy, dw, dh);
       }
 
@@ -9870,14 +9931,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : rawScale;
             if (tileScale <= baseSafe * 1.02) return;
 
-            const tileW = Math.max(1, Math.round(cell.wPt * tileScale));
-            const tileH = Math.max(1, Math.round(cell.hPt * tileScale));
-            const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
-            const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
-            const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(cell.xPt * tileScale)));
-            const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(cell.yPt * tileScale)));
-            const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-            const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+            const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+              computeEdgeSnappedTileClip(
+                cell.xPt,
+                cell.yPt,
+                cell.rightPt,
+                cell.bottomPt,
+                vpBaseW,
+                vpBaseH,
+                tileScale
+              );
 
             prefetchedTileKeysRef.current.add(cellKey);
             let promotedBitmap: ImageBitmap | null = null;
@@ -10009,14 +10072,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             : rawScale;
         if (tileScale <= baseSafe * 1.02) continue;
 
-        const tileW = Math.max(1, Math.round(cell.wPt * tileScale));
-        const tileH = Math.max(1, Math.round(cell.hPt * tileScale));
-        const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
-        const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
-        const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(cell.xPt * tileScale)));
-        const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(cell.yPt * tileScale)));
-        const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-        const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+        const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+          computeEdgeSnappedTileClip(
+            cell.xPt,
+            cell.yPt,
+            cell.rightPt,
+            cell.bottomPt,
+            vpBaseW,
+            vpBaseH,
+            tileScale
+          );
 
         prefetchedTileKeysRef.current.add(`${gx}:${gy}`);
         void pageRenderCache.prefetchPdfiumRegion({
@@ -10372,20 +10437,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         : rawScale;
                     if (tileScale <= baseSafe * 1.02) return;
 
-                    const tileW = Math.max(1, Math.round(regionWPt * tileScale));
-                    const tileH = Math.max(1, Math.round(regionHPt * tileScale));
-                    const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
-                    const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
-                    const clipX = Math.max(
-                      0,
-                      Math.min(fullPageW - 1, Math.round(regionXPt * tileScale))
-                    );
-                    const clipY = Math.max(
-                      0,
-                      Math.min(fullPageH - 1, Math.round(regionYPt * tileScale))
-                    );
-                    const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-                    const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+                    const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+                      computeEdgeSnappedTileClip(
+                        regionXPt,
+                        regionYPt,
+                        regionRightPt,
+                        regionBottomPt,
+                        vpBaseW,
+                        vpBaseH,
+                        tileScale
+                      );
 
                     const tileRenderStart = performance.now();
                     let chunkPdfiumBitmap: ImageBitmap | null = null;
@@ -10532,8 +10593,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : rawScale;
             if (tileScale <= baseSafe * 1.02) continue;
 
-            const tileW = Math.max(1, Math.round(regionWPt * tileScale));
-            const tileH = Math.max(1, Math.round(regionHPt * tileScale));
+            const { fullPageW, fullPageH, clipX, clipY, clipW, clipH, tileW, tileH } =
+              computeEdgeSnappedTileClip(
+                regionXPt,
+                regionYPt,
+                regionRightPt,
+                regionBottomPt,
+                vpBaseW,
+                vpBaseH,
+                tileScale
+              );
             const tileVp = page
               ? page.getViewport({
                   scale: tileScale,
@@ -10559,18 +10628,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
               if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
                 if (isCancelled()) return;
-                const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
-                const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
-                const clipX = Math.max(
-                  0,
-                  Math.min(fullPageW - 1, Math.round(regionXPt * tileScale))
-                );
-                const clipY = Math.max(
-                  0,
-                  Math.min(fullPageH - 1, Math.round(regionYPt * tileScale))
-                );
-                const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-                const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
                 try {
                   chunkPdfiumBitmap = await renderPageToImageBitmapViaPdfium({
                     docKey,
@@ -10854,8 +10911,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           return;
         }
 
-        const tileW = Math.max(1, Math.round(regionWPt * tileScale));
-        const tileH = Math.max(1, Math.round(regionHPt * tileScale));
+        const { fullPageW, fullPageH, clipX, clipY, clipW, clipH, tileW, tileH } =
+          computeEdgeSnappedTileClip(
+            regionXPt,
+            regionYPt,
+            regionRightPt,
+            regionBottomPt,
+            vpBaseW,
+            vpBaseH,
+            tileScale
+          );
         const tileVp = page
           ? page.getViewport({
               scale: tileScale,
@@ -10881,18 +10946,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
           if (await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision)) {
             if (isCancelled()) return;
-            const fullPageW = Math.max(1, Math.round(vpBaseW * tileScale));
-            const fullPageH = Math.max(1, Math.round(vpBaseH * tileScale));
-            const clipX = Math.max(
-              0,
-              Math.min(fullPageW - 1, Math.round(regionXPt * tileScale))
-            );
-            const clipY = Math.max(
-              0,
-              Math.min(fullPageH - 1, Math.round(regionYPt * tileScale))
-            );
-            const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-            const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
             try {
               fallbackPdfiumBitmap = await renderPageToImageBitmapViaPdfium({
                 docKey,
@@ -11458,14 +11511,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 : inspectRawScale;
             if (tileScale <= inspectBaseSafeScale * 1.02) return;
 
-            const tileW = Math.max(1, Math.round(item.wPt * tileScale));
-            const tileH = Math.max(1, Math.round(item.hPt * tileScale));
-            const fullPageW = Math.max(1, Math.round(safeBaseW * tileScale));
-            const fullPageH = Math.max(1, Math.round(safeBaseH * tileScale));
-            const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(item.xPt * tileScale)));
-            const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(item.yPt * tileScale)));
-            const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-            const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+            const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+              computeEdgeSnappedTileClip(
+                item.xPt,
+                item.yPt,
+                item.xPt + item.wPt,
+                item.yPt + item.hPt,
+                safeBaseW,
+                safeBaseH,
+                tileScale
+              );
 
             let bmp: ImageBitmap | null = null;
             try {
@@ -11568,14 +11623,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             : inspectRawScale;
         if (tileScale <= inspectBaseSafeScale * 1.02) continue;
 
-        const tileW = Math.max(1, Math.round(item.wPt * tileScale));
-        const tileH = Math.max(1, Math.round(item.hPt * tileScale));
-        const fullPageW = Math.max(1, Math.round(safeBaseW * tileScale));
-        const fullPageH = Math.max(1, Math.round(safeBaseH * tileScale));
-        const clipX = Math.max(0, Math.min(fullPageW - 1, Math.round(item.xPt * tileScale)));
-        const clipY = Math.max(0, Math.min(fullPageH - 1, Math.round(item.yPt * tileScale)));
-        const clipW = Math.max(1, Math.min(fullPageW - clipX, tileW));
-        const clipH = Math.max(1, Math.min(fullPageH - clipY, tileH));
+        const { fullPageW, fullPageH, clipX, clipY, clipW, clipH } =
+          computeEdgeSnappedTileClip(
+            item.xPt,
+            item.yPt,
+            item.xPt + item.wPt,
+            item.yPt + item.hPt,
+            safeBaseW,
+            safeBaseH,
+            tileScale
+          );
 
         void pageRenderCache.prefetchPdfiumRegion({
           docKey,
