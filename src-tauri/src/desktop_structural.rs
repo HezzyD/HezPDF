@@ -1,5 +1,6 @@
 use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, NEXT_TEMP_DOC_ID};
-use lopdf::{Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -9,6 +10,81 @@ use std::time::Instant;
 use tauri::State;
 
 const INHERITABLE_PAGE_KEYS: [&[u8]; 4] = [b"MediaBox", b"CropBox", b"Rotate", b"Resources"];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuralInsertResult {
+    pub byte_len: u64,
+    pub total_pages: u32,
+    pub inserted_page_count: u32,
+}
+
+fn percent_decode_header(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Incomplete percent-encoding in header".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "Invalid UTF-8 in percent-encoded sequence".to_string())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("Invalid hex in percent-encoded sequence: %{hex}"))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Decoded header is not valid UTF-8: {e}"))
+}
+
+fn parse_length_prefixed_pdfs(payload: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if payload.len() < 4 {
+        return Err("Incoming PDF payload too short for count header".to_string());
+    }
+    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    if count == 0 {
+        return Err("No incoming PDFs provided".to_string());
+    }
+    let mut offset = 4usize;
+    let mut buffers = Vec::with_capacity(count);
+    for idx in 0..count {
+        if offset + 4 > payload.len() {
+            return Err(format!("Truncated length prefix for incoming PDF #{idx}"));
+        }
+        let len = u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| format!("Length overflow for incoming PDF #{idx}"))?;
+        if end > payload.len() {
+            return Err(format!("Truncated bytes for incoming PDF #{idx}"));
+        }
+        buffers.push(&payload[offset..end]);
+        offset = end;
+    }
+    Ok(buffers)
+}
+
+fn has_non_empty_acroform(doc: &Document) -> bool {
+    let Ok(catalog) = doc.catalog() else {
+        return false;
+    };
+    let Ok(acro_obj) = catalog.get(b"AcroForm") else {
+        return false;
+    };
+    let Some(Object::Dictionary(acro_dict)) = resolve_object(doc, acro_obj) else {
+        return false;
+    };
+    let Ok(fields_obj) = acro_dict.get(b"Fields") else {
+        return false;
+    };
+    matches!(resolve_object(doc, fields_obj), Some(Object::Array(arr)) if !arr.is_empty())
+}
 
 fn extract_raw_bytes(request: &tauri::ipc::Request<'_>, cmd_name: &str) -> Result<Vec<u8>, String> {
     match request.body() {
@@ -86,6 +162,33 @@ fn resolve_inherited_page_attr(doc: &Document, page_id: ObjectId, key: &[u8]) ->
     }
 
     None
+}
+
+/// Materializes any inherited `/MediaBox`, `/CropBox`, `/Rotate`, or `/Resources` directly
+/// onto `page_id` so subsequent `/Pages` tree flattening or page deletion preserves them.
+fn materialize_page_inherited_attrs(doc: &mut Document, page_id: ObjectId) -> Result<(), String> {
+    let mut missing_attrs: Vec<(&'static [u8], Object)> = Vec::new();
+    {
+        let page_dict = doc
+            .get_dictionary(page_id)
+            .map_err(|e| format!("Failed to read page dictionary {:?}: {e}", page_id))?;
+        for &key in &INHERITABLE_PAGE_KEYS {
+            if !page_dict.has(key) {
+                if let Some(inherited) = resolve_inherited_page_attr(doc, page_id, key) {
+                    missing_attrs.push((key, inherited));
+                }
+            }
+        }
+    }
+    if !missing_attrs.is_empty() {
+        let page_dict = doc
+            .get_dictionary_mut(page_id)
+            .map_err(|e| format!("Failed to mutate page dictionary {:?}: {e}", page_id))?;
+        for (key, val) in missing_attrs {
+            page_dict.set(key, val);
+        }
+    }
+    Ok(())
 }
 
 fn save_doc_to_vec(doc: &mut Document) -> Result<Vec<u8>, String> {
@@ -588,4 +691,389 @@ pub async fn desktop_structural_delete_snapshots(
     );
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_structural_extract_doc(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_numbers: Vec<u32>,
+) -> Result<tauri::ipc::Response, String> {
+    #[cfg(debug_assertions)]
+    let start = Instant::now();
+
+    let current_source = state.get_doc_source(&doc_key)?;
+
+    let (out, kept_count) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(Vec<u8>, usize), String> {
+            let mut doc = load_lopdf_from_source(&current_source)?;
+            if doc.is_encrypted() {
+                return Err("encrypted-pdf".to_string());
+            }
+
+            let pages = doc.get_pages();
+            let total = pages.len();
+            if total == 0 {
+                return Err("PDF document has no pages".to_string());
+            }
+
+            let mut kept_ordered: Vec<u32> = Vec::new();
+            let mut kept_set: HashSet<u32> = HashSet::new();
+            for p in page_numbers {
+                if p >= 1 && (p as usize) <= total && kept_set.insert(p) {
+                    kept_ordered.push(p);
+                }
+            }
+            if kept_ordered.is_empty() {
+                return Err("No valid pages specified to extract".to_string());
+            }
+
+            for &p in &kept_ordered {
+                if let Some(&page_id) = pages.get(&p) {
+                    materialize_page_inherited_attrs(&mut doc, page_id)?;
+                }
+            }
+
+            let to_delete: Vec<u32> = (1..=(total as u32))
+                .filter(|p| !kept_set.contains(p))
+                .collect();
+
+            if !to_delete.is_empty() {
+                let any_kept_has_annots = kept_ordered.iter().any(|&p| {
+                    pages
+                        .get(&p)
+                        .and_then(|&pid| doc.get_dictionary(pid).ok())
+                        .map(|d| d.has(b"Annots"))
+                        .unwrap_or(false)
+                });
+
+                if let Ok(catalog) = doc.catalog_mut() {
+                    catalog.remove(b"Outlines");
+                    catalog.remove(b"StructTreeRoot");
+                    if !any_kept_has_annots {
+                        catalog.remove(b"AcroForm");
+                    }
+                }
+
+                doc.delete_pages(&to_delete);
+            }
+
+            let is_strictly_ascending = kept_ordered.windows(2).all(|w| w[0] < w[1]);
+            if !is_strictly_ascending {
+                let mut kept_sorted = kept_ordered.clone();
+                kept_sorted.sort_unstable();
+                let reorder_perm: Vec<u32> = kept_ordered
+                    .iter()
+                    .map(|orig_p| {
+                        let pos = kept_sorted
+                            .binary_search(orig_p)
+                            .expect("kept page present in sorted list");
+                        (pos + 1) as u32
+                    })
+                    .collect();
+                let _ = apply_reorder_pages(&mut doc, reorder_perm)?;
+            }
+
+            doc.prune_objects();
+            let out = save_doc_to_vec(&mut doc)?;
+            Ok((out, kept_ordered.len()))
+        })
+        .await
+        .map_err(|e| format!("Failed to join extract task: {e}"))??;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[HezPDF][StructuralInPlace] extract pages={} out_bytes={} in {}ms",
+        kept_count,
+        out.len(),
+        start.elapsed().as_millis()
+    );
+    #[cfg(not(debug_assertions))]
+    let _ = kept_count;
+
+    Ok(tauri::ipc::Response::new(out))
+}
+
+#[tauri::command]
+pub async fn desktop_structural_insert_blank_doc(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    next_revision: u32,
+    undo_snapshot_key: Option<String>,
+    insert_at_page: u32,
+    width_pt: f64,
+    height_pt: f64,
+) -> Result<StructuralInsertResult, String> {
+    #[cfg(debug_assertions)]
+    let start = Instant::now();
+
+    let current_source = state.get_doc_source(&doc_key)?;
+    let source_for_work = current_source.clone();
+
+    let (new_source, byte_len, total_pages) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(DocSource, usize, u32), String> {
+            let mut doc = load_lopdf_from_source(&source_for_work)?;
+            if doc.is_encrypted() {
+                return Err("encrypted-pdf".to_string());
+            }
+
+            let root_pages_id = doc
+                .catalog()
+                .map_err(|e| format!("Failed to read PDF catalog: {e}"))?
+                .get(b"Pages")
+                .and_then(|obj| obj.as_reference())
+                .map_err(|e| format!("Failed to resolve root /Pages reference: {e}"))?;
+
+            let mut existing_page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+            for &page_id in &existing_page_ids {
+                materialize_page_inherited_attrs(&mut doc, page_id)?;
+            }
+            for &page_id in &existing_page_ids {
+                let page_dict = doc
+                    .get_dictionary_mut(page_id)
+                    .map_err(|e| format!("Failed to mutate page dictionary {:?}: {e}", page_id))?;
+                page_dict.set("Parent", Object::Reference(root_pages_id));
+            }
+
+            let w = if width_pt.is_finite() && width_pt > 0.0 {
+                width_pt
+            } else {
+                612.0
+            };
+            let h = if height_pt.is_finite() && height_pt > 0.0 {
+                height_pt
+            } else {
+                792.0
+            };
+
+            let mut blank_dict = Dictionary::new();
+            blank_dict.set("Type", Object::Name(b"Page".to_vec()));
+            blank_dict.set("Parent", Object::Reference(root_pages_id));
+            blank_dict.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(w),
+                    Object::Real(h),
+                ]),
+            );
+            blank_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+            blank_dict.set("Rotate", Object::Integer(0));
+            let blank_page_id = doc.add_object(Object::Dictionary(blank_dict));
+
+            let insert_idx =
+                ((insert_at_page.saturating_sub(1)) as usize).min(existing_page_ids.len());
+            existing_page_ids.insert(insert_idx, blank_page_id);
+
+            let total_pages = existing_page_ids.len() as u32;
+            let kids: Vec<Object> = existing_page_ids
+                .into_iter()
+                .map(Object::Reference)
+                .collect();
+            let root_pages_dict = doc
+                .get_dictionary_mut(root_pages_id)
+                .map_err(|e| format!("Failed to mutate root /Pages dictionary: {e}"))?;
+            root_pages_dict.set("Kids", Object::Array(kids));
+            root_pages_dict.set("Count", Object::Integer(total_pages as i64));
+
+            let (new_source, byte_len) = persist_lopdf_to_source(&mut doc, next_revision)?;
+            Ok((new_source, byte_len, total_pages))
+        },
+    )
+    .await
+    .map_err(|e| format!("Failed to join insert_blank task: {e}"))??;
+
+    if let Some(snapshot_key) = undo_snapshot_key {
+        state.save_undo_snapshot(snapshot_key, doc_key.clone(), current_source)?;
+    }
+    state.register_doc(doc_key, next_revision, new_source)?;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[HezPDF][StructuralInPlace] insert_blank total_pages={} in {}ms",
+        total_pages,
+        start.elapsed().as_millis()
+    );
+
+    Ok(StructuralInsertResult {
+        byte_len: byte_len as u64,
+        total_pages,
+        inserted_page_count: 1,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_structural_insert_doc(
+    state: State<'_, RenderEngineState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<StructuralInsertResult, String> {
+    #[cfg(debug_assertions)]
+    let start = Instant::now();
+
+    let doc_key = percent_decode_header(read_header_str(&request, "x-doc-key")?)?;
+    let next_revision: u32 = read_header_str(&request, "x-next-revision")?
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid x-next-revision header: {e}"))?;
+    let insert_at_page: u32 = read_header_str(&request, "x-insert-at-page")?
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid x-insert-at-page header: {e}"))?;
+    let undo_snapshot_key: Option<String> = match request.headers().get("x-undo-snapshot-key") {
+        Some(val) => {
+            let s = val
+                .to_str()
+                .map_err(|e| format!("Invalid x-undo-snapshot-key header: {e}"))?;
+            let decoded = percent_decode_header(s)?;
+            if decoded.is_empty() {
+                None
+            } else {
+                Some(decoded)
+            }
+        }
+        None => None,
+    };
+
+    let payload = extract_raw_bytes(&request, "desktop_structural_insert_doc")?;
+    let current_source = state.get_doc_source(&doc_key)?;
+    let source_for_work = current_source.clone();
+
+    let (new_source, byte_len, total_pages, inserted_page_count) =
+        tauri::async_runtime::spawn_blocking(
+            move || -> Result<(DocSource, usize, u32, u32), String> {
+                let incoming_buffers = parse_length_prefixed_pdfs(&payload)?;
+
+                let mut base_doc = load_lopdf_from_source(&source_for_work)?;
+                if base_doc.is_encrypted() {
+                    return Err("encrypted-pdf".to_string());
+                }
+
+                let base_root_pages_id = base_doc
+                    .catalog()
+                    .map_err(|e| format!("Failed to read base PDF catalog: {e}"))?
+                    .get(b"Pages")
+                    .and_then(|obj| obj.as_reference())
+                    .map_err(|e| format!("Failed to resolve base root /Pages reference: {e}"))?;
+
+                let mut base_kids: Vec<ObjectId> = base_doc.get_pages().into_values().collect();
+                for &page_id in &base_kids {
+                    materialize_page_inherited_attrs(&mut base_doc, page_id)?;
+                }
+                for &page_id in &base_kids {
+                    let page_dict = base_doc.get_dictionary_mut(page_id).map_err(|e| {
+                        format!("Failed to mutate base page dictionary {:?}: {e}", page_id)
+                    })?;
+                    page_dict.set("Parent", Object::Reference(base_root_pages_id));
+                }
+
+                let mut inserted_page_ids: Vec<ObjectId> = Vec::new();
+
+                for buf in incoming_buffers {
+                    let mut src_doc = Document::load_mem(buf)
+                        .map_err(|e| format!("Failed to load incoming PDF: {e}"))?;
+                    if src_doc.is_encrypted() {
+                        return Err("encrypted-pdf".to_string());
+                    }
+                    if has_non_empty_acroform(&src_doc) {
+                        return Err("incoming-has-acroform".to_string());
+                    }
+
+                    let pre_pages: Vec<ObjectId> = src_doc.get_pages().into_values().collect();
+                    for page_id in pre_pages {
+                        materialize_page_inherited_attrs(&mut src_doc, page_id)?;
+                    }
+
+                    let start_id = base_doc.max_id.saturating_add(1);
+                    src_doc.renumber_objects_with(start_id);
+
+                    let src_max_id = src_doc
+                        .objects
+                        .keys()
+                        .map(|(id, _)| *id)
+                        .max()
+                        .unwrap_or(src_doc.max_id);
+                    base_doc.max_id = base_doc.max_id.max(src_doc.max_id).max(src_max_id);
+
+                    let renumbered_pages: Vec<ObjectId> =
+                        src_doc.get_pages().into_values().collect();
+
+                    let mut skip_ids: HashSet<ObjectId> = HashSet::new();
+                    if let Ok(root_id) = src_doc
+                        .trailer
+                        .get(b"Root")
+                        .and_then(|obj| obj.as_reference())
+                    {
+                        skip_ids.insert(root_id);
+                    }
+                    for (&obj_id, obj) in &src_doc.objects {
+                        if let Object::Dictionary(dict) = obj {
+                            if dict
+                                .get(b"Type")
+                                .ok()
+                                .and_then(|t| t.as_name().ok())
+                                == Some(b"Pages")
+                            {
+                                skip_ids.insert(obj_id);
+                            }
+                        }
+                    }
+
+                    for (obj_id, obj) in src_doc.objects {
+                        if !skip_ids.contains(&obj_id) {
+                            base_doc.objects.insert(obj_id, obj);
+                        }
+                    }
+
+                    for page_id in renumbered_pages {
+                        let page_dict = base_doc.get_dictionary_mut(page_id).map_err(|e| {
+                            format!(
+                                "Failed to mutate inserted page dictionary {:?}: {e}",
+                                page_id
+                            )
+                        })?;
+                        page_dict.set("Parent", Object::Reference(base_root_pages_id));
+                        inserted_page_ids.push(page_id);
+                    }
+                }
+
+                let inserted_page_count = inserted_page_ids.len() as u32;
+                let insert_idx =
+                    ((insert_at_page.saturating_sub(1)) as usize).min(base_kids.len());
+                base_kids.splice(insert_idx..insert_idx, inserted_page_ids);
+
+                let total_pages = base_kids.len() as u32;
+                let kids_objects: Vec<Object> =
+                    base_kids.into_iter().map(Object::Reference).collect();
+                let root_pages_dict = base_doc
+                    .get_dictionary_mut(base_root_pages_id)
+                    .map_err(|e| format!("Failed to mutate base root /Pages dictionary: {e}"))?;
+                root_pages_dict.set("Kids", Object::Array(kids_objects));
+                root_pages_dict.set("Count", Object::Integer(total_pages as i64));
+
+                let (new_source, byte_len) = persist_lopdf_to_source(&mut base_doc, next_revision)?;
+                Ok((new_source, byte_len, total_pages, inserted_page_count))
+            },
+        )
+        .await
+        .map_err(|e| format!("Failed to join insert_doc task: {e}"))??;
+
+    if let Some(snapshot_key) = undo_snapshot_key {
+        state.save_undo_snapshot(snapshot_key, doc_key.clone(), current_source)?;
+    }
+    state.register_doc(doc_key, next_revision, new_source)?;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[HezPDF][StructuralInPlace] insert inserted={} total_pages={} in {}ms",
+        inserted_page_count,
+        total_pages,
+        start.elapsed().as_millis()
+    );
+
+    Ok(StructuralInsertResult {
+        byte_len: byte_len as u64,
+        total_pages,
+        inserted_page_count,
+    })
 }

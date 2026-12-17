@@ -1907,6 +1907,57 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  async function structuralExtractDoc(params) {
+    const p = params || {};
+    const res = await tauriInvoke('desktop_structural_extract_doc', {
+      docKey: String(p.docKey),
+      pageNumbers: Array.isArray(p.pageNumbers) ? p.pageNumbers.map((n) => Number(n) >>> 0) : [],
+    });
+    return res instanceof Uint8Array ? res : new Uint8Array(res);
+  }
+
+  async function structuralInsertBlankDoc(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_structural_insert_blank_doc', {
+      docKey: String(p.docKey),
+      nextRevision: Number(p.nextRevision) >>> 0,
+      undoSnapshotKey: p.undoSnapshotKey != null ? String(p.undoSnapshotKey) : null,
+      insertAtPage: Number(p.insertAtPage) >>> 0,
+      widthPt: Number(p.widthPt),
+      heightPt: Number(p.heightPt),
+    });
+  }
+
+  async function structuralInsertDoc(params) {
+    const p = params || {};
+    const rawList = Array.isArray(p.pdfBuffers) ? p.pdfBuffers : [];
+    const buffers = rawList.map((b) => (b instanceof Uint8Array ? b : new Uint8Array(b || [])));
+    let totalSize = 4;
+    for (const buf of buffers) {
+      totalSize += 4 + buf.byteLength;
+    }
+    const packed = new Uint8Array(totalSize);
+    const view = new DataView(packed.buffer);
+    let offset = 0;
+    view.setUint32(offset, buffers.length >>> 0, true);
+    offset += 4;
+    for (const buf of buffers) {
+      view.setUint32(offset, buf.byteLength >>> 0, true);
+      offset += 4;
+      packed.set(buf, offset);
+      offset += buf.byteLength;
+    }
+    const headers = {
+      'x-doc-key': encodeURIComponent(String(p.docKey)),
+      'x-next-revision': String(Number(p.nextRevision) >>> 0),
+      'x-insert-at-page': String(Number(p.insertAtPage) >>> 0),
+    };
+    if (p.undoSnapshotKey != null && String(p.undoSnapshotKey).length > 0) {
+      headers['x-undo-snapshot-key'] = encodeURIComponent(String(p.undoSnapshotKey));
+    }
+    return await tauriInvoke('desktop_structural_insert_doc', packed, { headers });
+  }
+
   async function saveFileAsDialog(options) {
     const opts = options || {};
     const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
@@ -2770,6 +2821,9 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     structuralRestoreSnapshot,
     structuralGetDocBytes,
     structuralDeleteSnapshots,
+    structuralExtractDoc,
+    structuralInsertBlankDoc,
+    structuralInsertDoc,
     saveFileAsDialog,
     pickSavePathDialog,
     pickFolderDialog,
@@ -3022,6 +3076,9 @@ pub fn run() {
             desktop_structural::desktop_structural_restore_snapshot,
             desktop_structural::desktop_structural_get_doc_bytes,
             desktop_structural::desktop_structural_delete_snapshots,
+            desktop_structural::desktop_structural_extract_doc,
+            desktop_structural::desktop_structural_insert_blank_doc,
+            desktop_structural::desktop_structural_insert_doc,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,
