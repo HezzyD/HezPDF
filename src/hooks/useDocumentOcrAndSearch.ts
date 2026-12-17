@@ -83,6 +83,7 @@ export interface UseDocumentOcrAndSearchParams {
   setIsBusy: React.Dispatch<React.SetStateAction<boolean>>;
   recordHistory: () => void;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   delegatesRef: React.MutableRefObject<DocumentOcrAndSearchDelegates | null>;
 }
 
@@ -112,6 +113,7 @@ export function useDocumentOcrAndSearch({
   setIsBusy,
   recordHistory,
   showToast,
+  ensureTabBytesSyncedFromRust,
   delegatesRef,
 }: UseDocumentOcrAndSearchParams) {
   // Search & Highlight
@@ -475,7 +477,10 @@ export function useDocumentOcrAndSearch({
         activeDocTabIdRef.current === targetTabId
           ? { pdfBytes: pdfBytesRef.current ?? pdfBytes }
           : docTabsRef.current.find((t) => t.id === targetTabId);
-      const sourceBytes = explicitSourceBytes ?? targetTab?.pdfBytes;
+      let sourceBytes = explicitSourceBytes ?? targetTab?.pdfBytes ?? null;
+      if (!sourceBytes && targetPages.length > 0 && ensureTabBytesSyncedFromRust) {
+        sourceBytes = await ensureTabBytesSyncedFromRust(targetTabId);
+      }
       if (!sourceBytes || targetPages.length === 0) return;
 
       const sortedPages = Array.from(new Set(targetPages)).sort((a, b) => a - b);

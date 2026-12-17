@@ -247,7 +247,7 @@ export function useRotationAndScanFix({
     delta: number,
     toastLabel?: string
   ): Promise<boolean> => {
-    if (!pdfBytes) return false;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return false;
     const targetPages = Array.from(new Set(targetPagesRaw))
       .filter((p) => p >= 1 && p <= Math.max(1, numPages))
       .sort((a, b) => a - b);
@@ -604,7 +604,7 @@ export function useRotationAndScanFix({
   const handleRevertAutoRotate = async () => {
     const targetTabId = activeDocTabIdRef.current;
     const preBytes = pdfBytesRef.current;
-    if (!targetTabId || !preBytes) return;
+    if (!targetTabId || (!preBytes && numPages <= 0)) return;
     const tabHist = pageTransformHistoryByTabRef.current[targetTabId] || {};
     const revertEntries = Object.entries(tabHist)
       .map(([pStr, entry]) => {
@@ -839,8 +839,12 @@ export function useRotationAndScanFix({
   } | null> => {
     const effectiveColorMode: ScanColorMode = options.colorMode ?? 'auto-clean';
     const tabId = options.explicitContext?.tabId ?? activeDocTabId;
-    const initialBytes = options.explicitContext?.initialBytes ?? pdfBytes;
-    if (!initialBytes || !tabId || targetPages.length === 0) return null;
+    let initialBytes = options.explicitContext?.initialBytes ?? pdfBytesRef.current ?? pdfBytes;
+    if (!tabId || targetPages.length === 0) return null;
+    if (!initialBytes) {
+      initialBytes = await awaitTabSanitizationIfPending(tabId, 'fixing scan');
+    }
+    if (!initialBytes) return null;
     if (deskewJobAbortRefs.current[tabId] || deskewJobsByTab[tabId]) {
       showToast('Deskew is already running for this document.');
       return null;
@@ -876,7 +880,7 @@ export function useRotationAndScanFix({
     const baseRawBytes =
       (options.explicitContext
         ? options.explicitContext.initialOriginalRawBytes
-        : originalRawPdfBytes) || batchPreBytes;
+        : originalRawPdfBytesRef.current ?? originalRawPdfBytes) || batchPreBytes;
     const tabForSnapshot = docTabsRef.current.find((t) => t.id === tabId);
     const batchPrePageQueues =
       activeDocTabIdRef.current === tabId
@@ -2018,7 +2022,7 @@ export function useRotationAndScanFix({
     scope: 'current' | 'all' | 'custom',
     customRange: string
   ) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     const targetPages =
       scope === 'current'
         ? [currentPage]
@@ -2048,7 +2052,7 @@ export function useRotationAndScanFix({
     runOcr: boolean;
     ocrSpeedMode: OcrSpeedMode;
   }) => {
-    if (!pdfBytes || !activeDocTabId) return;
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId) return;
     const targetTabId = activeDocTabId;
     const targetPages = Array.from(new Set(params.pages)).sort((a, b) => a - b);
     if (targetPages.length === 0) {
@@ -2099,6 +2103,13 @@ export function useRotationAndScanFix({
             ? pdfDoc ?? (await ensurePdfJsDoc(targetTabId, 'scan-fix-detect-lines'))
             : null;
         if (params.runOrientation || !docForLines) {
+          if (!latestBytes) {
+            latestBytes = await awaitTabSanitizationIfPending(targetTabId, 'detecting lines');
+          }
+          if (!latestBytes) {
+            showToast('Could not read document bytes for line detection.');
+            return;
+          }
           tempLoadingTask = createPdfJsLoadingTask(latestBytes);
           docForLines = await tempLoadingTask.promise;
         }
@@ -2134,7 +2145,12 @@ export function useRotationAndScanFix({
 
     if (params.runOcr) {
       if (!docTabsRef.current.some((t) => t.id === targetTabId)) return;
-      void startBackgroundOcrJob(targetTabId, targetPages, params.ocrSpeedMode, latestBytes);
+      void startBackgroundOcrJob(
+        targetTabId,
+        targetPages,
+        params.ocrSpeedMode,
+        latestBytes ?? undefined
+      );
     }
   };
 
@@ -2147,7 +2163,7 @@ export function useRotationAndScanFix({
     revertOcr: boolean;
     revertDetectedLines: boolean;
   }) => {
-    if (!pdfBytes || !activeDocTabId) return;
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId) return;
     const targetTabId = activeDocTabId;
     const targetPages = Array.from(new Set(params.pages)).sort((a, b) => a - b);
     if (targetPages.length === 0) {
@@ -2169,10 +2185,15 @@ export function useRotationAndScanFix({
       return;
     }
 
-    const activeTabObj = docTabsRef.current.find((t) => t.id === targetTabId);
-    const origBytes = originalRawPdfBytes || activeTabObj?.originalRawPdfBytes;
     const revertRaster = params.revertDeskew || params.revertColorClean;
     const geometryRevertRequested = params.revertRotation || revertRaster;
+    let hydratedForRevert = pdfBytesRef.current ?? pdfBytes;
+    if (geometryRevertRequested && !hydratedForRevert) {
+      hydratedForRevert = await awaitTabSanitizationIfPending(targetTabId, 'reverting scan fix');
+    }
+    const activeTabObj = docTabsRef.current.find((t) => t.id === targetTabId);
+    const origBytes =
+      originalRawPdfBytesRef.current || originalRawPdfBytes || activeTabObj?.originalRawPdfBytes;
     if (geometryRevertRequested && !origBytes) {
       showToast('Original PDF snapshot is unavailable for restoring original pages.');
       return;
@@ -2183,7 +2204,7 @@ export function useRotationAndScanFix({
     setIsBusy(true);
 
     const targetSet = new Set(targetPages);
-    const preBytesForUndo = pdfBytesRef.current ?? pdfBytes;
+    const preBytesForUndo = hydratedForRevert ?? pdfBytesRef.current ?? pdfBytes;
     try {
       let geometryChanged = false;
       let nextBytes = preBytesForUndo;
@@ -2279,7 +2300,7 @@ export function useRotationAndScanFix({
             for (const [revStr, revPages] of Object.entries(rotateBackByAngle)) {
               const revAngle = Number(revStr);
               if (revAngle !== 0 && revPages.length > 0) {
-                nextBytes = await rotatePdfPages(nextBytes, revPages, revAngle);
+                nextBytes = await rotatePdfPages(nextBytes ?? curBytes, revPages, revAngle);
                 geometryChanged = true;
               }
             }
@@ -2287,7 +2308,7 @@ export function useRotationAndScanFix({
         });
       }
 
-      if (geometryChanged) {
+      if (geometryChanged && nextBytes) {
         if (preBytesForUndo) {
           await pushStructuralUndoPoint({
             tabId: targetTabId,

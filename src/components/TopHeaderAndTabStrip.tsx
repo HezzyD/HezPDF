@@ -48,6 +48,7 @@ export interface TopHeaderAndTabStripProps {
   deskewJobsByTab: Record<string, DeskewJobState>;
   pdfDoc: PDFDocumentProxy | null;
   pdfBytes: Uint8Array | null;
+  hasActiveDoc?: boolean;
   annotations: PdfAnnotation[];
   undoStackForControls: PdfAnnotation[][];
   redoStackForControls: PdfAnnotation[][];
@@ -144,6 +145,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     deskewJobsByTab,
     pdfDoc,
     pdfBytes,
+    hasActiveDoc,
     annotations,
     undoStackForControls,
     redoStackForControls,
@@ -277,8 +279,12 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     return () => observer.disconnect();
   }, [tabStripContainerRef]);
 
+  const isTabBacked = (t: PdfDocumentTab | undefined): boolean =>
+    Boolean(t && (t.pdfBytes || (t.filePath && t.filePath.trim().length > 0 && (t.numPages ?? 0) > 0)));
+  const effectiveHasActiveDoc = Boolean(hasActiveDoc || pdfBytes);
+
   const hasAnyOpenPdf = useMemo(
-    () => docTabs.some((t) => Boolean(t.pdfBytes)),
+    () => docTabs.some((t) => isTabBacked(t)),
     [docTabs]
   );
 
@@ -481,7 +487,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             disabled={
               isBusy ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
-              !pdfBytes ||
+              !effectiveHasActiveDoc ||
               !activeDocTabId
             }
             onClick={() => void handleSavePdf()}
@@ -512,7 +518,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             disabled={
               isBusy ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
-              !pdfBytes ||
+              !effectiveHasActiveDoc ||
               !activeDocTabId
             }
             onClick={() => void handleSaveAsPdf()}
@@ -555,7 +561,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               isRenderingExactPrint ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
               (!pdfDoc && !isDesktopPdfiumActiveForDoc(activeDocTabId)) ||
-              !pdfBytes ||
+              !effectiveHasActiveDoc ||
               !activeDocTabId
             }
             onClick={() => void handlePrintPdf()}
@@ -995,7 +1001,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   const desktopReveal = getDesktopBridge()?.revealInExplorer;
                   const targetTabId = tabContextMenu.tabId;
                   const revealPath = targetTabId ? tabContextMenu.filePath : null;
-                  const canCloseAll = !(docTabs.length <= 1 && !docTabs[0]?.pdfBytes);
+                  const canCloseAll = !(docTabs.length <= 1 && !isTabBacked(docTabs[0]));
                   const canCloseOthers = Boolean(targetTabId) && docTabs.length > 1;
                   const anchorIdx = targetTabId
                     ? docTabs.findIndex((t) => t.id === targetTabId)
@@ -1228,7 +1234,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               disabled={
                 isBusy ||
                 Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
-                !pdfBytes ||
+                !effectiveHasActiveDoc ||
                 !activeDocTabId
               }
               onClick={() => void handleExportPdf()}
@@ -1246,7 +1252,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         {({ zIndex, bringToFront }) => {
           const pendingDirtySet = new Set(pendingCloseAction?.dirtyTabIds ?? []);
           const unsavedTabs = docTabs.filter(
-            (t) => pendingDirtySet.has(t.id) && Boolean(t.pdfBytes)
+            (t) => pendingDirtySet.has(t.id) && isTabBacked(t)
           );
           const isTabClosePrompt = pendingCloseAction?.kind === 'tabs';
           return (

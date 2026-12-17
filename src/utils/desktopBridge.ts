@@ -121,6 +121,9 @@ export interface DesktopFastOpenPdfInfo {
   page1HeightPt: number;
   page1Rotation: number;
   hasHezProject: boolean;
+  hasExternalAnnots?: boolean;
+  isEncrypted?: boolean;
+  hasAcroForm?: boolean;
   pages?: Array<{ pageNumber: number; widthPt: number; heightPt: number; rotation: number }>;
 }
 
@@ -131,7 +134,9 @@ export interface DesktopHezExtractFastResult {
   cleanPdfPath: string | null;
   cleanRevision: number | null;
   reusedOriginalPath?: boolean;
-  hasExternalAnnots: boolean;
+  hasExternalAnnots?: boolean;
+  isEncrypted?: boolean;
+  hasAcroForm?: boolean;
   hezInspectMs: number;
 }
 

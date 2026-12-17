@@ -1515,7 +1515,9 @@ export default function App() {
         diskEntry.bytes === workingBytes &&
         diskEntry.filePath.trim() &&
         (diskEntry.isCleanHezPath ||
-          (!isHezTab && diskEntry.filePath === trimmedPath && !dirtyTabIdsRef.current[tabId]))
+          (!isHezTab &&
+            diskEntry.filePath === trimmedPath &&
+            !rustStructuralDirtySinceSaveRef.current.has(tabId)))
           ? diskEntry.filePath.trim()
           : '';
       const effectiveRev = Math.max(revision, pageRenderCache.getTabRevision(tabId));
@@ -1681,7 +1683,7 @@ export default function App() {
 
   const handleTogglePagesPanel = useCallback(
     (anchorRect: { left: number; top: number }) => {
-      if (!pdfBytes || numPages === 0) return;
+      if (!activeDocTabId || numPages === 0) return;
       const panelWidth = pagesPanelState.width ?? 312;
       const clampedLeft = Math.max(
         8,
@@ -1690,7 +1692,7 @@ export default function App() {
       setPagesPanelAnchor({ x: clampedLeft, y: anchorRect.top });
       setPagesPanelOpen((prev) => !prev);
     },
-    [pdfBytes, numPages, pagesPanelState.width]
+    [activeDocTabId, numPages, pagesPanelState.width]
   );
 
   const handleDockPagesPanel = useCallback(() => {
@@ -2072,75 +2074,265 @@ export default function App() {
   const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
   docTabsRef.current = docTabs;
 
+  const deferredDiskHydrationByTabRef = useRef<
+    Record<string, { filePath: string; fileName: string; fileSizeBytes: number }>
+  >({});
+  const deferredNeedsSanitizeByTabRef = useRef<Set<string>>(new Set());
+
+  const isTabDocumentBacked = useCallback(
+    (tab: PdfDocumentTab | null | undefined): boolean =>
+      Boolean(
+        tab &&
+          (tab.pdfBytes ||
+            (typeof tab.filePath === 'string' &&
+              tab.filePath.trim().length > 0 &&
+              (tab.numPages ?? 0) > 0))
+      ),
+    []
+  );
+
   const markTabRustDocAhead = useCallback((tabId: string) => {
     if (!tabId) return;
     rustDocAheadByTabRef.current.add(tabId);
     rustStructuralDirtySinceSaveRef.current.add(tabId);
     delete diskSyncedBytesByTabRef.current[tabId];
+    delete deferredDiskHydrationByTabRef.current[tabId];
+    deferredNeedsSanitizeByTabRef.current.delete(tabId);
     dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: true };
     setDirtyTabIds((prev) => (prev[tabId] ? prev : { ...prev, [tabId]: true }));
     setRustDocAheadVersion((v) => v + 1);
   }, []);
 
   const ensureTabBytesSyncedFromRust = useCallback(
-    async (tabId: string | null): Promise<Uint8Array | null> => {
+    async (
+      tabId: string | null,
+      options?: { sanitizeIfDeferred?: boolean; actionLabel?: string }
+    ): Promise<Uint8Array | null> => {
       if (!tabId) return pdfBytesRef.current;
+      const sanitizeIfDeferred = Boolean(options?.sanitizeIfDeferred);
       const isActive = tabId === activeDocTabIdRef.current;
-      const currentTabBytes = isActive
-        ? pdfBytesRef.current
-        : docTabsRef.current.find((t) => t.id === tabId)?.pdfBytes ?? null;
-      if (!rustDocAheadByTabRef.current.has(tabId)) {
+      const tabObj = docTabsRef.current.find((t) => t.id === tabId);
+      const currentTabBytes = isActive ? pdfBytesRef.current : tabObj?.pdfBytes ?? null;
+      const needsRustPull = rustDocAheadByTabRef.current.has(tabId);
+      const deferredEntry = deferredDiskHydrationByTabRef.current[tabId];
+      const desktop = getDesktopBridge();
+      const diskPath =
+        deferredEntry?.filePath?.trim() || tabObj?.filePath?.trim() || '';
+      const needsLazyDiskRead =
+        !needsRustPull &&
+        !currentTabBytes &&
+        Boolean(
+          deferredEntry ||
+            (desktop && diskPath && (tabObj?.numPages ?? 0) > 0)
+        );
+      const needsLazySanitize =
+        !needsRustPull &&
+        sanitizeIfDeferred &&
+        deferredNeedsSanitizeByTabRef.current.has(tabId);
+
+      if (!needsRustPull && !needsLazyDiskRead && !needsLazySanitize) {
         return currentTabBytes;
       }
+
       const existingInFlight = rustSyncInFlightByTabRef.current[tabId];
       if (existingInFlight) {
-        return existingInFlight;
+        const waited = await existingInFlight;
+        if (!sanitizeIfDeferred || !deferredNeedsSanitizeByTabRef.current.has(tabId)) {
+          return waited;
+        }
       }
+
       const syncPromise: Promise<Uint8Array | null> = (async (): Promise<Uint8Array | null> => {
         try {
-          const desktop = getDesktopBridge();
-          if (!desktop?.structuralGetDocBytes) {
-            return currentTabBytes;
-          }
-          const bytes = await desktop.structuralGetDocBytes(tabId);
-          if (!bytes || bytes.byteLength === 0) {
-            return currentTabBytes;
-          }
-          rustDocAheadByTabRef.current.delete(tabId);
-          if (activeDocTabIdRef.current === tabId) {
-            const prevBytes = pdfBytesRef.current;
-            const shouldUpdateOrig =
-              Boolean(prevBytes) && originalRawPdfBytesRef.current === prevBytes;
-            if (shouldUpdateOrig) {
-              originalRawPdfBytesRef.current = bytes;
-              setOriginalRawPdfBytes(bytes);
+          if (rustDocAheadByTabRef.current.has(tabId)) {
+            if (!desktop?.structuralGetDocBytes) {
+              return currentTabBytes;
             }
-            silentSanitizedBytesRef.current = bytes;
-            pdfBytesRef.current = bytes;
-            pdfDocForBytesRef.current = bytes;
-            setPdfBytes(bytes);
+            const bytes = await desktop.structuralGetDocBytes(tabId);
+            if (!bytes || bytes.byteLength === 0) {
+              return currentTabBytes;
+            }
+            rustDocAheadByTabRef.current.delete(tabId);
+            delete deferredDiskHydrationByTabRef.current[tabId];
+            deferredNeedsSanitizeByTabRef.current.delete(tabId);
+            if (activeDocTabIdRef.current === tabId) {
+              const prevBytes = pdfBytesRef.current;
+              const shouldUpdateOrig =
+                Boolean(prevBytes) && originalRawPdfBytesRef.current === prevBytes;
+              if (shouldUpdateOrig) {
+                originalRawPdfBytesRef.current = bytes;
+                setOriginalRawPdfBytes(bytes);
+              }
+              silentSanitizedBytesRef.current = bytes;
+              pdfBytesRef.current = bytes;
+              pdfDocForBytesRef.current = bytes;
+              setPdfBytes(bytes);
+            }
+            setDocTabs((prevTabs) => {
+              const nextTabs = prevTabs.map((t) => {
+                if (t.id !== tabId) return t;
+                const shouldUpdateTabOrig =
+                  Boolean(t.pdfBytes) && t.originalRawPdfBytes === t.pdfBytes;
+                return {
+                  ...t,
+                  pdfBytes: bytes,
+                  ...(shouldUpdateTabOrig ? { originalRawPdfBytes: bytes } : {}),
+                };
+              });
+              docTabsRef.current = nextTabs;
+              return nextTabs;
+            });
+            setRustDocAheadVersion((v) => v + 1);
+            return bytes;
           }
+
+          // Lazy disk hydration (and optional Tier-1 sanitization) for deferred disk-backed Tauri tabs
+          const liveIsActive = activeDocTabIdRef.current === tabId;
+          const liveTab = docTabsRef.current.find((t) => t.id === tabId);
+          let rawBytes: Uint8Array | null = liveIsActive
+            ? pdfBytesRef.current ?? liveTab?.pdfBytes ?? null
+            : liveTab?.pdfBytes ?? null;
+
+          if (!rawBytes || rawBytes.byteLength === 0) {
+            const resolvedPath =
+              deferredDiskHydrationByTabRef.current[tabId]?.filePath?.trim() ||
+              liveTab?.filePath?.trim() ||
+              diskPath;
+            if (resolvedPath && desktop?.readPdfFile) {
+              try {
+                const loaded = await desktop.readPdfFile(resolvedPath);
+                if (loaded instanceof Uint8Array && loaded.byteLength > 0) {
+                  rawBytes = loaded;
+                } else if (loaded instanceof ArrayBuffer && loaded.byteLength > 0) {
+                  rawBytes = new Uint8Array(loaded);
+                }
+              } catch (readErr) {
+                console.warn(`[HezPDF] Lazy readPdfFile failed for ${tabId}:`, readErr);
+              }
+            }
+            if ((!rawBytes || rawBytes.byteLength === 0) && resolvedPath && desktop?.readFileFromPath) {
+              try {
+                const loaded = await desktop.readFileFromPath(resolvedPath);
+                if (loaded?.bytes && loaded.bytes.byteLength > 0) {
+                  rawBytes = loaded.bytes;
+                }
+              } catch (readErr) {
+                console.warn(`[HezPDF] Lazy readFileFromPath failed for ${tabId}:`, readErr);
+              }
+            }
+            if ((!rawBytes || rawBytes.byteLength === 0) && desktop?.structuralGetDocBytes) {
+              try {
+                const rustBytes = await desktop.structuralGetDocBytes(tabId);
+                if (rustBytes && rustBytes.byteLength > 0) {
+                  rawBytes = rustBytes;
+                }
+              } catch (rustErr) {
+                console.warn(`[HezPDF] Lazy structuralGetDocBytes fallback failed for ${tabId}:`, rustErr);
+              }
+            }
+          }
+
+          if (!rawBytes || rawBytes.byteLength === 0) {
+            return currentTabBytes;
+          }
+          if (!docTabsRef.current.some((t) => t.id === tabId)) {
+            return null;
+          }
+
+          let finalBytes = rawBytes;
+          let wasRepairedOrUnlocked = false;
+          if (sanitizeIfDeferred && deferredNeedsSanitizeByTabRef.current.has(tabId)) {
+            const tabFileName =
+              deferredDiskHydrationByTabRef.current[tabId]?.fileName ||
+              liveTab?.fileName ||
+              'Document.pdf';
+            try {
+              const sanRes = await sanitizeAndNormalizePdf(
+                rawBytes,
+                requestPdfPassword(tabFileName)
+              );
+              finalBytes = sanRes.cleanPdfBytes;
+              wasRepairedOrUnlocked = sanRes.wasRepairedOrUnlocked;
+              deferredNeedsSanitizeByTabRef.current.delete(tabId);
+            } catch (sanErr) {
+              console.warn(`[HezPDF] Lazy Tier-1 sanitization skipped for "${tabFileName}":`, sanErr);
+              deferredNeedsSanitizeByTabRef.current.delete(tabId);
+            }
+          }
+
+          if (!docTabsRef.current.some((t) => t.id === tabId)) {
+            return null;
+          }
+
+          const resolvedDiskPath =
+            deferredDiskHydrationByTabRef.current[tabId]?.filePath?.trim() ||
+            liveTab?.filePath?.trim() ||
+            diskPath;
+          delete deferredDiskHydrationByTabRef.current[tabId];
+
+          if (!wasRepairedOrUnlocked && resolvedDiskPath) {
+            // Preserve Rust's DocSource::Path — do NOT upload 100 MB InlineBytes back to Rust
+            diskSyncedBytesByTabRef.current[tabId] = {
+              filePath: resolvedDiskPath,
+              bytes: finalBytes,
+            };
+            pageRenderCache.updateTabBytesRefSilently(tabId, finalBytes);
+          } else if (wasRepairedOrUnlocked) {
+            delete diskSyncedBytesByTabRef.current[tabId];
+            pageRenderCache.invalidateTab(tabId);
+            const repairedRev = pageRenderCache.getTabRevision(tabId);
+            clearBlueprintSheetMetaCache(tabId);
+            clearPageDataHubRevision(tabId, repairedRev);
+            invalidateDocSnapTargets(tabId);
+            registerTabWithPdfium(tabId, repairedRev, finalBytes, null);
+          }
+
+          // Keep clean/dirty baseline valid so lazy hydration alone never marks a clean tab dirty
+          const existingBaseline = cleanBaselineByTabRef.current[tabId];
+          if (
+            existingBaseline &&
+            !rustDocAheadByTabRef.current.has(tabId) &&
+            existingBaseline.pageQueuesKey !== '__detached_dirty__' &&
+            (existingBaseline.pdfBytes === null || existingBaseline.pdfBytes === rawBytes)
+          ) {
+            existingBaseline.pdfBytes = finalBytes;
+          }
+
+          if (activeDocTabIdRef.current === tabId) {
+            const shouldUpdateOrig =
+              !originalRawPdfBytesRef.current || originalRawPdfBytesRef.current === rawBytes;
+            if (shouldUpdateOrig) {
+              originalRawPdfBytesRef.current = finalBytes;
+              setOriginalRawPdfBytes(finalBytes);
+            }
+            silentSanitizedBytesRef.current = finalBytes;
+            pdfBytesRef.current = finalBytes;
+            pdfDocForBytesRef.current = finalBytes;
+            setPdfBytes(finalBytes);
+          }
+
           setDocTabs((prevTabs) => {
             const nextTabs = prevTabs.map((t) => {
               if (t.id !== tabId) return t;
               const shouldUpdateTabOrig =
-                Boolean(t.pdfBytes) && t.originalRawPdfBytes === t.pdfBytes;
+                !t.originalRawPdfBytes || t.originalRawPdfBytes === rawBytes;
               return {
                 ...t,
-                pdfBytes: bytes,
-                ...(shouldUpdateTabOrig ? { originalRawPdfBytes: bytes } : {}),
+                pdfBytes: finalBytes,
+                ...(shouldUpdateTabOrig ? { originalRawPdfBytes: finalBytes } : {}),
               };
             });
             docTabsRef.current = nextTabs;
             return nextTabs;
           });
-          setRustDocAheadVersion((v) => v + 1);
-          return bytes;
+
+          return finalBytes;
         } catch (err) {
-          console.warn(`[HezPDF] structuralGetDocBytes failed for ${tabId}:`, err);
+          console.warn(`[HezPDF] ensureTabBytesSyncedFromRust failed for ${tabId}:`, err);
           return currentTabBytes;
         }
       })();
+
       rustSyncInFlightByTabRef.current[tabId] = syncPromise;
       void syncPromise.finally(() => {
         if (rustSyncInFlightByTabRef.current[tabId] === syncPromise) {
@@ -2149,7 +2341,7 @@ export default function App() {
       });
       return syncPromise;
     },
-    []
+    [requestPdfPassword, registerTabWithPdfium]
   );
 
   const isDesktopPdfiumActive = Boolean(
@@ -2395,7 +2587,8 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast, toastAction, toastDurationMs]);
 
-  // Wait for any in-flight background sanitization before mutating, saving, exporting, or printing
+  // Wait for any in-flight background sanitization (or lazily hydrate + sanitize deferred disk-backed tabs)
+  // before mutating, saving, exporting, or printing
   const awaitTabSanitizationIfPending = useCallback(
     async (tabId: string | null, actionLabel: string): Promise<Uint8Array | null> => {
       if (!tabId) return pdfBytesRef.current;
@@ -2407,8 +2600,19 @@ export default function App() {
           return finalized;
         }
       }
-      if (rustDocAheadByTabRef.current.has(tabId)) {
-        const synced = await ensureTabBytesSyncedFromRust(tabId);
+      const tabObj = docTabsRef.current.find((t) => t.id === tabId);
+      const currentBytes =
+        tabId === activeDocTabIdRef.current ? pdfBytesRef.current : tabObj?.pdfBytes ?? null;
+      if (
+        rustDocAheadByTabRef.current.has(tabId) ||
+        !currentBytes ||
+        Boolean(deferredDiskHydrationByTabRef.current[tabId]) ||
+        deferredNeedsSanitizeByTabRef.current.has(tabId)
+      ) {
+        const synced = await ensureTabBytesSyncedFromRust(tabId, {
+          sanitizeIfDeferred: true,
+          actionLabel,
+        });
         if (synced) {
           return synced;
         }
@@ -2761,6 +2965,7 @@ export default function App() {
     setIsBusy,
     recordHistory,
     showToast,
+    ensureTabBytesSyncedFromRust,
     delegatesRef: ocrAndSearchDelegatesRef,
   });
 
@@ -2997,11 +3202,9 @@ export default function App() {
   // Raw persistence helpers that bypass the isSecondaryWindow guard for Chrome-style last-window exit
   const flushWindowSessionForNextStartup = useCallback(
     async (snapshotTabs: PdfDocumentTab[], activeId: string | null) => {
-      const tabsWithBytes = snapshotTabs.filter(
-        (t): t is PdfDocumentTab & { pdfBytes: Uint8Array } => Boolean(t.pdfBytes)
-      );
+      const persistableTabs = snapshotTabs.filter((t) => isTabDocumentBacked(t));
       const filePathMap: Record<string, string> = {};
-      for (const tab of tabsWithBytes) {
+      for (const tab of persistableTabs) {
         if (tab.filePath) {
           filePathMap[tab.id] = tab.filePath;
         }
@@ -3015,20 +3218,22 @@ export default function App() {
       } catch {
         // ignore storage errors
       }
-      for (const tab of tabsWithBytes) {
-        await savePersistedTabBinaryRaw(
-          tab.id,
-          tab.originalRawPdfBytes || tab.pdfBytes,
-          tab.pdfBytes
-        );
+      for (const tab of persistableTabs) {
+        if (tab.pdfBytes) {
+          await savePersistedTabBinaryRaw(
+            tab.id,
+            tab.originalRawPdfBytes || tab.pdfBytes,
+            tab.pdfBytes
+          );
+        }
         await savePersistedTabStateRaw(extractTabStateForStorage(tab));
       }
-      const persistedIds = tabsWithBytes.map((t) => t.id);
+      const persistedIds = persistableTabs.map((t) => t.id);
       const activePersistedId =
         activeId && persistedIds.includes(activeId) ? activeId : persistedIds[0] ?? null;
       await savePersistedSessionMetaRaw(activePersistedId, persistedIds);
     },
-    []
+    [isTabDocumentBacked]
   );
 
   const clearPersistedSessionForBlankStartup = useCallback(async () => {
@@ -3157,10 +3362,10 @@ export default function App() {
 
   // Close Pages panel cleanly if no document is open
   useEffect(() => {
-    if (!pdfBytes || docTabs.length === 0) {
+    if (!hasActiveDoc || docTabs.length === 0) {
       setPagesPanelOpen(false);
     }
-  }, [pdfBytes, docTabs.length]);
+  }, [hasActiveDoc, docTabs.length]);
 
   // Persist user preferences and snapping settings across reloads
   // (toolStyles, distanceScale, and measureSettings are persisted mode-safely inside their edit handlers
@@ -3466,69 +3671,182 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const snapshot = await loadPersistedWorkspace();
+        const savedFilePaths = loadPersistedTabFilePaths();
+        const snapshot = await loadPersistedWorkspace(savedFilePaths);
         if (cancelled) return;
         let activeTabListForSweep = docTabsRef.current;
         if (snapshot.tabs.length > 0) {
           const restoredBlueprintMeta = snapshot.blueprintSheetMetaByTab || {};
-          const savedFilePaths = loadPersistedTabFilePaths();
-          const normalizedTabs = snapshot.tabs.map((t) => {
-            tabScrollMapRef.current[t.id] = {
-              left: t.scrollLeft || 0,
-              top: t.scrollTop || 0,
-            };
+          const desktop = getDesktopBridge();
+          const normalizedTabs: PdfDocumentTab[] = [];
+          for (const t of snapshot.tabs) {
             const restoredFilePath = t.filePath ?? savedFilePaths[t.id] ?? null;
-            cleanBaselineByTabRef.current[t.id] = {
-              pdfBytes: t.pdfBytes,
-              annotations: t.annotations || [],
-              ocrBlocks: t.ocrBlocks || [],
-              pageQueuesKey: JSON.stringify(t.pageQueues || []),
+            let workingTab: PdfDocumentTab = restoredFilePath
+              ? { ...t, filePath: restoredFilePath }
+              : t;
+
+            // Tauri disk-backed tab restored without an IndexedDB binary blob:
+            // re-open via openPdfDiskFast so clean blueprints stay 0 bytes in JS RAM across restarts.
+            if (!workingTab.pdfBytes) {
+              const trimmedDiskPath = restoredFilePath?.trim() || '';
+              if (!trimmedDiskPath || !desktop?.openPdfDiskFast) {
+                continue;
+              }
+              try {
+                const fastInfo = await desktop.openPdfDiskFast(workingTab.id, 1, trimmedDiskPath);
+                if (cancelled) return;
+                if (!fastInfo || fastInfo.pageCount <= 0) {
+                  continue;
+                }
+                pageRenderCache.markPdfiumDocRegisteredFromDisk(workingTab.id, 1, trimmedDiskPath);
+                const nextDims: Record<number, PageDimension> = { ...(workingTab.pageDimensions || {}) };
+                if (Array.isArray(fastInfo.pages) && fastInfo.pages.length > 0) {
+                  for (const p of fastInfo.pages) {
+                    if (!nextDims[p.pageNumber] && p.widthPt > 0 && p.heightPt > 0) {
+                      nextDims[p.pageNumber] = {
+                        pageNumber: p.pageNumber,
+                        width: p.widthPt,
+                        height: p.heightPt,
+                        rotation: p.rotation || 0,
+                      };
+                    }
+                  }
+                } else if (!nextDims[1] && fastInfo.page1WidthPt > 0 && fastInfo.page1HeightPt > 0) {
+                  nextDims[1] = {
+                    pageNumber: 1,
+                    width: fastInfo.page1WidthPt,
+                    height: fastInfo.page1HeightPt,
+                    rotation: fastInfo.page1Rotation || 0,
+                  };
+                }
+                workingTab = {
+                  ...workingTab,
+                  numPages: fastInfo.pageCount,
+                  diskFileSizeBytes: fastInfo.fileSizeBytes,
+                  pageDimensions: nextDims,
+                };
+                // Verify file on disk wasn't modified externally to add /HezProject, external annotations, encryption, or AcroForm
+                let keepDeferredOnStartup = !fastInfo.hasHezProject;
+                if (keepDeferredOnStartup && desktop.extractHezProjectFast) {
+                  try {
+                    const startupHez = await desktop.extractHezProjectFast(
+                      workingTab.id,
+                      2,
+                      trimmedDiskPath
+                    );
+                    if (cancelled) return;
+                    keepDeferredOnStartup = Boolean(
+                      startupHez &&
+                        startupHez.status === 'none' &&
+                        startupHez.hasExternalAnnots === false &&
+                        !startupHez.isEncrypted &&
+                        !startupHez.hasAcroForm
+                    );
+                  } catch {
+                    keepDeferredOnStartup = false;
+                  }
+                }
+                if (keepDeferredOnStartup) {
+                  deferredDiskHydrationByTabRef.current[workingTab.id] = {
+                    filePath: trimmedDiskPath,
+                    fileName: workingTab.fileName,
+                    fileSizeBytes: fastInfo.fileSizeBytes || 0,
+                  };
+                  deferredNeedsSanitizeByTabRef.current.add(workingTab.id);
+                } else if (desktop.readPdfFile) {
+                  const loadedBytes = await desktop.readPdfFile(trimmedDiskPath);
+                  if (cancelled) return;
+                  const hydratedBytes =
+                    loadedBytes instanceof Uint8Array
+                      ? loadedBytes
+                      : loadedBytes instanceof ArrayBuffer
+                      ? new Uint8Array(loadedBytes)
+                      : null;
+                  if (hydratedBytes && hydratedBytes.byteLength > 0) {
+                    workingTab = {
+                      ...workingTab,
+                      pdfBytes: hydratedBytes,
+                      originalRawPdfBytes: hydratedBytes,
+                    };
+                  } else {
+                    deferredDiskHydrationByTabRef.current[workingTab.id] = {
+                      filePath: trimmedDiskPath,
+                      fileName: workingTab.fileName,
+                      fileSizeBytes: fastInfo.fileSizeBytes || 0,
+                    };
+                    deferredNeedsSanitizeByTabRef.current.add(workingTab.id);
+                  }
+                }
+              } catch (reopenErr) {
+                console.warn(
+                  `[HezPDF] Skipping unavailable persisted disk tab "${workingTab.fileName}":`,
+                  reopenErr
+                );
+                continue;
+              }
+            }
+
+            tabScrollMapRef.current[workingTab.id] = {
+              left: workingTab.scrollLeft || 0,
+              top: workingTab.scrollTop || 0,
+            };
+            cleanBaselineByTabRef.current[workingTab.id] = {
+              pdfBytes: workingTab.pdfBytes,
+              annotations: workingTab.annotations || [],
+              ocrBlocks: workingTab.ocrBlocks || [],
+              pageQueuesKey: JSON.stringify(workingTab.pageQueues || []),
               printMarginSettingsKey: JSON.stringify(
-                t.printMarginSettings
-                  ? sanitizeDocumentPrintMarginSettings(t.printMarginSettings)
+                workingTab.printMarginSettings
+                  ? sanitizeDocumentPrintMarginSettings(workingTab.printMarginSettings)
                   : loadDefaultPrintMarginSettings()
               ),
             };
-            const savedSheetMeta = restoredBlueprintMeta[t.id];
+            const savedSheetMeta = restoredBlueprintMeta[workingTab.id];
             if (savedSheetMeta && savedSheetMeta.length > 0) {
-              hydrateBlueprintSheetMeta(t.id, pageRenderCache.getTabRevision(t.id), savedSheetMeta);
+              hydrateBlueprintSheetMeta(
+                workingTab.id,
+                pageRenderCache.getTabRevision(workingTab.id),
+                savedSheetMeta
+              );
             }
             if (
-              t.viewMode !== 'form' &&
-              !t.viewModeUserOverridden &&
-              hasBlueprintPageDimensions(t.pageDimensions)
+              workingTab.viewMode !== 'form' &&
+              !workingTab.viewModeUserOverridden &&
+              hasBlueprintPageDimensions(workingTab.pageDimensions)
             ) {
-              return {
-                ...t,
-                ...(restoredFilePath ? { filePath: restoredFilePath } : {}),
+              workingTab = {
+                ...workingTab,
                 viewMode: 'blueprint' as DocumentViewMode,
               };
             }
-            return restoredFilePath ? { ...t, filePath: restoredFilePath } : t;
-          });
-          const existingTabs = docTabsRef.current;
-          const existingIds = new Set(existingTabs.map((t) => t.id));
-          const existingPaths = new Set(
-            existingTabs
-              .map((t) => t.filePath?.trim())
-              .filter((p): p is string => Boolean(p))
-          );
-          const restoredToAdd = normalizedTabs.filter((t) => {
-            if (existingIds.has(t.id)) return false;
-            const normPath = t.filePath?.trim();
-            if (normPath && existingPaths.has(normPath)) return false;
-            return true;
-          });
-          const mergedTabs =
-            existingTabs.length > 0 ? [...restoredToAdd, ...existingTabs] : normalizedTabs;
-          docTabsRef.current = mergedTabs;
-          activeTabListForSweep = mergedTabs;
-          setDocTabs(mergedTabs);
-          if (!activeDocTabIdRef.current) {
-            const initialActive =
-              mergedTabs.find((t) => t.id === snapshot.activeTabId) || mergedTabs[0];
-            if (initialActive) {
-              hydrateTabToWorkspace(initialActive);
+            normalizedTabs.push(workingTab);
+          }
+
+          if (normalizedTabs.length > 0) {
+            const existingTabs = docTabsRef.current;
+            const existingIds = new Set(existingTabs.map((t) => t.id));
+            const existingPaths = new Set(
+              existingTabs
+                .map((t) => t.filePath?.trim())
+                .filter((p): p is string => Boolean(p))
+            );
+            const restoredToAdd = normalizedTabs.filter((t) => {
+              if (existingIds.has(t.id)) return false;
+              const normPath = t.filePath?.trim();
+              if (normPath && existingPaths.has(normPath)) return false;
+              return true;
+            });
+            const mergedTabs =
+              existingTabs.length > 0 ? [...restoredToAdd, ...existingTabs] : normalizedTabs;
+            docTabsRef.current = mergedTabs;
+            activeTabListForSweep = mergedTabs;
+            setDocTabs(mergedTabs);
+            if (!activeDocTabIdRef.current) {
+              const initialActive =
+                mergedTabs.find((t) => t.id === snapshot.activeTabId) || mergedTabs[0];
+              if (initialActive) {
+                hydrateTabToWorkspace(initialActive);
+              }
             }
           }
         }
@@ -3559,7 +3877,7 @@ export default function App() {
       isHydratingTabRef.current ||
       !activeDocTabId ||
       backgroundHydratingTabsRef.current.has(activeDocTabId) ||
-      !pdfBytes
+      (!pdfBytes && !hasActiveDoc)
     ) {
       return;
     }
@@ -3594,6 +3912,7 @@ export default function App() {
     isRestoringWorkspace,
     activeDocTabId,
     pdfBytes,
+    hasActiveDoc,
     annotations,
     ocrBlocks,
     pageQueues,
@@ -3625,15 +3944,19 @@ export default function App() {
         const dirtyMap = dirtyMapOverride ?? dirtyTabIdsRef.current;
         const serializedFiles: DesktopDropTabFilePayload[] = [];
         for (const tab of openTabs) {
+          const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
+          const isDirty = Boolean(dirtyMap[tab.id]);
+          const needsBytesForSnapshot =
+            isDirty || !hasSavedPath || rustDocAheadByTabRef.current.has(tab.id);
           const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-          const syncedBytes = await ensureTabBytesSyncedFromRust(tab.id);
+          const syncedBytes = needsBytesForSnapshot
+            ? await ensureTabBytesSyncedFromRust(tab.id)
+            : null;
           const workingBytes =
             (pendingSanitize ? await pendingSanitize : null) ?? syncedBytes ?? tab.pdfBytes;
-          const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
           const bytesToSend = workingBytes && workingBytes.byteLength > 0 ? workingBytes : null;
           if (!bytesToSend && !hasSavedPath) continue;
 
-          const isDirty = Boolean(dirtyMap[tab.id]);
           const useBytes = Boolean((isDirty || !hasSavedPath) && bytesToSend);
           const tabStatePayload: DetachedTabStatePayload = {
             isDirty,
@@ -3731,7 +4054,7 @@ export default function App() {
       // Case 2: Non-last window OR "Restore open tabs on startup" OFF -> check for dirty tabs
       const shouldPromptUnsaved = generalSettingsRef.current.confirmCloseUnsavedTabs !== false;
       const dirtyTabs = shouldPromptUnsaved
-        ? snapshotTabs.filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        ? snapshotTabs.filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && isTabDocumentBacked(t))
         : [];
       if (dirtyTabs.length === 0) {
         if (isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
@@ -3829,7 +4152,12 @@ export default function App() {
 
   // Synchronize active document state edits back into docTabs and debounce-persist to IndexedDB
   useEffect(() => {
-    if (isRestoringWorkspace || isHydratingTabRef.current || !activeDocTabId || !pdfBytes) {
+    if (
+      isRestoringWorkspace ||
+      isHydratingTabRef.current ||
+      !activeDocTabId ||
+      (!pdfBytes && !hasActiveDoc)
+    ) {
       return;
     }
     const existingTab = docTabsRef.current.find((t) => t.id === activeDocTabId);
@@ -3956,6 +4284,7 @@ export default function App() {
     fileName,
     originalRawPdfBytes,
     pdfBytes,
+    hasActiveDoc,
     annotations,
     undoStack,
     redoStack,
@@ -4259,7 +4588,7 @@ export default function App() {
       if (!currentTabId) return;
       const existing = docTabsRef.current.find((t) => t.id === currentTabId);
       if (!existing) return;
-      if (existing.pdfBytes) {
+      if (isTabDocumentBacked(existing)) {
         const vp = viewportRef.current;
         const liveScroll =
           vp && !pendingScrollRestoreRef.current
@@ -4278,9 +4607,11 @@ export default function App() {
         );
       }
       const persistedIds = docTabsRef.current
-        .filter((t) => Boolean(t.pdfBytes))
+        .filter((t) => isTabDocumentBacked(t))
         .map((t) => t.id);
-      const persistedActiveId = existing.pdfBytes ? currentTabId : persistedIds[0] ?? null;
+      const persistedActiveId = isTabDocumentBacked(existing)
+        ? currentTabId
+        : persistedIds[0] ?? null;
       void savePersistedSessionMeta(persistedActiveId, persistedIds);
     };
 
@@ -5548,27 +5879,27 @@ export default function App() {
       if (targetTabId === activeDocTabIdRef.current) return;
       const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
       const prevActive = updatedTabs.find((t) => t.id === activeDocTabIdRef.current);
-      if (prevActive && prevActive.pdfBytes) {
+      if (prevActive && isTabDocumentBacked(prevActive)) {
         void savePersistedTabState(extractTabStateForStorage(prevActive));
       }
       const nextTab = updatedTabs.find((t) => t.id === targetTabId);
       if (!nextTab) return;
       setDocTabs(updatedTabs);
-      const persistedIds = updatedTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      const persistedIds = updatedTabs.filter((t) => isTabDocumentBacked(t)).map((t) => t.id);
       void savePersistedSessionMeta(
-        nextTab.pdfBytes ? nextTab.id : persistedIds[0] ?? null,
+        isTabDocumentBacked(nextTab) ? nextTab.id : persistedIds[0] ?? null,
         persistedIds
       );
       hydrateTabToWorkspace(nextTab);
     },
-    [buildActiveTabSnapshot, hydrateTabToWorkspace]
+    [buildActiveTabSnapshot, hydrateTabToWorkspace, isTabDocumentBacked]
   );
 
   // Open a new tab displaying the initial drag-and-drop target view
   const handleCreateEmptyTab = useCallback(() => {
     const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
     const prevActive = updatedTabs.find((t) => t.id === activeDocTabIdRef.current);
-    if (prevActive && prevActive.pdfBytes) {
+    if (prevActive && isTabDocumentBacked(prevActive)) {
       void savePersistedTabState(extractTabStateForStorage(prevActive));
     }
     const now = Date.now();
@@ -6117,10 +6448,10 @@ export default function App() {
 
         if (drag.didReorder) {
           const finalTabs = docTabsRef.current;
-          const persistedIds = finalTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+          const persistedIds = finalTabs.filter((t) => isTabDocumentBacked(t)).map((t) => t.id);
           const activeTab = finalTabs.find((t) => t.id === activeDocTabIdRef.current);
           void savePersistedSessionMeta(
-            activeTab?.pdfBytes ? activeTab.id : persistedIds[0] ?? null,
+            isTabDocumentBacked(activeTab) ? activeTab!.id : persistedIds[0] ?? null,
             persistedIds
           );
         }
@@ -6240,6 +6571,8 @@ export default function App() {
         pageRenderCache.invalidateTab(tabId);
         pageRenderCache.unregisterPdfiumDocument(tabId);
         delete diskSyncedBytesByTabRef.current[tabId];
+        delete deferredDiskHydrationByTabRef.current[tabId];
+        deferredNeedsSanitizeByTabRef.current.delete(tabId);
         rustDocAheadByTabRef.current.delete(tabId);
         rustStructuralDirtySinceSaveRef.current.delete(tabId);
         delete rustSyncInFlightByTabRef.current[tabId];
@@ -6428,13 +6761,13 @@ export default function App() {
       const remaining = currentList.filter((t) => t.id !== tabId);
       docTabsRef.current = remaining;
       setDocTabs(remaining);
-      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      const persistedIds = remaining.filter((t) => isTabDocumentBacked(t)).map((t) => t.id);
 
       if (activeDocTabIdRef.current === tabId) {
         if (remaining.length > 0) {
           const nextTab = remaining[Math.min(idx, remaining.length - 1)];
           void savePersistedSessionMeta(
-            nextTab.pdfBytes ? nextTab.id : persistedIds[0] ?? null,
+            isTabDocumentBacked(nextTab) ? nextTab.id : persistedIds[0] ?? null,
             persistedIds
           );
           hydrateTabToWorkspace(nextTab);
@@ -6461,7 +6794,7 @@ export default function App() {
       } else {
         const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
         void savePersistedSessionMeta(
-          activeTabObj?.pdfBytes ? activeTabObj.id : persistedIds[0] ?? null,
+          isTabDocumentBacked(activeTabObj) ? activeTabObj!.id : persistedIds[0] ?? null,
           persistedIds
         );
       }
@@ -6470,6 +6803,7 @@ export default function App() {
       buildActiveTabSnapshot,
       cleanupClosedTabResources,
       hydrateTabToWorkspace,
+      isTabDocumentBacked,
       recordClosedDesktopWindowSnapshot,
       recordClosedTabs,
       resetWorkspaceToCleanEmpty,
@@ -6492,24 +6826,30 @@ export default function App() {
 
       docTabsRef.current = remaining;
       setDocTabs(remaining);
-      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      const persistedIds = remaining.filter((t) => isTabDocumentBacked(t)).map((t) => t.id);
 
       if (activeDocTabIdRef.current && closedIdSet.has(activeDocTabIdRef.current)) {
         const anchorTab = remaining[anchorIdx];
         void savePersistedSessionMeta(
-          anchorTab.pdfBytes ? anchorTab.id : persistedIds[0] ?? null,
+          isTabDocumentBacked(anchorTab) ? anchorTab.id : persistedIds[0] ?? null,
           persistedIds
         );
         hydrateTabToWorkspace(anchorTab);
       } else {
         const activeTabObj = remaining.find((t) => t.id === activeDocTabIdRef.current);
         void savePersistedSessionMeta(
-          activeTabObj?.pdfBytes ? activeTabObj.id : persistedIds[0] ?? null,
+          isTabDocumentBacked(activeTabObj) ? activeTabObj!.id : persistedIds[0] ?? null,
           persistedIds
         );
       }
     },
-    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace, recordClosedTabs]
+    [
+      buildActiveTabSnapshot,
+      cleanupClosedTabResources,
+      hydrateTabToWorkspace,
+      isTabDocumentBacked,
+      recordClosedTabs,
+    ]
   );
 
   // Immediately batch-close every tab except keepTabId with full per-tab resource cleanup
@@ -6529,9 +6869,9 @@ export default function App() {
 
       docTabsRef.current = remaining;
       setDocTabs(remaining);
-      const persistedIds = remaining.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id);
+      const persistedIds = remaining.filter((t) => isTabDocumentBacked(t)).map((t) => t.id);
       void savePersistedSessionMeta(
-        keepTab.pdfBytes ? keepTab.id : persistedIds[0] ?? null,
+        isTabDocumentBacked(keepTab) ? keepTab.id : persistedIds[0] ?? null,
         persistedIds
       );
 
@@ -6539,14 +6879,20 @@ export default function App() {
         hydrateTabToWorkspace(keepTab);
       }
     },
-    [buildActiveTabSnapshot, cleanupClosedTabResources, hydrateTabToWorkspace, recordClosedTabs]
+    [
+      buildActiveTabSnapshot,
+      cleanupClosedTabResources,
+      hydrateTabToWorkspace,
+      isTabDocumentBacked,
+      recordClosedTabs,
+    ]
   );
 
   // Immediately batch-close all open tabs and reset workspace to clean empty landing state
   const executeCloseAllTabs = useCallback(() => {
     const currentList = buildActiveTabSnapshot(docTabsRef.current);
     if (currentList.length === 0) return;
-    if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
+    if (currentList.length === 1 && !isTabDocumentBacked(currentList[0])) return;
 
     const dirtySnapshotBeforeClose = { ...dirtyTabIdsRef.current };
     recordClosedTabs(currentList);
@@ -6575,6 +6921,7 @@ export default function App() {
   }, [
     buildActiveTabSnapshot,
     cleanupClosedTabResources,
+    isTabDocumentBacked,
     recordClosedDesktopWindowSnapshot,
     recordClosedTabs,
     resetWorkspaceToCleanEmpty,
@@ -6588,7 +6935,7 @@ export default function App() {
       if (
         generalSettingsRef.current.confirmCloseUnsavedTabs !== false &&
         Boolean(dirtyTabIdsRef.current[target.id]) &&
-        Boolean(target.pdfBytes)
+        isTabDocumentBacked(target)
       ) {
         setPendingCloseAction({
           kind: 'tabs',
@@ -6600,7 +6947,7 @@ export default function App() {
       }
       executeCloseDocTab(tabId);
     },
-    [executeCloseDocTab]
+    [executeCloseDocTab, isTabDocumentBacked]
   );
 
   const handleCloseTabsToRight = useCallback(
@@ -6612,7 +6959,7 @@ export default function App() {
       if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
         const tabsToClose = currentList.slice(anchorIdx + 1);
         const dirtyIds = tabsToClose
-          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && isTabDocumentBacked(t))
           .map((t) => t.id);
         if (dirtyIds.length > 0) {
           setPendingCloseAction({
@@ -6626,7 +6973,7 @@ export default function App() {
       }
       executeCloseTabsToRight(anchorTabId);
     },
-    [executeCloseTabsToRight]
+    [executeCloseTabsToRight, isTabDocumentBacked]
   );
 
   const handleCloseOtherTabs = useCallback(
@@ -6639,7 +6986,7 @@ export default function App() {
       if (tabsToClose.length === 0) return;
       if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
         const dirtyIds = tabsToClose
-          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+          .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && isTabDocumentBacked(t))
           .map((t) => t.id);
         if (dirtyIds.length > 0) {
           setPendingCloseAction({
@@ -6653,17 +7000,17 @@ export default function App() {
       }
       executeCloseOtherTabs(keepTabId);
     },
-    [executeCloseOtherTabs]
+    [executeCloseOtherTabs, isTabDocumentBacked]
   );
 
   const handleCloseAllTabs = useCallback(() => {
     const currentList = docTabsRef.current;
     if (currentList.length === 0) return;
-    if (currentList.length === 1 && !currentList[0]?.pdfBytes) return;
+    if (currentList.length === 1 && !isTabDocumentBacked(currentList[0])) return;
 
     if (generalSettingsRef.current.confirmCloseUnsavedTabs !== false) {
       const dirtyIds = currentList
-        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes))
+        .filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && isTabDocumentBacked(t))
         .map((t) => t.id);
       if (dirtyIds.length > 0) {
         setPendingCloseAction({
@@ -6675,7 +7022,7 @@ export default function App() {
       }
     }
     executeCloseAllTabs();
-  }, [executeCloseAllTabs]);
+  }, [executeCloseAllTabs, isTabDocumentBacked]);
 
   // Run 3-tier PDF sanitization in the background right after instant PDF.js open
   const startBackgroundSanitizationForTab = useCallback(
@@ -7175,14 +7522,17 @@ export default function App() {
   // Automatic hands-off scan pipeline for newly opened scanned/low-text PDFs:
   // 1) Coarse orientation -> 2) Single-pass deskew -> 3) Fast OCR (<=5p auto, >5p prompt)
   const runAutoScanFixPipeline = async (tab: PdfDocumentTab) => {
-    if (!tab.pdfBytes || tab.hasEmbeddedHez) return;
+    const hasDeferredDisk = Boolean(
+      !tab.pdfBytes && tab.filePath?.trim() && (tab.numPages ?? 0) > 0 && pageRenderCache.isPdfiumAvailable()
+    );
+    if ((!tab.pdfBytes && !hasDeferredDisk) || tab.hasEmbeddedHez) return;
     if (tab.ocrBlocks.length > 0 || Object.keys(tab.ocrPageMeta || {}).length > 0) return;
     if (autoScanTriggeredTabsRef.current.has(tab.id)) return;
     autoScanTriggeredTabsRef.current.add(tab.id);
     setAutoScanRunningByTab((prev) => ({ ...prev, [tab.id]: true }));
 
     try {
-      const assessment = await assessPdfScanStatus(tab.pdfBytes, {
+      const assessment = await assessPdfScanStatus(tab.pdfBytes ?? new Uint8Array(0), {
         tabId: tab.id,
         revision: pageRenderCache.getTabRevision(tab.id),
         numPages: tab.numPages,
@@ -7195,9 +7545,11 @@ export default function App() {
         return;
       }
 
-      // If background sanitization is still running for this scanned tab, wait before deskew mutates bytes
+      // If background sanitization is still running (or tab is deferred disk-backed), hydrate/sanitize lazily ONLY because a scan was detected
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const sanitizedBytes = pendingSanitize
+        ? await pendingSanitize
+        : await awaitTabSanitizationIfPending(tab.id, 'auto-fixing scan');
       if (!docTabsRef.current.some((t) => t.id === tab.id)) {
         return;
       }
@@ -7373,11 +7725,19 @@ export default function App() {
       .sort((a, b) => a.pageNumber - b.pageNumber);
     if (entries.length === 0) return;
 
-    // Wait for any in-flight background sanitization first so clean baseline is established
+    // Wait for any in-flight background sanitization (or lazily hydrate deferred disk-backed tab)
     // before we rotate, keeping the tab dirty to prompt saving the upright result.
     const pendingSanitize = bgSanitizePromisesRef.current[tabId];
     if (pendingSanitize) {
       await pendingSanitize;
+    } else if (
+      Boolean(deferredDiskHydrationByTabRef.current[tabId]) ||
+      deferredNeedsSanitizeByTabRef.current.has(tabId)
+    ) {
+      await ensureTabBytesSyncedFromRust(tabId, {
+        sanitizeIfDeferred: true,
+        actionLabel: 'auto-rotating pages',
+      });
     }
     if (!docTabsRef.current.some((t) => t.id === tabId)) return;
     if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
@@ -7564,7 +7924,15 @@ export default function App() {
 
   const runDigitalAutoRotateForTab = async (tabId: string) => {
     const initialTab = docTabsRef.current.find((t) => t.id === tabId);
-    if (!initialTab || initialTab.hasEmbeddedHez || !initialTab.pdfBytes) return;
+    const hasDeferredDisk = Boolean(
+      initialTab &&
+        !initialTab.pdfBytes &&
+        initialTab.filePath?.trim() &&
+        (initialTab.numPages ?? 0) > 0
+    );
+    if (!initialTab || initialTab.hasEmbeddedHez || (!initialTab.pdfBytes && !hasDeferredDisk)) {
+      return;
+    }
     if (isTabBlueprintForDigitalAutoRotate(tabId)) return;
 
     const yieldToBrowser = () =>
@@ -7585,7 +7953,7 @@ export default function App() {
       const initialRev = pageRenderCache.getTabRevision(tabId);
       if (isDesktopPdfiumActiveForDoc(tabId, initialRev) && getDesktopBridge()?.extractPageText) {
         let totalPages = initialTab.numPages ?? 0;
-        if (totalPages <= 0) {
+        if (totalPages <= 0 && initialTab.pdfBytes) {
           try {
             const inspected = await inspectPdfPageCountAndDimensionsFromBytes(initialTab.pdfBytes);
             totalPages = inspected.numPages;
@@ -7738,7 +8106,7 @@ export default function App() {
     const forceCurrentWindow = Boolean(options?.forceCurrentWindow || hasExplicitTabIndex);
     const currentGeneralSettings = generalSettingsRef.current;
     const hasOpenPdfInWindow = docTabsRef.current.some(
-      (t) => Boolean(t.pdfBytes) || Boolean(t.isLoading)
+      (t) => isTabDocumentBacked(t) || Boolean(t.isLoading)
     );
     if (!forceCurrentWindow && currentGeneralSettings.openPdfsInNewWindow && hasOpenPdfInWindow) {
       const shouldRouteToNewWindow =
@@ -7865,7 +8233,7 @@ export default function App() {
       }
 
       const prevActive = snapshottedTabs.find((t) => t.id === activeDocTabIdRef.current);
-      if (prevActive && prevActive.pdfBytes) {
+      if (prevActive && isTabDocumentBacked(prevActive)) {
         void savePersistedTabState(extractTabStateForStorage(prevActive));
       }
 
@@ -7980,7 +8348,7 @@ export default function App() {
       const activeIdx = snapshottedTabs.findIndex((t) => t.id === activeDocTabIdRef.current);
       const activeIsEmpty =
         activeIdx !== -1 &&
-        !snapshottedTabs[activeIdx].pdfBytes &&
+        !isTabDocumentBacked(snapshottedTabs[activeIdx]) &&
         !snapshottedTabs[activeIdx].isLoading;
       if (activeIsEmpty) {
         delete tabScrollMapRef.current[snapshottedTabs[activeIdx].id];
@@ -8911,11 +9279,11 @@ export default function App() {
                         void savePersistedSessionMeta(
                           activeDocTabIdRef.current &&
                             nextListStage2.some(
-                              (t) => t.id === activeDocTabIdRef.current && t.pdfBytes
+                              (t) => t.id === activeDocTabIdRef.current && isTabDocumentBacked(t)
                             )
                             ? activeDocTabIdRef.current
                             : hydratedTabStage2.id,
-                          nextListStage2.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
+                          nextListStage2.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
                         );
                       }
                     } else if (fastHez && fastHez.status === 'none') {
@@ -8926,174 +9294,314 @@ export default function App() {
                         false,
                         fastHez.hezInspectMs
                       );
-                      const rawBytes = await source.readBytes!();
-                      if (!docTabsRef.current.some((t) => t.id === tabId)) return;
 
-                      let docBg: Awaited<
-                        ReturnType<typeof pageRenderCache.getOrLoadTabPdfDoc>
-                      > | null = null;
-                      const isPdfiumReadyCaseB = pageRenderCache.isPdfiumAvailable();
-                      if (isPdfiumReadyCaseB) {
-                        releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
-                      } else {
-                        try {
-                          const pdfJsLoadStart = performance.now();
-                          docBg = await pageRenderCache.getOrLoadTabPdfDoc(tabId, rawBytes);
-                          pageRenderCache.recordPdfJsLoadComplete(
-                            tabId,
-                            performance.now() - pdfJsLoadStart
+                      const existingTabPreRead = docTabsRef.current.find((t) => t.id === tabId);
+                      if (!existingTabPreRead) return;
+                      const isActivePreRead = activeDocTabIdRef.current === tabId;
+                      const liveAnnotsPreRead = isActivePreRead
+                        ? annotationsRef.current
+                        : existingTabPreRead.annotations;
+                      const liveOcrPreRead = isActivePreRead
+                        ? ocrBlocksRef.current
+                        : existingTabPreRead.ocrBlocks;
+                      const liveQueuesPreRead = isActivePreRead
+                        ? pageQueuesRef.current
+                        : existingTabPreRead.pageQueues || [];
+                      const hasDetachedStateCaseBPre = Boolean(restoredTabState);
+                      const userEditedBeforeHydrationPre = hasDetachedStateCaseBPre
+                        ? Boolean(restoredTabState?.isDirty || dirtyTabIdsRef.current[tabId])
+                        : Boolean(
+                            dirtyTabIdsRef.current[tabId] ||
+                              rustDocAheadByTabRef.current.has(tabId) ||
+                              liveAnnotsPreRead.length > 0 ||
+                              liveOcrPreRead.length > 0 ||
+                              liveQueuesPreRead.length > 0
                           );
-                        } catch {
-                          // Encrypted or malformed PDF: fall back to full loadPdfOrHezProject path below
-                          fastHezHandled = false;
-                          docBg = null;
-                        }
-                      }
 
-                      if (fastHezHandled && (isPdfiumReadyCaseB || docBg)) {
-                        if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+                      // Zero-JS-RAM deferred path for clean, unencrypted, form-free, annotation-free disk-backed Tauri tabs.
+                      // Strictly requires fastHez.hasExternalAnnots === false (NOT undefined) to protect WYSIWYG fidelity.
+                      const canDeferCleanDiskHydration = Boolean(
+                        isTauriRuntime() &&
+                          Boolean(desktop) &&
+                          trimmedFastPath &&
+                          source.readBytes &&
+                          pageRenderCache.isPdfiumAvailable() &&
+                          fastHez.hasExternalAnnots === false &&
+                          !fastHez.isEncrypted &&
+                          !fastHez.hasAcroForm &&
+                          !hasDetachedStateCaseBPre &&
+                          !userEditedBeforeHydrationPre &&
+                          restoredTabState?.isDirty !== true &&
+                          !dirtyTabIdsRef.current[tabId] &&
+                          !rustDocAheadByTabRef.current.has(tabId)
+                      );
 
-                        const existingTabBeforeCommit = docTabsRef.current.find(
-                          (t) => t.id === tabId
-                        );
-                        if (!existingTabBeforeCommit) return;
-
-                        const resolvedNumPagesCaseB = Math.max(
+                      if (canDeferCleanDiskHydration) {
+                        releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+                        const resolvedNumPagesDeferred = Math.max(
                           1,
-                          docBg?.numPages ?? existingTabBeforeCommit.numPages ?? fast.pageCount ?? 1
+                          existingTabPreRead.numPages ?? fast.pageCount ?? 1
                         );
+                        const currentRevDeferred = pageRenderCache.getTabRevision(tabId);
+                        delete diskSyncedBytesByTabRef.current[tabId];
+                        deferredDiskHydrationByTabRef.current[tabId] = {
+                          filePath: trimmedFastPath,
+                          fileName: source.name,
+                          fileSizeBytes: fast.fileSizeBytes || 0,
+                        };
+                        deferredNeedsSanitizeByTabRef.current.add(tabId);
 
-                        const isCurrentlyActiveBeforeCommit = activeDocTabIdRef.current === tabId;
-                        const liveAnnotsBeforeCommit = isCurrentlyActiveBeforeCommit
-                          ? annotationsRef.current
-                          : existingTabBeforeCommit.annotations;
-                        const liveOcrBeforeCommit = isCurrentlyActiveBeforeCommit
-                          ? ocrBlocksRef.current
-                          : existingTabBeforeCommit.ocrBlocks;
-                        const liveQueuesBeforeCommit = isCurrentlyActiveBeforeCommit
-                          ? pageQueuesRef.current
-                          : existingTabBeforeCommit.pageQueues || [];
-                        const hasDetachedStateCaseB = Boolean(restoredTabState);
-                        const userEditedBeforeHydration = hasDetachedStateCaseB
-                          ? Boolean(restoredTabState?.isDirty || dirtyTabIdsRef.current[tabId])
-                          : Boolean(
-                              dirtyTabIdsRef.current[tabId] ||
-                                liveAnnotsBeforeCommit.length > 0 ||
-                                liveOcrBeforeCommit.length > 0 ||
-                                liveQueuesBeforeCommit.length > 0
-                            );
-
-                        const currentRev = pageRenderCache.getTabRevision(tabId);
-                        if (trimmedFastPath && restoredTabState?.isDirty !== true) {
-                          diskSyncedBytesByTabRef.current[tabId] = {
-                            filePath: trimmedFastPath,
-                            bytes: rawBytes,
-                          };
-                        } else {
-                          delete diskSyncedBytesByTabRef.current[tabId];
-                        }
-
-                        const nowBg = Date.now();
-                        const mergedGroups = normalizeImportedPageGroups(
-                          existingTabBeforeCommit.importedPageGroups,
-                          resolvedNumPagesCaseB,
+                        const nowDeferred = Date.now();
+                        const mergedGroupsDeferred = normalizeImportedPageGroups(
+                          existingTabPreRead.importedPageGroups,
+                          resolvedNumPagesDeferred,
                           source.name,
-                          nowBg
+                          nowDeferred
                         );
-                        const hydratedTab: PdfDocumentTab = {
-                          ...existingTabBeforeCommit,
-                          originalRawPdfBytes: rawBytes,
-                          pdfBytes: rawBytes,
-                          numPages: resolvedNumPagesCaseB,
-                          annotations: liveAnnotsBeforeCommit,
-                          ocrBlocks: liveOcrBeforeCommit,
-                          importedPageGroups: mergedGroups,
-                          pageQueues: liveQueuesBeforeCommit,
-                          hasEmbeddedHez: hasDetachedStateCaseB
-                            ? existingTabBeforeCommit.hasEmbeddedHez
-                            : false,
-                          hasHezDistanceScale: hasDetachedStateCaseB
-                            ? existingTabBeforeCommit.hasHezDistanceScale
-                            : false,
+                        const deferredTab: PdfDocumentTab = {
+                          ...existingTabPreRead,
+                          originalRawPdfBytes: null,
+                          pdfBytes: null,
+                          diskFileSizeBytes: fast.fileSizeBytes,
+                          numPages: resolvedNumPagesDeferred,
+                          annotations: liveAnnotsPreRead,
+                          ocrBlocks: liveOcrPreRead,
+                          importedPageGroups: mergedGroupsDeferred,
+                          pageQueues: liveQueuesPreRead,
+                          hasEmbeddedHez: false,
+                          hasHezDistanceScale: false,
                           isLoading: false,
-                          updatedAt: nowBg,
+                          updatedAt: nowDeferred,
                         };
 
                         backgroundHydratingTabsRef.current.delete(tabId);
-                        if (!userEditedBeforeHydration && restoredTabState?.isDirty !== true) {
-                          markTabClean(tabId, {
-                            pdfBytes: rawBytes,
-                            annotations: liveAnnotsBeforeCommit,
-                            ocrBlocks: liveOcrBeforeCommit,
-                            pageQueues: liveQueuesBeforeCommit,
-                            printMarginSettings: existingTabBeforeCommit.printMarginSettings,
-                          });
-                          dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
-                          setDirtyTabIds((prev) =>
-                            prev[tabId] ? { ...prev, [tabId]: false } : prev
-                          );
+                        markTabClean(tabId, {
+                          pdfBytes: null,
+                          annotations: liveAnnotsPreRead,
+                          ocrBlocks: liveOcrPreRead,
+                          pageQueues: liveQueuesPreRead,
+                          printMarginSettings: existingTabPreRead.printMarginSettings,
+                        });
+                        dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
+                        setDirtyTabIds((prev) =>
+                          prev[tabId] ? { ...prev, [tabId]: false } : prev
+                        );
+
+                        const nextListDeferred = docTabsRef.current.map((t) =>
+                          t.id === tabId ? deferredTab : t
+                        );
+                        docTabsRef.current = nextListDeferred;
+                        setDocTabs(nextListDeferred);
+
+                        if (activeDocTabIdRef.current === tabId) {
+                          pdfDocForBytesRef.current = null;
+                          pdfBytesRef.current = null;
+                          originalRawPdfBytesRef.current = null;
+                          pdfDocRevisionRef.current = currentRevDeferred;
+                          pdfDocRef.current = null;
+                          setOriginalRawPdfBytes(null);
+                          setPdfBytes(null);
+                          setPdfDoc(null);
+                          setPdfDocRevision(currentRevDeferred);
+                          setNumPages(resolvedNumPagesDeferred);
+                          setImportedPageGroups(mergedGroupsDeferred);
+                        }
+
+                        // Persist lightweight metadata only (never write 100-200 MB binary blobs to IndexedDB)
+                        void savePersistedTabState(extractTabStateForStorage(deferredTab));
+                        void savePersistedSessionMeta(
+                          activeDocTabIdRef.current &&
+                            nextListDeferred.some(
+                              (t) => t.id === activeDocTabIdRef.current && isTabDocumentBacked(t)
+                            )
+                            ? activeDocTabIdRef.current
+                            : deferredTab.id,
+                          nextListDeferred.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
+                        );
+
+                        // Keep digital auto-rotate and auto-scan assessment zero-JS-RAM:
+                        // blueprints immediately skip auto-rotate, and scan assessment uses PDFium RPCs
+                        // (hydrating bytes lazily ONLY if a real scanned PDF needs deskew).
+                        pendingDigitalAutoRotateTabsRef.current.add(tabId);
+                        if (
+                          deferredTab.ocrBlocks.length === 0 &&
+                          Object.keys(deferredTab.ocrPageMeta || {}).length === 0
+                        ) {
+                          void runAutoScanFixPipeline(deferredTab);
+                        }
+                      } else {
+                        const rawBytes = await source.readBytes!();
+                        if (!docTabsRef.current.some((t) => t.id === tabId)) return;
+
+                        let docBg: Awaited<
+                          ReturnType<typeof pageRenderCache.getOrLoadTabPdfDoc>
+                        > | null = null;
+                        const isPdfiumReadyCaseB = pageRenderCache.isPdfiumAvailable();
+                        if (isPdfiumReadyCaseB) {
+                          releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
                         } else {
-                          cleanBaselineByTabRef.current[tabId] = hasDetachedStateCaseB
-                            ? {
-                                pdfBytes: null,
-                                annotations: [],
-                                ocrBlocks: [],
-                                pageQueuesKey: '__detached_dirty__',
-                                printMarginSettingsKey: '__detached_dirty__',
-                              }
-                            : {
-                                pdfBytes: rawBytes,
-                                annotations: [],
-                                ocrBlocks: [],
-                                pageQueuesKey: JSON.stringify([]),
-                              };
-                          if (restoredTabState?.isDirty === true) {
-                            dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: true };
-                            setDirtyTabIds((prev) =>
-                              prev[tabId] ? prev : { ...prev, [tabId]: true }
+                          try {
+                            const pdfJsLoadStart = performance.now();
+                            docBg = await pageRenderCache.getOrLoadTabPdfDoc(tabId, rawBytes);
+                            pageRenderCache.recordPdfJsLoadComplete(
+                              tabId,
+                              performance.now() - pdfJsLoadStart
                             );
+                          } catch {
+                            // Encrypted or malformed PDF: fall back to full loadPdfOrHezProject path below
+                            fastHezHandled = false;
+                            docBg = null;
                           }
                         }
 
-                        const nextList = docTabsRef.current.map((t) =>
-                          t.id === tabId ? hydratedTab : t
-                        );
-                        docTabsRef.current = nextList;
-                        setDocTabs(nextList);
+                        if (fastHezHandled && (isPdfiumReadyCaseB || docBg)) {
+                          if (!docTabsRef.current.some((t) => t.id === tabId)) return;
 
-                        if (activeDocTabIdRef.current === tabId) {
-                          pdfDocForBytesRef.current = rawBytes;
-                          pdfBytesRef.current = rawBytes;
-                          originalRawPdfBytesRef.current = rawBytes;
-                          pdfDocRevisionRef.current = currentRev;
-                          pdfDocRef.current = docBg;
-                          setOriginalRawPdfBytes(rawBytes);
-                          setPdfBytes(rawBytes);
-                          setPdfDoc(docBg);
-                          setPdfDocRevision(currentRev);
-                          setNumPages(resolvedNumPagesCaseB);
-                          setImportedPageGroups(mergedGroups);
-                        }
+                          const existingTabBeforeCommit = docTabsRef.current.find(
+                            (t) => t.id === tabId
+                          );
+                          if (!existingTabBeforeCommit) return;
 
-                        void savePersistedTabBinary(tabId, rawBytes, rawBytes).then(() =>
-                          savePersistedTabState(extractTabStateForStorage(hydratedTab))
-                        );
-                        void savePersistedSessionMeta(
-                          activeDocTabIdRef.current &&
-                            nextList.some((t) => t.id === activeDocTabIdRef.current && t.pdfBytes)
-                            ? activeDocTabIdRef.current
-                            : hydratedTab.id,
-                          nextList.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
-                        );
+                          const resolvedNumPagesCaseB = Math.max(
+                            1,
+                            docBg?.numPages ?? existingTabBeforeCommit.numPages ?? fast.pageCount ?? 1
+                          );
 
-                        if (!hasDetachedStateCaseB) {
-                          pendingDigitalAutoRotateTabsRef.current.add(tabId);
-                          startBackgroundSanitizationForTab(tabId, rawBytes, source.name, false);
-                          if (
-                            hydratedTab.ocrBlocks.length === 0 &&
-                            Object.keys(hydratedTab.ocrPageMeta || {}).length === 0
-                          ) {
-                            void runAutoScanFixPipeline(hydratedTab);
+                          const isCurrentlyActiveBeforeCommit = activeDocTabIdRef.current === tabId;
+                          const liveAnnotsBeforeCommit = isCurrentlyActiveBeforeCommit
+                            ? annotationsRef.current
+                            : existingTabBeforeCommit.annotations;
+                          const liveOcrBeforeCommit = isCurrentlyActiveBeforeCommit
+                            ? ocrBlocksRef.current
+                            : existingTabBeforeCommit.ocrBlocks;
+                          const liveQueuesBeforeCommit = isCurrentlyActiveBeforeCommit
+                            ? pageQueuesRef.current
+                            : existingTabBeforeCommit.pageQueues || [];
+                          const hasDetachedStateCaseB = Boolean(restoredTabState);
+                          const userEditedBeforeHydration = hasDetachedStateCaseB
+                            ? Boolean(restoredTabState?.isDirty || dirtyTabIdsRef.current[tabId])
+                            : Boolean(
+                                dirtyTabIdsRef.current[tabId] ||
+                                  liveAnnotsBeforeCommit.length > 0 ||
+                                  liveOcrBeforeCommit.length > 0 ||
+                                  liveQueuesBeforeCommit.length > 0
+                              );
+
+                          const currentRev = pageRenderCache.getTabRevision(tabId);
+                          if (trimmedFastPath && restoredTabState?.isDirty !== true) {
+                            diskSyncedBytesByTabRef.current[tabId] = {
+                              filePath: trimmedFastPath,
+                              bytes: rawBytes,
+                            };
+                          } else {
+                            delete diskSyncedBytesByTabRef.current[tabId];
+                          }
+
+                          const nowBg = Date.now();
+                          const mergedGroups = normalizeImportedPageGroups(
+                            existingTabBeforeCommit.importedPageGroups,
+                            resolvedNumPagesCaseB,
+                            source.name,
+                            nowBg
+                          );
+                          const hydratedTab: PdfDocumentTab = {
+                            ...existingTabBeforeCommit,
+                            originalRawPdfBytes: rawBytes,
+                            pdfBytes: rawBytes,
+                            diskFileSizeBytes: fast.fileSizeBytes,
+                            numPages: resolvedNumPagesCaseB,
+                            annotations: liveAnnotsBeforeCommit,
+                            ocrBlocks: liveOcrBeforeCommit,
+                            importedPageGroups: mergedGroups,
+                            pageQueues: liveQueuesBeforeCommit,
+                            hasEmbeddedHez: hasDetachedStateCaseB
+                              ? existingTabBeforeCommit.hasEmbeddedHez
+                              : false,
+                            hasHezDistanceScale: hasDetachedStateCaseB
+                              ? existingTabBeforeCommit.hasHezDistanceScale
+                              : false,
+                            isLoading: false,
+                            updatedAt: nowBg,
+                          };
+
+                          backgroundHydratingTabsRef.current.delete(tabId);
+                          if (!userEditedBeforeHydration && restoredTabState?.isDirty !== true) {
+                            markTabClean(tabId, {
+                              pdfBytes: rawBytes,
+                              annotations: liveAnnotsBeforeCommit,
+                              ocrBlocks: liveOcrBeforeCommit,
+                              pageQueues: liveQueuesBeforeCommit,
+                              printMarginSettings: existingTabBeforeCommit.printMarginSettings,
+                            });
+                            dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
+                            setDirtyTabIds((prev) =>
+                              prev[tabId] ? { ...prev, [tabId]: false } : prev
+                            );
+                          } else {
+                            cleanBaselineByTabRef.current[tabId] = hasDetachedStateCaseB
+                              ? {
+                                  pdfBytes: null,
+                                  annotations: [],
+                                  ocrBlocks: [],
+                                  pageQueuesKey: '__detached_dirty__',
+                                  printMarginSettingsKey: '__detached_dirty__',
+                                }
+                              : {
+                                  pdfBytes: rawBytes,
+                                  annotations: [],
+                                  ocrBlocks: [],
+                                  pageQueuesKey: JSON.stringify([]),
+                                };
+                            if (restoredTabState?.isDirty === true) {
+                              dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: true };
+                              setDirtyTabIds((prev) =>
+                                prev[tabId] ? prev : { ...prev, [tabId]: true }
+                              );
+                            }
+                          }
+
+                          const nextList = docTabsRef.current.map((t) =>
+                            t.id === tabId ? hydratedTab : t
+                          );
+                          docTabsRef.current = nextList;
+                          setDocTabs(nextList);
+
+                          if (activeDocTabIdRef.current === tabId) {
+                            pdfDocForBytesRef.current = rawBytes;
+                            pdfBytesRef.current = rawBytes;
+                            originalRawPdfBytesRef.current = rawBytes;
+                            pdfDocRevisionRef.current = currentRev;
+                            pdfDocRef.current = docBg;
+                            setOriginalRawPdfBytes(rawBytes);
+                            setPdfBytes(rawBytes);
+                            setPdfDoc(docBg);
+                            setPdfDocRevision(currentRev);
+                            setNumPages(resolvedNumPagesCaseB);
+                            setImportedPageGroups(mergedGroups);
+                          }
+
+                          void savePersistedTabBinary(tabId, rawBytes, rawBytes).then(() =>
+                            savePersistedTabState(extractTabStateForStorage(hydratedTab))
+                          );
+                          void savePersistedSessionMeta(
+                            activeDocTabIdRef.current &&
+                              nextList.some(
+                                (t) => t.id === activeDocTabIdRef.current && isTabDocumentBacked(t)
+                              )
+                              ? activeDocTabIdRef.current
+                              : hydratedTab.id,
+                            nextList.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
+                          );
+
+                          if (!hasDetachedStateCaseB) {
+                            pendingDigitalAutoRotateTabsRef.current.add(tabId);
+                            startBackgroundSanitizationForTab(tabId, rawBytes, source.name, false);
+                            if (
+                              hydratedTab.ocrBlocks.length === 0 &&
+                              Object.keys(hydratedTab.ocrPageMeta || {}).length === 0
+                            ) {
+                              void runAutoScanFixPipeline(hydratedTab);
+                            }
                           }
                         }
                       }
@@ -9474,10 +9982,10 @@ export default function App() {
                     ).then(() => savePersistedTabState(extractTabStateForStorage(hydratedTab)));
                     void savePersistedSessionMeta(
                       activeDocTabIdRef.current &&
-                        nextList.some((t) => t.id === activeDocTabIdRef.current && t.pdfBytes)
+                        nextList.some((t) => t.id === activeDocTabIdRef.current && isTabDocumentBacked(t))
                         ? activeDocTabIdRef.current
                         : hydratedTab.id,
-                      nextList.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
+                      nextList.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
                     );
 
                     if (!hasDetachedStateCaseC) {
@@ -9853,10 +10361,11 @@ export default function App() {
         docTabsRef.current = updatedList;
         setDocTabs(updatedList);
         void savePersistedSessionMeta(
-          activeDocTabIdRef.current && updatedList.some((t) => t.id === activeDocTabIdRef.current && t.pdfBytes)
+          activeDocTabIdRef.current &&
+            updatedList.some((t) => t.id === activeDocTabIdRef.current && isTabDocumentBacked(t))
             ? activeDocTabIdRef.current
             : tab.id,
-          updatedList.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
+          updatedList.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
         );
         if (activeDocTabIdRef.current === tabId) {
           pdfBytesRef.current = tab.pdfBytes ?? null;
@@ -12714,7 +13223,7 @@ export default function App() {
 
   const handleCreateQuickTag = useCallback(
     (rawText: string): boolean => {
-      if (!pdfBytes || numPages === 0) {
+      if (!hasActiveDoc || numPages === 0) {
         showToast('Open a PDF before adding a tag.');
         return false;
       }
@@ -13498,7 +14007,7 @@ export default function App() {
           e.preventDefault();
           return;
         }
-        if (hasBlockingModal || !hasActiveDoc || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+        if (hasBlockingModal || !hasActiveDoc || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
           return;
         }
         e.preventDefault();
@@ -13515,7 +14024,7 @@ export default function App() {
       }
 
       if (isMod && lowerKey === 's') {
-        if (hasBlockingModal || !pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+        if (hasBlockingModal || !hasActiveDoc || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
           return;
         }
         e.preventDefault();
@@ -13544,7 +14053,7 @@ export default function App() {
         if (
           isBusy ||
           hasBlockingModal ||
-          !pdfBytes ||
+          !hasActiveDoc ||
           Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])
         ) {
           return;
@@ -14339,7 +14848,7 @@ export default function App() {
     if (
       effectiveInsertionMode &&
       docTabs.length > 0 &&
-      Boolean(pdfBytes) &&
+      hasActiveDoc &&
       typeof evt.x === 'number' &&
       Number.isFinite(evt.x) &&
       typeof evt.y === 'number' &&
@@ -14361,7 +14870,7 @@ export default function App() {
     const prevTopRibbonHovered = isTopRibbonDropHoveredRef.current;
     const isDragDrop = options?.sourceKind === 'drag-drop';
     const dropPos = options?.dropPosition;
-    const hasPdfOpen = docTabs.length > 0 && Boolean(pdfBytes);
+    const hasPdfOpen = docTabs.length > 0 && hasActiveDoc;
 
     if (isDragDrop && effectiveInsertionMode && hasPdfOpen) {
       if (
@@ -15124,7 +15633,7 @@ export default function App() {
         e.preventDefault();
         if (e.dataTransfer.types.includes('Files')) {
           setIsDropZoneActive(true);
-          if (effectiveInsertionMode && docTabs.length > 0 && pdfBytes) {
+          if (effectiveInsertionMode && docTabs.length > 0 && hasActiveDoc) {
             updateDragHoverFromPoint(e.clientX, e.clientY);
           } else {
             setIsTopRibbonDropHovered(false);
@@ -15150,7 +15659,7 @@ export default function App() {
         const dropX = e.clientX;
         const dropY = e.clientY;
         const hitResult =
-          effectiveInsertionMode && docTabs.length > 0 && pdfBytes
+          effectiveInsertionMode && docTabs.length > 0 && hasActiveDoc
             ? resolveDropTargetAtPoint(dropX, dropY)
             : null;
         const fallbackZoneId = hoveredInsertZone;
@@ -15158,7 +15667,7 @@ export default function App() {
         clearAllDragHoverState();
         const files = e.dataTransfer.files;
         if (files && files.length > 0) {
-          if (effectiveInsertionMode && docTabs.length > 0 && pdfBytes) {
+          if (effectiveInsertionMode && docTabs.length > 0 && hasActiveDoc) {
             if (hitResult?.target === 'top-ribbon' || (!hitResult && fallbackTopRibbon)) {
               void handleOpenFiles(files, 'drag-drop');
             } else if (hitResult?.target === 'insert-zone') {
@@ -15200,6 +15709,7 @@ export default function App() {
         deskewJobsByTab={deskewJobsByTab}
         pdfDoc={pdfDoc}
         pdfBytes={pdfBytes}
+        hasActiveDoc={hasActiveDoc}
         annotations={annotations}
         undoStackForControls={undoStackForControls}
         redoStackForControls={redoStackForControls}
@@ -15266,7 +15776,7 @@ export default function App() {
         onSetZoomScale={handleSetZoomScale}
         onRotateCurrent={handleRotateCurrent}
         onOpenRotateModal={() => {
-          if (!pdfBytes) return;
+          if (!hasActiveDoc) return;
           setRotateModalOpen(true);
         }}
         canRevertAutoRotate={Boolean(
@@ -15280,19 +15790,19 @@ export default function App() {
           void handleRevertAutoRotate();
         }}
         onOpenInsertModal={() => {
-          if (!pdfBytes) return;
+          if (!hasActiveDoc) return;
           setPageModalMode('insert');
         }}
         onOpenDeleteModal={() => {
-          if (!pdfBytes) return;
+          if (!hasActiveDoc) return;
           setPageModalMode('delete');
         }}
         onOpenExtractModal={() => {
-          if (!pdfBytes) return;
+          if (!hasActiveDoc) return;
           setPageModalMode('extract');
         }}
         onOpenFixScanModal={() => {
-          if (!pdfBytes) return;
+          if (!hasActiveDoc) return;
           setFixScanModalInitialMode('run');
           setFixScanModalOpen(true);
         }}
@@ -15498,7 +16008,7 @@ export default function App() {
       {generalSettings.permanentInsertionMode &&
         isDropZoneActive &&
         docTabs.length > 0 &&
-        Boolean(pdfBytes) &&
+        hasActiveDoc &&
         typeof document !== 'undefined' &&
         createPortal(
           (() => {
@@ -15591,7 +16101,7 @@ export default function App() {
 
       {/* Full-window drag-and-drop overlay strictly above Print Studio and all active modals when not in insertion mode */}
       {isDropZoneActive &&
-        !(effectiveInsertionMode && docTabs.length > 0 && Boolean(pdfBytes)) &&
+        !(effectiveInsertionMode && docTabs.length > 0 && hasActiveDoc) &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
@@ -15623,7 +16133,7 @@ export default function App() {
               <div className="flex items-center gap-2.5 px-5 py-3 rounded-lg bg-white/95 border border-blue-200 shadow-lg text-slate-900 font-semibold text-sm tracking-tight">
                 <FileUp className="w-5 h-5 text-blue-600 shrink-0" />
                 <span>
-                  {docTabs.length > 0 && Boolean(pdfBytes)
+                  {docTabs.length > 0 && hasActiveDoc
                     ? generalSettings.openPdfsInNewWindow &&
                       generalSettings.openDraggedImportedInNewWindow
                       ? 'Drop PDF to open in New Window'
@@ -15643,7 +16153,7 @@ export default function App() {
           style={{ zIndex: BASE_TIER_Z.WORKSPACE_ROOT }}
           className="flex-1 relative flex flex-col min-w-0 bg-[#E4E8EE]"
         >
-          {showManualInsertionGlow && docTabs.length > 0 && pdfBytes && (
+          {showManualInsertionGlow && docTabs.length > 0 && hasActiveDoc && (
             <div
               className="pointer-events-none absolute inset-0 transition-all"
               style={{
@@ -16763,8 +17273,10 @@ export default function App() {
           : null;
         const tabNumPages = isActive
           ? numPages
-          : cachedTabDoc?.numPages ?? Math.max(0, Object.keys(tab.pageDimensions || {}).length);
-        if (!tabPdfBytes || tabNumPages <= 0) return null;
+          : cachedTabDoc?.numPages ??
+            tab.numPages ??
+            Math.max(0, Object.keys(tab.pageDimensions || {}).length);
+        if ((!tabPdfBytes && !isTabDocumentBacked(tab)) || tabNumPages <= 0) return null;
 
         const tabFilePath = tab.filePath ?? null;
         const hasBrowserHandle = Boolean(savedFileHandleByTabRef.current[tab.id]);
@@ -16778,21 +17290,31 @@ export default function App() {
           .filter((t) => {
             if (t.id === tab.id) return false;
             const b = t.id === activeDocTabId ? pdfBytes : t.pdfBytes;
-            return Boolean(b);
+            return Boolean(b) || isTabDocumentBacked(t);
           })
           .map((t) => {
             const tIsActive = t.id === activeDocTabId;
-            const tBytes = (tIsActive ? pdfBytes : t.pdfBytes)!;
-            const tCachedDoc = pageRenderCache.getCachedTabPdfDoc(t.id, tBytes);
+            const tBytes = (tIsActive ? pdfBytes : t.pdfBytes) ?? null;
+            const tCachedDoc = tBytes ? pageRenderCache.getCachedTabPdfDoc(t.id, tBytes) : null;
             const tNumPages = tIsActive
               ? Math.max(1, numPages)
-              : Math.max(1, tCachedDoc?.numPages ?? Object.keys(t.pageDimensions || {}).length);
+              : Math.max(
+                  1,
+                  tCachedDoc?.numPages ??
+                    t.numPages ??
+                    Object.keys(t.pageDimensions || {}).length
+                );
             const tRevision = tIsActive ? pdfDocRevision : pageRenderCache.getTabRevision(t.id);
             return {
               id: t.id,
               fileName: (tIsActive ? fileName : t.fileName) || 'Document.pdf',
               filePath: t.filePath ?? null,
               pdfBytes: tBytes,
+              fileSizeBytes:
+                tBytes?.byteLength ??
+                t.diskFileSizeBytes ??
+                deferredDiskHydrationByTabRef.current[t.id]?.fileSizeBytes ??
+                0,
               annotations: tIsActive ? annotations : t.annotations,
               defaultMeasureSettings: tIsActive ? measureSettings : t.measureSettings,
               currentPage: tIsActive ? currentPage : t.currentPage || 1,
@@ -16816,6 +17338,12 @@ export default function App() {
             fileName={(isActive ? fileName : tab.fileName) || 'Document.pdf'}
             filePath={tabFilePath}
             sourcePdfBytes={tabPdfBytes}
+            sourceFileSizeBytes={
+              tabPdfBytes?.byteLength ??
+              tab.diskFileSizeBytes ??
+              deferredDiskHydrationByTabRef.current[tab.id]?.fileSizeBytes ??
+              0
+            }
             annotations={isActive ? annotations : tab.annotations}
             defaultMeasureSettings={isActive ? measureSettings : tab.measureSettings}
             currentPage={isActive ? currentPage : tab.currentPage || 1}
@@ -16878,7 +17406,7 @@ export default function App() {
         />
       )}
 
-      {exportIndividualModalState.open && pdfBytes && numPages > 0 && (
+      {exportIndividualModalState.open && hasActiveDoc && numPages > 0 && (
         <ExportIndividualPdfsModal
           key={`export-individual-${activeDocTabId || 'no-tab'}`}
           open={exportIndividualModalState.open}
@@ -17061,7 +17589,7 @@ export default function App() {
         />
       )}
 
-      {fixScanModalOpen && activeDocTabId && pdfBytes && (() => {
+      {fixScanModalOpen && activeDocTabId && hasActiveDoc && (() => {
         const tabHist = pageTransformHistoryByTabRef.current[activeDocTabId] || {};
         const rotatedPages = Object.entries(tabHist)
           .filter(([, entry]) => (((entry.coarseDeg + entry.manualDeg) % 360) + 360) % 360 !== 0)
@@ -17069,6 +17597,7 @@ export default function App() {
         const colorCleanedPages = Object.entries(tabHist)
           .filter(([, entry]) => Boolean(entry.isColorCleaned))
           .map(([pStr]) => Number(pStr));
+        const activeTabForScan = docTabs.find((t) => t.id === activeDocTabId);
         return (
           <FixScanModal
             key={`fix-scan-${activeDocTabId}`}
@@ -17079,7 +17608,9 @@ export default function App() {
             deskewDiagnostics={deskewDiagnosticsByTab[activeDocTabId] || {}}
             rotatedPages={rotatedPages}
             colorCleanedPages={colorCleanedPages}
-            hasOriginalBytes={Boolean(originalRawPdfBytes)}
+            hasOriginalBytes={Boolean(
+              originalRawPdfBytes || activeTabForScan?.filePath?.trim()
+            )}
             isBusy={isBusy || Boolean(deskewJobsByTab[activeDocTabId])}
             onClose={() => {
               setFixScanModalOpen(false);
@@ -17381,7 +17912,7 @@ export default function App() {
         />
       )}
 
-      {pagesPanelOpen && pdfBytes && docTabs.length > 0 && (
+      {pagesPanelOpen && hasActiveDoc && docTabs.length > 0 && (
         <PagesFloatingPanel
           key={`pages-panel-${activeDocTabId || 'no-tab'}`}
           open={pagesPanelOpen}
@@ -17478,7 +18009,7 @@ export default function App() {
 
       {revDateModalState.open &&
         revDateModalState.targetPage !== null &&
-        pdfBytes &&
+        hasActiveDoc &&
         docTabs.length > 0 &&
         viewMode === 'blueprint' && (
           <RevisionDateModal
@@ -17501,7 +18032,7 @@ export default function App() {
           />
         )}
 
-      {pageQueueModeActive && pdfBytes && docTabs.length > 0 && (
+      {pageQueueModeActive && hasActiveDoc && docTabs.length > 0 && (
         <PageQueueWidget
           key={`page-queue-${activeDocTabId || 'no-tab'}`}
           open={pageQueueModeActive}
@@ -17713,7 +18244,7 @@ export default function App() {
       )}
       {activeDocTabId &&
         Boolean(pageSetupOpenByTab[activeDocTabId]) &&
-        Boolean(pdfBytes) &&
+        hasActiveDoc &&
         (() => {
           const activeDim = pageDimensions[currentPage] || {
             pageNumber: currentPage,

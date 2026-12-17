@@ -143,7 +143,7 @@ export function usePageQueueMode({
 
   // --- Page Queue Mode: derived state, gap-free auto-add, hotkeys, and batch operations ---
   const pageQueueModeActive = Boolean(
-    activeDocTabId && pdfBytes && tabUiByTabId[activeDocTabId]?.pageQueueOpen
+    activeDocTabId && (pdfBytes || numPages > 0) && tabUiByTabId[activeDocTabId]?.pageQueueOpen
   );
 
   const activePageQueue = useMemo(() => {
@@ -217,7 +217,7 @@ export function usePageQueueMode({
   };
 
   const handleTogglePageQueueMode = useCallback(() => {
-    if (!activeDocTabId || !pdfBytes || numPages === 0) return;
+    if (!activeDocTabId || (!pdfBytes && numPages === 0) || numPages === 0) return;
     const nextVal = !Boolean(tabUiByTabId[activeDocTabId]?.pageQueueOpen);
     if (!nextVal) {
       resetAutoAddSession();
@@ -788,7 +788,6 @@ export function usePageQueueMode({
     if (
       !delegates ||
       !hasActiveDocument({ pdfDoc, numPages, tabId: activeDocTabId }) ||
-      !pdfBytes ||
       !activeDocTabId ||
       isBusy ||
       delegates.isRenderingExactPrint ||

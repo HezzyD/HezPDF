@@ -39,6 +39,9 @@ interface StoredPdfBlob {
 export interface StoredTabState {
   id: string;
   fileName: string;
+  filePath?: string | null;
+  numPages?: number;
+  diskFileSizeBytes?: number;
   annotations: PdfAnnotation[];
   ocrBlocks: OcrResultBlock[];
   ocrPageMeta?: Record<number, OcrPageState>;
@@ -150,6 +153,11 @@ export function extractTabStateForStorage(
   return {
     id: tab.id,
     fileName: tab.fileName,
+    ...(tab.filePath ? { filePath: tab.filePath } : {}),
+    ...(typeof tab.numPages === 'number' && tab.numPages > 0 ? { numPages: tab.numPages } : {}),
+    ...(typeof tab.diskFileSizeBytes === 'number' && tab.diskFileSizeBytes > 0
+      ? { diskFileSizeBytes: tab.diskFileSizeBytes }
+      : {}),
     annotations: tab.annotations,
     ocrBlocks: tab.ocrBlocks,
     ocrPageMeta: tab.ocrPageMeta,
@@ -290,7 +298,9 @@ export async function deletePersistedTab(id: string): Promise<void> {
   }
 }
 
-export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapshot> {
+export async function loadPersistedWorkspace(
+  knownFilePaths?: Record<string, string>
+): Promise<PersistedWorkspaceSnapshot> {
   const db = await openWorkspaceDb();
   if (!db) return { tabs: [], activeTabId: null };
 
@@ -318,13 +328,26 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
         const blueprintSheetMetaByTab: Record<string, BlueprintSheetMeta[]> = {};
         for (const st of states) {
           const blob = blobMap.get(st.id);
-          if (!blob) continue;
-          const workBytes = cloneUint8(blob.pdfBytes);
-          if (!workBytes) continue;
-          const origBytes =
-            blob.originalSameAsWorking || !blob.originalRawPdfBytes
-              ? workBytes
-              : cloneUint8(blob.originalRawPdfBytes) ?? workBytes;
+          const resolvedFilePath =
+            (typeof st.filePath === 'string' && st.filePath.trim()
+              ? st.filePath.trim()
+              : null) ??
+            (knownFilePaths && typeof knownFilePaths[st.id] === 'string' && knownFilePaths[st.id].trim()
+              ? knownFilePaths[st.id].trim()
+              : null);
+          let workBytes: Uint8Array | null = null;
+          let origBytes: Uint8Array | null = null;
+          if (blob) {
+            workBytes = cloneUint8(blob.pdfBytes);
+            if (workBytes) {
+              origBytes =
+                blob.originalSameAsWorking || !blob.originalRawPdfBytes
+                  ? workBytes
+                  : cloneUint8(blob.originalRawPdfBytes) ?? workBytes;
+            }
+          }
+          // Skip entries that have neither an IndexedDB binary blob nor a valid disk filePath
+          if (!workBytes && !resolvedFilePath) continue;
 
           if (Array.isArray(st.blueprintSheetMeta) && st.blueprintSheetMeta.length > 0) {
             const validMeta: BlueprintSheetMeta[] = [];
@@ -360,6 +383,11 @@ export async function loadPersistedWorkspace(): Promise<PersistedWorkspaceSnapsh
           tabMap.set(st.id, {
             id: st.id,
             fileName: st.fileName,
+            ...(resolvedFilePath ? { filePath: resolvedFilePath } : {}),
+            ...(typeof st.numPages === 'number' && st.numPages > 0 ? { numPages: st.numPages } : {}),
+            ...(typeof st.diskFileSizeBytes === 'number' && st.diskFileSizeBytes > 0
+              ? { diskFileSizeBytes: st.diskFileSizeBytes }
+              : {}),
             originalRawPdfBytes: origBytes,
             pdfBytes: workBytes,
             annotations: Array.isArray(st.annotations) ? st.annotations : [],

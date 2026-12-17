@@ -567,7 +567,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     position: 'before' | 'after',
     options?: { widthPt?: number; heightPt?: number }
   ): Promise<number | null> => {
-    if (!pdfBytes) return null;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return null;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
       return null;
@@ -853,7 +853,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     widthPt: number,
     heightPt: number
   ): Promise<boolean> => {
-    if (!pdfBytes) return false;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return false;
     if (
       !Number.isFinite(widthPt) ||
       !Number.isFinite(heightPt) ||
@@ -1015,7 +1015,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   };
 
   const handleMergeExternalPdf = async (file: File, position: 'before' | 'after') => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
       return;
@@ -1399,7 +1399,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       detachedSourceRestore?: DetachedSourceRestoreInfo | null;
     }
   ) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
       return;
@@ -2042,7 +2042,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   };
 
   const handleDeletePages = async (rangeStr: string) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before deleting pages.');
       return;
@@ -2837,7 +2837,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     rangeStr: string,
     destination: 'new-tab' | 'export' | 'overwrite'
   ) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (destination === 'overwrite' && activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before overwriting the original file.');
       return;
@@ -3211,7 +3211,11 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       if (destination === 'new-tab') {
         const snapshottedTabs = buildActiveTabSnapshot(docTabsRef.current);
         const prevActive = snapshottedTabs.find((t) => t.id === activeDocTabIdRef.current);
-        if (prevActive && prevActive.pdfBytes) {
+        if (
+          prevActive &&
+          (prevActive.pdfBytes ||
+            (prevActive.filePath && prevActive.filePath.trim().length > 0 && (prevActive.numPages ?? 0) > 0))
+        ) {
           void savePersistedTabState(extractTabStateForStorage(prevActive));
         }
 
@@ -3252,7 +3256,13 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         setDocTabs(nextTabs);
         await savePersistedSessionMeta(
           newTab.id,
-          nextTabs.filter((t) => Boolean(t.pdfBytes)).map((t) => t.id)
+          nextTabs
+            .filter((t) =>
+              Boolean(
+                t.pdfBytes || (t.filePath && t.filePath.trim().length > 0 && (t.numPages ?? 0) > 0)
+              )
+            )
+            .map((t) => t.id)
         );
         hydrateTabToWorkspace(newTab);
         setFloatingWindowResetNonce((n) => n + 1);
@@ -3369,7 +3379,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           buildExportDiagnosticReport('extract-export', err, stepLogs, {
             fileName: outName,
             pageCount: targets.length,
-            pdfByteLength: pdfBytes.byteLength,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
             annotations: remappedAnnotations,
           })
         );
@@ -3428,7 +3438,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     reorderedGroups: ImportedPageGroup[],
     toastMessage: (nextGroups: ImportedPageGroup[]) => string
   ) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     const prevTotal = Math.max(1, numPages);
     const newOrderOldPages: number[] = [];
     const seenPages = new Set<number>();
@@ -3697,7 +3707,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     count: number,
     insertBeforeGroupIdx: number
   ) => {
-    if (!pdfBytes) return;
+    if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before reordering pages.');
       return;
@@ -3791,7 +3801,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   }, []);
 
   const handleLinkPageGroups = async (groupIds: string[]) => {
-    if (!pdfBytes || groupIds.length < 2) return;
+    if ((!pdfBytes && !(activeDocTabId && numPages > 0)) || groupIds.length < 2) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before stacking pages.');
       return;
@@ -3890,7 +3900,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
   // Flatten all annotations into PDF binary
   const handleFlattenDocument = async () => {
-    if (!pdfBytes || annotations.length === 0) return;
+    if ((!pdfBytes && !(activeDocTabId && numPages > 0)) || annotations.length === 0) return;
     setIsBusy(true);
     try {
       const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'flattening PDF');

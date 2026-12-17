@@ -680,13 +680,17 @@ export function useSaveExportAndEmail({
     if (!tab) return;
 
     try {
+      const isActiveTab = tab.id === activeDocTabIdRef.current;
+      const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
+      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
       const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
-      const syncedBytes = ensureTabBytesSyncedFromRust
-        ? await ensureTabBytesSyncedFromRust(tab.id)
-        : null;
+      const needsBytesForHandoff = isDirty || !hasSavedPath;
+      const syncedBytes =
+        needsBytesForHandoff && ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(tab.id)
+          : null;
       const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
-      const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
       if ((!workingBytes || workingBytes.byteLength === 0) && !hasSavedPath) {
         if (!targetLabel) {
           await desktop.openNewBlankWindow?.({ dropAtCursor: true });
@@ -697,12 +701,10 @@ export function useSaveExportAndEmail({
         return;
       }
 
-      const isActiveTab = tab.id === activeDocTabIdRef.current;
-      const isDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
       const outName = tab.fileName || 'Document.pdf';
       const pathToSend: string | null = hasSavedPath ? tab.filePath! : null;
       const bytesToSend: Uint8Array = workingBytes ?? new Uint8Array(0);
-      const useBytes = Boolean((isDirty || !hasSavedPath) && bytesToSend.byteLength > 0);
+      const useBytes = Boolean(needsBytesForHandoff && bytesToSend.byteLength > 0);
 
       const vp = viewportRef.current;
       const resolvedScroll = isActiveTab
@@ -857,8 +859,7 @@ export function useSaveExportAndEmail({
 
   // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
   const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
-    const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-    const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+    const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
     const syncedBytes = ensureTabBytesSyncedFromRust
       ? await ensureTabBytesSyncedFromRust(tab.id)
       : null;
@@ -1093,7 +1094,10 @@ export function useSaveExportAndEmail({
       const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
       const dirtyIdSet = new Set(action.dirtyTabIds);
       const dirtyTabs = snapshotTabs.filter(
-        (t) => dirtyIdSet.has(t.id) && Boolean(dirtyTabIdsRef.current[t.id]) && Boolean(t.pdfBytes)
+        (t) =>
+          dirtyIdSet.has(t.id) &&
+          Boolean(dirtyTabIdsRef.current[t.id]) &&
+          Boolean(t.pdfBytes || (t.filePath && t.filePath.trim().length > 0 && (t.numPages ?? 0) > 0))
       );
       for (const tab of dirtyTabs) {
         if (deskewJobsByTab[tab.id]) {
@@ -1161,7 +1165,7 @@ export function useSaveExportAndEmail({
 
   // Export PDF with embedded .hez project state (raw PDF + editable annotations/layers)
   const handleExportPdf = async () => {
-    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
     setIsBusy(true);
     const stepLogs: string[] = [];
     try {
@@ -1190,7 +1194,7 @@ export function useSaveExportAndEmail({
         buildExportDiagnosticReport('export-pdf', err, stepLogs, {
           fileName: fileName || 'document.pdf',
           pageCount: numPages,
-          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
           annotations,
         })
       );
@@ -1204,7 +1208,7 @@ export function useSaveExportAndEmail({
   const handleSaveAsPdf = async (options?: {
     flattenFormFields?: boolean;
   }): Promise<EmailSaveActionResult> => {
-    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
       return { saved: false };
     }
     const suggestedName = resolveOutputPdfFilename(
@@ -1325,7 +1329,7 @@ export function useSaveExportAndEmail({
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
             pageCount: numPages,
-            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
             annotations,
           })
         );
@@ -1420,7 +1424,7 @@ export function useSaveExportAndEmail({
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
             pageCount: numPages,
-            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
             annotations,
           })
         );
@@ -1514,7 +1518,7 @@ export function useSaveExportAndEmail({
         buildExportDiagnosticReport('export-pdf', err, stepLogs, {
           fileName: fileName || 'document.pdf',
           pageCount: numPages,
-          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
           annotations,
         })
       );
@@ -1526,11 +1530,13 @@ export function useSaveExportAndEmail({
   };
 
   const handleOpenEmailModal = useCallback(async () => {
-    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
-    const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'emailing');
-    if (!freshBytes) return;
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) return;
+    if (Object.prototype.hasOwnProperty.call(bgSanitizePromisesRef.current, activeDocTabId)) {
+      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'emailing');
+      if (!freshBytes) return;
+    }
     setEmailModalOpen(true);
-  }, [pdfBytes, activeDocTabId, isBusy, deskewJobsByTab]);
+  }, [pdfBytes, numPages, activeDocTabId, isBusy, deskewJobsByTab]);
 
   // Join directory path and filename preserving OS separator style
   const joinDirAndFileName = (dir: string, name: string): string => {
@@ -1562,21 +1568,11 @@ export function useSaveExportAndEmail({
       const safeOutName = ensurePdfExt(outFileName);
 
       try {
-        let freshBytes: Uint8Array | null = null;
-        if (isActive) {
-          const sanitized = await awaitTabSanitizationIfPending(tabId, 'preparing email attachment');
-          const synced = ensureTabBytesSyncedFromRust
-            ? await ensureTabBytesSyncedFromRust(tabId)
-            : null;
-          freshBytes = synced ?? sanitized;
-        } else {
-          const pending = bgSanitizePromisesRef.current[tabId];
-          const sanitized = pending ? await pending : null;
-          const synced = ensureTabBytesSyncedFromRust
-            ? await ensureTabBytesSyncedFromRust(tabId)
-            : null;
-          freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
-        }
+        const sanitized = await awaitTabSanitizationIfPending(tabId, 'preparing email attachment');
+        const synced = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(tabId)
+          : null;
+        const freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
         if (!freshBytes) return null;
 
         const tabAnnotations = isActive ? annotationsRef.current : tabObj?.annotations || [];
@@ -1797,21 +1793,11 @@ export function useSaveExportAndEmail({
 
       setIsBusy(true);
       try {
-        let freshBytes: Uint8Array | null = null;
-        if (isActive) {
-          const sanitized = await awaitTabSanitizationIfPending(tabId, 'saving');
-          const synced = ensureTabBytesSyncedFromRust
-            ? await ensureTabBytesSyncedFromRust(tabId)
-            : null;
-          freshBytes = synced ?? sanitized;
-        } else {
-          const pending = bgSanitizePromisesRef.current[tabId];
-          const sanitized = pending ? await pending : null;
-          const synced = ensureTabBytesSyncedFromRust
-            ? await ensureTabBytesSyncedFromRust(tabId)
-            : null;
-          freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
-        }
+        const sanitized = await awaitTabSanitizationIfPending(tabId, 'saving');
+        const synced = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(tabId)
+          : null;
+        const freshBytes = synced ?? sanitized ?? tabObj?.pdfBytes ?? null;
         if (!freshBytes) return { saved: false, error: 'Document bytes unavailable.' };
 
         const cleanSnapshot = isActive
@@ -2270,7 +2256,7 @@ export function useSaveExportAndEmail({
   const handleSavePdf = async (options?: {
     flattenFormFields?: boolean;
   }): Promise<EmailSaveActionResult> => {
-    if (!pdfBytes || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
+    if ((!pdfBytes && numPages <= 0) || !activeDocTabId || isBusy || Boolean(deskewJobsByTab[activeDocTabId])) {
       return { saved: false };
     }
     const tabId = activeDocTabId;
@@ -2494,7 +2480,7 @@ export function useSaveExportAndEmail({
           buildExportDiagnosticReport('export-pdf', err, stepLogs, {
             fileName: fileName || 'document.pdf',
             pageCount: numPages,
-            pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+            pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
             annotations,
           })
         );
@@ -2580,7 +2566,7 @@ export function useSaveExportAndEmail({
         buildExportDiagnosticReport('export-pdf', err, stepLogs, {
           fileName: fileName || 'document.pdf',
           pageCount: numPages,
-          pdfByteLength: (pdfBytesRef.current ?? pdfBytes).byteLength,
+          pdfByteLength: (pdfBytesRef.current ?? pdfBytes)?.byteLength ?? 0,
           annotations,
         })
       );
@@ -2613,8 +2599,7 @@ export function useSaveExportAndEmail({
     const stepLogs: string[] = [];
     setIsBusy(true);
     try {
-      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
       const syncedBytes = ensureTabBytesSyncedFromRust
         ? await ensureTabBytesSyncedFromRust(tab.id)
         : null;
@@ -2842,8 +2827,7 @@ export function useSaveExportAndEmail({
     const stepLogs: string[] = [];
     setIsBusy(true);
     try {
-      const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
-      const sanitizedBytes = pendingSanitize ? await pendingSanitize : null;
+      const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
       const syncedBytes = ensureTabBytesSyncedFromRust
         ? await ensureTabBytesSyncedFromRust(tab.id)
         : null;
