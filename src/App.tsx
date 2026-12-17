@@ -1545,8 +1545,13 @@ export default function App() {
             const hw = await desktop.getHardwareInfo?.();
             if (!hw) return;
             setDesktopHardwareInfo(hw);
+            const rawIgpuBudget = hw.vramBudgetBytes || hw.sharedSystemMemoryBytes || 0;
             const vramCapBytes = hw.isIntegratedGpu
-              ? Math.min(hw.vramBudgetBytes || hw.sharedSystemMemoryBytes, 512 * 1024 * 1024)
+              ? rawIgpuBudget >= 4 * 1024 * 1024 * 1024
+                ? Math.min(rawIgpuBudget, 1536 * 1024 * 1024)
+                : rawIgpuBudget >= 2 * 1024 * 1024 * 1024
+                ? Math.min(rawIgpuBudget, 1024 * 1024 * 1024)
+                : Math.min(rawIgpuBudget, 512 * 1024 * 1024)
               : hw.vramBudgetBytes || hw.dedicatedVramBytes;
             if (vramCapBytes > 0) {
               pageRenderCache.configureRuntimeMemoryLimits({
