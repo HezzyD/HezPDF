@@ -395,6 +395,7 @@ export interface HezPdfDesktopBridge {
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
+  cancelPrintPdfNative?: () => Promise<void>;
   openNewBlankWindow?: (options?: { dropAtCursor?: boolean }) => Promise<void>;
   openFilesInNewWindow?: (
     files: Array<{
