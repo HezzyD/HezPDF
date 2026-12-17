@@ -1,5 +1,28 @@
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, WebviewWindow};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{Emitter, Manager, WebviewWindow};
+
+const PRINT_PROGRESS_EVENT: &str = "hezpdf://print-progress";
+static PRINT_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintProgressPayload {
+    pub current: i32,
+    pub total: i32,
+    pub stage: &'static str,
+}
+
+fn emit_print_progress(app: &tauri::AppHandle, current: i32, total: i32, stage: &'static str) {
+    let _ = app.emit(
+        PRINT_PROGRESS_EVENT,
+        PrintProgressPayload {
+            current,
+            total,
+            stage,
+        },
+    );
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,10 +147,18 @@ pub async fn desktop_open_printer_properties(
 }
 
 #[tauri::command]
+pub fn desktop_cancel_print_native() -> Result<(), String> {
+    PRINT_CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn desktop_print_pdf_native(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<DesktopNativePrintResult, String> {
+    PRINT_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+
     let raw_header = request
         .headers()
         .get("x-print-payload")
@@ -153,8 +184,14 @@ pub async fn desktop_print_pdf_native(
     #[cfg(target_os = "windows")]
     {
         let resource_dir = app.path().resource_dir().ok();
+        let app_handle = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            windows_impl::print_pdf_native(resource_dir.as_deref(), &meta, &pdf_bytes)
+            windows_impl::print_pdf_native(
+                resource_dir.as_deref(),
+                &meta,
+                &pdf_bytes,
+                &app_handle,
+            )
         })
         .await
         .map_err(|e| format!("Native print task failed: {e}"))?
@@ -174,12 +211,15 @@ pub async fn desktop_print_pdf_native(
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{
-        DesktopNativePrintResult, DesktopPrinterInfo, DesktopPrinterPaperSize, HardwareMarginIn,
-        NativePrintMetadata,
+        emit_print_progress, DesktopNativePrintResult, DesktopPrinterInfo,
+        DesktopPrinterPaperSize, HardwareMarginIn, NativePrintMetadata, PRINT_CANCEL_REQUESTED,
     };
     use pdfium_render::prelude::*;
     use std::ffi::c_void;
     use std::path::Path;
+    use std::sync::atomic::Ordering;
+    #[cfg(debug_assertions)]
+    use std::time::Instant;
     use windows::core::{s, w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Gdi::{
@@ -1006,6 +1046,7 @@ mod windows_impl {
         resource_dir: Option<&Path>,
         meta: &NativePrintMetadata,
         pdf_bytes: &[u8],
+        app: &tauri::AppHandle,
     ) -> Result<DesktopNativePrintResult, String> {
         let printer_name = meta.printer_name.trim();
         if printer_name.is_empty() {
@@ -1150,6 +1191,8 @@ mod windows_impl {
                 fwType: 0,
             };
 
+            emit_print_progress(app, 0, 0, "waiting-printer");
+
             let doc_id = StartDocW(hdc, &doc_info);
             if doc_id <= 0 {
                 return Err(format!(
@@ -1157,6 +1200,15 @@ mod windows_impl {
                 ));
             }
             let mut doc_guard = PrintDocGuard { hdc, active: true };
+
+            #[cfg(debug_assertions)]
+            let job_start = Instant::now();
+            #[cfg(debug_assertions)]
+            let mut total_render_ms: u128 = 0;
+            #[cfg(debug_assertions)]
+            let mut total_endpage_ms: u128 = 0;
+            #[cfg(debug_assertions)]
+            let mut pages_printed: i32 = 0;
 
             if let Some(fpdf_render_page) = render_page_fn {
                 // True Vector printing path via PDFium FPDF_RenderPage directly onto Win32 HDC
@@ -1176,7 +1228,18 @@ mod windows_impl {
                 }
 
                 for page_idx in 0..page_count {
+                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        return Err("print-cancelled".to_string());
+                    }
+                    emit_print_progress(app, page_idx + 1, page_count, "spooling");
+
+                    #[cfg(debug_assertions)]
+                    let page_start = Instant::now();
+                    #[cfg(debug_assertions)]
+                    let load_start = Instant::now();
                     let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+                    #[cfg(debug_assertions)]
+                    let load_ms = load_start.elapsed().as_millis();
                     if page_handle.is_null() {
                         return Err(format!("Failed to load PDF page {}", page_idx + 1));
                     }
@@ -1242,6 +1305,8 @@ mod windows_impl {
                         _ => (phys_w, phys_h, off_x, off_y),
                     };
 
+                    #[cfg(debug_assertions)]
+                    let render_start = Instant::now();
                     fpdf_render_page(
                         hdc.0 as *mut c_void,
                         page_handle,
@@ -1252,17 +1317,42 @@ mod windows_impl {
                         0,
                         0x0800 | 0x0001, // FPDF_PRINTING | FPDF_ANNOT
                     );
+                    #[cfg(debug_assertions)]
+                    let render_ms = render_start.elapsed().as_millis();
 
                     if saved_dc != 0 {
                         let _ = RestoreDC(hdc, saved_dc);
                     }
 
+                    #[cfg(debug_assertions)]
+                    let endpage_start = Instant::now();
                     let end_page_res = EndPage(hdc);
+                    #[cfg(debug_assertions)]
+                    let endpage_ms = endpage_start.elapsed().as_millis();
                     if end_page_res <= 0 {
                         return Err(format!(
                             "EndPage failed on page {} (code {end_page_res})",
                             page_idx + 1
                         ));
+                    }
+
+                    #[cfg(debug_assertions)]
+                    {
+                        total_render_ms += render_ms;
+                        total_endpage_ms += endpage_ms;
+                        pages_printed += 1;
+                        let page_ms = page_start.elapsed().as_millis();
+                        if page_ms > 300 {
+                            eprintln!(
+                                "[HezPDF][Print] slow page {}/{}: {}ms (load={}ms render={}ms endpage={}ms)",
+                                page_idx + 1,
+                                page_count,
+                                page_ms,
+                                load_ms,
+                                render_ms,
+                                endpage_ms
+                            );
+                        }
                     }
                 }
             } else {
@@ -1281,7 +1371,18 @@ mod windows_impl {
                 }
 
                 for page_idx in 0..page_count {
+                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        return Err("print-cancelled".to_string());
+                    }
+                    emit_print_progress(app, page_idx + 1, page_count, "spooling");
+
+                    #[cfg(debug_assertions)]
+                    let page_start = Instant::now();
+                    #[cfg(debug_assertions)]
+                    let load_start = Instant::now();
                     let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+                    #[cfg(debug_assertions)]
+                    let load_ms = load_start.elapsed().as_millis();
                     if page_handle.is_null() {
                         return Err(format!("Failed to load PDF page {}", page_idx + 1));
                     }
@@ -1364,6 +1465,8 @@ mod windows_impl {
                     bindings.FPDFBitmap_FillRect(bmp, 0, 0, target_w, target_h, 0xFFFF_FFFF);
 
                     let render_flags = FPDF_PRINTING_FLAG | FPDF_ANNOT_FLAG;
+                    #[cfg(debug_assertions)]
+                    let render_start = Instant::now();
                     bindings.FPDF_RenderPageBitmap(
                         bmp,
                         page_handle,
@@ -1387,6 +1490,8 @@ mod windows_impl {
                             render_flags,
                         );
                     }
+                    #[cfg(debug_assertions)]
+                    let render_ms = render_start.elapsed().as_millis();
 
                     let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
                     let stride = bindings.FPDFBitmap_GetStride(bmp);
@@ -1455,12 +1560,35 @@ mod windows_impl {
                         return Err(format!("StretchDIBits failed on page {}", page_idx + 1));
                     }
 
+                    #[cfg(debug_assertions)]
+                    let endpage_start = Instant::now();
                     let end_page_res = EndPage(hdc);
+                    #[cfg(debug_assertions)]
+                    let endpage_ms = endpage_start.elapsed().as_millis();
                     if end_page_res <= 0 {
                         return Err(format!(
                             "EndPage failed on page {} (code {end_page_res})",
                             page_idx + 1
                         ));
+                    }
+
+                    #[cfg(debug_assertions)]
+                    {
+                        total_render_ms += render_ms;
+                        total_endpage_ms += endpage_ms;
+                        pages_printed += 1;
+                        let page_ms = page_start.elapsed().as_millis();
+                        if page_ms > 300 {
+                            eprintln!(
+                                "[HezPDF][Print] slow page {}/{}: {}ms (load={}ms render={}ms endpage={}ms)",
+                                page_idx + 1,
+                                page_count,
+                                page_ms,
+                                load_ms,
+                                render_ms,
+                                endpage_ms
+                            );
+                        }
                     }
                 }
             }
@@ -1472,6 +1600,15 @@ mod windows_impl {
                     "EndDoc failed for printer '{printer_name}' (code {end_doc_res})"
                 ));
             }
+
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[HezPDF][Print] done pages={} total={}ms (render={}ms endpage={}ms)",
+                pages_printed,
+                job_start.elapsed().as_millis(),
+                total_render_ms,
+                total_endpage_ms
+            );
         }
 
         Ok(DesktopNativePrintResult {

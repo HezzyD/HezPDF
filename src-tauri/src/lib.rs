@@ -1959,6 +1959,20 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     return await tauriInvoke('desktop_structural_insert_doc', packed, { headers });
   }
 
+  async function structuralBatchExportToDir(params) {
+    const p = params || {};
+    const rawEntries = Array.isArray(p.entries) ? p.entries : [];
+    const entries = rawEntries.map((e) => ({
+      fileName: String(e && e.fileName != null ? e.fileName : ''),
+      pages: Array.isArray(e && e.pages) ? e.pages.map((n) => Number(n) >>> 0) : [],
+    }));
+    return await tauriInvoke('desktop_structural_batch_export_to_dir', {
+      docKey: String(p.docKey),
+      outputDir: String(p.outputDir),
+      entries,
+    });
+  }
+
   async function saveFileAsDialog(options) {
     const opts = options || {};
     const chosenPath = await tauriInvoke('desktop_save_file_as_dialog', {
@@ -2039,6 +2053,87 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
         'x-print-payload': encodeURIComponent(JSON.stringify(meta)),
       },
     });
+  }
+
+  async function cancelPrintPdfNative() {
+    return await tauriInvoke('desktop_cancel_print_native');
+  }
+
+  function onPrintProgress(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    let disposed = false;
+    let unlistenFn = null;
+    const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+    if (tauriEvent && typeof tauriEvent.listen === 'function') {
+      Promise.resolve(
+        tauriEvent.listen('hezpdf://print-progress', function (e) {
+          if (disposed || !e) return;
+          try {
+            cb(e.payload);
+          } catch (err) {
+            console.error('Error in onPrintProgress listener:', err);
+          }
+        })
+      )
+        .then(function (fn) {
+          if (disposed) {
+            if (typeof fn === 'function') fn();
+          } else {
+            unlistenFn = fn;
+          }
+        })
+        .catch(function (err) {
+          console.error('Failed to attach hezpdf://print-progress listener:', err);
+        });
+    } else if (
+      window.__TAURI_INTERNALS__ &&
+      typeof window.__TAURI_INTERNALS__.invoke === 'function' &&
+      typeof window.__TAURI_INTERNALS__.transformCallback === 'function'
+    ) {
+      const handlerId = window.__TAURI_INTERNALS__.transformCallback(function (e) {
+        if (disposed || !e) return;
+        try {
+          cb(e.payload);
+        } catch (err) {
+          console.error('Error in onPrintProgress listener:', err);
+        }
+      });
+      window.__TAURI_INTERNALS__
+        .invoke('plugin:event|listen', {
+          event: 'hezpdf://print-progress',
+          target: { kind: 'Any' },
+          handler: handlerId,
+        })
+        .then(function (eventId) {
+          const fn = function () {
+            window.__TAURI_INTERNALS__
+              .invoke('plugin:event|unlisten', {
+                event: 'hezpdf://print-progress',
+                eventId: eventId,
+              })
+              .catch(function () {});
+          };
+          if (disposed) {
+            fn();
+          } else {
+            unlistenFn = fn;
+          }
+        })
+        .catch(function (err) {
+          console.error('Failed to attach hezpdf://print-progress listener:', err);
+        });
+    }
+    return function unlisten() {
+      if (disposed) return;
+      disposed = true;
+      if (typeof unlistenFn === 'function') {
+        const fn = unlistenFn;
+        unlistenFn = null;
+        fn();
+      }
+    };
   }
 
   function uint8ToBase64(bytes) {
@@ -2887,6 +2982,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     structuralExtractDoc,
     structuralInsertBlankDoc,
     structuralInsertDoc,
+    structuralBatchExportToDir,
     saveFileAsDialog,
     pickSavePathDialog,
     pickFolderDialog,
@@ -2896,6 +2992,8 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     listPrinters,
     openPrinterProperties,
     printPdfNative,
+    cancelPrintPdfNative,
+    onPrintProgress,
     setHasUnsavedChanges,
     setWindowCloseDisabled,
     forceCloseWindow,
@@ -3144,6 +3242,7 @@ pub fn run() {
             desktop_structural::desktop_structural_extract_doc,
             desktop_structural::desktop_structural_insert_blank_doc,
             desktop_structural::desktop_structural_insert_doc,
+            desktop_structural::desktop_structural_batch_export_to_dir,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,
@@ -3152,6 +3251,7 @@ pub fn run() {
             desktop_print::desktop_list_printers,
             desktop_print::desktop_open_printer_properties,
             desktop_print::desktop_print_pdf_native,
+            desktop_print::desktop_cancel_print_native,
             desktop_email::desktop_write_temp_email_file,
             desktop_email::desktop_clear_temp_email_dir,
             desktop_email::desktop_copy_files_to_clipboard,

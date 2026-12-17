@@ -1,10 +1,12 @@
 use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, NEXT_TEMP_DOC_ID};
 use lopdf::{Dictionary, Document, Object, ObjectId};
-use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 #[cfg(debug_assertions)]
 use std::time::Instant;
 use tauri::State;
@@ -17,6 +19,20 @@ pub struct StructuralInsertResult {
     pub byte_len: u64,
     pub total_pages: u32,
     pub inserted_page_count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExportEntry {
+    pub file_name: String,
+    pub pages: Vec<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExportResult {
+    pub exported_count: u32,
+    pub total_bytes_written: u64,
 }
 
 fn percent_decode_header(input: &str) -> Result<String, String> {
@@ -1076,4 +1092,309 @@ pub async fn desktop_structural_insert_doc(
         total_pages,
         inserted_page_count,
     })
+}
+
+fn sanitize_batch_export_file_name(raw: &str) -> Result<String, String> {
+    let stripped = raw.trim().replace(['/', '\\', '\0'], "_");
+    let cleaned = stripped.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() {
+        return Err(format!("Invalid batch export file name: '{raw}'"));
+    }
+    Ok(cleaned)
+}
+
+fn is_forbidden_external_type(obj: &Object) -> bool {
+    let Object::Dictionary(dict) = obj else {
+        return false;
+    };
+    matches!(
+        dict.get(b"Type").ok().and_then(|o| o.as_name().ok()),
+        Some(b"Page" | b"Pages" | b"Catalog" | b"Outlines" | b"StructTreeRoot")
+    )
+}
+
+fn collect_refs_from_object(obj: &Object, is_kept_page_root: bool, out_refs: &mut Vec<ObjectId>) {
+    match obj {
+        Object::Reference(id) => out_refs.push(*id),
+        Object::Array(arr) => {
+            for item in arr {
+                collect_refs_from_object(item, false, out_refs);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (k, v) in dict.iter() {
+                if is_kept_page_root
+                    && matches!(k.as_slice(), b"Parent" | b"StructParents" | b"B")
+                {
+                    continue;
+                }
+                collect_refs_from_object(v, false, out_refs);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, v) in stream.dict.iter() {
+                collect_refs_from_object(v, false, out_refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_pages_subset_to_file(
+    base_doc: &Document,
+    all_pages: &BTreeMap<u32, ObjectId>,
+    requested_pages: &[u32],
+    out_path: &Path,
+) -> Result<u64, String> {
+    if requested_pages.is_empty() {
+        return Err(format!(
+            "Batch export entry '{}' has no pages",
+            out_path.display()
+        ));
+    }
+
+    let mut kept_page_ids: Vec<ObjectId> = Vec::with_capacity(requested_pages.len());
+    for &page_num in requested_pages {
+        let Some(&page_id) = all_pages.get(&page_num) else {
+            return Err(format!(
+                "Requested page {page_num} is out of range (document has {} pages)",
+                all_pages.len()
+            ));
+        };
+        kept_page_ids.push(page_id);
+    }
+
+    let kept_page_set: HashSet<ObjectId> = kept_page_ids.iter().copied().collect();
+    let mut out_doc = Document::with_version(base_doc.version.clone());
+
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut queue: VecDeque<ObjectId> = VecDeque::new();
+    for &page_id in &kept_page_ids {
+        if visited.insert(page_id) {
+            queue.push_back(page_id);
+        }
+    }
+
+    let mut child_refs: Vec<ObjectId> = Vec::new();
+    while let Some(obj_id) = queue.pop_front() {
+        let Some(obj) = base_doc.objects.get(&obj_id) else {
+            continue;
+        };
+        let is_kept_page = kept_page_set.contains(&obj_id);
+        if !is_kept_page && is_forbidden_external_type(obj) {
+            continue;
+        }
+
+        let cloned_obj = if is_kept_page {
+            if let Object::Dictionary(dict) = obj {
+                let mut page_dict = dict.clone();
+                page_dict.remove(b"Parent");
+                page_dict.remove(b"StructParents");
+                page_dict.remove(b"B");
+                Object::Dictionary(page_dict)
+            } else {
+                obj.clone()
+            }
+        } else {
+            obj.clone()
+        };
+
+        out_doc.objects.insert(obj_id, cloned_obj);
+        if obj_id.0 > out_doc.max_id {
+            out_doc.max_id = obj_id.0;
+        }
+
+        child_refs.clear();
+        collect_refs_from_object(obj, is_kept_page, &mut child_refs);
+        for &ref_id in &child_refs {
+            if visited.insert(ref_id) {
+                queue.push_back(ref_id);
+            }
+        }
+    }
+
+    let root_pages_id = out_doc.new_object_id();
+    for &page_id in &kept_page_set {
+        if let Some(Object::Dictionary(page_dict)) = out_doc.objects.get_mut(&page_id) {
+            page_dict.set("Parent", Object::Reference(root_pages_id));
+        }
+    }
+
+    let mut root_pages_dict = Dictionary::new();
+    root_pages_dict.set("Type", Object::Name(b"Pages".to_vec()));
+    root_pages_dict.set(
+        "Kids",
+        Object::Array(kept_page_ids.iter().copied().map(Object::Reference).collect()),
+    );
+    root_pages_dict.set("Count", Object::Integer(kept_page_ids.len() as i64));
+    out_doc
+        .objects
+        .insert(root_pages_id, Object::Dictionary(root_pages_dict));
+
+    let mut catalog_dict = Dictionary::new();
+    catalog_dict.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog_dict.set("Pages", Object::Reference(root_pages_id));
+    let catalog_id = out_doc.add_object(Object::Dictionary(catalog_dict));
+    out_doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let write_res = (|| -> Result<u64, String> {
+        let file = File::create(out_path)
+            .map_err(|e| format!("Failed to create '{}': {e}", out_path.display()))?;
+        let mut writer = BufWriter::new(file);
+        out_doc
+            .save_to(&mut writer)
+            .map_err(|e| format!("Failed to write '{}': {e}", out_path.display()))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush '{}': {e}", out_path.display()))?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| format!("Failed to finalize writer for '{}': {e}", out_path.display()))?;
+        let byte_len = file
+            .metadata()
+            .map_err(|e| format!("Failed to stat '{}': {e}", out_path.display()))?
+            .len();
+        Ok(byte_len)
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(out_path);
+    }
+    write_res
+}
+
+#[tauri::command]
+pub async fn desktop_structural_batch_export_to_dir(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    output_dir: String,
+    entries: Vec<BatchExportEntry>,
+) -> Result<BatchExportResult, String> {
+    #[cfg(debug_assertions)]
+    let start = Instant::now();
+
+    if entries.is_empty() {
+        return Ok(BatchExportResult {
+            exported_count: 0,
+            total_bytes_written: 0,
+        });
+    }
+
+    let current_source = state.get_doc_source(&doc_key)?;
+
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<BatchExportResult, String> {
+        let trimmed_dir = output_dir.trim();
+        if trimmed_dir.is_empty() {
+            return Err("Output directory cannot be empty".to_string());
+        }
+        let out_dir_path = PathBuf::from(trimmed_dir);
+        if !out_dir_path.exists() {
+            std::fs::create_dir_all(&out_dir_path).map_err(|e| {
+                format!(
+                    "Failed to create output directory '{}': {e}",
+                    out_dir_path.display()
+                )
+            })?;
+        } else if !out_dir_path.is_dir() {
+            return Err(format!(
+                "Output path '{}' is not a directory",
+                out_dir_path.display()
+            ));
+        }
+
+        let mut base_doc = load_lopdf_from_source(&current_source)?;
+        if base_doc.is_encrypted() {
+            return Err("encrypted-pdf".to_string());
+        }
+        if has_non_empty_acroform(&base_doc) {
+            return Err("has-acroform".to_string());
+        }
+
+        let all_pages: BTreeMap<u32, ObjectId> = base_doc.get_pages();
+        for &page_id in all_pages.values() {
+            materialize_page_inherited_attrs(&mut base_doc, page_id)?;
+        }
+
+        // Pre-sanitize file names and build full output paths
+        let tasks: Vec<(PathBuf, Vec<u32>)> = entries
+            .into_iter()
+            .map(|entry| {
+                let safe_name = sanitize_batch_export_file_name(&entry.file_name)?;
+                Ok((out_dir_path.join(safe_name), entry.pages))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(tasks.len())
+            .max(1);
+
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let exported_count = AtomicU32::new(0);
+        let total_bytes_written = AtomicU64::new(0);
+        let first_error: Mutex<Option<String>> = Mutex::new(None);
+
+        std::thread::scope(|s| {
+            for _ in 0..max_threads {
+                let base_doc_ref = &base_doc;
+                let all_pages_ref = &all_pages;
+                let tasks_ref = &tasks;
+                let next_idx_ref = &next_idx;
+                let aborted_ref = &aborted;
+                let exported_count_ref = &exported_count;
+                let total_bytes_ref = &total_bytes_written;
+                let first_error_ref = &first_error;
+
+                s.spawn(move || loop {
+                    if aborted_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tasks_ref.len() {
+                        break;
+                    }
+                    let (ref out_path, ref pages) = tasks_ref[idx];
+                    match extract_pages_subset_to_file(base_doc_ref, all_pages_ref, pages, out_path)
+                    {
+                        Ok(written) => {
+                            exported_count_ref.fetch_add(1, Ordering::Relaxed);
+                            total_bytes_ref.fetch_add(written, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            if let Ok(mut guard) = first_error_ref.lock() {
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_error.into_inner().ok().flatten() {
+            return Err(err);
+        }
+
+        Ok(BatchExportResult {
+            exported_count: exported_count.load(Ordering::Relaxed),
+            total_bytes_written: total_bytes_written.load(Ordering::Relaxed),
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to join batch_export task: {e}"))??;
+
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[HezPDF][StructuralInPlace] batch_export files={} total={:.2}MB in {}ms",
+        result.exported_count,
+        result.total_bytes_written as f64 / (1024.0 * 1024.0),
+        start.elapsed().as_millis()
+    );
+
+    Ok(result)
 }
