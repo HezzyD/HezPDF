@@ -408,10 +408,17 @@ export interface RecognizeCanvasCropResult {
 }
 
 export interface RecognizePdfRegionRequest {
-  page: PDFPageProxy;
+  page?: PDFPageProxy | null;
   pageNumber: number;
   rectPt: { left: number; top: number; right: number; bottom: number };
   signal?: AbortSignal;
+  pdfiumSource?: {
+    docKey: string;
+    revision: number;
+    pageWidthPt: number;
+    pageHeightPt: number;
+  };
+  resolveFallbackPage?: () => Promise<PDFPageProxy | null>;
 }
 
 const NATIVE_WINRT_DEFAULT_CONFIDENCE = 0.92;
@@ -2294,9 +2301,24 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       throw new DOMException('Aborted', 'AbortError');
     }
 
-    const baseVp = req.page.getViewport({ scale: 1 });
-    const pageW = Math.max(1, baseVp.width);
-    const pageH = Math.max(1, baseVp.height);
+    let resolvedPage: PDFPageProxy | null = req.page ?? null;
+    let pageW =
+      req.pdfiumSource && req.pdfiumSource.pageWidthPt > 0 ? req.pdfiumSource.pageWidthPt : 0;
+    let pageH =
+      req.pdfiumSource && req.pdfiumSource.pageHeightPt > 0 ? req.pdfiumSource.pageHeightPt : 0;
+
+    if (pageW <= 0 || pageH <= 0) {
+      if (!resolvedPage && req.resolveFallbackPage) {
+        resolvedPage = await req.resolveFallbackPage();
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+      }
+      if (!resolvedPage) return [];
+      const baseVp = resolvedPage.getViewport({ scale: 1 });
+      pageW = Math.max(1, baseVp.width);
+      pageH = Math.max(1, baseVp.height);
+    }
 
     const rLeft = Math.max(0, Math.min(req.rectPt.left, req.rectPt.right));
     const rTop = Math.max(0, Math.min(req.rectPt.top, req.rectPt.bottom));
@@ -2339,6 +2361,7 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
 
     const jobId = `region-ocr-${++this.reqCounter}-${Date.now()}`;
     let renderTask: ReturnType<PDFPageProxy['render']> | null = null;
+    let pdfiumBitmap: ImageBitmap | null = null;
     const abortHandler = () => {
       try {
         renderTask?.cancel();
@@ -2359,20 +2382,121 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       ctx.rect(borderPx, borderPx, renderW, renderH);
       ctx.clip();
 
-      const offsetX = borderPx - cropLeftPt * cropScale;
-      const offsetY = borderPx - cropTopPt * cropScale;
-      const vp = req.page.getViewport({
-        scale: cropScale,
-        offsetX,
-        offsetY,
-      });
+      let renderedViaPdfium = false;
+      const pdfiumSrc = req.pdfiumSource;
+      if (
+        pdfiumSrc &&
+        pdfiumSrc.docKey &&
+        pageRenderCache.isPdfiumAvailable() &&
+        Boolean(getDesktopBridge()?.renderPageRgba)
+      ) {
+        try {
+          let activeRev = pageRenderCache.getPdfiumDocRevision(
+            pdfiumSrc.docKey,
+            pdfiumSrc.revision
+          );
+          const registered =
+            pageRenderCache.isPdfiumDocRegistered(pdfiumSrc.docKey, activeRev) ||
+            (await pageRenderCache.waitForPdfiumDocRegistered(pdfiumSrc.docKey, activeRev));
+          if (req.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (registered) {
+            activeRev = pageRenderCache.getPdfiumDocRevision(pdfiumSrc.docKey, pdfiumSrc.revision);
+            const fullPageW = Math.max(1, Math.round(pageW * cropScale));
+            const fullPageH = Math.max(1, Math.round(pageH * cropScale));
+            const clipX = Math.max(0, Math.min(fullPageW - 1, Math.floor(cropLeftPt * cropScale)));
+            const clipY = Math.max(0, Math.min(fullPageH - 1, Math.floor(cropTopPt * cropScale)));
+            const clipRight = Math.min(fullPageW, Math.ceil(cropRightPt * cropScale));
+            const clipBottom = Math.min(fullPageH, Math.ceil(cropBottomPt * cropScale));
+            const clipW = Math.max(1, clipRight - clipX);
+            const clipH = Math.max(1, clipBottom - clipY);
 
-      renderTask = req.page.render({
-        canvas,
-        canvasContext: ctx,
-        viewport: vp,
-      });
-      await renderTask.promise;
+            pdfiumBitmap = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+              docKey: pdfiumSrc.docKey,
+              revision: activeRev,
+              pageIndex: Math.max(0, req.pageNumber - 1),
+              widthPx: fullPageW,
+              heightPx: fullPageH,
+              clipX,
+              clipY,
+              clipW,
+              clipH,
+              tier: 'l2',
+            });
+            pageRenderCache.recordPdfiumRender();
+
+            if (req.signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+
+            // Rust 1x1 solid-white clipped-tile sentinel => completely blank region
+            if (pdfiumBitmap.width <= 1 && pdfiumBitmap.height <= 1 && (clipW > 2 || clipH > 2)) {
+              ctx.restore();
+              return [];
+            }
+
+            const isFullPageBitmap =
+              pdfiumBitmap.width >= fullPageW - 2 &&
+              pdfiumBitmap.height >= fullPageH - 2 &&
+              (clipW < fullPageW - 2 || clipH < fullPageH - 2);
+            const srcX = isFullPageBitmap ? clipX : 0;
+            const srcY = isFullPageBitmap ? clipY : 0;
+            const srcW = isFullPageBitmap
+              ? Math.max(1, Math.min(clipW, pdfiumBitmap.width - srcX))
+              : Math.max(1, pdfiumBitmap.width);
+            const srcH = isFullPageBitmap
+              ? Math.max(1, Math.min(clipH, pdfiumBitmap.height - srcY))
+              : Math.max(1, pdfiumBitmap.height);
+            const dstX = borderPx + (clipX - cropLeftPt * cropScale);
+            const dstY = borderPx + (clipY - cropTopPt * cropScale);
+            ctx.drawImage(pdfiumBitmap, srcX, srcY, srcW, srcH, dstX, dstY, clipW, clipH);
+            renderedViaPdfium = true;
+          }
+        } catch (pdfiumErr) {
+          if (req.signal?.aborted || (pdfiumErr as { name?: string })?.name === 'AbortError') {
+            throw pdfiumErr;
+          }
+          renderedViaPdfium = false;
+        } finally {
+          if (pdfiumBitmap) {
+            try {
+              pdfiumBitmap.close();
+            } catch {
+              // ignore
+            }
+            pdfiumBitmap = null;
+          }
+        }
+      }
+
+      if (!renderedViaPdfium) {
+        if (!resolvedPage && req.resolveFallbackPage) {
+          resolvedPage = await req.resolveFallbackPage();
+          if (req.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        }
+        if (!resolvedPage) {
+          ctx.restore();
+          return [];
+        }
+
+        const offsetX = borderPx - cropLeftPt * cropScale;
+        const offsetY = borderPx - cropTopPt * cropScale;
+        const vp = resolvedPage.getViewport({
+          scale: cropScale,
+          offsetX,
+          offsetY,
+        });
+
+        renderTask = resolvedPage.render({
+          canvas,
+          canvasContext: ctx,
+          viewport: vp,
+        });
+        await renderTask.promise;
+      }
       ctx.restore();
 
       if (req.signal?.aborted) {

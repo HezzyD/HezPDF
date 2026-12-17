@@ -87,7 +87,139 @@ import {
   getCachedDesktopPrinters,
   getDesktopBridge,
 } from '../utils/desktopBridge';
+import { fetchPageUniversalDataViaDesktop, getPageUniversalData } from '../utils/pageDataHub';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
+
+async function tryResolvePdfiumPageDimsPt(
+  tabId: string,
+  docRevision: number,
+  pageNumber: number
+): Promise<{ width: number; height: number } | null> {
+  if (!tabId || pageNumber < 1) return null;
+  const known = pageRenderCache.getKnownPageDimensions(tabId, pageNumber);
+  if (known && known.width > 0 && known.height > 0) {
+    return known;
+  }
+  const hubCached = getPageUniversalData(tabId, docRevision, pageNumber);
+  if (hubCached && hubCached.width > 0 && hubCached.height > 0) {
+    return { width: hubCached.width, height: hubCached.height };
+  }
+  if (!pageRenderCache.isPdfiumAvailable()) return null;
+  const desktopData = await fetchPageUniversalDataViaDesktop(tabId, docRevision, pageNumber);
+  if (desktopData && desktopData.width > 0 && desktopData.height > 0) {
+    return { width: desktopData.width, height: desktopData.height };
+  }
+  return null;
+}
+
+async function tryRenderPdfiumToCanvas(params: {
+  tabId: string;
+  docRevision: number;
+  pageNumber: number;
+  fullWidthPx: number;
+  fullHeightPx: number;
+  clip?: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    dstX?: number;
+    dstY?: number;
+    dstW?: number;
+    dstH?: number;
+  };
+  ctx: CanvasRenderingContext2D;
+  canvasW: number;
+  canvasH: number;
+  tier?: 'fg' | 'l2';
+  isCancelled?: () => boolean;
+}): Promise<boolean> {
+  if (!params.tabId || !pageRenderCache.isPdfiumAvailable()) return false;
+  const desktop = getDesktopBridge();
+  if (!desktop?.renderPageRgba) return false;
+  let bmp: ImageBitmap | null = null;
+  try {
+    let activeRev = pageRenderCache.getPdfiumDocRevision(params.tabId, params.docRevision);
+    const registered =
+      pageRenderCache.isPdfiumDocRegistered(params.tabId, activeRev) ||
+      (await pageRenderCache.waitForPdfiumDocRegistered(params.tabId, activeRev));
+    if (!registered || params.isCancelled?.()) return false;
+    activeRev = pageRenderCache.getPdfiumDocRevision(params.tabId, params.docRevision);
+
+    const fullW = Math.max(1, Math.round(params.fullWidthPx));
+    const fullH = Math.max(1, Math.round(params.fullHeightPx));
+    const clip = params.clip;
+    const clipX = clip ? Math.max(0, Math.min(fullW - 1, Math.floor(clip.x))) : undefined;
+    const clipY = clip ? Math.max(0, Math.min(fullH - 1, Math.floor(clip.y))) : undefined;
+    const clipW =
+      clip && clipX !== undefined
+        ? Math.max(1, Math.min(fullW - clipX, Math.round(clip.w)))
+        : undefined;
+    const clipH =
+      clip && clipY !== undefined
+        ? Math.max(1, Math.min(fullH - clipY, Math.round(clip.h)))
+        : undefined;
+
+    bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+      docKey: params.tabId,
+      revision: activeRev,
+      pageIndex: Math.max(0, params.pageNumber - 1),
+      widthPx: fullW,
+      heightPx: fullH,
+      ...(clipX !== undefined && clipY !== undefined && clipW !== undefined && clipH !== undefined
+        ? { clipX, clipY, clipW, clipH }
+        : {}),
+      tier: params.tier ?? 'fg',
+    });
+    pageRenderCache.recordPdfiumRender();
+    if (params.isCancelled?.()) return true;
+
+    const isWhiteSentinel = Boolean(
+      clipW !== undefined &&
+        clipH !== undefined &&
+        bmp.width <= 1 &&
+        bmp.height <= 1 &&
+        (clipW > 2 || clipH > 2)
+    );
+    if (!isWhiteSentinel) {
+      const isFullPageBitmap = Boolean(
+        clipX !== undefined &&
+          clipY !== undefined &&
+          clipW !== undefined &&
+          clipH !== undefined &&
+          bmp.width >= fullW - 2 &&
+          bmp.height >= fullH - 2 &&
+          (clipW < fullW - 2 || clipH < fullH - 2)
+      );
+      const srcX = isFullPageBitmap && clipX !== undefined ? clipX : 0;
+      const srcY = isFullPageBitmap && clipY !== undefined ? clipY : 0;
+      const srcW =
+        isFullPageBitmap && clipW !== undefined
+          ? Math.max(1, Math.min(clipW, bmp.width - srcX))
+          : Math.max(1, bmp.width);
+      const srcH =
+        isFullPageBitmap && clipH !== undefined
+          ? Math.max(1, Math.min(clipH, bmp.height - srcY))
+          : Math.max(1, bmp.height);
+      const dstX = clip?.dstX ?? 0;
+      const dstY = clip?.dstY ?? 0;
+      const dstW = clip?.dstW ?? params.canvasW;
+      const dstH = clip?.dstH ?? params.canvasH;
+      params.ctx.drawImage(bmp, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (bmp) {
+      try {
+        bmp.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
 
 export const PRINTABLE_MARGIN_IN = 0.18;
 const FALLBACK_DOC_W_IN = 8.5;
@@ -1770,58 +1902,131 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         }
 
         if (!decodedBitmap) {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-region-preview'));
-          if (cancelled || !doc) return;
-          page = await doc.getPage(pageNumber);
-          if (cancelled) return;
-          const vp1 = page.getViewport({ scale: 1 });
-          baseWidthPt = vp1.width;
-          baseHeightPt = vp1.height;
-          const maxSide = 1800;
-          const renderScale = Math.min(2.2, maxSide / Math.max(1, baseWidthPt, baseHeightPt));
-
-          if (shouldRenderPdfPage) {
-            const vp = page.getViewport({ scale: renderScale });
-            canvas.width = Math.max(1, Math.round(vp.width));
-            canvas.height = Math.max(1, Math.round(vp.height));
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            baseRenderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
-            await baseRenderTask.promise;
-            baseRenderTask = null;
+          if (baseWidthPt <= 0 || baseHeightPt <= 0) {
+            const pdfiumDims = await tryResolvePdfiumPageDimsPt(tabId, docRevision, pageNumber);
             if (cancelled) return;
-            if (filteredAnnotations.length > 0) {
-              await drawAnnotationsOnThumbnailCanvas({
-                ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: canvas.width,
-                canvasHeight: canvas.height,
-                baseWidthPt,
-                baseHeightPt,
-                measureSettings,
-                distanceScale,
-              });
+            if (pdfiumDims) {
+              baseWidthPt = pdfiumDims.width;
+              baseHeightPt = pdfiumDims.height;
             }
-          } else {
-            canvas.width = Math.max(1, Math.round(baseWidthPt * renderScale));
-            canvas.height = Math.max(1, Math.round(baseHeightPt * renderScale));
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return;
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            if (filteredAnnotations.length > 0) {
-              await drawAnnotationsOnThumbnailCanvas({
+          }
+
+          let renderedRegionBase = false;
+          if (baseWidthPt > 0 && baseHeightPt > 0) {
+            const maxSide = 1800;
+            const renderScale = Math.min(2.2, maxSide / Math.max(1, baseWidthPt, baseHeightPt));
+            const targetW = Math.max(1, Math.round(baseWidthPt * renderScale));
+            const targetH = Math.max(1, Math.round(baseHeightPt * renderScale));
+
+            if (shouldRenderPdfPage) {
+              canvas.width = targetW;
+              canvas.height = targetH;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              renderedRegionBase = await tryRenderPdfiumToCanvas({
+                tabId,
+                docRevision,
+                pageNumber,
+                fullWidthPx: targetW,
+                fullHeightPx: targetH,
                 ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: canvas.width,
-                canvasHeight: canvas.height,
-                baseWidthPt,
-                baseHeightPt,
-                measureSettings,
-                distanceScale,
+                canvasW: canvas.width,
+                canvasH: canvas.height,
+                tier: 'fg',
+                isCancelled: () => cancelled,
               });
+              if (cancelled) return;
+              if (renderedRegionBase && filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+            } else {
+              canvas.width = targetW;
+              canvas.height = targetH;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+              renderedRegionBase = true;
+            }
+          }
+
+          if (!renderedRegionBase) {
+            const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-region-preview'));
+            if (cancelled || !doc) return;
+            page = await doc.getPage(pageNumber);
+            if (cancelled) return;
+            const vp1 = page.getViewport({ scale: 1 });
+            baseWidthPt = vp1.width;
+            baseHeightPt = vp1.height;
+            const maxSide = 1800;
+            const renderScale = Math.min(2.2, maxSide / Math.max(1, baseWidthPt, baseHeightPt));
+
+            if (shouldRenderPdfPage) {
+              const vp = page.getViewport({ scale: renderScale });
+              canvas.width = Math.max(1, Math.round(vp.width));
+              canvas.height = Math.max(1, Math.round(vp.height));
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              baseRenderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              await baseRenderTask.promise;
+              baseRenderTask = null;
+              if (cancelled) return;
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
+            } else {
+              canvas.width = Math.max(1, Math.round(baseWidthPt * renderScale));
+              canvas.height = Math.max(1, Math.round(baseHeightPt * renderScale));
+              const ctx = canvas.getContext('2d');
+              if (!ctx) return;
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              if (filteredAnnotations.length > 0) {
+                await drawAnnotationsOnThumbnailCanvas({
+                  ctx,
+                  pageAnnotations: filteredAnnotations,
+                  canvasWidth: canvas.width,
+                  canvasHeight: canvas.height,
+                  baseWidthPt,
+                  baseHeightPt,
+                  measureSettings,
+                  distanceScale,
+                });
+              }
             }
           }
         }
@@ -1952,12 +2157,6 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
         const tempCanvas = document.createElement('canvas');
 
         try {
-          const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-tiled-preview'));
-          if (cancelled || !doc) return;
-          page = await doc.getPage(pageNumber);
-          if (cancelled) return;
-
-          const baseVp = page.getViewport({ scale: 1 });
           const maxSidePx = 4096;
           const maxPixels = 16_000_000;
           const desiredW = sliceCssW * dpr;
@@ -1984,19 +2183,65 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, canvasW, canvasH);
 
+          let baseW = pageWidthPt;
+          let baseH = pageHeightPt;
+
           if (shouldRenderPdfPage) {
-            const vp = page.getViewport({
-              scale: renderScale,
-              offsetX: -originPtX * renderScale,
-              offsetY: -originPtY * renderScale,
+            const fullW = Math.max(1, Math.round(baseW * renderScale));
+            const fullH = Math.max(1, Math.round(baseH * renderScale));
+            const clipX = Math.max(0, Math.min(fullW - 1, Math.floor(originPtX * renderScale)));
+            const clipY = Math.max(0, Math.min(fullH - 1, Math.floor(originPtY * renderScale)));
+            const clipRight = Math.min(fullW, Math.ceil((originPtX + slicePtW) * renderScale));
+            const clipBottom = Math.min(fullH, Math.ceil((originPtY + slicePtH) * renderScale));
+            const clipW = Math.max(1, clipRight - clipX);
+            const clipH = Math.max(1, clipBottom - clipY);
+
+            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
+              tabId,
+              docRevision,
+              pageNumber,
+              fullWidthPx: fullW,
+              fullHeightPx: fullH,
+              clip: {
+                x: clipX,
+                y: clipY,
+                w: clipW,
+                h: clipH,
+                dstX: clipX - originPtX * renderScale,
+                dstY: clipY - originPtY * renderScale,
+                dstW: clipW,
+                dstH: clipH,
+              },
+              ctx,
+              canvasW,
+              canvasH,
+              tier: 'fg',
+              isCancelled: () => cancelled,
             });
-            const task = page.render({ canvas: tempCanvas, canvasContext: ctx, viewport: vp });
-            activeHiResTaskRef.current = task;
-            await task.promise;
-            if (activeHiResTaskRef.current === task) {
-              activeHiResTaskRef.current = null;
-            }
             if (cancelled) return;
+
+            if (!renderedViaPdfium) {
+              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-tiled-preview'));
+              if (cancelled || !doc) return;
+              page = await doc.getPage(pageNumber);
+              if (cancelled) return;
+              const baseVp = page.getViewport({ scale: 1 });
+              baseW = baseVp.width;
+              baseH = baseVp.height;
+
+              const vp = page.getViewport({
+                scale: renderScale,
+                offsetX: -originPtX * renderScale,
+                offsetY: -originPtY * renderScale,
+              });
+              const task = page.render({ canvas: tempCanvas, canvasContext: ctx, viewport: vp });
+              activeHiResTaskRef.current = task;
+              await task.promise;
+              if (activeHiResTaskRef.current === task) {
+                activeHiResTaskRef.current = null;
+              }
+              if (cancelled) return;
+            }
           }
 
           if (filteredAnnotations.length > 0) {
@@ -2005,10 +2250,10 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
             await drawAnnotationsOnThumbnailCanvas({
               ctx,
               pageAnnotations: filteredAnnotations,
-              canvasWidth: baseVp.width * renderScale,
-              canvasHeight: baseVp.height * renderScale,
-              baseWidthPt: baseVp.width,
-              baseHeightPt: baseVp.height,
+              canvasWidth: baseW * renderScale,
+              canvasHeight: baseH * renderScale,
+              baseWidthPt: baseW,
+              baseHeightPt: baseH,
               measureSettings,
               distanceScale,
             });
@@ -4722,6 +4967,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
+          const pdfiumDims = await tryResolvePdfiumPageDimsPt(tabId, docRevision, targetPageNum);
+          if (pdfiumDims) {
+            baseWidthPt = pdfiumDims.width;
+            baseHeightPt = pdfiumDims.height;
+          }
+        }
+
+        if (baseWidthPt <= 0 || baseHeightPt <= 0) {
           const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-ink-bounds-dims'));
           if (!doc) {
             return { box: null, pageWIn: fullDocWIn, pageHIn: fullDocHIn };
@@ -4773,19 +5026,38 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
-            if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-ink-bounds-render'));
-              if (!doc) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
-              page = await doc.getPage(targetPageNum);
-            }
-            const vp = page.getViewport({ scale: sampleScale });
-            canvas.width = Math.max(1, Math.round(vp.width));
-            canvas.height = Math.max(1, Math.round(vp.height));
+            canvas.width = targetW;
+            canvas.height = targetH;
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
             if (!ctx) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
-            await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+
+            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
+              tabId,
+              docRevision,
+              pageNumber: targetPageNum,
+              fullWidthPx: targetW,
+              fullHeightPx: targetH,
+              ctx,
+              canvasW: canvas.width,
+              canvasH: canvas.height,
+              tier: 'l2',
+            });
+
+            if (!renderedViaPdfium) {
+              if (!page) {
+                const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-ink-bounds-render'));
+                if (!doc) return { box: null, pageWIn: pWIn, pageHIn: pHIn };
+                page = await doc.getPage(targetPageNum);
+              }
+              const vp = page.getViewport({ scale: sampleScale });
+              canvas.width = Math.max(1, Math.round(vp.width));
+              canvas.height = Math.max(1, Math.round(vp.height));
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+            }
             if (filteredAnnotations.length > 0) {
               await drawAnnotationsOnThumbnailCanvas({
                 ctx,
@@ -4938,6 +5210,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (baseWidthPt <= 0 || baseHeightPt <= 0) {
+          const pdfiumDims = await tryResolvePdfiumPageDimsPt(tabId, docRevision, activePreviewPage);
+          if (cancelled) return;
+          if (pdfiumDims) {
+            baseWidthPt = pdfiumDims.width;
+            baseHeightPt = pdfiumDims.height;
+          }
+        }
+
+        if (baseWidthPt <= 0 || baseHeightPt <= 0) {
           const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-dims'));
           if (cancelled || !doc) return;
           page = await doc.getPage(activePreviewPage);
@@ -4992,30 +5273,65 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           ctx.fillRect(0, 0, canvas.width, canvas.height);
 
           if (shouldRenderPdfPage) {
-            if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-crop'));
-              if (cancelled || !doc) return;
-              page = await doc.getPage(activePreviewPage);
+            const fullW = Math.max(1, Math.round(fullScaledW));
+            const fullH = Math.max(1, Math.round(fullScaledH));
+            const clipX = Math.max(0, Math.min(fullW - 1, Math.floor(originXPx)));
+            const clipY = Math.max(0, Math.min(fullH - 1, Math.floor(originYPx)));
+            const clipRight = Math.min(fullW, Math.ceil(originXPx + canvas.width));
+            const clipBottom = Math.min(fullH, Math.ceil(originYPx + canvas.height));
+            const clipW = Math.max(1, clipRight - clipX);
+            const clipH = Math.max(1, clipBottom - clipY);
+
+            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
+              tabId,
+              docRevision,
+              pageNumber: activePreviewPage,
+              fullWidthPx: fullW,
+              fullHeightPx: fullH,
+              clip: {
+                x: clipX,
+                y: clipY,
+                w: clipW,
+                h: clipH,
+                dstX: clipX - originXPx,
+                dstY: clipY - originYPx,
+                dstW: clipW,
+                dstH: clipH,
+              },
+              ctx,
+              canvasW: canvas.width,
+              canvasH: canvas.height,
+              tier: 'fg',
+              isCancelled: () => cancelled,
+            });
+            if (cancelled) return;
+
+            if (!renderedViaPdfium) {
+              if (!page) {
+                const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-crop'));
+                if (cancelled || !doc) return;
+                page = await doc.getPage(activePreviewPage);
+                if (cancelled) return;
+              }
+              const vp = page.getViewport({
+                scale: cropScale,
+                offsetX: -originXPx,
+                offsetY: -originYPx,
+              });
+              const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              try {
+                await renderTask.promise;
+              } catch (err: unknown) {
+                if (
+                  cancelled ||
+                  (err instanceof Error && err.name === 'RenderingCancelledException')
+                ) {
+                  return;
+                }
+                throw err;
+              }
               if (cancelled) return;
             }
-            const vp = page.getViewport({
-              scale: cropScale,
-              offsetX: -originXPx,
-              offsetY: -originYPx,
-            });
-            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
-            try {
-              await renderTask.promise;
-            } catch (err: unknown) {
-              if (
-                cancelled ||
-                (err instanceof Error && err.name === 'RenderingCancelledException')
-              ) {
-                return;
-              }
-              throw err;
-            }
-            if (cancelled) return;
           }
 
           if (filteredAnnotations.length > 0) {
@@ -5082,33 +5398,56 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
         if (!decodedBitmap) {
           if (shouldRenderPdfPage) {
-            if (!page) {
-              const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-render'));
-              if (cancelled || !doc) return;
-              page = await doc.getPage(activePreviewPage);
-              if (cancelled) return;
-            }
-            const vp = page.getViewport({ scale: renderScale });
-            canvas.width = Math.max(1, Math.round(vp.width));
-            canvas.height = Math.max(1, Math.round(vp.height));
+            const targetW = Math.max(1, Math.round(baseWidthPt * renderScale));
+            const targetH = Math.max(1, Math.round(baseHeightPt * renderScale));
+            canvas.width = targetW;
+            canvas.height = targetH;
             const ctx = canvas.getContext('2d');
             if (!ctx) return;
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
-            try {
-              await renderTask.promise;
-            } catch (err: unknown) {
-              if (
-                cancelled ||
-                (err instanceof Error && err.name === 'RenderingCancelledException')
-              ) {
-                return;
-              }
-              throw err;
-            }
+            const renderedViaPdfium = await tryRenderPdfiumToCanvas({
+              tabId,
+              docRevision,
+              pageNumber: activePreviewPage,
+              fullWidthPx: targetW,
+              fullHeightPx: targetH,
+              ctx,
+              canvasW: canvas.width,
+              canvasH: canvas.height,
+              tier: 'fg',
+              isCancelled: () => cancelled,
+            });
             if (cancelled) return;
+
+            if (!renderedViaPdfium) {
+              if (!page) {
+                const doc = pdfDoc ?? (await ensurePdfJsDoc(tabId, 'print-studio-preview-render'));
+                if (cancelled || !doc) return;
+                page = await doc.getPage(activePreviewPage);
+                if (cancelled) return;
+              }
+              const vp = page.getViewport({ scale: renderScale });
+              canvas.width = Math.max(1, Math.round(vp.width));
+              canvas.height = Math.max(1, Math.round(vp.height));
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+              const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              try {
+                await renderTask.promise;
+              } catch (err: unknown) {
+                if (
+                  cancelled ||
+                  (err instanceof Error && err.name === 'RenderingCancelledException')
+                ) {
+                  return;
+                }
+                throw err;
+              }
+              if (cancelled) return;
+            }
 
             if (filteredAnnotations.length > 0) {
               await drawAnnotationsOnThumbnailCanvas({
