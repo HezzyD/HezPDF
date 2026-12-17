@@ -3,10 +3,13 @@ import { degrees, PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 import type {
   DistanceScale,
   MeasureSettings,
+  PageDimension,
   PdfAnnotation,
   PrintCustomPaperSize,
   PrintSettings,
 } from '../types/pdf';
+import { getDesktopBridge } from './desktopBridge';
+import { pageRenderCache } from './pageRenderCache';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import { drawAnnotationsOnThumbnailCanvas } from './thumbnailAnnotations';
 import {
@@ -29,8 +32,12 @@ const MAX_SIDE_PX = 12288;
 const MAX_CANVAS_PIXELS = 200_000_000;
 
 export interface BuildNativePrintPdfOptions {
-  pdfDoc: PDFDocumentProxy;
-  workingPdfBytes: Uint8Array;
+  pdfDoc?: PDFDocumentProxy | null;
+  workingPdfBytes?: Uint8Array | null;
+  docKey?: string | null;
+  hasPendingSanitize?: boolean;
+  pageDimensions?: Record<number, PageDimension>;
+  getWorkingPdfBytes?: () => Promise<Uint8Array | null>;
   targetPages: number[];
   settings: PrintSettings;
   customPaperSizes: PrintCustomPaperSize[];
@@ -158,6 +165,10 @@ export async function buildNativePrintPdfBytes(
   const {
     pdfDoc,
     workingPdfBytes,
+    docKey,
+    hasPendingSanitize,
+    pageDimensions,
+    getWorkingPdfBytes,
     targetPages,
     settings,
     customPaperSizes,
@@ -256,9 +267,8 @@ export async function buildNativePrintPdfBytes(
 
   if (!useRasterPipeline) {
     // TRUE VECTOR PIPELINE
-    const baseSrcPdf = await PDFDocument.load(workingPdfBytes, { ignoreEncryption: true });
-    const subsetPdf = await PDFDocument.create();
     const remappedAnnots: PdfAnnotation[] = [];
+    const perPageFlags: boolean[] = [];
 
     for (let idx = 0; idx < targetPages.length; idx++) {
       if (signal.aborted) return null;
@@ -268,18 +278,7 @@ export async function buildNativePrintPdfBytes(
         pageAnnots,
         settings.printWhat
       );
-
-      if (shouldRenderPdfPage) {
-        const [copiedPage] = await subsetPdf.copyPages(baseSrcPdf, [pageNum - 1]);
-        subsetPdf.addPage(copiedPage);
-      } else {
-        const srcP = baseSrcPdf.getPage(pageNum - 1);
-        const { visW, visH } = getPageCropAndVisualSize(srcP);
-        const blankPage = subsetPdf.addPage([visW, visH]);
-        // Draw explicit white page background so pdf-lib always has a valid Contents stream for embedPage
-        blankPage.drawRectangle({ x: 0, y: 0, width: visW, height: visH, color: rgb(1, 1, 1) });
-      }
-
+      perPageFlags.push(shouldRenderPdfPage);
       for (const ann of filteredAnnotations) {
         remappedAnnots.push({ ...ann, pageNumber: idx + 1 });
       }
@@ -287,7 +286,99 @@ export async function buildNativePrintPdfBytes(
 
     if (signal.aborted) return null;
 
-    let vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
+    const allRenderPdf = perPageFlags.every(Boolean);
+    const noneRenderPdf = perPageFlags.every((v) => !v);
+    const hasUniquePages = new Set(targetPages).size === targetPages.length;
+    const desktop = getDesktopBridge();
+
+    let vectorSourceBytes: Uint8Array | null = null;
+
+    // Fast Path A: Rust-resident subset extraction (zero 101 MB IPC, zero PDFDocument.load)
+    if (
+      allRenderPdf &&
+      hasUniquePages &&
+      docKey &&
+      !hasPendingSanitize &&
+      pageRenderCache.isPdfiumAvailable() &&
+      desktop?.structuralExtractDoc
+    ) {
+      try {
+        const extracted = await desktop.structuralExtractDoc({
+          docKey,
+          pageNumbers: targetPages,
+        });
+        if (signal.aborted) return null;
+        if (extracted && extracted.byteLength > 0) {
+          vectorSourceBytes = extracted;
+        }
+      } catch (err) {
+        console.warn('[HezPDF] Native print structuralExtractDoc fallback:', err);
+      }
+    }
+
+    // Fast Path B: annotations-only / form-fields-only without loading the full PDF
+    if (
+      !vectorSourceBytes &&
+      noneRenderPdf &&
+      pageDimensions &&
+      targetPages.every((p) => {
+        const dim = pageDimensions[p];
+        return Boolean(
+          dim &&
+            Number.isFinite(dim.width) &&
+            Number.isFinite(dim.height) &&
+            dim.width > 0 &&
+            dim.height > 0
+        );
+      })
+    ) {
+      const subsetPdf = await PDFDocument.create();
+      for (let idx = 0; idx < targetPages.length; idx++) {
+        if (signal.aborted) return null;
+        const dim = pageDimensions[targetPages[idx]];
+        const blankPage = subsetPdf.addPage([dim.width, dim.height]);
+        // Draw explicit white page background so pdf-lib always has a valid Contents stream for embedPage
+        blankPage.drawRectangle({
+          x: 0,
+          y: 0,
+          width: dim.width,
+          height: dim.height,
+          color: rgb(1, 1, 1),
+        });
+      }
+      if (signal.aborted) return null;
+      vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
+    }
+
+    // Fallback Path: load full working PDF in pdf-lib and copy requested pages
+    if (!vectorSourceBytes) {
+      const resolvedWorkingBytes = workingPdfBytes ?? (await getWorkingPdfBytes?.()) ?? null;
+      if (!resolvedWorkingBytes || signal.aborted) return null;
+
+      const baseSrcPdf = await PDFDocument.load(resolvedWorkingBytes, { ignoreEncryption: true });
+      const subsetPdf = await PDFDocument.create();
+
+      for (let idx = 0; idx < targetPages.length; idx++) {
+        if (signal.aborted) return null;
+        const pageNum = targetPages[idx];
+        if (perPageFlags[idx]) {
+          const [copiedPage] = await subsetPdf.copyPages(baseSrcPdf, [pageNum - 1]);
+          subsetPdf.addPage(copiedPage);
+        } else {
+          const srcP = baseSrcPdf.getPage(pageNum - 1);
+          const { visW, visH } = getPageCropAndVisualSize(srcP);
+          const blankPage = subsetPdf.addPage([visW, visH]);
+          // Draw explicit white page background so pdf-lib always has a valid Contents stream for embedPage
+          blankPage.drawRectangle({ x: 0, y: 0, width: visW, height: visH, color: rgb(1, 1, 1) });
+        }
+      }
+
+      if (signal.aborted) return null;
+      vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
+    }
+
+    if (signal.aborted) return null;
+
     if (remappedAnnots.length > 0) {
       vectorSourceBytes = await flattenAnnotationsToPdf(
         vectorSourceBytes,
@@ -425,7 +516,7 @@ export async function buildNativePrintPdfBytes(
           width: settings.printRegion.width,
           height: settings.printRegion.height,
         };
-      } else if (settings.fitToContent) {
+      } else if (settings.fitToContent && pdfDoc) {
         let pageProxy: PDFPageProxy | null = null;
         try {
           pageProxy = await pdfDoc.getPage(pageNum);
@@ -685,6 +776,7 @@ export async function buildNativePrintPdfBytes(
   }
 
   // RASTER NATIVE PRINT PIPELINE (Black & White or Grayscale pixel-filtered output)
+  if (!pdfDoc) return null;
   const rasterRangeSamples: Array<{ widthIn: number; heightIn: number }> = [];
   for (let i = 0; i < targetPages.length; i++) {
     if (signal.aborted) return null;

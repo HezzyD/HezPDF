@@ -5,6 +5,7 @@ import type {
   DistanceScale,
   DocumentViewMode,
   MeasureSettings,
+  PageDimension,
   PageQueue,
   PdfAnnotation,
   PdfDocumentTab,
@@ -39,6 +40,7 @@ import {
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { buildNativePrintPdfBytes } from '../utils/nativePrintPdf';
+import { pageRenderCache } from '../utils/pageRenderCache';
 import { ensurePdfJsDoc, hasActiveDocument } from '../utils/pdfJsLazyLoader';
 import { savePersistedTabState, type TabScopedUiState } from '../utils/appHelpers';
 
@@ -67,6 +69,9 @@ export interface UsePrintStudioParams {
   printHistoryRef: React.MutableRefObject<PrintHistoryEntry[]>;
   setPrintHistory: React.Dispatch<React.SetStateAction<PrintHistoryEntry[]>>;
   setDocTabs: React.Dispatch<React.SetStateAction<PdfDocumentTab[]>>;
+  pageDimensions?: Record<number, PageDimension>;
+  bgSanitizePromisesRef?: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
+  ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   awaitTabSanitizationIfPending: (
     tabId: string | null,
     actionLabel: string
@@ -99,6 +104,9 @@ export function usePrintStudio({
   printHistoryRef,
   setPrintHistory,
   setDocTabs,
+  pageDimensions,
+  bgSanitizePromisesRef,
+  ensureTabBytesSyncedFromRust,
   awaitTabSanitizationIfPending,
   showToast,
 }: UsePrintStudioParams) {
@@ -227,9 +235,25 @@ export function usePrintStudio({
   }) => {
     if (!pdfBytes || !activeDocTabId || isRenderingExactPrint) return;
     const printTargetTabId = activeDocTabId;
-    const doc = pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId, 'print-studio-html-print'));
-    if (!doc) return;
-    const pageCount = doc.numPages || numPages;
+    const desktop = getDesktopBridge();
+    const isNativeDesktopPrint = Boolean(desktop?.printPdfNative && settings.printerName);
+    const isNativeVectorPrint =
+      isNativeDesktopPrint && !settings.blackAndWhite && !settings.grayscale;
+    const hasPendingSanitize = Boolean(bgSanitizePromisesRef?.current[printTargetTabId]);
+    const canUseRustPrintFastPath = Boolean(
+      isNativeVectorPrint &&
+        printTargetTabId &&
+        !hasPendingSanitize &&
+        pageRenderCache.isPdfiumAvailable() &&
+        desktop?.structuralExtractDoc
+    );
+    const needsPdfJsDoc = !canUseRustPrintFastPath || Boolean(settings.fitToContent);
+    const doc = needsPdfJsDoc
+      ? pdfDoc ?? (await ensurePdfJsDoc(printTargetTabId, 'print-studio-html-print'))
+      : pdfDoc;
+    if (needsPdfJsDoc && !doc) return;
+    const pageCount = doc?.numPages || numPages;
+    if (pageCount <= 0) return;
     const isRegionMode = Boolean(settings.scope === 'region' && settings.printRegion);
     const regionPageScope = settings.regionPageScope ?? 'current';
     const validPages = Array.from(
@@ -381,18 +405,32 @@ export function usePrintStudio({
     };
 
     try {
-      const freshBytes = await awaitTabSanitizationIfPending(activeDocTabId, 'printing');
-      if (!freshBytes || signal.aborted) {
-        revokeAllBlobUrls();
-        return;
-      }
+      const resolveFreshWorkingBytes = async (): Promise<Uint8Array | null> => {
+        const sanitized = await awaitTabSanitizationIfPending(printTargetTabId, 'printing');
+        const synced = ensureTabBytesSyncedFromRust
+          ? await ensureTabBytesSyncedFromRust(printTargetTabId)
+          : null;
+        return synced ?? sanitized;
+      };
 
-      // Desktop Direct Native Print path (builds print-ready vector PDF by default; raster PDF when printAsImage/B&W/Grayscale)
-      const desktop = getDesktopBridge();
+      // Desktop Direct Native Print path (builds print-ready vector PDF by default; raster PDF when B&W/Grayscale)
       if (desktop?.printPdfNative && settings.printerName) {
+        let eagerWorkingBytes: Uint8Array | null = null;
+        if (!canUseRustPrintFastPath) {
+          eagerWorkingBytes = await resolveFreshWorkingBytes();
+          if (!eagerWorkingBytes || signal.aborted) {
+            revokeAllBlobUrls();
+            return;
+          }
+        }
+
         const built = await buildNativePrintPdfBytes({
           pdfDoc: doc,
-          workingPdfBytes: freshBytes,
+          workingPdfBytes: eagerWorkingBytes,
+          docKey: printTargetTabId,
+          hasPendingSanitize,
+          pageDimensions,
+          getWorkingPdfBytes: resolveFreshWorkingBytes,
           targetPages,
           settings,
           customPaperSizes,
@@ -439,6 +477,12 @@ export function usePrintStudio({
         } else if (printResult?.error) {
           showToast(`Print failed: ${printResult.error}`);
         }
+        return;
+      }
+
+      const freshBytes = await resolveFreshWorkingBytes();
+      if (!freshBytes || !doc || signal.aborted) {
+        revokeAllBlobUrls();
         return;
       }
 
