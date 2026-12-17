@@ -73,6 +73,31 @@ export function sanitizePrintMarginSides(
   };
 }
 
+export function normalizePrintMarginSidesIn(
+  marginsOrScalar?: Partial<PrintMarginSidesIn> | number | null,
+  fallbackScalarIn = DEFAULT_PRINTABLE_MARGIN_IN
+): PrintMarginSidesIn {
+  const uniformFallback = clampPrintMarginIn(fallbackScalarIn, DEFAULT_PRINTABLE_MARGIN_IN);
+  if (typeof marginsOrScalar === 'number') {
+    const val = clampPrintMarginIn(marginsOrScalar, uniformFallback);
+    return { top: val, right: val, bottom: val, left: val };
+  }
+  if (marginsOrScalar && typeof marginsOrScalar === 'object') {
+    return {
+      top: clampPrintMarginIn(marginsOrScalar.top, uniformFallback),
+      right: clampPrintMarginIn(marginsOrScalar.right, uniformFallback),
+      bottom: clampPrintMarginIn(marginsOrScalar.bottom, uniformFallback),
+      left: clampPrintMarginIn(marginsOrScalar.left, uniformFallback),
+    };
+  }
+  return {
+    top: uniformFallback,
+    right: uniformFallback,
+    bottom: uniformFallback,
+    left: uniformFallback,
+  };
+}
+
 export function normalizePrintMarginLinks(
   raw: Partial<PrintMarginLinkState> & { customLinked?: boolean },
   fallback: PrintMarginLinkState = {

@@ -327,6 +327,190 @@ async function renderPdfPageToCanvasAndImageData(
   };
 }
 
+const PDFIUM_WHITE_SENTINEL_MAGIC = 0x54494857; // "WHIT" little-endian
+
+async function renderPdfiumPageToCanvasAndImageData(
+  source: PdfiumPageRasterSource,
+  pageNumber: number,
+  targetDpi: number,
+  signal?: AbortSignal,
+  maxDimPxOverride?: number
+): Promise<
+  | {
+      isBlankWhite: true;
+      canvas: null;
+      rgbaBuffer: ArrayBuffer;
+      width: number;
+      height: number;
+      pageWidthPt: number;
+      pageHeightPt: number;
+      targetDpi: number;
+      effectiveDpi: number;
+      renderScale: number;
+      maxDimPxCap: number;
+      rasterMs: number;
+    }
+  | {
+      isBlankWhite: false;
+      canvas: HTMLCanvasElement;
+      rgbaBuffer: ArrayBuffer;
+      width: number;
+      height: number;
+      pageWidthPt: number;
+      pageHeightPt: number;
+      targetDpi: number;
+      effectiveDpi: number;
+      renderScale: number;
+      maxDimPxCap: number;
+      rasterMs: number;
+    }
+  | null
+> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const desktop = getDesktopBridge();
+  if (
+    !source.docKey ||
+    !(source.pageWidthPt > 0) ||
+    !(source.pageHeightPt > 0) ||
+    !pageRenderCache.isPdfiumAvailable() ||
+    !desktop?.renderPageRgba
+  ) {
+    return null;
+  }
+
+  try {
+    const requestedRev = source.revision;
+    if (!pageRenderCache.isPdfiumDocRegistered(source.docKey, requestedRev)) {
+      const waited = await pageRenderCache.waitForPdfiumDocRegistered(
+        source.docKey,
+        requestedRev
+      );
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (!waited || !pageRenderCache.isPdfiumDocRegistered(source.docKey, requestedRev)) {
+        return null;
+      }
+    }
+
+    const tStart = performance.now();
+    const pageWidthPt = source.pageWidthPt;
+    const pageHeightPt = source.pageHeightPt;
+    const rawScale = targetDpi / 72;
+    const maxDimPx = maxDimPxOverride ?? (targetDpi >= 200 ? 2800 : targetDpi >= 135 ? 1700 : 1280);
+    const maxPageDim = Math.max(pageWidthPt, pageHeightPt, 1);
+    const safeScale = maxPageDim * rawScale > maxDimPx ? maxDimPx / maxPageDim : rawScale;
+
+    const width = Math.max(8, Math.round(pageWidthPt * safeScale));
+    const height = Math.max(8, Math.round(pageHeightPt * safeScale));
+    const pageIndex =
+      typeof source.pageIndex === 'number' && Number.isFinite(source.pageIndex)
+        ? Math.max(0, Math.round(source.pageIndex))
+        : Math.max(0, pageNumber - 1);
+
+    const rawBuf = await desktop.renderPageRgba({
+      docKey: source.docKey,
+      revision: requestedRev,
+      pageIndex,
+      widthPx: width,
+      heightPx: height,
+      tier: source.tier ?? 'l2',
+    });
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    let buf: ArrayBuffer;
+    let byteOffset = 0;
+    let byteLength = 0;
+    if (rawBuf instanceof ArrayBuffer) {
+      buf = rawBuf;
+      byteOffset = 0;
+      byteLength = rawBuf.byteLength;
+    } else if (ArrayBuffer.isView(rawBuf)) {
+      const viewBuf = rawBuf as ArrayBufferView;
+      buf = viewBuf.buffer as ArrayBuffer;
+      byteOffset = viewBuf.byteOffset;
+      byteLength = viewBuf.byteLength;
+    } else {
+      return null;
+    }
+
+    if (byteLength < 8) {
+      return null;
+    }
+
+    // Fast path for Rust's 12-byte solid-white sentinel (8-byte w/h header + "WHIT" magic)
+    if (
+      byteLength === 12 &&
+      new DataView(buf, byteOffset, 12).getUint32(8, true) === PDFIUM_WHITE_SENTINEL_MAGIC
+    ) {
+      pageRenderCache.recordPdfiumRender();
+      return {
+        isBlankWhite: true,
+        canvas: null,
+        rgbaBuffer: new ArrayBuffer(0),
+        width,
+        height,
+        pageWidthPt,
+        pageHeightPt,
+        targetDpi,
+        effectiveDpi: Number((safeScale * 72).toFixed(2)),
+        renderScale: Number(safeScale.toFixed(4)),
+        maxDimPxCap: maxDimPx,
+        rasterMs: Math.round(performance.now() - tStart),
+      };
+    }
+
+    const header = new DataView(buf, byteOffset, 8);
+    const outW = header.getUint32(0, true);
+    const outH = header.getUint32(4, true);
+    const expectedPixelBytes = outW * outH * 4;
+    if (outW <= 0 || outH <= 0 || byteLength < 8 + expectedPixelBytes) {
+      return null;
+    }
+
+    const pixels = new Uint8ClampedArray(buf, byteOffset + 8, expectedPixelBytes);
+    const copy = new Uint8ClampedArray(expectedPixelBytes);
+    copy.set(pixels);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return null;
+    }
+    ctx.putImageData(new ImageData(copy, outW, outH), 0, 0);
+    pageRenderCache.recordPdfiumRender();
+
+    return {
+      isBlankWhite: false,
+      canvas,
+      rgbaBuffer: copy.buffer,
+      width: outW,
+      height: outH,
+      pageWidthPt,
+      pageHeightPt,
+      targetDpi,
+      effectiveDpi: Number((safeScale * 72).toFixed(2)),
+      renderScale: Number(safeScale.toFixed(4)),
+      maxDimPxCap: maxDimPx,
+      rasterMs: Math.round(performance.now() - tStart),
+    };
+  } catch (err) {
+    if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+      throw err;
+    }
+    return null;
+  }
+}
+
 export async function renderPdfPageToImageData(
   page: PDFPageProxy,
   targetDpi: number,
@@ -368,11 +552,22 @@ export interface OcrRecognizePageRequest {
   signal?: AbortSignal;
 }
 
+export interface PdfiumPageRasterSource {
+  docKey: string;
+  revision: number;
+  pageIndex?: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  tier?: 'l2' | 'prefetch';
+}
+
 export interface DetectLinesPageRequest {
   docKey: string;
   jobId?: string;
-  page: PDFPageProxy;
+  page?: PDFPageProxy | null;
   pageNumber?: number;
+  pdfiumSource?: PdfiumPageRasterSource;
+  resolveFallbackPage?: () => Promise<PDFPageProxy | null>;
   sourceCanvas?: HTMLCanvasElement;
   sourcePageSizePt?: { width: number; height: number };
   reuseCachedRaster?: boolean;
@@ -1407,7 +1602,13 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
   }
 
   public async detectLinesWithSkew(req: DetectLinesPageRequest): Promise<DetectLinesWithSkewResult> {
-    const resolvedPageNum = req.pageNumber ?? req.page.pageNumber;
+    const resolvedPageNum =
+      req.pageNumber ??
+      (typeof req.pdfiumSource?.pageIndex === 'number'
+        ? req.pdfiumSource.pageIndex + 1
+        : undefined) ??
+      req.page?.pageNumber ??
+      1;
     const cacheKey = `${req.docKey}:p${resolvedPageNum}`;
     if (!req.force) {
       const cachedSkew = this.skewCache.get(cacheKey);
@@ -1424,10 +1625,27 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       pageWidthPt: number;
       pageHeightPt: number;
       rasterMs: number;
-    };
+    } | null = null;
 
     if (req.sourceCanvas) {
-      const baseVp = req.sourcePageSizePt ?? req.page.getViewport({ scale: 1 });
+      let baseVp: { width: number; height: number } | null =
+        req.sourcePageSizePt ??
+        (req.pdfiumSource &&
+        req.pdfiumSource.pageWidthPt > 0 &&
+        req.pdfiumSource.pageHeightPt > 0
+          ? { width: req.pdfiumSource.pageWidthPt, height: req.pdfiumSource.pageHeightPt }
+          : null);
+      if (!baseVp) {
+        const fallbackPage = req.page ?? (await req.resolveFallbackPage?.()) ?? null;
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (!fallbackPage) {
+          throw new Error('Could not resolve page dimensions for canvas line detection.');
+        }
+        const vp = fallbackPage.getViewport({ scale: 1 });
+        baseVp = { width: vp.width, height: vp.height };
+      }
       const downsampled = await renderCanvasToImageData(
         req.sourceCanvas,
         baseVp.width,
@@ -1446,16 +1664,64 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       };
       raster = downsampled;
     } else {
-      const rendered = await renderPdfPageToCanvasAndImageData(req.page, 144, req.signal, 1600);
-      this.releaseLastPageRaster();
-      this.lastPageRaster = {
-        cacheKey,
-        canvas: rendered.canvas,
-        pageWidthPt: rendered.pageWidthPt,
-        pageHeightPt: rendered.pageHeightPt,
-        ownsCanvas: true,
-      };
-      raster = rendered;
+      if (req.pdfiumSource) {
+        const pdfiumRendered = await renderPdfiumPageToCanvasAndImageData(
+          req.pdfiumSource,
+          resolvedPageNum,
+          144,
+          req.signal,
+          1600
+        );
+        if (pdfiumRendered) {
+          if (pdfiumRendered.isBlankWhite) {
+            this.releaseLastPageRaster();
+            const emptyResult: DetectLinesWithSkewResult = {
+              lines: [],
+              skewCandidates: [],
+              skewEstimate: estimateSkewFromLines([]),
+              rasterMs: pdfiumRendered.rasterMs,
+              workerMs: 0,
+            };
+            this.linesCache.set(cacheKey, emptyResult.lines);
+            this.skewCache.set(cacheKey, emptyResult);
+            return emptyResult;
+          }
+          this.releaseLastPageRaster();
+          this.lastPageRaster = {
+            cacheKey,
+            canvas: pdfiumRendered.canvas,
+            pageWidthPt: pdfiumRendered.pageWidthPt,
+            pageHeightPt: pdfiumRendered.pageHeightPt,
+            ownsCanvas: true,
+          };
+          raster = pdfiumRendered;
+        }
+      }
+
+      if (!raster) {
+        const fallbackPage = req.page ?? (await req.resolveFallbackPage?.()) ?? null;
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (!fallbackPage) {
+          throw new Error('Could not resolve PDF page for line detection.');
+        }
+        const rendered = await renderPdfPageToCanvasAndImageData(
+          fallbackPage,
+          144,
+          req.signal,
+          1600
+        );
+        this.releaseLastPageRaster();
+        this.lastPageRaster = {
+          cacheKey,
+          canvas: rendered.canvas,
+          pageWidthPt: rendered.pageWidthPt,
+          pageHeightPt: rendered.pageHeightPt,
+          ownsCanvas: true,
+        };
+        raster = rendered;
+      }
     }
 
     const tWorkerStart = performance.now();
@@ -1492,7 +1758,13 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
   }
 
   public async detectLines(req: DetectLinesPageRequest): Promise<VectorLineSnapTarget[]> {
-    const resolvedPageNum = req.pageNumber ?? req.page.pageNumber;
+    const resolvedPageNum =
+      req.pageNumber ??
+      (typeof req.pdfiumSource?.pageIndex === 'number'
+        ? req.pdfiumSource.pageIndex + 1
+        : undefined) ??
+      req.page?.pageNumber ??
+      1;
     const cacheKey = `${req.docKey}:p${resolvedPageNum}`;
     if (!req.force) {
       const cached = this.linesCache.get(cacheKey);
@@ -1506,7 +1778,13 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
     if (req.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    const resolvedPageNum = req.pageNumber ?? req.page.pageNumber;
+    const resolvedPageNum =
+      req.pageNumber ??
+      (typeof req.pdfiumSource?.pageIndex === 'number'
+        ? req.pdfiumSource.pageIndex + 1
+        : undefined) ??
+      req.page?.pageNumber ??
+      1;
     const cacheKey = `${req.docKey}:p${resolvedPageNum}`;
 
     let raster: {
@@ -1516,10 +1794,27 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
       pageWidthPt: number;
       pageHeightPt: number;
       rasterMs: number;
-    };
+    } | null = null;
 
     if (req.sourceCanvas) {
-      const baseVp = req.sourcePageSizePt ?? req.page.getViewport({ scale: 1 });
+      let baseVp: { width: number; height: number } | null =
+        req.sourcePageSizePt ??
+        (req.pdfiumSource &&
+        req.pdfiumSource.pageWidthPt > 0 &&
+        req.pdfiumSource.pageHeightPt > 0
+          ? { width: req.pdfiumSource.pageWidthPt, height: req.pdfiumSource.pageHeightPt }
+          : null);
+      if (!baseVp) {
+        const fallbackPage = req.page ?? (await req.resolveFallbackPage?.()) ?? null;
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (!fallbackPage) {
+          throw new Error('Could not resolve page dimensions for text skew detection.');
+        }
+        const vp = fallbackPage.getViewport({ scale: 1 });
+        baseVp = { width: vp.width, height: vp.height };
+      }
       raster = await renderCanvasToImageData(
         req.sourceCanvas,
         baseVp.width,
@@ -1538,7 +1833,48 @@ export class BrowserOnnxOcrEngine implements OcrGeometryEngine {
         1280
       );
     } else {
-      raster = await renderPdfPageToImageData(req.page, 120, req.signal, 1280);
+      if (req.pdfiumSource) {
+        const pdfiumRendered = await renderPdfiumPageToCanvasAndImageData(
+          req.pdfiumSource,
+          resolvedPageNum,
+          120,
+          req.signal,
+          1280
+        );
+        if (pdfiumRendered) {
+          if (pdfiumRendered.isBlankWhite) {
+            return {
+              skewEstimate: {
+                angleDeg: 0,
+                absAngleDeg: 0,
+                confidence: 0,
+                source: 'none',
+                classification: 'none',
+                isSparseLines: true,
+                lineCountUsed: 0,
+                ocrBlockCountUsed: 0,
+              },
+              rawBoxCount: 0,
+              detMs: 0,
+              rasterMs: pdfiumRendered.rasterMs,
+              workerMs: 0,
+            };
+          }
+          pdfiumRendered.canvas.width = 0;
+          pdfiumRendered.canvas.height = 0;
+          raster = pdfiumRendered;
+        }
+      }
+      if (!raster) {
+        const fallbackPage = req.page ?? (await req.resolveFallbackPage?.()) ?? null;
+        if (req.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        if (!fallbackPage) {
+          throw new Error('Could not resolve PDF page for text skew detection.');
+        }
+        raster = await renderPdfPageToImageData(fallbackPage, 120, req.signal, 1280);
+      }
     }
 
     const tWorkerStart = performance.now();

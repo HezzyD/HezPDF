@@ -1402,7 +1402,7 @@ export interface PerformanceDiagnosticsSnapshot {
 }
 
 export type PrintScopeMode = 'current' | 'all' | 'queue' | 'custom' | 'region';
-export type PrintScaleMode = 'original' | 'custom' | 'reduce-to-fit' | 'expand-to-fill';
+export type PrintScaleMode = 'original' | 'custom' | 'reduce-to-fit' | 'expand-to-fill' | 'fit';
 export type PrintPagePlacement =
   | 'top-left'
   | 'top-center'
