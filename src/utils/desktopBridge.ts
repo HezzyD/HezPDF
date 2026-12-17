@@ -1056,6 +1056,55 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
   return null;
 }
 
+let cachedDesktopPrinters: DesktopPrinterInfo[] | null = null;
+let inflightPrintersPromise: Promise<DesktopPrinterInfo[]> | null = null;
+
+export function getCachedDesktopPrinters(): DesktopPrinterInfo[] | null {
+  return cachedDesktopPrinters;
+}
+
+export async function fetchDesktopPrinters(options?: {
+  forceRefresh?: boolean;
+}): Promise<DesktopPrinterInfo[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!forceRefresh && cachedDesktopPrinters) {
+    return cachedDesktopPrinters;
+  }
+  if (inflightPrintersPromise) {
+    return inflightPrintersPromise;
+  }
+  const listPrinters = getDesktopBridge()?.listPrinters;
+  if (typeof listPrinters !== 'function') {
+    return cachedDesktopPrinters ?? [];
+  }
+  const pending = (async () => {
+    try {
+      const list = await listPrinters();
+      const valid = Array.isArray(list)
+        ? list.filter((p) => p && typeof p.name === 'string' && p.name.trim().length > 0)
+        : [];
+      cachedDesktopPrinters = valid;
+      return valid;
+    } catch (err) {
+      console.warn('Desktop listPrinters failed:', err);
+      return cachedDesktopPrinters ?? [];
+    }
+  })();
+  inflightPrintersPromise = pending;
+  void pending.finally(() => {
+    if (inflightPrintersPromise === pending) {
+      inflightPrintersPromise = null;
+    }
+  });
+  return pending;
+}
+
+export function prefetchDesktopPrinters(): void {
+  if (cachedDesktopPrinters) return;
+  if (typeof getDesktopBridge()?.listPrinters !== 'function') return;
+  void fetchDesktopPrinters();
+}
+
 /**
  * Extracts the parent directory from a file path, cleanly handling both
  * Windows ("\") and POSIX ("/") path separators.
