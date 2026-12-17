@@ -320,6 +320,11 @@ export interface HezPdfDesktopBridge {
     docKey: string;
     pageNumbers: number[];
   }) => Promise<Uint8Array>;
+  structuralBatchExportToDir?: (params: {
+    docKey: string;
+    outputDir: string;
+    entries: Array<{ fileName: string; pages: number[] }>;
+  }) => Promise<{ exportedCount: number; totalBytesWritten: number }>;
   structuralInsertBlankDoc?: (params: {
     docKey: string;
     nextRevision: number;
