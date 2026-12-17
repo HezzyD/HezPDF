@@ -1,3 +1,4 @@
+mod desktop_compress;
 mod desktop_email;
 mod desktop_fs;
 mod desktop_hw;
@@ -2724,6 +2725,68 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  function unpackCompressResponse(buf) {
+    let bytes;
+    if (buf instanceof Uint8Array) {
+      bytes = buf;
+    } else if (buf instanceof ArrayBuffer) {
+      bytes = new Uint8Array(buf);
+    } else {
+      bytes = new Uint8Array(buf || []);
+    }
+    if (bytes.byteLength < 4) {
+      throw new Error('Compressed PDF response too short');
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const jsonLen = view.getUint32(0, true);
+    if (4 + jsonLen > bytes.byteLength) {
+      throw new Error('Compressed PDF metadata length exceeds response size');
+    }
+    const jsonBytes = bytes.subarray(4, 4 + jsonLen);
+    const meta = JSON.parse(new TextDecoder('utf-8').decode(jsonBytes));
+    const compressedBytes = bytes.slice(4 + jsonLen);
+    return Object.assign({}, meta, { compressedBytes });
+  }
+
+  async function compressPdfDocNative(params) {
+    const p = params || {};
+    const buf = await tauriInvoke('desktop_compress_pdf_doc', {
+      docKey: String(p.docKey),
+      level: String(p.level || 'basic'),
+      grayscale: Boolean(p.grayscale),
+      removeAttachments: Boolean(p.removeAttachments),
+      originalSize:
+        p.originalSize != null && Number.isFinite(Number(p.originalSize))
+          ? Math.trunc(Number(p.originalSize))
+          : null,
+    });
+    return unpackCompressResponse(buf);
+  }
+
+  async function compressPdfBytesNative(bytes, params) {
+    const p = params || {};
+    let payload;
+    if (bytes instanceof Uint8Array) {
+      payload = bytes;
+    } else if (bytes instanceof ArrayBuffer) {
+      payload = new Uint8Array(bytes);
+    } else {
+      payload = new Uint8Array(bytes || []);
+    }
+    const headers = {
+      'x-compress-level': String(p.level || 'basic'),
+      'x-grayscale': p.grayscale ? 'true' : 'false',
+      'x-remove-attachments': p.removeAttachments ? 'true' : 'false',
+    };
+    if (p.originalSize != null && Number.isFinite(Number(p.originalSize))) {
+      headers['x-original-size'] = String(Math.trunc(Number(p.originalSize)));
+    }
+    const buf = await tauriInvoke('desktop_compress_pdf_bytes', payload, {
+      headers,
+    });
+    return unpackCompressResponse(buf);
+  }
+
   function onSearchIndexProgress(cb) {
     if (typeof cb !== 'function') {
       return function () {};
@@ -2875,6 +2938,8 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     searchDocument,
     onSearchIndexProgress,
     ocrRgbaNative,
+    compressPdfDocNative,
+    compressPdfBytesNative,
   });
 })();
 "#;
@@ -3095,6 +3160,8 @@ pub fn run() {
             desktop_hw::desktop_get_hardware_info,
             desktop_hw::get_system_hardware_info,
             desktop_ocr::desktop_ocr_rgba,
+            desktop_compress::desktop_compress_pdf_doc,
+            desktop_compress::desktop_compress_pdf_bytes,
             desktop_render::desktop_get_render_engine_status,
             desktop_render::desktop_render_register_doc_path,
             desktop_render::desktop_render_register_doc_bytes,
