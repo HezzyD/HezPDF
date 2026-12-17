@@ -397,6 +397,8 @@ pub struct ExtractHezProjectResult {
     pub clean_pdf_path: Option<String>,
     pub clean_revision: Option<u32>,
     pub has_external_annots: bool,
+    pub is_encrypted: bool,
+    pub has_acro_form: bool,
     pub reused_original_path: bool,
     pub hez_inspect_ms: f64,
 }
@@ -3695,26 +3697,393 @@ fn chunk_contains_any_hez_marker(haystack: &[u8]) -> bool {
     false
 }
 
-fn pre_scan_file_for_hez_markers(path: &Path) -> std::io::Result<bool> {
+const FAST_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FastPreScanFlags {
+    has_hez_marker: bool,
+    saw_annots: bool,
+    saw_encrypt: bool,
+    saw_acro_form: bool,
+    saw_obj_stm: bool,
+    timed_out: bool,
+}
+
+#[inline]
+fn scan_chunk_for_probe_tokens(haystack: &[u8], flags: &mut FastPreScanFlags) {
+    if flags.saw_annots && flags.saw_encrypt && flags.saw_acro_form && flags.saw_obj_stm {
+        return;
+    }
+
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SLASH_MASK: u64 = 0x2F2F_2F2F_2F2F_2F2F;
+
+    #[inline]
+    fn check_token_at(haystack: &[u8], pos: usize, flags: &mut FastPreScanFlags) {
+        let rest = &haystack[pos..];
+        if rest.len() < 7 {
+            return;
+        }
+        match rest[1] {
+            b'A' => {
+                if !flags.saw_annots && rest.starts_with(b"/Annots") {
+                    flags.saw_annots = true;
+                } else if !flags.saw_acro_form && rest.starts_with(b"/AcroForm") {
+                    flags.saw_acro_form = true;
+                }
+            }
+            b'E' => {
+                if !flags.saw_encrypt && rest.starts_with(b"/Encrypt") {
+                    flags.saw_encrypt = true;
+                }
+            }
+            b'O' => {
+                if !flags.saw_obj_stm && rest.starts_with(b"/ObjStm") {
+                    flags.saw_obj_stm = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let len = haystack.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let x = word ^ SLASH_MASK;
+        let mut zero_bits = x.wrapping_sub(LO) & !x & HI;
+        while zero_bits != 0 {
+            let byte_offset = (zero_bits.trailing_zeros() / 8) as usize;
+            check_token_at(haystack, i + byte_offset, flags);
+            zero_bits &= zero_bits - 1;
+        }
+        if flags.saw_annots && flags.saw_encrypt && flags.saw_acro_form && flags.saw_obj_stm {
+            return;
+        }
+        i += 8;
+    }
+
+    while i < len {
+        if haystack[i] == b'/' {
+            check_token_at(haystack, i, flags);
+        }
+        i += 1;
+    }
+}
+
+fn pre_scan_file_for_markers(path: &Path, deadline: Instant) -> std::io::Result<FastPreScanFlags> {
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0u8; HEZ_PRE_SCAN_OVERLAP_BYTES + HEZ_PRE_SCAN_CHUNK_BYTES];
     let mut carry = 0usize;
+    let mut flags = FastPreScanFlags::default();
 
     loop {
+        if Instant::now() >= deadline {
+            flags.timed_out = true;
+            return Ok(flags);
+        }
         let n = file.read(&mut buf[carry..carry + HEZ_PRE_SCAN_CHUNK_BYTES])?;
         if n == 0 {
             break;
         }
         let valid_len = carry + n;
-        if chunk_contains_any_hez_marker(&buf[..valid_len]) {
-            return Ok(true);
+        let slice = &buf[..valid_len];
+        if chunk_contains_any_hez_marker(slice) {
+            flags.has_hez_marker = true;
+            return Ok(flags);
         }
+        scan_chunk_for_probe_tokens(slice, &mut flags);
         let keep = HEZ_PRE_SCAN_OVERLAP_BYTES.min(valid_len);
         buf.copy_within(valid_len - keep..valid_len, 0);
         carry = keep;
     }
 
-    Ok(false)
+    Ok(flags)
+}
+
+fn filter_probe_object(
+    id: lopdf::ObjectId,
+    obj: &mut lopdf::Object,
+) -> Option<(lopdf::ObjectId, lopdf::Object)> {
+    if let lopdf::Object::Stream(stream) = obj {
+        let keep_stream = matches!(
+            stream.dict.get(b"Type").and_then(|o| o.as_name()),
+            Ok(b"ObjStm") | Ok(b"XRef")
+        );
+        if !keep_stream {
+            return None;
+        }
+    }
+    // IMPORTANT: lopdf's top-level XrefEntry::Normal path only checks `.is_none()` on
+    // the filter return value and keeps the mutated `&mut obj` (including for `/ObjStm`
+    // unpacking), while its `/ObjStm` inner-object path keeps the returned `Object`.
+    // Never replace `obj` with `Object::Null` here; clone only kept non-image/non-content objects.
+    Some((id, obj.clone()))
+}
+
+fn catalog_has_non_empty_acro_form(doc: &lopdf::Document) -> bool {
+    let Ok(catalog) = doc.catalog() else {
+        return false;
+    };
+    let Ok(acro_obj) = catalog.get(b"AcroForm") else {
+        return false;
+    };
+    let Ok((_, lopdf::Object::Dictionary(acro_dict))) = doc.dereference(acro_obj) else {
+        return false;
+    };
+    let Ok(fields_obj) = acro_dict.get(b"Fields") else {
+        return false;
+    };
+    match doc.dereference(fields_obj) {
+        Ok((_, lopdf::Object::Array(fields))) => !fields.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Default, Clone)]
+struct AnnotProbeDebugStats {
+    skipped_links_popups: u32,
+    skipped_hidden: u32,
+    skipped_other: u32,
+    first_hit: Option<String>,
+}
+
+#[cfg(not(debug_assertions))]
+#[derive(Debug, Default, Clone, Copy)]
+struct AnnotProbeDebugStats;
+
+impl AnnotProbeDebugStats {
+    #[inline]
+    fn inc_links_popups(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.skipped_links_popups = self.skipped_links_popups.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn inc_hidden(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.skipped_hidden = self.skipped_hidden.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn inc_other(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.skipped_other = self.skipped_other.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn record_hit(&mut self, #[allow(unused_variables)] page_num: u32, #[allow(unused_variables)] label: &str) {
+        #[cfg(debug_assertions)]
+        if self.first_hit.is_none() {
+            self.first_hit = Some(format!("p{page_num}:{label}"));
+        }
+    }
+
+    #[inline]
+    fn record_hit_raw(&mut self, #[allow(unused_variables)] label: &str) {
+        #[cfg(debug_assertions)]
+        if self.first_hit.is_none() {
+            self.first_hit = Some(label.to_string());
+        }
+    }
+}
+
+fn page_has_ingestable_external_annots(
+    doc: &lopdf::Document,
+    page_dict: &lopdf::Dictionary,
+    page_num: u32,
+    stats: &mut AnnotProbeDebugStats,
+) -> bool {
+    let Ok(annots_obj) = page_dict.get(b"Annots") else {
+        return false;
+    };
+
+    let arr = match doc.dereference(annots_obj) {
+        Ok((_, lopdf::Object::Null)) => return false,
+        Ok((_, lopdf::Object::Array(arr))) => arr,
+        _ => {
+            stats.record_hit(page_num, "unresolved");
+            return true;
+        }
+    };
+
+    for item in arr {
+        let annot_dict = match doc.dereference(item) {
+            Ok((_, lopdf::Object::Null)) => continue,
+            Ok((_, lopdf::Object::Dictionary(d))) => d,
+            _ => {
+                stats.record_hit(page_num, "unresolved");
+                return true;
+            }
+        };
+
+        let Ok(subtype_obj) = annot_dict.get(b"Subtype") else {
+            stats.inc_other();
+            continue;
+        };
+
+        let subtype_name = match doc.dereference(subtype_obj) {
+            Ok((_, lopdf::Object::Name(name))) => name.as_slice(),
+            _ => {
+                stats.record_hit(page_num, "unresolved");
+                return true;
+            }
+        };
+
+        let is_ingestable = matches!(
+            subtype_name,
+            b"FreeText"
+                | b"Text"
+                | b"Square"
+                | b"Circle"
+                | b"Polygon"
+                | b"Line"
+                | b"Highlight"
+                | b"Underline"
+                | b"StrikeOut"
+                | b"Squiggly"
+                | b"Ink"
+                | b"PolyLine"
+                | b"Stamp"
+                | b"Widget"
+        );
+
+        if !is_ingestable {
+            if matches!(subtype_name, b"Link" | b"Popup") {
+                stats.inc_links_popups();
+            } else {
+                stats.inc_other();
+            }
+            continue;
+        }
+
+        if subtype_name != b"Widget" {
+            if let Ok(f_obj) = annot_dict.get(b"F") {
+                if let Ok((_, lopdf::Object::Integer(f))) = doc.dereference(f_obj) {
+                    if (*f & 2) != 0 || (*f & 32) != 0 {
+                        stats.inc_hidden();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        stats.record_hit(page_num, &String::from_utf8_lossy(subtype_name));
+        return true;
+    }
+
+    false
+}
+
+struct PlainPdfProbeResult {
+    has_external_annots: bool,
+    is_encrypted: bool,
+    has_acro_form: bool,
+    debug_stats: AnnotProbeDebugStats,
+}
+
+fn probe_plain_pdf_metadata(
+    path: &Path,
+    scan: &FastPreScanFlags,
+    deadline: Instant,
+) -> PlainPdfProbeResult {
+    let mut debug_stats = AnnotProbeDebugStats::default();
+
+    if scan.timed_out || Instant::now() >= deadline {
+        debug_stats.record_hit_raw("timeout");
+        return PlainPdfProbeResult {
+            has_external_annots: true,
+            is_encrypted: scan.saw_encrypt,
+            has_acro_form: scan.saw_acro_form,
+            debug_stats,
+        };
+    }
+
+    // Zero-lopdf fast path: no /ObjStm and none of /Annots, /Encrypt, /AcroForm appeared in raw bytes.
+    if !scan.saw_annots && !scan.saw_encrypt && !scan.saw_acro_form && !scan.saw_obj_stm {
+        return PlainPdfProbeResult {
+            has_external_annots: false,
+            is_encrypted: false,
+            has_acro_form: false,
+            debug_stats,
+        };
+    }
+
+    let load_opts = lopdf::LoadOptions {
+        filter: Some(filter_probe_object),
+        ..Default::default()
+    };
+    let doc = match lopdf::Document::load_with_options(path, load_opts) {
+        Ok(d) => d,
+        Err(err) => {
+            let is_encrypted = matches!(err, lopdf::Error::Decryption(_)) || scan.saw_encrypt;
+            debug_stats.record_hit_raw("load_err");
+            return PlainPdfProbeResult {
+                has_external_annots: true,
+                is_encrypted,
+                has_acro_form: scan.saw_acro_form,
+                debug_stats,
+            };
+        }
+    };
+
+    let is_encrypted = doc.is_encrypted() || doc.trailer.has(b"Encrypt");
+    let has_acro_form = catalog_has_non_empty_acro_form(&doc);
+
+    let has_external_annots = if !scan.saw_annots && !scan.saw_obj_stm {
+        false
+    } else {
+        let pages = doc.get_pages();
+        if pages.is_empty() {
+            // Conservatively report true when page tree cannot be enumerated safely.
+            debug_stats.record_hit_raw("empty_pages");
+            true
+        } else {
+            let mut found = false;
+            for (idx, (page_num, page_id)) in pages.into_iter().enumerate() {
+                if (idx & 63) == 0 && Instant::now() >= deadline {
+                    debug_stats.record_hit(page_num, "timeout");
+                    found = true;
+                    break;
+                }
+                let Ok(page_dict) = doc.get_dictionary(page_id) else {
+                    debug_stats.record_hit(page_num, "unresolved");
+                    found = true;
+                    break;
+                };
+                if page_has_ingestable_external_annots(&doc, page_dict, page_num, &mut debug_stats) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+    };
+
+    PlainPdfProbeResult {
+        has_external_annots,
+        is_encrypted,
+        has_acro_form,
+        debug_stats,
+    }
 }
 
 fn sanitize_doc_key_for_clean_pdf(doc_key: &str) -> String {
@@ -3833,70 +4202,105 @@ pub async fn desktop_extract_hez_project_fast(
 
     tokio::task::spawn_blocking(move || {
         let start = Instant::now();
+        let deadline = start + FAST_PROBE_TIMEOUT;
 
-        let make_none = |t0: Instant| ExtractHezProjectResult {
+        let finish_probe = |result: ExtractHezProjectResult,
+                            #[allow(unused_variables)] debug_stats: &AnnotProbeDebugStats|
+         -> Result<ExtractHezProjectResult, String> {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[HezPDF][FastProbe] status={} annots={} (hit={} skipped_lp={} skipped_hid={} skipped_oth={}) enc={} acroform={} in {:.2}ms",
+                result.status,
+                result.has_external_annots,
+                debug_stats.first_hit.as_deref().unwrap_or("none"),
+                debug_stats.skipped_links_popups,
+                debug_stats.skipped_hidden,
+                debug_stats.skipped_other,
+                result.is_encrypted,
+                result.has_acro_form,
+                result.hez_inspect_ms
+            );
+            Ok(result)
+        };
+
+        let make_none = |t0: Instant, probe: &PlainPdfProbeResult| ExtractHezProjectResult {
             status: "none",
             payload_json: None,
             stripped_overlay_count: 0,
             clean_pdf_path: None,
             clean_revision: None,
-            has_external_annots: false,
+            has_external_annots: probe.has_external_annots,
+            is_encrypted: probe.is_encrypted,
+            has_acro_form: probe.has_acro_form,
             reused_original_path: false,
             hez_inspect_ms: round_ms(t0),
         };
 
-        let make_fallback = |t0: Instant| ExtractHezProjectResult {
+        let make_fallback = |t0: Instant, is_encrypted: bool| ExtractHezProjectResult {
             status: "fallback_js",
             payload_json: None,
             stripped_overlay_count: 0,
             clean_pdf_path: None,
             clean_revision: None,
-            has_external_annots: false,
+            has_external_annots: true,
+            is_encrypted,
+            has_acro_form: false,
             reused_original_path: false,
             hez_inspect_ms: round_ms(t0),
         };
 
+        let empty_stats = AnnotProbeDebugStats::default();
+
         // 1. Fast raw-byte pre-scan (<15 ms on 101 MB)
-        match pre_scan_file_for_hez_markers(&path_buf) {
-            Ok(false) => return Ok(make_none(start)),
-            Ok(true) => {}
-            Err(_) => return Ok(make_fallback(start)),
+        let scan = match pre_scan_file_for_markers(&path_buf, deadline) {
+            Ok(s) => s,
+            Err(_) => return finish_probe(make_fallback(start, false), &empty_stats),
+        };
+
+        if !scan.has_hez_marker {
+            let probe = probe_plain_pdf_metadata(&path_buf, &scan, deadline);
+            return finish_probe(make_none(start, &probe), &probe.debug_stats);
         }
 
         // 2. Parse with lopdf::Document::load(&path)
         let mut doc = match lopdf::Document::load(&path_buf) {
             Ok(d) => d,
-            Err(_) => return Ok(make_fallback(start)),
+            Err(err) => {
+                let is_enc = matches!(err, lopdf::Error::Decryption(_)) || scan.saw_encrypt;
+                return finish_probe(make_fallback(start, is_enc), &empty_stats);
+            }
         };
 
         if doc.is_encrypted() || doc.trailer.has(b"Encrypt") {
-            return Ok(make_fallback(start));
+            return finish_probe(make_fallback(start, true), &empty_stats);
         }
+
+        let has_acro_form = catalog_has_non_empty_acro_form(&doc);
 
         // 3. Read /HezProject catalog stream
         let (hez_project_stream_id, payload_json) = {
             let Ok(catalog) = doc.catalog() else {
-                return Ok(make_fallback(start));
+                return finish_probe(make_fallback(start, false), &empty_stats);
             };
             let Ok(hez_obj) = catalog.get(b"HezProject") else {
-                return Ok(make_fallback(start));
+                return finish_probe(make_fallback(start, false), &empty_stats);
             };
             let Ok((stream_id, lopdf::Object::Stream(stream))) = doc.dereference(hez_obj) else {
-                return Ok(make_fallback(start));
+                return finish_probe(make_fallback(start, false), &empty_stats);
             };
             let decoded_bytes = if stream.dict.has(b"Filter") {
                 match stream.decompressed_content() {
                     Ok(bytes) => bytes,
-                    Err(_) => return Ok(make_fallback(start)),
+                    Err(_) => return finish_probe(make_fallback(start, false), &empty_stats),
                 }
             } else {
                 stream.content.clone()
             };
             let Ok(json_str) = String::from_utf8(decoded_bytes) else {
-                return Ok(make_fallback(start));
+                return finish_probe(make_fallback(start, false), &empty_stats);
             };
             if json_str.trim().is_empty() {
-                return Ok(make_fallback(start));
+                return finish_probe(make_fallback(start, false), &empty_stats);
             }
             (stream_id, json_str)
         };
@@ -3906,22 +4310,19 @@ pub async fn desktop_extract_hez_project_fast(
         let page_count = pages.len() as u32;
         let mut stripped_overlay_count: u32 = 0;
         let mut has_external_annots = false;
+        let mut hez_annot_stats = AnnotProbeDebugStats::default();
         let mut page_mutations: Vec<(lopdf::ObjectId, PageContentsMutation)> = Vec::new();
         let mut stripped_stream_ids: Vec<lopdf::ObjectId> = Vec::new();
 
-        for (_, page_id) in pages {
+        for (page_num, page_id) in pages {
             let Ok(page_dict) = doc.get_dictionary(page_id) else {
                 continue;
             };
 
-            if !has_external_annots {
-                if let Ok(annots_obj) = page_dict.get(b"Annots") {
-                    if let Ok((_, lopdf::Object::Array(arr))) = doc.dereference(annots_obj) {
-                        if !arr.is_empty() {
-                            has_external_annots = true;
-                        }
-                    }
-                }
+            if !has_external_annots
+                && page_has_ingestable_external_annots(&doc, page_dict, page_num, &mut hez_annot_stats)
+            {
+                has_external_annots = true;
             }
 
             if let Ok(contents_obj) = page_dict.get(b"Contents") {
@@ -4054,16 +4455,21 @@ pub async fn desktop_extract_hez_project_fast(
                 }
             }
 
-            return Ok(ExtractHezProjectResult {
-                status: "restored",
-                payload_json: Some(payload_json),
-                stripped_overlay_count: 0,
-                clean_pdf_path: Some(trimmed),
-                clean_revision: Some(clean_revision),
-                has_external_annots,
-                reused_original_path: true,
-                hez_inspect_ms: round_ms(start),
-            });
+            return finish_probe(
+                ExtractHezProjectResult {
+                    status: "restored",
+                    payload_json: Some(payload_json),
+                    stripped_overlay_count: 0,
+                    clean_pdf_path: Some(trimmed),
+                    clean_revision: Some(clean_revision),
+                    has_external_annots,
+                    is_encrypted: false,
+                    has_acro_form,
+                    reused_original_path: true,
+                    hez_inspect_ms: round_ms(start),
+                },
+                &hez_annot_stats,
+            );
         }
 
         for (page_id, mutation) in page_mutations {
@@ -4081,7 +4487,7 @@ pub async fn desktop_extract_hez_project_fast(
         }
 
         let Ok(catalog_mut) = doc.catalog_mut() else {
-            return Ok(make_fallback(start));
+            return finish_probe(make_fallback(start, false), &hez_annot_stats);
         };
         catalog_mut.remove(b"HezProject");
 
@@ -4095,7 +4501,7 @@ pub async fn desktop_extract_hez_project_fast(
         // 5. Save clean base PDF to %TEMP%\hezpdf-clean\<sanitized_doc_key>-rev<clean_revision>.pdf
         let clean_dir = temp_clean_hez_dir();
         if !clean_dir.exists() && std::fs::create_dir_all(&clean_dir).is_err() {
-            return Ok(make_fallback(start));
+            return finish_probe(make_fallback(start, false), &hez_annot_stats);
         }
 
         let safe_key = sanitize_doc_key_for_clean_pdf(&doc_key);
@@ -4115,7 +4521,7 @@ pub async fn desktop_extract_hez_project_fast(
 
         if save_ok.is_err() {
             let _ = std::fs::remove_file(&clean_pdf_path);
-            return Ok(make_fallback(start));
+            return finish_probe(make_fallback(start, false), &hez_annot_stats);
         }
 
         let prev_clean_temp = if is_clean_hez_temp_path(&clean_pdf_path) {
@@ -4167,16 +4573,21 @@ pub async fn desktop_extract_hez_project_fast(
         }
 
         let clean_pdf_path_str = clean_pdf_path.to_string_lossy().into_owned();
-        Ok(ExtractHezProjectResult {
-            status: "restored",
-            payload_json: Some(payload_json),
-            stripped_overlay_count,
-            clean_pdf_path: Some(clean_pdf_path_str),
-            clean_revision: Some(clean_revision),
-            has_external_annots,
-            reused_original_path: false,
-            hez_inspect_ms: round_ms(start),
-        })
+        finish_probe(
+            ExtractHezProjectResult {
+                status: "restored",
+                payload_json: Some(payload_json),
+                stripped_overlay_count,
+                clean_pdf_path: Some(clean_pdf_path_str),
+                clean_revision: Some(clean_revision),
+                has_external_annots,
+                is_encrypted: false,
+                has_acro_form,
+                reused_original_path: false,
+                hez_inspect_ms: round_ms(start),
+            },
+            &hez_annot_stats,
+        )
     })
     .await
     .map_err(|e| format!("HezProject fast extract task failed: {e}"))?

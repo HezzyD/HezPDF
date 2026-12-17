@@ -1288,21 +1288,47 @@ mod windows_impl {
                     let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
                     let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
 
-                    const SUBSAMPLE: i32 = 8;
+                    let raw_dpi_x = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+                    let raw_dpi_y = GetDeviceCaps(Some(hdc), LOGPIXELSY);
+                    let dpi_x = if raw_dpi_x > 0 { raw_dpi_x } else { 300 };
+                    let dpi_y = if raw_dpi_y > 0 { raw_dpi_y } else { 300 };
+                    let max_dim = phys_w.max(phys_h);
+                    let min_dpi = dpi_x.min(dpi_y);
+                    let max_allowed = (24000 / max_dim.max(1)).max(1);
+                    let subsample: i32 = if min_dpi >= 600 || max_dim >= 12000 {
+                        1
+                    } else if max_dim <= 6000 {
+                        4.min(max_allowed)
+                    } else {
+                        2.min(max_allowed)
+                    };
+
+                    #[cfg(debug_assertions)]
+                    if page_idx == 0 {
+                        eprintln!(
+                            "[HezPDF][Print] start pages={} dpi={}x{} phys={}x{} subsample={}",
+                            page_count, dpi_x, dpi_y, phys_w, phys_h, subsample
+                        );
+                    }
+
                     let saved_dc = SaveDC(hdc);
-                    let (log_w, log_h, log_off_x, log_off_y) = match (
-                        phys_w.checked_mul(SUBSAMPLE),
-                        phys_h.checked_mul(SUBSAMPLE),
-                        off_x.checked_mul(SUBSAMPLE),
-                        off_y.checked_mul(SUBSAMPLE),
-                    ) {
-                        (Some(sw), Some(sh), Some(sx), Some(sy)) => {
-                            let _ = SetMapMode(hdc, MM_ANISOTROPIC);
-                            let _ = SetWindowExtEx(hdc, sw, sh, None);
-                            let _ = SetViewportExtEx(hdc, phys_w, phys_h, None);
-                            (sw, sh, sx, sy)
+                    let (log_w, log_h, log_off_x, log_off_y) = if subsample > 1 {
+                        match (
+                            phys_w.checked_mul(subsample),
+                            phys_h.checked_mul(subsample),
+                            off_x.checked_mul(subsample),
+                            off_y.checked_mul(subsample),
+                        ) {
+                            (Some(sw), Some(sh), Some(sx), Some(sy)) => {
+                                let _ = SetMapMode(hdc, MM_ANISOTROPIC);
+                                let _ = SetWindowExtEx(hdc, sw, sh, None);
+                                let _ = SetViewportExtEx(hdc, phys_w, phys_h, None);
+                                (sw, sh, sx, sy)
+                            }
+                            _ => (phys_w, phys_h, off_x, off_y),
                         }
-                        _ => (phys_w, phys_h, off_x, off_y),
+                    } else {
+                        (phys_w, phys_h, off_x, off_y)
                     };
 
                     #[cfg(debug_assertions)]
@@ -1322,6 +1348,10 @@ mod windows_impl {
 
                     if saved_dc != 0 {
                         let _ = RestoreDC(hdc, saved_dc);
+                    }
+
+                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        return Err("print-cancelled".to_string());
                     }
 
                     #[cfg(debug_assertions)]
@@ -1492,6 +1522,10 @@ mod windows_impl {
                     }
                     #[cfg(debug_assertions)]
                     let render_ms = render_start.elapsed().as_millis();
+
+                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                        return Err("print-cancelled".to_string());
+                    }
 
                     let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
                     let stride = bindings.FPDFBitmap_GetStride(bmp);
