@@ -206,6 +206,7 @@ export function useViewportZoomAndPan({
     mouseYInVp: number;
     fallbackScrollLeft: number;
     fallbackScrollTop: number;
+    pinToTop?: boolean;
   } | null>(null);
   const programmaticZoomSettleRef = useRef<number>(0);
   const [globalPanX, setGlobalPanX] = useState<number>(0);
@@ -411,7 +412,14 @@ export function useViewportZoomAndPan({
 
   // Capture the page and relative coordinates at the viewport center before programmatic zoom changes
   const captureViewportCenterZoomAnchor = useCallback(
-    (nextScale: number, force = false) => {
+    (
+      nextScale: number,
+      force = false,
+      options?: {
+        pinToTop?: boolean;
+        anchorViewportHeight?: number;
+      }
+    ) => {
       if (pendingScrollRestoreRef.current) return;
       const vp = viewportRef.current;
       if (!vp) return;
@@ -424,16 +432,40 @@ export function useViewportZoomAndPan({
       }
       programmaticZoomSettleRef.current = performance.now() + 120;
 
+      if (options?.pinToTop) {
+        pendingZoomAnchorRef.current = {
+          pageNum: 1,
+          relX: 0.5,
+          relY: 0,
+          mouseXInVp: vp.clientWidth / 2,
+          mouseYInVp: 0,
+          fallbackScrollLeft: 0,
+          fallbackScrollTop: 0,
+          pinToTop: true,
+        };
+        if (currentPageRef.current > 1) {
+          currentPageRef.current = 1;
+          setCurrentPage(1);
+        }
+        pageRenderCache.notifyUserActivity();
+        return;
+      }
+
       const vpRect = vp.getBoundingClientRect();
       const centerXInVp = vp.clientWidth / 2;
-      const centerYInVp = vp.clientHeight / 2;
+      const newCenterYInVp = vp.clientHeight / 2;
+      const anchorTestHeight =
+        options?.anchorViewportHeight && options.anchorViewportHeight > 0
+          ? options.anchorViewportHeight
+          : vp.clientHeight;
+      const anchorCenterYInVp = anchorTestHeight / 2;
       const centerClientX = vpRect.left + centerXInVp;
-      const centerClientY = vpRect.top + centerYInVp;
+      const centerClientY = vpRect.top + anchorCenterYInVp;
 
       const safeOldScale = Math.max(0.01, oldScale);
-      const pointY = (centerYInVp + vp.scrollTop) / safeOldScale;
+      const pointY = (anchorCenterYInVp + vp.scrollTop) / safeOldScale;
       const fallbackScrollLeft = (globalPanXRef.current / safeOldScale) * nextScale;
-      const fallbackScrollTop = Math.max(0, pointY * nextScale - centerYInVp);
+      const fallbackScrollTop = Math.max(0, pointY * nextScale - newCenterYInVp);
 
       let targetPage = -1;
       let bestDist = Infinity;
@@ -460,7 +492,7 @@ export function useViewportZoomAndPan({
           relX: (centerClientX - pRect.left) / Math.max(1, pRect.width),
           relY: (centerClientY - pRect.top) / Math.max(1, pRect.height),
           mouseXInVp: centerXInVp,
-          mouseYInVp: centerYInVp,
+          mouseYInVp: newCenterYInVp,
           fallbackScrollLeft,
           fallbackScrollTop,
         };
@@ -470,7 +502,7 @@ export function useViewportZoomAndPan({
           relX: 0,
           relY: 0,
           mouseXInVp: centerXInVp,
-          mouseYInVp: centerYInVp,
+          mouseYInVp: newCenterYInVp,
           fallbackScrollLeft,
           fallbackScrollTop,
         };
@@ -575,6 +607,7 @@ export function useViewportZoomAndPan({
     width: 0,
     height: 0,
   });
+  const prevViewportHeightRef = useRef<number>(viewportSize.height);
 
   // Dynamic minimum manual zoom = min(Fit Width, Fit Page) for current page & viewport (fallback 0.5)
   const getMinManualScale = useCallback((): number => {
@@ -653,16 +686,24 @@ export function useViewportZoomAndPan({
 
   // Compute scale for dynamic fit modes ('fit-width' | 'fit-page')
   const recalculateFitScale = useCallback(
-    (mode: FitMode, forceAnchor = false) => {
+    (mode: FitMode, forceAnchor = false, options?: { fromResize?: boolean }) => {
       if (mode === 'custom') return;
       if (pendingScrollRestoreRef.current) return;
       const vpEl = viewportRef.current;
       if (!vpEl) return;
 
+      const isAtDocumentTop = vpEl.scrollTop <= 4;
+      const anchorViewportHeight =
+        options?.fromResize && prevViewportHeightRef.current > 0
+          ? prevViewportHeightRef.current
+          : vpEl.clientHeight;
+
       let targetPage = currentPageRef.current || currentPage;
-      if (!pendingScrollRestoreRef.current && !isRestoringViewRef.current) {
+      if (isAtDocumentTop) {
+        targetPage = 1;
+      } else if (!pendingScrollRestoreRef.current && !isRestoringViewRef.current) {
         const vpRect = vpEl.getBoundingClientRect();
-        const centerClientY = vpRect.top + vpEl.clientHeight / 2;
+        const centerClientY = vpRect.top + anchorViewportHeight / 2;
         let bestPage = -1;
         let bestDist = Infinity;
         for (const [pStr, el] of Object.entries(pageRefs.current)) {
@@ -701,7 +742,10 @@ export function useViewportZoomAndPan({
       if (next !== null) {
         const changed = Math.abs(scaleRef.current - next) >= 0.005;
         if (changed || forceAnchor) {
-          captureViewportCenterZoomAnchor(next, forceAnchor);
+          captureViewportCenterZoomAnchor(next, forceAnchor, {
+            pinToTop: isAtDocumentTop,
+            anchorViewportHeight: options?.fromResize ? anchorViewportHeight : undefined,
+          });
         }
         if (changed) {
           isWheelZoomRef.current = false;
@@ -709,6 +753,9 @@ export function useViewportZoomAndPan({
           setScale(next);
           setRenderScale(next);
         } else if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
+          if (isAtDocumentTop && vpEl.scrollTop !== 0) {
+            vpEl.scrollTop = 0;
+          }
           centerPageHorizontally(targetPage);
         }
       }
@@ -861,11 +908,17 @@ export function useViewportZoomAndPan({
       );
     };
     syncVpSize();
+    if (prevViewportHeightRef.current <= 0 && vpEl.clientHeight > 0) {
+      prevViewportHeightRef.current = vpEl.clientHeight;
+    }
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
       syncVpSize();
       if (fitMode === 'fit-width' || fitMode === 'fit-page') {
-        recalculateFitScale(fitMode);
+        recalculateFitScale(fitMode, false, { fromResize: true });
+      }
+      if (vpEl.clientHeight > 0) {
+        prevViewportHeightRef.current = vpEl.clientHeight;
       }
     });
     ro.observe(vpEl);
@@ -1085,6 +1138,12 @@ export function useViewportZoomAndPan({
     (fallbackPage?: number) => {
       const vp = viewportRef.current;
       if (!vp || numPages <= 0) return;
+      if (vp.scrollTop <= 4 && (!fallbackPage || fallbackPage === 1)) {
+        currentPageRef.current = 1;
+        setCurrentPage(1);
+        recomputeVirtualWindow();
+        return;
+      }
       const vpCenterY = vp.scrollTop + vp.clientHeight * 0.5;
       let resolvedPage =
         fallbackPage && fallbackPage > 0 ? fallbackPage : currentPageRef.current;
@@ -1139,6 +1198,28 @@ export function useViewportZoomAndPan({
         programmaticZoomSettleRef.current = performance.now() + 120;
       } else {
         programmaticZoomSettleRef.current = 0;
+      }
+      if (anchor.pinToTop) {
+        globalPanXRef.current = 0;
+        setGlobalPanX(0);
+        clearLocalPanByPage();
+        vp.scrollLeft = 0;
+        vp.scrollTop = 0;
+        if (numPages > 0) {
+          currentPageRef.current = 1;
+          setCurrentPage(1);
+          recomputeVirtualWindow();
+        }
+        if ((fitMode === 'fit-width' || fitMode === 'fit-page') && !isRestoringViewRef.current) {
+          centerPageHorizontally(1);
+        }
+        if (activeDocTabId) {
+          tabScrollMapRef.current[activeDocTabId] = {
+            left: globalPanXRef.current,
+            top: 0,
+          };
+        }
+        return;
       }
       const pageEl = anchor.pageNum > 0 ? pageRefs.current[anchor.pageNum] : null;
       if (pageEl) {
