@@ -2200,7 +2200,9 @@ export function useSaveExportAndEmail({
         : undefined;
 
       try {
-        if (activeDocTabId && ensureTabBytesSyncedFromRust) {
+        const skipRustSyncForCompressedCopy =
+          Boolean(desktop?.compressPdfDocNative) && annotationsRef.current.length === 0;
+        if (activeDocTabId && ensureTabBytesSyncedFromRust && !skipRustSyncForCompressedCopy) {
           await ensureTabBytesSyncedFromRust(activeDocTabId);
         }
         if (desktop?.saveFileAsDialog) {

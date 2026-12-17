@@ -1,4 +1,5 @@
 import type { SavedWindowBounds } from '../types/pdf';
+import type { PdfSizeBreakdown } from './pdfCompressionCore';
 export type { SavedWindowBounds };
 
 export interface DesktopOpenedFile {
@@ -232,6 +233,25 @@ export interface DesktopNativeOcrResult {
   lines: DesktopNativeOcrLine[];
 }
 
+export interface CompressPdfNativeResult {
+  compressedBytes: Uint8Array;
+  originalSize: number;
+  compressedSize: number;
+  maxInputPpi: number;
+  targetPpi: number | null;
+  jpegQuality: number | null;
+  grayscaleApplied: boolean;
+  imagesEvaluated: number;
+  imagesCompressed: number;
+  hezProjectBytesRemoved: number;
+  metadataRemoved: string[];
+  attachmentsCountBefore: number;
+  attachmentsBytesBefore: number;
+  attachmentsRemovedCount: number;
+  attachmentsRemovedBytes: number;
+  sizeBreakdown: PdfSizeBreakdown;
+}
+
 export type NativeDialogOverlayState = {
   kind: 'open' | 'save-as' | 'folder';
   phase: 'picking' | 'writing';
@@ -315,6 +335,22 @@ export interface HezPdfDesktopBridge {
     insertAtPage: number;
     pdfBuffers: Uint8Array[];
   }) => Promise<{ byteLen: number; totalPages: number; insertedPageCount: number }>;
+  compressPdfDocNative?: (params: {
+    docKey: string;
+    level: 'lossless' | 'basic' | 'strong';
+    grayscale: boolean;
+    removeAttachments: boolean;
+    originalSize?: number;
+  }) => Promise<CompressPdfNativeResult>;
+  compressPdfBytesNative?: (
+    bytes: Uint8Array,
+    params: {
+      level: 'lossless' | 'basic' | 'strong';
+      grayscale: boolean;
+      removeAttachments: boolean;
+      originalSize?: number;
+    }
+  ) => Promise<CompressPdfNativeResult>;
   saveFileAsDialog?: (options: {
     defaultName: string;
     defaultDir?: string;
@@ -504,6 +540,8 @@ export interface HezPdfDesktopBridge {
   showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
 }
+
+export type DesktopBridge = HezPdfDesktopBridge;
 
 interface TauriInternalsInvokeLike {
   invoke?: <T = unknown>(

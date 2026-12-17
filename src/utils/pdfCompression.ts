@@ -10,6 +10,7 @@ import {
   decodePDFRawStream,
 } from 'pdf-lib';
 import type { MeasureSettings, PdfAnnotation } from '../types/pdf';
+import { getDesktopBridge, type CompressPdfNativeResult } from './desktopBridge';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import { sanitizeAndNormalizePdf } from './pdfSanitizer';
 import type {
@@ -59,6 +60,8 @@ export interface PdfCompressionProgress {
 
 export interface CompressPdfParams {
   pdfBytes: Uint8Array;
+  docKey?: string | null;
+  resolveFallbackBytes?: () => Promise<Uint8Array | null>;
   level: PdfCompressionLevel;
   annotations?: PdfAnnotation[];
   defaultMeasureSettings?: MeasureSettings;
@@ -126,6 +129,132 @@ function yieldToMainThread(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 0);
   });
+}
+
+function toSafeNonNegNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function normalizeNativeSizeBreakdown(
+  raw: unknown,
+  compressedSize: number
+): PdfSizeBreakdown {
+  const b = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const vectorAndContentBytes = toSafeNonNegNumber(
+    b.vectorAndContentBytes ?? b.vector_and_content_bytes ?? b.contentBytes ?? b.content_bytes,
+    0
+  );
+  const imageBytesTotal = toSafeNonNegNumber(
+    b.imageBytesTotal ?? b.image_bytes_total ?? b.imageBytes ?? b.image_bytes,
+    0
+  );
+  const skippedImageCount = toSafeNonNegNumber(
+    b.skippedImageCount ?? b.skipped_image_count,
+    0
+  );
+  const skippedImageBytes = toSafeNonNegNumber(
+    b.skippedImageBytes ?? b.skipped_image_bytes,
+    0
+  );
+  const fontBytes = toSafeNonNegNumber(b.fontBytes ?? b.font_bytes, 0);
+
+  const rawOtherBytes = b.otherBytes ?? b.other_bytes;
+  const accounted = vectorAndContentBytes + imageBytesTotal + fontBytes;
+  const otherBytes =
+    typeof rawOtherBytes === 'number' && Number.isFinite(rawOtherBytes) && rawOtherBytes >= 0
+      ? rawOtherBytes
+      : Math.max(0, compressedSize - accounted);
+
+  const skippedImageReasons: Record<string, { count: number; bytes: number }> = {};
+  const rawReasons = b.skippedImageReasons ?? b.skipped_image_reasons;
+  if (rawReasons && typeof rawReasons === 'object' && !Array.isArray(rawReasons)) {
+    for (const [reason, stats] of Object.entries(rawReasons as Record<string, unknown>)) {
+      if (!stats || typeof stats !== 'object') continue;
+      const s = stats as Record<string, unknown>;
+      skippedImageReasons[reason] = {
+        count: toSafeNonNegNumber(s.count, 0),
+        bytes: toSafeNonNegNumber(s.bytes, 0),
+      };
+    }
+  }
+
+  const otherTopCategories: Array<{ label: string; count: number; bytes: number }> = [];
+  const rawCats = b.otherTopCategories ?? b.other_top_categories;
+  if (Array.isArray(rawCats)) {
+    for (const item of rawCats) {
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      if (typeof c.label !== 'string' || !c.label) continue;
+      otherTopCategories.push({
+        label: c.label,
+        count: toSafeNonNegNumber(c.count, 0),
+        bytes: toSafeNonNegNumber(c.bytes, 0),
+      });
+    }
+  }
+
+  return {
+    vectorAndContentBytes,
+    imageBytesTotal,
+    skippedImageCount,
+    skippedImageBytes,
+    skippedImageReasons,
+    fontBytes,
+    otherBytes,
+    otherTopCategories,
+  };
+}
+
+function normalizeNativeCompressResult(
+  nativeRes: CompressPdfNativeResult,
+  opts: {
+    level: PdfCompressionLevel;
+    grayscale: boolean;
+    fallbackOriginalSize: number;
+  }
+): CompressPdfResult {
+  const compressedBytes =
+    nativeRes.compressedBytes instanceof Uint8Array
+      ? nativeRes.compressedBytes
+      : new Uint8Array(nativeRes.compressedBytes);
+  const compressedSize =
+    toSafeNonNegNumber(nativeRes.compressedSize, compressedBytes.byteLength) ||
+    compressedBytes.byteLength;
+  const originalSize =
+    toSafeNonNegNumber(nativeRes.originalSize, opts.fallbackOriginalSize) ||
+    opts.fallbackOriginalSize;
+  const defaultTargetPpi = opts.level === 'basic' ? 175 : opts.level === 'strong' ? 125 : null;
+  const defaultJpegQuality = opts.level === 'basic' ? 0.82 : opts.level === 'strong' ? 0.7 : null;
+
+  return {
+    compressedBytes,
+    originalSize,
+    compressedSize,
+    maxInputPpi: toSafeNonNegNumber(nativeRes.maxInputPpi, 0),
+    targetPpi:
+      typeof nativeRes.targetPpi === 'number' && Number.isFinite(nativeRes.targetPpi)
+        ? nativeRes.targetPpi
+        : defaultTargetPpi,
+    jpegQuality:
+      typeof nativeRes.jpegQuality === 'number' && Number.isFinite(nativeRes.jpegQuality)
+        ? nativeRes.jpegQuality
+        : defaultJpegQuality,
+    grayscaleApplied:
+      typeof nativeRes.grayscaleApplied === 'boolean'
+        ? nativeRes.grayscaleApplied
+        : opts.level === 'strong' && Boolean(opts.grayscale),
+    imagesEvaluated: toSafeNonNegNumber(nativeRes.imagesEvaluated, 0),
+    imagesCompressed: toSafeNonNegNumber(nativeRes.imagesCompressed, 0),
+    hezProjectBytesRemoved: toSafeNonNegNumber(nativeRes.hezProjectBytesRemoved, 0),
+    metadataRemoved: Array.isArray(nativeRes.metadataRemoved)
+      ? nativeRes.metadataRemoved.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+    attachmentsCountBefore: toSafeNonNegNumber(nativeRes.attachmentsCountBefore, 0),
+    attachmentsBytesBefore: toSafeNonNegNumber(nativeRes.attachmentsBytesBefore, 0),
+    attachmentsRemovedCount: toSafeNonNegNumber(nativeRes.attachmentsRemovedCount, 0),
+    attachmentsRemovedBytes: toSafeNonNegNumber(nativeRes.attachmentsRemovedBytes, 0),
+    sizeBreakdown: normalizeNativeSizeBreakdown(nativeRes.sizeBreakdown, compressedSize),
+  };
 }
 
 /**
@@ -719,14 +848,96 @@ export async function compressPdfDocument(
     );
   }
 
+  let effectiveOriginalSize = originalSize;
+  let fellBackFromDocNative = false;
+
+  const desktop = getDesktopBridge();
+  if (annotations.length === 0 && params.docKey && desktop?.compressPdfDocNative) {
+    onProgress?.({ current: 25, total: 100, stage: 'Compressing PDF in native engine...' });
+    try {
+      const nativeRes = await desktop.compressPdfDocNative({
+        docKey: params.docKey,
+        level,
+        grayscale,
+        removeAttachments,
+        originalSize,
+      });
+      throwIfAborted(signal);
+      if (nativeRes?.compressedBytes?.byteLength > 0) {
+        onProgress?.({ current: 100, total: 100, stage: 'Complete' });
+        return normalizeNativeCompressResult(nativeRes, {
+          level,
+          grayscale,
+          fallbackOriginalSize: originalSize,
+        });
+      }
+      fellBackFromDocNative = true;
+    } catch (err) {
+      if (
+        err instanceof PdfCompressionCancelledError ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err;
+      }
+      console.warn('[HezPDF] Native compressPdfDocNative fallback:', err);
+      fellBackFromDocNative = true;
+    }
+  } else if (desktop?.compressPdfBytesNative) {
+    onProgress?.({ current: 25, total: 100, stage: 'Compressing PDF in native engine...' });
+    try {
+      const nativeRes = await desktop.compressPdfBytesNative(workingBytes, {
+        level,
+        grayscale,
+        removeAttachments,
+        originalSize,
+      });
+      throwIfAborted(signal);
+      if (nativeRes?.compressedBytes?.byteLength > 0) {
+        onProgress?.({ current: 100, total: 100, stage: 'Complete' });
+        return normalizeNativeCompressResult(nativeRes, {
+          level,
+          grayscale,
+          fallbackOriginalSize: originalSize,
+        });
+      }
+    } catch (err) {
+      if (
+        err instanceof PdfCompressionCancelledError ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err;
+      }
+      console.warn('[HezPDF] Native compressPdfBytesNative fallback:', err);
+    }
+  }
+
   throwIfAborted(signal);
+
+  if (fellBackFromDocNative && params.resolveFallbackBytes) {
+    try {
+      const syncedBytes = await params.resolveFallbackBytes();
+      throwIfAborted(signal);
+      if (syncedBytes && syncedBytes.byteLength > 0) {
+        workingBytes = syncedBytes;
+        effectiveOriginalSize = syncedBytes.byteLength;
+      }
+    } catch (err) {
+      if (
+        err instanceof PdfCompressionCancelledError ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw err;
+      }
+      console.warn('[HezPDF] Fallback byte sync failed:', err);
+    }
+  }
 
   // 2. Dispatch heavy PDF load -> ICC dedup/cleanup -> image/SMask downsample -> prune -> save off the main UI thread
   if (canUseCompressionWorker()) {
     try {
       const outcome = await runPdfCompressionInWorker({
         workingBytes,
-        originalSize,
+        originalSize: effectiveOriginalSize,
         level,
         grayscale,
         removeAttachments,
@@ -746,7 +957,7 @@ export async function compressPdfDocument(
 
       const retryOutcome = await runPdfCompressionInWorker({
         workingBytes: sanitized.cleanPdfBytes,
-        originalSize,
+        originalSize: effectiveOriginalSize,
         level,
         grayscale,
         removeAttachments,
@@ -1100,7 +1311,7 @@ export async function compressPdfDocument(
 
   return {
     compressedBytes,
-    originalSize,
+    originalSize: effectiveOriginalSize,
     compressedSize: compressedBytes.byteLength,
     maxInputPpi,
     targetPpi,
