@@ -16471,23 +16471,50 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (!startSel || startSel.pageNumber !== pageNumber || startSel.columns.length === 0) {
       return;
     }
-    const doc =
-      (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
-      (await ensurePdfJsDoc(docKey, 'column-ocr'));
-    if (
-      !doc ||
-      isPdfDocDestroyed(doc) ||
-      pageNumber < 1 ||
-      pageNumber > (doc.numPages || 0)
-    ) {
-      onColumnSelectionToast?.('Page is not ready for OCR.');
-      return;
+
+    const canUsePdfium = Boolean(
+      docKey &&
+        baseSize.width > 0 &&
+        baseSize.height > 0 &&
+        pageRenderCache.isPdfiumAvailable() &&
+        getDesktopBridge()?.renderPageRgba &&
+        (isDesktopPdfiumActiveForDoc(docKey) ||
+          pageRenderCache.isPdfiumDocRegistered(docKey, docRevision))
+    );
+
+    let fallbackPagePromise: Promise<PDFPageProxy | null> | null = null;
+    const resolveFallbackPage = (): Promise<PDFPageProxy | null> => {
+      if (!fallbackPagePromise) {
+        fallbackPagePromise = (async () => {
+          const doc =
+            (pdfDoc && !isPdfDocDestroyed(pdfDoc) ? pdfDoc : null) ??
+            (await ensurePdfJsDoc(docKey, 'column-ocr'));
+          if (
+            !doc ||
+            isPdfDocDestroyed(doc) ||
+            pageNumber < 1 ||
+            pageNumber > (doc.numPages || 0)
+          ) {
+            return null;
+          }
+          return await doc.getPage(pageNumber);
+        })();
+      }
+      return fallbackPagePromise;
+    };
+
+    let eagerFallbackPage: PDFPageProxy | null = null;
+    if (!canUsePdfium) {
+      eagerFallbackPage = await resolveFallbackPage();
+      if (!eagerFallbackPage) {
+        onColumnSelectionToast?.('Page is not ready for OCR.');
+        return;
+      }
     }
 
     isRunningColumnOcrRef.current = true;
     setIsRunningColumnOcr(true);
     try {
-      const page = await doc.getPage(pageNumber);
       const engine = getOcrGeometryEngine();
       const targetColumns = startSel.columns;
       const oldRowIds = new Set<string>();
@@ -16501,9 +16528,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       for (let i = 0; i < targetColumns.length; i++) {
         const col = targetColumns[i];
         const regionBlocks = await engine.recognizePdfRegion({
-          page,
+          page: eagerFallbackPage,
           pageNumber,
           rectPt: col.rectPt,
+          ...(canUsePdfium
+            ? {
+                pdfiumSource: {
+                  docKey,
+                  revision: docRevision,
+                  pageWidthPt: baseSize.width,
+                  pageHeightPt: baseSize.height,
+                },
+              }
+            : {}),
+          resolveFallbackPage,
         });
         const ocrAtoms = collectColumnTextAtoms(
           null,
@@ -16571,6 +16609,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       setIsRunningColumnOcr(false);
     }
   }, [
+    docKey,
+    docRevision,
     pageNumber,
     pdfDoc,
     baseSize.width,

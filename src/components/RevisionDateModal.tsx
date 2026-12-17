@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist';
 import {
   ChevronDown,
   FileText,
@@ -32,6 +32,7 @@ import {
   getCachedBlueprintSheetMeta,
   subscribeBlueprintSheetMeta,
 } from '../utils/blueprintSheetIndex';
+import { getDesktopBridge } from '../utils/desktopBridge';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
 import {
   buildPageUniversalData,
@@ -45,7 +46,7 @@ import {
   pageRenderCache,
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
-import { ensurePdfJsDoc } from '../utils/pdfJsLazyLoader';
+import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import {
   REV_DATE_SEARCH_KEYWORDS,
   computeFallbackFramingCenter,
@@ -1663,13 +1664,20 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       };
 
       // Try desktop PDFium fast renderer first if active
-      if (latestPropsRef.current.isDesktopPdfiumActive && pageRenderCache.isPdfiumAvailable()) {
+      if (
+        (latestPropsRef.current.isDesktopPdfiumActive ||
+          isDesktopPdfiumActiveForDoc(tabId) ||
+          pageRenderCache.isPdfiumDocRegistered(tabId, revision)) &&
+        pageRenderCache.isPdfiumAvailable() &&
+        Boolean(getDesktopBridge()?.renderPageRgba)
+      ) {
         try {
-          const activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+          let activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
           const registered =
             pageRenderCache.isPdfiumDocRegistered(tabId, activeRev) ||
             (await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev));
           if (registered && !isCancelled()) {
+            activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
             const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
               docKey: tabId,
               revision: activeRev,
@@ -1678,6 +1686,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               heightPx,
               tier: 'fg',
             });
+            pageRenderCache.recordPdfiumRender();
             if (isCancelled()) {
               try {
                 bmp.close();
@@ -1687,13 +1696,17 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               return false;
             }
             const backing = backingCanvasRef.current ?? document.createElement('canvas');
-            backing.width = bmp.width;
-            backing.height = bmp.height;
+            const isWhiteSentinel =
+              bmp.width <= 1 && bmp.height <= 1 && (widthPx > 2 || heightPx > 2);
+            backing.width = isWhiteSentinel ? widthPx : bmp.width;
+            backing.height = isWhiteSentinel ? heightPx : bmp.height;
             const bCtx = backing.getContext('2d', { alpha: false });
             if (bCtx) {
               bCtx.fillStyle = '#FFFFFF';
               bCtx.fillRect(0, 0, backing.width, backing.height);
-              bCtx.drawImage(bmp, 0, 0);
+              if (!isWhiteSentinel) {
+                bCtx.drawImage(bmp, 0, 0);
+              }
               backingCanvasRef.current = backing;
               renderedBackingScaleRef.current = targetBackingScale;
               renderedPageKeyRef.current = `${tabId}:${revision}:${pageNum}`;
@@ -1701,7 +1714,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
             }
 
             // Store the newly rendered ImageBitmap ONCE into pageRenderCache if >= Inspect Zoom
-            if (canStoreNewlyRendered()) {
+            if (!isWhiteSentinel && canStoreNewlyRendered()) {
               storedCacheKeysRef.current.add(storeDedupeKey);
               pageRenderCache.putL1Bitmap(
                 tabId,
@@ -1878,13 +1891,20 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       };
 
       // 1. Desktop PDFium clipped region fast path
-      if (latestPropsRef.current.isDesktopPdfiumActive && pageRenderCache.isPdfiumAvailable()) {
+      if (
+        (latestPropsRef.current.isDesktopPdfiumActive ||
+          isDesktopPdfiumActiveForDoc(tabId) ||
+          pageRenderCache.isPdfiumDocRegistered(tabId, revision)) &&
+        pageRenderCache.isPdfiumAvailable() &&
+        Boolean(getDesktopBridge()?.renderPageRgba)
+      ) {
         try {
-          const activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+          let activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
           const registered =
             pageRenderCache.isPdfiumDocRegistered(tabId, activeRev) ||
             (await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev));
           if (registered && !isCancelled()) {
+            activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
             const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
               docKey: tabId,
               revision: activeRev,
@@ -1897,28 +1917,41 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               clipH,
               tier: 'fg',
             });
-            if (isCancelled()) {
+            pageRenderCache.recordPdfiumRender();
+            try {
+              if (isCancelled()) return;
+              const offscreen = document.createElement('canvas');
+              offscreen.width = clipW;
+              offscreen.height = clipH;
+              const ctx = offscreen.getContext('2d', { alpha: false });
+              if (ctx) {
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+                const isWhiteSentinel =
+                  bmp.width <= 1 && bmp.height <= 1 && (clipW > 2 || clipH > 2);
+                if (!isWhiteSentinel) {
+                  const isFullPageBitmap =
+                    bmp.width >= fullW - 2 &&
+                    bmp.height >= fullH - 2 &&
+                    (clipW < fullW - 2 || clipH < fullH - 2);
+                  if (isFullPageBitmap) {
+                    const sx = Math.max(0, Math.min(bmp.width - 1, clipX));
+                    const sy = Math.max(0, Math.min(bmp.height - 1, clipY));
+                    const sw = Math.max(1, Math.min(bmp.width - sx, clipW));
+                    const sh = Math.max(1, Math.min(bmp.height - sy, clipH));
+                    ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+                  } else {
+                    ctx.drawImage(bmp, 0, 0, bmp.width, bmp.height, 0, 0, clipW, clipH);
+                  }
+                }
+                commitHiResCanvas(offscreen);
+              }
+            } finally {
               try {
                 bmp.close();
               } catch {
                 // ignore
               }
-              return;
-            }
-            const offscreen = document.createElement('canvas');
-            offscreen.width = bmp.width;
-            offscreen.height = bmp.height;
-            const ctx = offscreen.getContext('2d', { alpha: false });
-            if (ctx) {
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillRect(0, 0, offscreen.width, offscreen.height);
-              ctx.drawImage(bmp, 0, 0);
-              commitHiResCanvas(offscreen);
-            }
-            try {
-              bmp.close();
-            } catch {
-              // ignore
             }
             return;
           }
@@ -2184,13 +2217,6 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         if (!remembered && !fastMatch && pageOcrAtStart.length === 0) {
           setIsScanningTitleBlock(true);
           try {
-            const doc =
-              latestPropsRef.current.pdfDoc ??
-              (await ensurePdfJsDoc(tabId, 'rev-date-cropped-ocr'));
-            if (!doc || isCancelled()) return;
-            const pageProxy = await doc.getPage(pageNum);
-            if (isCancelled()) return;
-
             const rectPt = {
               left: region.sheetBoxLeft * pageW,
               top: 0,
@@ -2198,11 +2224,38 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               bottom: region.sheetBoxTop * pageH,
             };
 
+            const usePdfiumFirst =
+              (latestPropsRef.current.isDesktopPdfiumActive ||
+                isDesktopPdfiumActiveForDoc(tabId) ||
+                pageRenderCache.isPdfiumDocRegistered(tabId, revisionAtStart)) &&
+              pageRenderCache.isPdfiumAvailable() &&
+              Boolean(getDesktopBridge()?.renderPageRgba) &&
+              pageW > 0 &&
+              pageH > 0;
+
+            const resolveFallbackPage = async (): Promise<PDFPageProxy | null> => {
+              const doc =
+                latestPropsRef.current.pdfDoc ??
+                (await ensurePdfJsDoc(tabId, 'rev-date-cropped-ocr'));
+              if (!doc || isCancelled() || pageNum < 1 || pageNum > doc.numPages) return null;
+              return await doc.getPage(pageNum);
+            };
+
             const ocrBlocks = await getOcrGeometryEngine().recognizePdfRegion({
-              page: pageProxy,
               pageNumber: pageNum,
               rectPt,
               signal: abortCtrl.signal,
+              ...(usePdfiumFirst
+                ? {
+                    pdfiumSource: {
+                      docKey: tabId,
+                      revision: revisionAtStart,
+                      pageWidthPt: pageW,
+                      pageHeightPt: pageH,
+                    },
+                  }
+                : {}),
+              resolveFallbackPage,
             });
 
             if (isCancelled()) return;
