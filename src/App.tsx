@@ -16401,7 +16401,7 @@ export default function App() {
                 onPointerMove={handleViewportPointerMove}
                 onPointerUp={handleViewportPointerUp}
                 onPointerLeave={handleViewportPointerLeave}
-                className={`flex-1 overflow-x-hidden overflow-y-auto outline-none ${
+                className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] outline-none ${
                   activeTool === 'hand'
                     ? isHandTextHoverActive
                       ? 'cursor-text'
