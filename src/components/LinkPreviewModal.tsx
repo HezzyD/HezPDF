@@ -1309,13 +1309,13 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                   : {}
                 : isHovered
                   ? {
-                      border: '2.5px solid rgba(37, 99, 235, 0.85)',
+                      border: '2.5px solid rgba(37, 99, 235, 0.90)',
                       backgroundColor: 'rgba(37, 99, 235, 0.10)',
                       borderRadius: '3px',
                     }
                   : showRestCue
                     ? {
-                        border: '1.5px solid rgba(37, 99, 235, 0.34)',
+                        border: '1.5px solid rgba(37, 99, 235, 0.60)',
                         borderRadius: '3px',
                       }
                     : {
@@ -1367,8 +1367,8 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                       style={{
                         bottom: `${baselineOffsetPx}px`,
                         borderBottom: isHovered
-                          ? '2.5px solid rgba(37, 99, 235, 0.88)'
-                          : '1.5px dotted rgba(37, 99, 235, 0.50)',
+                          ? '2.5px solid rgba(37, 99, 235, 0.95)'
+                          : '1.5px solid rgba(37, 99, 235, 0.88)',
                       }}
                     />
                   )}
