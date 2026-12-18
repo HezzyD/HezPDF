@@ -1113,7 +1113,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                               Read-Only
                             </span>
                             <span className="block text-[11px] text-slate-500 leading-snug">
-                              Hide ribbon, lock edits &amp; keep hover tool switcher
+                              Locks edits and hides the ribbon (hover top-left for tools)
                             </span>
                           </span>
                         </button>

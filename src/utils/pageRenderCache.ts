@@ -3346,7 +3346,7 @@ class PageRenderCacheManager {
               this.recordPdfiumRender();
             }
           } catch (jpegErr) {
-            if (isPdfiumRevisionMismatchError(jpegErr)) {
+            if (isPdfiumRevisionMismatchError(jpegErr) || isPdfiumDocNotRegisteredError(jpegErr)) {
               return;
             }
             console.warn(
@@ -3385,7 +3385,7 @@ class PageRenderCacheManager {
               this.recordPdfiumRender();
             }
           } catch (webpErr) {
-            if (isPdfiumRevisionMismatchError(webpErr)) {
+            if (isPdfiumRevisionMismatchError(webpErr) || isPdfiumDocNotRegisteredError(webpErr)) {
               return;
             }
             console.warn(
@@ -3434,7 +3434,7 @@ class PageRenderCacheManager {
               localCanvas = null;
             }
           } catch (err) {
-            if (isPdfiumRevisionMismatchError(err)) {
+            if (isPdfiumRevisionMismatchError(err) || isPdfiumDocNotRegisteredError(err)) {
               return;
             }
             const context = `L2 page ${pageNumber} (${cfg.tabId} r${cfg.revision})`;
@@ -4223,6 +4223,10 @@ export const pageRenderCache = new PageRenderCacheManager();
 
 export function isPdfiumRevisionMismatchError(err: unknown): boolean {
   return String(err).toLowerCase().includes('revision mismatch');
+}
+
+export function isPdfiumDocNotRegisteredError(err: unknown): boolean {
+  return String(err).toLowerCase().includes('is not registered');
 }
 
 export function renderPageToImageBitmapViaPdfium(
