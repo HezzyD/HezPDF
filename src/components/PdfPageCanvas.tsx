@@ -264,7 +264,8 @@ import {
   resolveTypewriterLocalSizePt,
 } from '../utils/typewriterLayout';
 import { isCanvasCompletelyBlankWhite } from '../utils/pdfJsConfig';
-import { BASE_TIER_Z } from '../utils/uiStacking';
+import { BASE_TIER_Z, OVERLAY_TIER_Z } from '../utils/uiStacking';
+import { getCachedBlueprintSheetMeta } from '../utils/blueprintSheetIndex';
 import {
   HOVER_GLOW_INNER_COLOR,
   HOVER_GLOW_OUTER_COLOR,
@@ -7097,8 +7098,33 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [docKey, docRevision, pageNumber]);
 
+  const [hoveredPdfLinkPill, setHoveredPdfLinkPill] = useState<{
+    idx: number;
+    targetPage: number;
+    label: string;
+    anchorX: number;
+    anchorTop: number;
+    anchorBottom: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!hoveredPdfLinkPill) return;
+    const clearPill = () => setHoveredPdfLinkPill(null);
+    window.addEventListener('scroll', clearPill, true);
+    window.addEventListener('resize', clearPill);
+    return () => {
+      window.removeEventListener('scroll', clearPill, true);
+      window.removeEventListener('resize', clearPill);
+    };
+  }, [hoveredPdfLinkPill]);
+
+  useEffect(() => {
+    setHoveredPdfLinkPill(null);
+  }, [pageLinks, docKey, docRevision, pageNumber]);
+
   const handlePdfLinkPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>, link: DesktopPageLink) => {
+      setHoveredPdfLinkPill(null);
       if (
         e.button !== 0 ||
         e.ctrlKey ||
@@ -17172,6 +17198,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     !isColumnSelectArmed &&
     !drawDraft;
 
+  useEffect(() => {
+    if (!isLinkLayerInteractive) {
+      setHoveredPdfLinkPill(null);
+    }
+  }, [isLinkLayerInteractive]);
+
   const vectorDebugLines = useMemo(() => {
     if (!showVectorLineDebugOverlay) return [];
     return baseSnapTargets.vectorLines.filter(
@@ -17453,41 +17485,132 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         />
       )}
 
-      {/* 3a. Internal PDF /Link Hitbox Layer (above text spans, below user annotations; interactive only in Hand mode) */}
+      {/* 3a. Internal PDF /Link Hitbox Layer (above text spans, below user annotations; interactive & cued only in Hand mode) */}
       {pageLinks.length > 0 && (
         <div
           className="absolute inset-0 pointer-events-none"
           style={{ zIndex: BASE_TIER_Z.CANVAS.LINK_LAYER }}
         >
-          {pageLinks.map((link, idx) => (
-            <div
-              key={`${pageNumber}-link-${idx}-${link.targetPage}`}
-              role="link"
-              aria-label={`Go to page ${link.targetPage}`}
-              title={`Go to page ${link.targetPage}`}
-              data-pdf-link-target-page={link.targetPage}
-              onPointerDown={(e) => handlePdfLinkPointerDown(e, link)}
-              onContextMenu={(e) => {
-                if (!isLinkLayerInteractive || !onLinkContextMenu) return;
-                e.preventDefault();
-                e.stopPropagation();
-                onLinkContextMenu(e, link.targetPage, link.targetYNorm);
-              }}
-              className={`absolute rounded-[2px] transition-colors ${
-                isLinkLayerInteractive
-                  ? 'pointer-events-auto cursor-pointer hover:bg-blue-500/15 hover:outline hover:outline-1 hover:outline-blue-500/45'
-                  : 'pointer-events-none'
-              }`}
-              style={{
-                left: `${link.x * 100}%`,
-                top: `${link.y * 100}%`,
-                width: `${link.width * 100}%`,
-                height: `${link.height * 100}%`,
-              }}
-            />
-          ))}
+          {pageLinks.map((link, idx) => {
+            const pxW = link.width * widthPx;
+            const pxH = link.height * heightPx;
+            const isWideOrTextLink = pxW / Math.max(1, pxH) >= 1.8 || pxH <= 32;
+            const isHovered = isLinkLayerInteractive && hoveredPdfLinkPill?.idx === idx;
+            const showRestCue = isLinkLayerInteractive && !isBlueprintMode;
+
+            const cueStyle: React.CSSProperties = !isLinkLayerInteractive
+              ? {}
+              : isWideOrTextLink
+                ? isHovered
+                  ? {
+                      borderBottom: '1.5px solid rgba(37, 99, 235, 0.85)',
+                      backgroundColor: 'rgba(37, 99, 235, 0.12)',
+                      borderRadius: '2px',
+                    }
+                  : showRestCue
+                    ? {
+                        borderBottom: '1px dotted rgba(37, 99, 235, 0.45)',
+                      }
+                    : {}
+                : isHovered
+                  ? {
+                      border: '1px solid rgba(37, 99, 235, 0.78)',
+                      backgroundColor: 'rgba(37, 99, 235, 0.10)',
+                      borderRadius: '3px',
+                    }
+                  : showRestCue
+                    ? {
+                        border: '1px solid rgba(37, 99, 235, 0.28)',
+                        borderRadius: '3px',
+                      }
+                    : {
+                        borderRadius: '3px',
+                      };
+
+            return (
+              <div
+                key={`${pageNumber}-link-${idx}-${link.targetPage}`}
+                role="link"
+                aria-label={`Go to page ${link.targetPage}`}
+                data-pdf-link-target-page={link.targetPage}
+                onPointerEnter={(e) => {
+                  if (!isLinkLayerInteractive) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const sheetLabel =
+                    getCachedBlueprintSheetMeta(docKey || 'default', docRevision)?.get(
+                      link.targetPage
+                    )?.sheetNumber ?? null;
+                  const label = sheetLabel
+                    ? `→ ${sheetLabel} (p. ${link.targetPage})`
+                    : `→ p. ${link.targetPage}`;
+                  setHoveredPdfLinkPill({
+                    idx,
+                    targetPage: link.targetPage,
+                    label,
+                    anchorX: rect.left + rect.width / 2,
+                    anchorTop: rect.top,
+                    anchorBottom: rect.bottom,
+                  });
+                }}
+                onPointerLeave={() => {
+                  setHoveredPdfLinkPill((prev) => (prev?.idx === idx ? null : prev));
+                }}
+                onPointerDown={(e) => handlePdfLinkPointerDown(e, link)}
+                onContextMenu={(e) => {
+                  setHoveredPdfLinkPill(null);
+                  if (!isLinkLayerInteractive || !onLinkContextMenu) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onLinkContextMenu(e, link.targetPage, link.targetYNorm);
+                }}
+                className={`absolute box-border transition-colors duration-100 ${
+                  isLinkLayerInteractive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'
+                }`}
+                style={{
+                  left: `${link.x * 100}%`,
+                  top: `${link.y * 100}%`,
+                  width: `${link.width * 100}%`,
+                  height: `${link.height * 100}%`,
+                  ...cueStyle,
+                }}
+              />
+            );
+          })}
         </div>
       )}
+
+      {isLinkLayerInteractive &&
+        hoveredPdfLinkPill &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const estHalfW = Math.min(140, Math.max(36, hoveredPdfLinkPill.label.length * 3.8 + 12));
+            const clampedCenterX = Math.max(
+              estHalfW + 8,
+              Math.min(vw - estHalfW - 8, Math.round(hoveredPdfLinkPill.anchorX))
+            );
+            const placeBelow = hoveredPdfLinkPill.anchorTop < 38;
+            const topPx = placeBelow
+              ? Math.round(hoveredPdfLinkPill.anchorBottom + 6)
+              : Math.round(hoveredPdfLinkPill.anchorTop - 26);
+
+            return (
+              <div
+                style={{
+                  left: clampedCenterX,
+                  top: topPx,
+                  transform: 'translateX(-50%)',
+                  zIndex: OVERLAY_TIER_Z.TOAST,
+                }}
+                className="fixed pointer-events-none select-none px-2 py-0.5 rounded bg-slate-900/95 text-white text-[11px] font-medium shadow-md border border-slate-700/80 whitespace-nowrap leading-tight"
+              >
+                {hoveredPdfLinkPill.label}
+              </div>
+            );
+          })(),
+          document.body
+        )}
 
       {/* 3b. Shared Hidden SVG Defs for Hover Glow Filter (mounted only while hovering an SVG glow annotation) */}
       {hoveredSvgGlow && (
