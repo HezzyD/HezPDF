@@ -23,11 +23,13 @@ import {
   type PdfAnnotation,
   type PdfDocumentTab,
   type PrintHistoryEntry,
+  type RevDateModalState,
   type SearchMatch,
   type StructuralCacheOp,
   type StructuralUndoPayload,
   type UndoHistoryEntry,
   type VectorLineSnapTarget,
+  type ViewHistoryEntry,
   type ZoomMode,
 } from '../types/pdf';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
@@ -96,6 +98,95 @@ import {
   savePersistedTabBinary,
   savePersistedTabState,
 } from '../utils/appHelpers';
+
+export interface LinkPreviewModalState {
+  tabId: string;
+  targetPage: number;
+  targetYNorm?: number;
+  sheetLabel?: string | null;
+  launchNonce?: number;
+}
+
+/**
+ * Maps a 1-indexed page number across a sorted ascending list of deleted 1-indexed pages.
+ * Returns `null` if `pageNum` itself was deleted; otherwise returns `pageNum - count(d < pageNum)`.
+ */
+export function remapPageNumberOnDelete(
+  pageNum: number,
+  deletedSorted: number[]
+): number | null {
+  let deletedBefore = 0;
+  for (let i = 0; i < deletedSorted.length; i++) {
+    const d = deletedSorted[i];
+    if (i > 0 && d === deletedSorted[i - 1]) continue;
+    if (d === pageNum) return null;
+    if (d < pageNum) {
+      deletedBefore += 1;
+    } else {
+      break;
+    }
+  }
+  return pageNum - deletedBefore;
+}
+
+function areViewHistoryEntriesNearlyEqual(
+  a: ViewHistoryEntry,
+  b: ViewHistoryEntry
+): boolean {
+  if (a.pageNumber !== b.pageNumber) return false;
+  const scaleDeltaRatio =
+    Math.abs(a.scale - b.scale) / Math.max(0.1, Math.min(a.scale, b.scale));
+  return (
+    scaleDeltaRatio < 0.05 &&
+    Math.abs(a.centerXNorm - b.centerXNorm) < 0.02 &&
+    Math.abs(a.centerYNorm - b.centerYNorm) < 0.02
+  );
+}
+
+export function remapViewHistoryBucketOnDelete(
+  bucket: { entries: ViewHistoryEntry[]; index: number },
+  deletedSorted: number[]
+): { entries: ViewHistoryEntry[]; index: number } {
+  const { entries, index } = bucket;
+  if (entries.length === 0 || deletedSorted.length === 0) {
+    return bucket;
+  }
+  const origIndex = Math.max(0, Math.min(entries.length - 1, index));
+  const nextEntries: ViewHistoryEntry[] = [];
+  let nextIndex = -1;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const mappedPage = remapPageNumberOnDelete(entry.pageNumber, deletedSorted);
+    if (mappedPage === null) {
+      // Dropped entry; if i === origIndex, nextIndex remains on the nearest surviving prior entry.
+      continue;
+    }
+    const remapped: ViewHistoryEntry =
+      mappedPage === entry.pageNumber ? entry : { ...entry, pageNumber: mappedPage };
+    const prevKept = nextEntries.length > 0 ? nextEntries[nextEntries.length - 1] : null;
+    if (prevKept && areViewHistoryEntriesNearlyEqual(prevKept, remapped)) {
+      if (i <= origIndex) {
+        nextIndex = nextEntries.length - 1;
+      }
+      continue;
+    }
+    nextEntries.push(remapped);
+    if (i <= origIndex) {
+      nextIndex = nextEntries.length - 1;
+    }
+  }
+
+  if (nextEntries.length === 0) {
+    return { entries: [], index: -1 };
+  }
+  if (nextIndex < 0) {
+    nextIndex = 0;
+  } else if (nextIndex >= nextEntries.length) {
+    nextIndex = nextEntries.length - 1;
+  }
+  return { entries: nextEntries, index: nextIndex };
+}
 
 export interface UseStructuralPageOpsParams {
   activeDocTabId: string | null;
@@ -252,6 +343,17 @@ export interface UseStructuralPageOpsParams {
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
   bgSanitizePromisesRef?: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
+  viewHistoryByTabRef: React.MutableRefObject<
+    Record<string, { entries: ViewHistoryEntry[]; index: number }>
+  >;
+  setTabViewHistory: (tabId: string, entries: ViewHistoryEntry[], index: number) => void;
+  linkPreviewStateRef: React.MutableRefObject<LinkPreviewModalState | null>;
+  setLinkPreviewState: React.Dispatch<React.SetStateAction<LinkPreviewModalState | null>>;
+  setRevDateModalStateForTab: (
+    tabId: string | null | undefined,
+    valueOrUpdater: React.SetStateAction<RevDateModalState>
+  ) => void;
+  setRevDateLoadingPage: React.Dispatch<React.SetStateAction<number | null>>;
 }
 
 export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
@@ -350,6 +452,12 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     bgSanitizePromisesRef,
+    viewHistoryByTabRef,
+    setTabViewHistory,
+    linkPreviewStateRef,
+    setLinkPreviewState,
+    setRevDateModalStateForTab,
+    setRevDateLoadingPage,
   } = params;
 
   const shiftAuxiliaryMetadataOnInsert = (
@@ -454,6 +562,64 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       );
       setPageTransformRevision((n) => n + 1);
     }
+  };
+
+  const remapNavigationAndModalsOnDelete = (
+    tabId: string | null,
+    deletedPages: number[]
+  ): { linkPreviewClosed: boolean } => {
+    if (!tabId || deletedPages.length === 0) {
+      return { linkPreviewClosed: false };
+    }
+    const deletedSorted = Array.from(new Set(deletedPages)).sort((a, b) => a - b);
+
+    // 1. View History (ref + mirrored active-tab React state via setTabViewHistory)
+    const bucket = viewHistoryByTabRef.current[tabId];
+    if (bucket && bucket.entries.length > 0) {
+      const remappedBucket = remapViewHistoryBucketOnDelete(bucket, deletedSorted);
+      setTabViewHistory(tabId, remappedBucket.entries, remappedBucket.index);
+    }
+
+    // 2. Link Preview floating modal
+    let linkPreviewClosed = false;
+    const curPreview = linkPreviewStateRef.current;
+    if (curPreview && curPreview.tabId === tabId) {
+      const mappedTarget = remapPageNumberOnDelete(curPreview.targetPage, deletedSorted);
+      if (mappedTarget === null) {
+        linkPreviewClosed = true;
+        setLinkPreviewState((prev) => (prev && prev.tabId === tabId ? null : prev));
+      } else if (mappedTarget !== curPreview.targetPage) {
+        setLinkPreviewState((prev) =>
+          prev && prev.tabId === tabId ? { ...prev, targetPage: mappedTarget } : prev
+        );
+      }
+    }
+
+    // 3. Revision Date floating modal
+    setRevDateModalStateForTab(tabId, (prev) => {
+      if (prev.targetPage === null) return prev;
+      const mappedTarget = remapPageNumberOnDelete(prev.targetPage, deletedSorted);
+      if (mappedTarget === null) {
+        return {
+          ...prev,
+          open: false,
+          targetPage: null,
+          isMinimized: false,
+        };
+      }
+      if (mappedTarget === prev.targetPage) return prev;
+      return {
+        ...prev,
+        targetPage: mappedTarget,
+      };
+    });
+    if (activeDocTabIdRef.current === tabId) {
+      setRevDateLoadingPage((prev) =>
+        prev === null ? null : remapPageNumberOnDelete(prev, deletedSorted)
+      );
+    }
+
+    return { linkPreviewClosed };
   };
 
   const remapAuxiliaryMetadataOnReorder = (
@@ -2148,6 +2314,10 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           );
           setPageQueues((prev) => shiftPageQueuesOnDelete(prev, sortedTargets));
           shiftAuxiliaryMetadataOnDelete(activeDocTabId, sortedTargets);
+          const { linkPreviewClosed } = remapNavigationAndModalsOnDelete(
+            activeDocTabId,
+            sortedTargets
+          );
 
           releaseLazyPdfJsDocForTab(activeDocTabId, { destroyInCache: true });
           await pageRenderCache.applyStructuralCacheTransform(
@@ -2182,7 +2352,11 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
             )
           );
           setPageModalMode(null);
-          showToast(`Deleted ${sortedTargets.length} page(s).`);
+          showToast(
+            linkPreviewClosed
+              ? `Deleted ${sortedTargets.length} page(s). Preview closed — page was deleted.`
+              : `Deleted ${sortedTargets.length} page(s).`
+          );
           return;
         }
       }
@@ -2249,6 +2423,10 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       );
       setPageQueues((prev) => shiftPageQueuesOnDelete(prev, sortedTargets));
       shiftAuxiliaryMetadataOnDelete(activeDocTabId, sortedTargets);
+      const { linkPreviewClosed: fallbackPreviewClosed } = remapNavigationAndModalsOnDelete(
+        activeDocTabId,
+        sortedTargets
+      );
 
       if (activeDocTabId) {
         await pageRenderCache.applyStructuralCacheTransform(
@@ -2281,7 +2459,11 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         void savePersistedTabBinary(activeDocTabId, nextOriginal, next);
       }
       setPageModalMode(null);
-      showToast(`Deleted ${sortedTargets.length} page(s).`);
+      showToast(
+        fallbackPreviewClosed
+          ? `Deleted ${sortedTargets.length} page(s). Preview closed — page was deleted.`
+          : `Deleted ${sortedTargets.length} page(s).`
+      );
     } catch (err) {
       rollbackStructuralUndoPoint(activeDocTabId, pushedUndo?.blobKey ?? null);
       showToast((err as Error).message || 'Delete failed.');
@@ -3147,6 +3329,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
         setPageQueues(remappedQueues);
         setActivePageQueueId(remappedActiveQueueId);
         shiftAuxiliaryMetadataOnDelete(activeDocTabId, removedPages);
+        remapNavigationAndModalsOnDelete(activeDocTabId, removedPages);
         setOriginalRawPdfBytes(nextOriginal);
         setPdfBytes(extractedBaseBytes);
 

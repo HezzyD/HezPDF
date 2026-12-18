@@ -724,6 +724,739 @@ export async function mergeExternalPdfsAtPosition(
   };
 }
 
+function decodePdfDestName(obj: unknown): string | null {
+  if (obj instanceof PDFString || obj instanceof PDFHexString || obj instanceof PDFName) {
+    return obj.decodeText();
+  }
+  return null;
+}
+
+function resolveExplicitDestArray(
+  context: PDFDocument['context'],
+  destRaw: unknown
+): PDFArray | null {
+  const dest = destRaw instanceof PDFRef ? context.lookup(destRaw) : destRaw;
+  if (dest instanceof PDFArray) {
+    return dest;
+  }
+  if (dest instanceof PDFDict) {
+    const inner = dest.get(PDFName.of('D'));
+    const resolved = inner instanceof PDFRef ? context.lookup(inner) : inner;
+    if (resolved instanceof PDFArray) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+function extractDestTargetPageRef(
+  context: PDFDocument['context'],
+  destRaw: unknown
+): PDFRef | null {
+  const arr = resolveExplicitDestArray(context, destRaw);
+  if (!arr || arr.size() === 0) return null;
+  const first = arr.get(0);
+  return first instanceof PDFRef ? first : null;
+}
+
+function extractDestNamedKey(
+  context: PDFDocument['context'],
+  destRaw: unknown
+): string | null {
+  const dest = destRaw instanceof PDFRef ? context.lookup(destRaw) : destRaw;
+  return decodePdfDestName(dest);
+}
+
+function getGoToActionDict(
+  context: PDFDocument['context'],
+  actionRaw: unknown
+): PDFDict | null {
+  const action = actionRaw instanceof PDFRef ? context.lookup(actionRaw) : actionRaw;
+  if (!(action instanceof PDFDict)) return null;
+  const s = context.lookup(action.get(PDFName.of('S')));
+  if (s instanceof PDFName && s.decodeText() === 'GoTo') {
+    return action;
+  }
+  return null;
+}
+
+function isDestPointingToDeleted(
+  context: PDFDocument['context'],
+  destRaw: unknown,
+  deletedRefKeys: Set<string>,
+  removedDestNames: Set<string>
+): boolean {
+  const targetRef = extractDestTargetPageRef(context, destRaw);
+  if (targetRef && deletedRefKeys.has(targetRef.toString())) {
+    return true;
+  }
+  const destName = extractDestNamedKey(context, destRaw);
+  if (destName !== null && removedDestNames.has(destName)) {
+    return true;
+  }
+  return false;
+}
+
+function isEntryTargetDead(
+  context: PDFDocument['context'],
+  dict: PDFDict,
+  deletedRefKeys: Set<string>,
+  removedDestNames: Set<string>
+): boolean {
+  const destRaw = dict.get(PDFName.of('Dest'));
+  if (
+    destRaw !== undefined &&
+    isDestPointingToDeleted(context, destRaw, deletedRefKeys, removedDestNames)
+  ) {
+    return true;
+  }
+  const actionRaw = dict.get(PDFName.of('A'));
+  if (actionRaw !== undefined) {
+    const goToAction = getGoToActionDict(context, actionRaw);
+    if (goToAction) {
+      const actionDest = goToAction.get(PDFName.of('D'));
+      if (
+        actionDest !== undefined &&
+        isDestPointingToDeleted(context, actionDest, deletedRefKeys, removedDestNames)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isPushButtonWidget(
+  context: PDFDocument['context'],
+  annotDict: PDFDict
+): boolean {
+  let curr: PDFDict | undefined = annotDict;
+  let ftName: string | null = null;
+  let ffVal: number | null = null;
+  const visited = new Set<PDFDict>();
+  for (let depth = 0; depth < 8 && curr && !visited.has(curr); depth++) {
+    visited.add(curr);
+    if (ftName === null) {
+      const ft = context.lookup(curr.get(PDFName.of('FT')));
+      if (ft instanceof PDFName) {
+        ftName = ft.decodeText();
+      }
+    }
+    if (ffVal === null) {
+      const ff = context.lookup(curr.get(PDFName.of('Ff')));
+      if (ff instanceof PDFNumber) {
+        ffVal = ff.asNumber();
+      }
+    }
+    if (ftName !== null && ffVal !== null) break;
+    const parentObj: unknown = context.lookup(curr.get(PDFName.of('Parent')));
+    curr = parentObj instanceof PDFDict ? parentObj : undefined;
+  }
+  if (ftName !== 'Btn') return false;
+  // Bit 17 (1 << 16 = 65536) is the Pushbutton flag in ISO 32000-1 Table 226.
+  // Also treat any /FT /Btn widget carrying a /Dest or /GoTo /A as a navigation push-button.
+  if (ffVal !== null && (ffVal & (1 << 16)) !== 0) return true;
+  return (
+    annotDict.get(PDFName.of('Dest')) !== undefined ||
+    getGoToActionDict(context, annotDict.get(PDFName.of('A'))) !== null
+  );
+}
+
+/**
+ * Best-effort cleanup of dangling page references after `pdfDoc.removePage(...)`:
+ * prunes named destinations, surviving `/Link` & push-button `/Widget` annotations,
+ * `/AcroForm /Fields` referencing deleted pages, and `/Outlines` bookmark nodes.
+ */
+function pruneDeletedPageReferences(
+  pdfDoc: PDFDocument,
+  deletedRefKeys: Set<string>
+): void {
+  if (deletedRefKeys.size === 0) return;
+  const context = pdfDoc.context;
+  const catalog = pdfDoc.catalog;
+  const removedDestNames = new Set<string>();
+  const removedWidgetRefKeys = new Set<string>();
+
+  // 1. Prune /Catalog /Dests (PDF 1.1 dict) and /Catalog /Names /Dests (name tree)
+  try {
+    const legacyDestsObj = context.lookup(catalog.get(PDFName.of('Dests')));
+    if (legacyDestsObj instanceof PDFDict) {
+      const keysToDelete: PDFName[] = [];
+      for (const [keyName, val] of legacyDestsObj.entries()) {
+        const targetRef = extractDestTargetPageRef(context, val);
+        if (targetRef && deletedRefKeys.has(targetRef.toString())) {
+          keysToDelete.push(keyName);
+          removedDestNames.add(keyName.decodeText());
+        }
+      }
+      for (const keyName of keysToDelete) {
+        legacyDestsObj.delete(keyName);
+      }
+      if (legacyDestsObj.entries().length === 0) {
+        catalog.delete(PDFName.of('Dests'));
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed pruning /Catalog /Dests on delete:', err);
+  }
+
+  try {
+    const namesDict = context.lookup(catalog.get(PDFName.of('Names')));
+    if (namesDict instanceof PDFDict) {
+      const destsTree = context.lookup(namesDict.get(PDFName.of('Dests')));
+      if (destsTree instanceof PDFDict) {
+        const visitedTreeNodes = new Set<PDFDict>();
+        const pruneNameTreeNode = (
+          node: PDFDict,
+          isRoot: boolean
+        ): {
+          firstKey: PDFString | PDFHexString | null;
+          lastKey: PDFString | PDFHexString | null;
+          isEmpty: boolean;
+        } => {
+          if (visitedTreeNodes.has(node)) {
+            return { firstKey: null, lastKey: null, isEmpty: true };
+          }
+          visitedTreeNodes.add(node);
+
+          let firstKey: PDFString | PDFHexString | null = null;
+          let lastKey: PDFString | PDFHexString | null = null;
+          let hasAny = false;
+
+          const namesArr = context.lookup(node.get(PDFName.of('Names')));
+          if (namesArr instanceof PDFArray) {
+            const filtered = PDFArray.withContext(context);
+            let changed = false;
+            for (let i = 0; i + 1 < namesArr.size(); i += 2) {
+              const keyRaw = namesArr.get(i);
+              const valRaw = namesArr.get(i + 1);
+              const targetRef = extractDestTargetPageRef(context, valRaw);
+              if (targetRef && deletedRefKeys.has(targetRef.toString())) {
+                const decoded = decodePdfDestName(context.lookup(keyRaw));
+                if (decoded !== null) removedDestNames.add(decoded);
+                changed = true;
+                continue;
+              }
+              filtered.push(keyRaw);
+              filtered.push(valRaw);
+              const keyResolved = context.lookup(keyRaw);
+              if (keyResolved instanceof PDFString || keyResolved instanceof PDFHexString) {
+                if (!firstKey) firstKey = keyResolved;
+                lastKey = keyResolved;
+              }
+              hasAny = true;
+            }
+            if (changed) {
+              if (filtered.size() > 0) {
+                node.set(PDFName.of('Names'), filtered);
+              } else {
+                node.delete(PDFName.of('Names'));
+              }
+            }
+          }
+
+          const kidsArr = context.lookup(node.get(PDFName.of('Kids')));
+          if (kidsArr instanceof PDFArray) {
+            const keptKids = PDFArray.withContext(context);
+            let changed = false;
+            for (let i = 0; i < kidsArr.size(); i++) {
+              const kidRaw = kidsArr.get(i);
+              const kidObj = context.lookup(kidRaw);
+              if (!(kidObj instanceof PDFDict)) {
+                keptKids.push(kidRaw);
+                hasAny = true;
+                continue;
+              }
+              const res = pruneNameTreeNode(kidObj, false);
+              if (res.isEmpty) {
+                changed = true;
+                continue;
+              }
+              keptKids.push(kidRaw);
+              if (!firstKey && res.firstKey) firstKey = res.firstKey;
+              if (res.lastKey) lastKey = res.lastKey;
+              hasAny = true;
+            }
+            if (changed) {
+              if (keptKids.size() > 0) {
+                node.set(PDFName.of('Kids'), keptKids);
+              } else {
+                node.delete(PDFName.of('Kids'));
+              }
+            }
+          }
+
+          if (!hasAny) {
+            node.delete(PDFName.of('Limits'));
+            return { firstKey: null, lastKey: null, isEmpty: true };
+          }
+          if (!isRoot && firstKey && lastKey) {
+            const limits = PDFArray.withContext(context);
+            limits.push(firstKey);
+            limits.push(lastKey);
+            node.set(PDFName.of('Limits'), limits);
+          }
+          return { firstKey, lastKey, isEmpty: false };
+        };
+
+        const rootRes = pruneNameTreeNode(destsTree, true);
+        if (rootRes.isEmpty) {
+          namesDict.delete(PDFName.of('Dests'));
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed pruning /Catalog /Names /Dests on delete:', err);
+  }
+
+  // 2. Prune surviving pages' /Annots (/Link and push-button /Widget targeting deleted pages)
+  try {
+    const survivingPages = pdfDoc.getPages();
+    for (const page of survivingPages) {
+      const annotsArr = page.node.Annots();
+      if (!(annotsArr instanceof PDFArray)) continue;
+      for (let i = annotsArr.size() - 1; i >= 0; i--) {
+        const entry = annotsArr.get(i);
+        const annotDict = context.lookup(entry);
+        if (!(annotDict instanceof PDFDict)) continue;
+        const subtype = context.lookup(annotDict.get(PDFName.of('Subtype')));
+        const subtypeName = subtype instanceof PDFName ? subtype.decodeText() : '';
+        if (subtypeName === 'Link') {
+          if (isEntryTargetDead(context, annotDict, deletedRefKeys, removedDestNames)) {
+            annotsArr.remove(i);
+          }
+        } else if (subtypeName === 'Widget') {
+          if (
+            isPushButtonWidget(context, annotDict) &&
+            isEntryTargetDead(context, annotDict, deletedRefKeys, removedDestNames)
+          ) {
+            if (entry instanceof PDFRef) {
+              removedWidgetRefKeys.add(entry.toString());
+            }
+            annotsArr.remove(i);
+          }
+        }
+      }
+      if (annotsArr.size() === 0) {
+        page.node.delete(PDFName.of('Annots'));
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed pruning page /Annots on delete:', err);
+  }
+
+  // 3. Prune /Catalog /AcroForm /Fields (and nested /Kids) whose /P points to a deleted page
+  try {
+    const acroForm = context.lookup(catalog.get(PDFName.of('AcroForm')));
+    if (acroForm instanceof PDFDict) {
+      const fieldsArr = context.lookup(acroForm.get(PDFName.of('Fields')));
+      if (fieldsArr instanceof PDFArray) {
+        const visitedFieldArrs = new Set<PDFArray>();
+        const pruneFieldArray = (arr: PDFArray): void => {
+          if (visitedFieldArrs.has(arr)) return;
+          visitedFieldArrs.add(arr);
+          for (let i = arr.size() - 1; i >= 0; i--) {
+            const entry = arr.get(i);
+            const entryKey = entry instanceof PDFRef ? entry.toString() : null;
+            if (entryKey && removedWidgetRefKeys.has(entryKey)) {
+              arr.remove(i);
+              continue;
+            }
+            const fieldDict = context.lookup(entry);
+            if (!(fieldDict instanceof PDFDict)) continue;
+            const pRef = fieldDict.get(PDFName.of('P'));
+            if (pRef instanceof PDFRef && deletedRefKeys.has(pRef.toString())) {
+              arr.remove(i);
+              continue;
+            }
+            const kidsArr = context.lookup(fieldDict.get(PDFName.of('Kids')));
+            if (kidsArr instanceof PDFArray && kidsArr.size() > 0) {
+              pruneFieldArray(kidsArr);
+              if (kidsArr.size() === 0) {
+                arr.remove(i);
+              }
+            }
+          }
+        };
+        pruneFieldArray(fieldsArr);
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed pruning /AcroForm /Fields on delete:', err);
+  }
+
+  // 4. Clean /Catalog /Outlines: unlink dead leaves, strip /Dest & /A on dead parents with
+  // surviving children, and recompute /First, /Last, /Prev, /Next, /Count.
+  try {
+    const outlinesRaw = catalog.get(PDFName.of('Outlines'));
+    const outlinesDict = context.lookup(outlinesRaw);
+    if (outlinesDict instanceof PDFDict) {
+      const visitedOutlineNodes = new Set<string>();
+
+      const cleanOutlineChildren = (
+        parentRef: PDFRef | undefined,
+        parentDict: PDFDict
+      ): { totalVisibleCount: number; survivingDirectChildren: number } => {
+        const directChildren: Array<{ ref: PDFRef; dict: PDFDict }> = [];
+        let cursorRaw = parentDict.get(PDFName.of('First'));
+        while (cursorRaw instanceof PDFRef) {
+          const key = cursorRaw.toString();
+          if (visitedOutlineNodes.has(key)) break;
+          visitedOutlineNodes.add(key);
+          const nodeObj = context.lookup(cursorRaw);
+          if (!(nodeObj instanceof PDFDict)) break;
+          directChildren.push({ ref: cursorRaw, dict: nodeObj });
+          cursorRaw = nodeObj.get(PDFName.of('Next'));
+        }
+
+        const surviving: Array<{
+          ref: PDFRef;
+          dict: PDFDict;
+          visibleSubtreeCount: number;
+        }> = [];
+
+        for (const child of directChildren) {
+          const childRes = cleanOutlineChildren(child.ref, child.dict);
+          const targetDead = isEntryTargetDead(
+            context,
+            child.dict,
+            deletedRefKeys,
+            removedDestNames
+          );
+          if (targetDead) {
+            if (childRes.survivingDirectChildren === 0) {
+              // Dead leaf entry: unlink it completely
+              continue;
+            }
+            // Parent entry with surviving descendants: strip dead destination/action
+            child.dict.delete(PDFName.of('Dest'));
+            child.dict.delete(PDFName.of('A'));
+          }
+
+          let visibleSubtreeCount = 1;
+          if (childRes.survivingDirectChildren === 0) {
+            child.dict.delete(PDFName.of('First'));
+            child.dict.delete(PDFName.of('Last'));
+            child.dict.delete(PDFName.of('Count'));
+          } else {
+            const origCountObj = context.lookup(child.dict.get(PDFName.of('Count')));
+            const origCount = origCountObj instanceof PDFNumber ? origCountObj.asNumber() : 0;
+            const isClosed = origCount < 0;
+            const nextCount = isClosed
+              ? -childRes.totalVisibleCount
+              : childRes.totalVisibleCount;
+            child.dict.set(PDFName.of('Count'), PDFNumber.of(nextCount));
+            visibleSubtreeCount = 1 + (isClosed ? 0 : childRes.totalVisibleCount);
+          }
+
+          surviving.push({
+            ref: child.ref,
+            dict: child.dict,
+            visibleSubtreeCount,
+          });
+        }
+
+        if (surviving.length === 0) {
+          parentDict.delete(PDFName.of('First'));
+          parentDict.delete(PDFName.of('Last'));
+          parentDict.delete(PDFName.of('Count'));
+          return { totalVisibleCount: 0, survivingDirectChildren: 0 };
+        }
+
+        parentDict.set(PDFName.of('First'), surviving[0].ref);
+        parentDict.set(PDFName.of('Last'), surviving[surviving.length - 1].ref);
+        for (let i = 0; i < surviving.length; i++) {
+          const item = surviving[i];
+          if (i === 0) {
+            item.dict.delete(PDFName.of('Prev'));
+          } else {
+            item.dict.set(PDFName.of('Prev'), surviving[i - 1].ref);
+          }
+          if (i === surviving.length - 1) {
+            item.dict.delete(PDFName.of('Next'));
+          } else {
+            item.dict.set(PDFName.of('Next'), surviving[i + 1].ref);
+          }
+          if (parentRef) {
+            item.dict.set(PDFName.of('Parent'), parentRef);
+          }
+        }
+
+        const totalVisibleCount = surviving.reduce((sum, s) => sum + s.visibleSubtreeCount, 0);
+        return { totalVisibleCount, survivingDirectChildren: surviving.length };
+      };
+
+      const rootRes = cleanOutlineChildren(
+        outlinesRaw instanceof PDFRef ? outlinesRaw : undefined,
+        outlinesDict
+      );
+      if (rootRes.survivingDirectChildren === 0) {
+        catalog.delete(PDFName.of('Outlines'));
+      } else {
+        outlinesDict.set(PDFName.of('Count'), PDFNumber.of(rootRes.totalVisibleCount));
+      }
+    }
+  } catch (err) {
+    console.warn('[HezPDF] Failed cleaning /Catalog /Outlines on delete:', err);
+  }
+}
+
+function collectSourceNamedDests(sourceDoc: PDFDocument): Map<string, PDFArray> {
+  const result = new Map<string, PDFArray>();
+  const context = sourceDoc.context;
+  const catalog = sourceDoc.catalog;
+
+  try {
+    const legacyDests = context.lookup(catalog.get(PDFName.of('Dests')));
+    if (legacyDests instanceof PDFDict) {
+      for (const [keyName, val] of legacyDests.entries()) {
+        const arr = resolveExplicitDestArray(context, val);
+        if (arr) {
+          result.set(keyName.decodeText(), arr);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed legacy /Dests
+  }
+
+  try {
+    const namesDict = context.lookup(catalog.get(PDFName.of('Names')));
+    if (namesDict instanceof PDFDict) {
+      const destsTree = context.lookup(namesDict.get(PDFName.of('Dests')));
+      if (destsTree instanceof PDFDict) {
+        const visited = new Set<PDFDict>();
+        const walk = (node: PDFDict) => {
+          if (visited.has(node)) return;
+          visited.add(node);
+          const namesArr = context.lookup(node.get(PDFName.of('Names')));
+          if (namesArr instanceof PDFArray) {
+            for (let i = 0; i + 1 < namesArr.size(); i += 2) {
+              const nameStr = decodePdfDestName(context.lookup(namesArr.get(i)));
+              const arr = resolveExplicitDestArray(context, namesArr.get(i + 1));
+              if (nameStr !== null && arr) {
+                result.set(nameStr, arr);
+              }
+            }
+          }
+          const kidsArr = context.lookup(node.get(PDFName.of('Kids')));
+          if (kidsArr instanceof PDFArray) {
+            for (let i = 0; i < kidsArr.size(); i++) {
+              const kid = context.lookup(kidsArr.get(i));
+              if (kid instanceof PDFDict) walk(kid);
+            }
+          }
+        };
+        walk(destsTree);
+      }
+    }
+  } catch {
+    // ignore malformed /Names /Dests
+  }
+
+  return result;
+}
+
+function cloneDestArrayWithTargetRef(
+  destContext: PDFDocument['context'],
+  srcContext: PDFDocument['context'],
+  srcDestArr: PDFArray,
+  newPageRef: PDFRef
+): PDFArray {
+  const outArr = PDFArray.withContext(destContext);
+  outArr.push(newPageRef);
+  for (let i = 1; i < srcDestArr.size(); i++) {
+    const item = srcContext.lookup(srcDestArr.get(i));
+    if (item instanceof PDFName) {
+      outArr.push(PDFName.of(item.decodeText()));
+    } else if (item instanceof PDFNumber) {
+      outArr.push(PDFNumber.of(item.asNumber()));
+    } else if (item === PDFNull) {
+      outArr.push(PDFNull);
+    } else if (item instanceof PDFBool) {
+      outArr.push(item.asBoolean() ? PDFBool.True : PDFBool.False);
+    } else if (item instanceof PDFString) {
+      outArr.push(PDFString.of(item.decodeText()));
+    } else if (item instanceof PDFHexString) {
+      outArr.push(PDFHexString.of(item.asString()));
+    } else {
+      outArr.push(PDFNull);
+    }
+  }
+  return outArr;
+}
+
+function remapExtractedPageLinks(
+  sourceDoc: PDFDocument,
+  outDoc: PDFDocument,
+  validIndices: number[],
+  copiedPages: PDFPage[]
+): void {
+  const srcPages = sourceDoc.getPages();
+  const srcRefKeyToDestRef = new Map<string, PDFRef>();
+  for (let k = 0; k < validIndices.length; k++) {
+    const srcPage = srcPages[validIndices[k]];
+    const destPage = copiedPages[k];
+    if (srcPage?.ref && destPage?.ref) {
+      srcRefKeyToDestRef.set(srcPage.ref.toString(), destPage.ref);
+    }
+  }
+  if (srcRefKeyToDestRef.size === 0) return;
+
+  const sourceNamedDests = collectSourceNamedDests(sourceDoc);
+  const srcContext = sourceDoc.context;
+  const destContext = outDoc.context;
+
+  const resolveSourceDestToArray = (destRaw: unknown): PDFArray | null => {
+    const explicit = resolveExplicitDestArray(srcContext, destRaw);
+    if (explicit) return explicit;
+    const named = extractDestNamedKey(srcContext, destRaw);
+    if (named !== null) {
+      return sourceNamedDests.get(named) ?? null;
+    }
+    return null;
+  };
+
+  for (let k = 0; k < validIndices.length; k++) {
+    const srcPage = srcPages[validIndices[k]];
+    const destPage = copiedPages[k];
+    if (!srcPage || !destPage) continue;
+    const srcAnnots = srcPage.node.Annots();
+    const destAnnots = destPage.node.Annots();
+    if (
+      !(srcAnnots instanceof PDFArray) ||
+      !(destAnnots instanceof PDFArray) ||
+      srcAnnots.size() !== destAnnots.size()
+    ) {
+      continue;
+    }
+
+    for (let j = destAnnots.size() - 1; j >= 0; j--) {
+      const srcAnnot = srcContext.lookup(srcAnnots.get(j));
+      const destAnnot = destContext.lookup(destAnnots.get(j));
+      if (!(srcAnnot instanceof PDFDict) || !(destAnnot instanceof PDFDict)) continue;
+      const subtype = srcContext.lookup(srcAnnot.get(PDFName.of('Subtype')));
+      if (!(subtype instanceof PDFName) || subtype.decodeText() !== 'Link') continue;
+
+      const srcDestRaw = srcAnnot.get(PDFName.of('Dest'));
+      const srcActionRaw = srcAnnot.get(PDFName.of('A'));
+      const srcGoTo = srcActionRaw !== undefined ? getGoToActionDict(srcContext, srcActionRaw) : null;
+
+      if (srcDestRaw !== undefined) {
+        const resolvedArr = resolveSourceDestToArray(srcDestRaw);
+        const targetRef = resolvedArr && resolvedArr.size() > 0 ? resolvedArr.get(0) : null;
+        const newTargetRef =
+          targetRef instanceof PDFRef ? srcRefKeyToDestRef.get(targetRef.toString()) : undefined;
+        if (resolvedArr && newTargetRef) {
+          const remappedDest = cloneDestArrayWithTargetRef(
+            destContext,
+            srcContext,
+            resolvedArr,
+            newTargetRef
+          );
+          destAnnot.set(PDFName.of('Dest'), remappedDest);
+        } else {
+          destAnnots.remove(j);
+        }
+      } else if (srcGoTo) {
+        const srcGoToDest = srcGoTo.get(PDFName.of('D'));
+        const resolvedArr =
+          srcGoToDest !== undefined ? resolveSourceDestToArray(srcGoToDest) : null;
+        const targetRef = resolvedArr && resolvedArr.size() > 0 ? resolvedArr.get(0) : null;
+        const newTargetRef =
+          targetRef instanceof PDFRef ? srcRefKeyToDestRef.get(targetRef.toString()) : undefined;
+        if (resolvedArr && newTargetRef) {
+          const remappedDest = cloneDestArrayWithTargetRef(
+            destContext,
+            srcContext,
+            resolvedArr,
+            newTargetRef
+          );
+          const freshAction = destContext.obj({
+            Type: PDFName.of('Action'),
+            S: PDFName.of('GoTo'),
+            D: remappedDest,
+          });
+          destAnnot.set(PDFName.of('A'), freshAction);
+        } else {
+          destAnnots.remove(j);
+        }
+      }
+    }
+
+    if (destAnnots.size() === 0) {
+      destPage.node.delete(PDFName.of('Annots'));
+    }
+  }
+}
+
+const INHERITABLE_PAGE_ATTR_NAMES = ['Resources', 'MediaBox', 'CropBox', 'Rotate'] as const;
+
+function reorderPdfPagesInPlace(
+  sourceDoc: PDFDocument,
+  zeroIndices: number[]
+): boolean {
+  const context = sourceDoc.context;
+  const pagesRootRef = sourceDoc.catalog.get(PDFName.of('Pages'));
+  if (!(pagesRootRef instanceof PDFRef)) return false;
+  const pagesRootDict = context.lookup(pagesRootRef);
+  if (!(pagesRootDict instanceof PDFDict)) return false;
+
+  const existingPages = sourceDoc.getPages();
+  if (existingPages.length !== zeroIndices.length) return false;
+  const pagesRootKey = pagesRootRef.toString();
+
+  // Validate all pages have indirect PDFRefs before mutating anything
+  for (let i = 0; i < zeroIndices.length; i++) {
+    const page = existingPages[zeroIndices[i]];
+    if (!page || !(page.ref instanceof PDFRef)) return false;
+  }
+
+  // If any page currently sits beneath an intermediate /Pages node, propagate inheritable
+  // attributes (/Resources, /MediaBox, /CropBox, /Rotate) from intermediate ancestors before
+  // reparenting the page directly under the root /Pages node.
+  for (let i = 0; i < zeroIndices.length; i++) {
+    const page = existingPages[zeroIndices[i]];
+    const directParent = page.node.get(PDFName.of('Parent'));
+    if (directParent instanceof PDFRef && directParent.toString() !== pagesRootKey) {
+      const missingKeys = INHERITABLE_PAGE_ATTR_NAMES.filter(
+        (k) => page.node.get(PDFName.of(k)) === undefined
+      );
+      if (missingKeys.length > 0) {
+        const remaining = new Set<string>(missingKeys);
+        let ancestorRaw: unknown = directParent;
+        const visited = new Set<string>();
+        while (ancestorRaw instanceof PDFRef && remaining.size > 0) {
+          const key = ancestorRaw.toString();
+          if (key === pagesRootKey || visited.has(key)) break;
+          visited.add(key);
+          const ancestorDict = context.lookup(ancestorRaw);
+          if (!(ancestorDict instanceof PDFDict)) break;
+          for (const attr of Array.from(remaining)) {
+            const inheritedVal = ancestorDict.get(PDFName.of(attr));
+            if (inheritedVal !== undefined) {
+              page.node.set(PDFName.of(attr), inheritedVal);
+              remaining.delete(attr);
+            }
+          }
+          ancestorRaw = ancestorDict.get(PDFName.of('Parent'));
+        }
+      }
+    }
+  }
+
+  const newKids = PDFArray.withContext(context);
+  for (let i = 0; i < zeroIndices.length; i++) {
+    const page = existingPages[zeroIndices[i]];
+    page.node.set(PDFName.of('Parent'), pagesRootRef);
+    newKids.push(page.ref);
+  }
+
+  pagesRootDict.set(PDFName.of('Kids'), newKids);
+  pagesRootDict.set(PDFName.of('Count'), PDFNumber.of(zeroIndices.length));
+  return true;
+}
+
 /**
  * Deletes specified 1-indexed pages from the document.
  */
@@ -759,9 +1492,21 @@ export async function deletePdfPages(pdfBytes: Uint8Array, pageNumbers: number[]
     throw new Error('Cannot delete all pages from the document.');
   }
 
+  // Capture deleted page PDFRefs before removing them from the page tree
+  const pagesBefore = pdfDoc.getPages();
+  const deletedRefKeys = new Set<string>();
+  for (const pNum of validSortedDesc) {
+    const page = pagesBefore[pNum - 1];
+    if (page?.ref) {
+      deletedRefKeys.add(page.ref.toString());
+    }
+  }
+
   validSortedDesc.forEach((pNum) => {
     pdfDoc.removePage(pNum - 1);
   });
+
+  pruneDeletedPageReferences(pdfDoc, deletedRefKeys);
 
   return pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
 }
@@ -784,6 +1529,11 @@ export async function extractPdfPages(pdfBytes: Uint8Array, pageNumbers: number[
   const outDoc = await PDFDocument.create({ updateMetadata: false });
   const copied = await outDoc.copyPages(sourceDoc, validIndices);
   copied.forEach((p) => outDoc.addPage(p));
+  try {
+    remapExtractedPageLinks(sourceDoc, outDoc, validIndices, copied);
+  } catch (err) {
+    console.warn('[HezPDF] Failed remapping extracted page links; continuing with copied pages:', err);
+  }
   reconcileUntouchedWidgetsIntoAcroForm(outDoc);
   return outDoc.save({ useObjectStreams: true, updateFieldAppearances: false });
 }
@@ -838,8 +1588,19 @@ export async function reorderPdfPages(
     zeroIndices.push(p - 1);
   }
 
+  // Prefer in-place /Pages /Kids reorder so /Outlines, /Names /Dests, and cross-page /Link
+  // references remain intact in the web/pdf-lib fallback path.
+  try {
+    if (reorderPdfPagesInPlace(sourceDoc, zeroIndices)) {
+      return await sourceDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
+    }
+  } catch (err) {
+    console.warn('[HezPDF] In-place reorderPdfPages failed; falling back to copyPages:', err);
+  }
+
+  const fallbackSource = await loadNormalizedPdfDocument(pdfBytes);
   const outDoc = await PDFDocument.create({ updateMetadata: false });
-  const copied = await outDoc.copyPages(sourceDoc, zeroIndices);
+  const copied = await outDoc.copyPages(fallbackSource, zeroIndices);
   copied.forEach((p) => outDoc.addPage(p));
   reconcileUntouchedWidgetsIntoAcroForm(outDoc);
   return outDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
