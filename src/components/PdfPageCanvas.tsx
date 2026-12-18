@@ -130,6 +130,7 @@ import {
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
 import { desktopBridge, getDesktopBridge, type DesktopPageLink } from '../utils/desktopBridge';
+import { formatUriHoverLabel, isGotoPageLink, isUriPageLink } from '../utils/pdfLinkUtils';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import {
   buildPageUniversalData,
@@ -402,6 +403,7 @@ export interface PdfPageCanvasProps {
   isPrimaryPage?: boolean;
   isBlueprintMode?: boolean;
   isFormMode?: boolean;
+  isReadOnly?: boolean;
   tempFormFieldColor?: string;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   onAutoUnlockOtherMarkupsForTool?: (tool: ToolId) => void;
@@ -533,12 +535,8 @@ export interface PdfPageCanvasProps {
   effectivePrintMarginsIn?: PrintMarginSidesIn;
   activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
   onOpenPrintMarginSettings?: () => void;
-  onNavigatePdfLink?: (targetPage: number, targetYNorm?: number) => void;
-  onLinkContextMenu?: (
-    e: React.MouseEvent,
-    targetPage: number,
-    targetYNorm?: number
-  ) => void;
+  onNavigatePdfLink?: (link: DesktopPageLink) => void;
+  onLinkContextMenu?: (e: React.MouseEvent, link: DesktopPageLink) => void;
 }
 
 interface TextSpanItem {
@@ -5750,6 +5748,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   isPrimaryPage = true,
   isBlueprintMode = false,
   isFormMode = false,
+  isReadOnly: isDocumentReadOnly = false,
   tempFormFieldColor = '#3B82F6',
   formModeOtherMarkupsMode = 'locked',
   onAutoUnlockOtherMarkupsForTool,
@@ -7100,12 +7099,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const [hoveredPdfLinkPill, setHoveredPdfLinkPill] = useState<{
     idx: number;
-    targetPage: number;
+    targetPage?: number;
     label: string;
     anchorX: number;
     anchorTop: number;
     anchorBottom: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (isDocumentReadOnly) {
+      setEditingAnnotId(null);
+    }
+  }, [isDocumentReadOnly]);
 
   useEffect(() => {
     if (!hoveredPdfLinkPill) return;
@@ -7176,7 +7181,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
         const dist = Math.hypot(upEv.clientX - pending.startX, upEv.clientY - pending.startY);
         if (!pending.exceededDragThreshold && dist < 5) {
-          onNavigatePdfLinkRef.current?.(pending.link.targetPage, pending.link.targetYNorm);
+          onNavigatePdfLinkRef.current?.(pending.link);
         }
       };
 
@@ -13666,7 +13671,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const selectedText = (normalizedSel ?? sel.toString()).trim();
     if (!selectedText) return;
 
-    if (activeTool === 'highlight') {
+    if (activeTool === 'highlight' && !isDocumentReadOnly) {
       const containerRect = containerEl.getBoundingClientRect();
       const merged = convertClientRectsToNormalizedHighlightRects(
         Array.from(range.getClientRects()),
@@ -13723,6 +13728,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     docKey,
     docRevision,
     heightPx,
+    isDocumentReadOnly,
     onAddAnnotation,
     onHandInteractionTarget,
     onSelectAnnotations,
@@ -15785,6 +15791,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
 
     if (pendingCursorPaste) {
+      if (isDocumentReadOnly) return;
       e.stopPropagation();
       const placement = computeCursorPastePlacement(xPt, yPt, e.ctrlKey);
       setCursorPt(null);
@@ -15968,6 +15975,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         curXPt: xPt,
         curYPt: yPt,
       });
+      return;
+    }
+
+    if (isDocumentReadOnly) {
       return;
     }
 
@@ -16376,6 +16387,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       onSelectAnnotations(nextSelected);
     }
 
+    if (isDocumentReadOnly) {
+      return;
+    }
+
     const { xPt, yPt } = clientToPt(e.clientX, e.clientY);
     const origById: Record<string, PdfAnnotation> = {};
     const activeIds = new Set(nextSelected.length > 0 ? nextSelected : [annot.id]);
@@ -16411,6 +16426,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   };
 
   const startResizeHandle = (e: React.PointerEvent, annot: PdfAnnotation, handle: HandleDir) => {
+    if (isDocumentReadOnly) return;
     if (e.button !== 0 || inspectorPickActive || shouldBypassAnnotationHit(annot)) return;
     if (!isFormMode && isFormFieldType(annot.type)) return;
     e.stopPropagation();
@@ -17382,6 +17398,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }
       }}
       onKeyDown={(e) => {
+        if (isDocumentReadOnly) return;
         if (
           (e.key === 'Delete' || e.key === 'Backspace') &&
           !editingAnnotId &&
@@ -17523,25 +17540,41 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         borderRadius: '3px',
                       };
 
+            const isExternalUri = isUriPageLink(link);
+            const gotoTargetPage = isGotoPageLink(link) ? link.targetPage : undefined;
+            const linkKey = isExternalUri
+              ? `${pageNumber}-uri-link-${idx}`
+              : `${pageNumber}-link-${idx}-${gotoTargetPage ?? 0}`;
+            const linkAriaLabel = isExternalUri
+              ? formatUriHoverLabel(link.uri)
+              : `Go to Page ${gotoTargetPage ?? 1}`;
+
             return (
               <div
-                key={`${pageNumber}-link-${idx}-${link.targetPage}`}
+                key={linkKey}
                 role="link"
-                aria-label={`Go to Page ${link.targetPage}`}
-                data-pdf-link-target-page={link.targetPage}
+                aria-label={linkAriaLabel}
+                data-pdf-link-target-page={gotoTargetPage}
                 onPointerEnter={(e) => {
                   if (!isLinkLayerInteractive) return;
                   const rect = e.currentTarget.getBoundingClientRect();
-                  const sheetLabel =
-                    getCachedBlueprintSheetMeta(docKey || 'default', docRevision)?.get(
-                      link.targetPage
-                    )?.sheetNumber ?? null;
-                  const label = sheetLabel
-                    ? `${sheetLabel} (Page ${link.targetPage})`
-                    : `Page ${link.targetPage}`;
+                  let label: string;
+                  if (isExternalUri) {
+                    label = formatUriHoverLabel(link.uri);
+                  } else if (gotoTargetPage !== undefined) {
+                    const sheetLabel =
+                      getCachedBlueprintSheetMeta(docKey || 'default', docRevision)?.get(
+                        gotoTargetPage
+                      )?.sheetNumber ?? null;
+                    label = sheetLabel
+                      ? `${sheetLabel} (Page ${gotoTargetPage})`
+                      : `Page ${gotoTargetPage}`;
+                  } else {
+                    return;
+                  }
                   setHoveredPdfLinkPill({
                     idx,
-                    targetPage: link.targetPage,
+                    targetPage: gotoTargetPage,
                     label,
                     anchorX: rect.left + rect.width / 2,
                     anchorTop: rect.top,
@@ -17557,7 +17590,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   if (!isLinkLayerInteractive || !onLinkContextMenu) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  onLinkContextMenu(e, link.targetPage, link.targetYNorm);
+                  onLinkContextMenu(e, link);
                 }}
                 className={`absolute box-border transition-colors duration-100 ${
                   isLinkLayerInteractive ? 'pointer-events-auto cursor-pointer' : 'pointer-events-none'
@@ -18779,7 +18812,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       : undefined,
                   backgroundColor: hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
                   padding: `${boxM.innerPaddingPt * scale}px`,
-                  cursor: bypassHit ? undefined : isEditing ? 'text' : 'move',
+                  cursor: bypassHit
+                    ? undefined
+                    : isDocumentReadOnly
+                    ? 'default'
+                    : isEditing
+                    ? 'text'
+                    : 'move',
                 }}
                 onPointerEnter={() => {
                   if (!bypassHit) setHoveredAnnotId(annot.id);
@@ -18789,7 +18828,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 }
                 onPointerDown={(e) => startMoveAnnotation(e, annot)}
                 onDoubleClick={(e) => {
-                  if (bypassHit) return;
+                  if (bypassHit || isDocumentReadOnly) return;
                   e.stopPropagation();
                   onSelectAnnotations([annot.id]);
                   setEditingAnnotId(annot.id);
@@ -19108,7 +19147,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         let formFieldStyleOverrides: React.CSSProperties = {};
         if (isFormField) {
           const isReadOnly = Boolean(
-            annot.formField?.readOnly || (isSignatureField && annot.formField?.isSigned)
+            isDocumentReadOnly ||
+              annot.formField?.readOnly ||
+              (isSignatureField && annot.formField?.isSigned)
           );
           const hasTextVal = isCheckboxOrRadio
             ? Boolean(annot.formField?.checked)
@@ -19511,11 +19552,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               cursor: bypassHit
                 ? undefined
                 : isLockedFormField
-                ? annot.formField?.readOnly
+                ? isDocumentReadOnly || annot.formField?.readOnly
                   ? 'default'
                   : isCheckboxOrRadio || (isDropdownField && !annot.formField?.allowCustomText) || isListboxField
                   ? 'pointer'
                   : 'text'
+                : isDocumentReadOnly
+                ? 'default'
                 : isEditing
                 ? 'text'
                 : 'move',
@@ -19525,7 +19568,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }}
             onPointerEnter={() => {
               if (!bypassHit && !isLockedFormField) setHoveredAnnotId(annot.id);
-              if (isFormField && (!isLockedFormField || !annot.formField?.readOnly)) {
+              if (
+                isFormField &&
+                (!isLockedFormField || (!isDocumentReadOnly && !annot.formField?.readOnly))
+              ) {
                 setHoveredFormFieldId(annot.id);
               }
             }}
@@ -19561,7 +19607,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               startMoveAnnotation(e, annot);
             }}
             onDoubleClick={(e) => {
-              if (bypassHit || isLockedFormField) return;
+              if (bypassHit || isLockedFormField || isDocumentReadOnly) return;
               if (e.ctrlKey || e.metaKey || e.shiftKey) return;
               if (isFormMode && isFormField) {
                 e.stopPropagation();
@@ -19784,7 +19830,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 toRgba(annot.style.textColor || '#0F172A', opacity) ||
                 annot.style.textColor ||
                 '#0F172A';
-              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const isReadOnly = Boolean(isDocumentReadOnly || annot.formField?.readOnly);
 
               const handleToggleCheckOrRadio = () => {
                 if (isFormMode || isReadOnly) return;
@@ -19994,7 +20040,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               }
 
               if ((!isFormMode || isEditing) && isRichTextEligible) {
-                const isReadOnlyField = Boolean(annot.formField?.readOnly);
+                const isReadOnlyField = Boolean(isDocumentReadOnly || annot.formField?.readOnly);
                 const isRichEditingNow = isFormMode
                   ? isEditing && !isReadOnlyField
                   : isFormFieldFocused && !isReadOnlyField;
@@ -20270,13 +20316,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   samplePreviewText={resolvedSamplePreview}
                   samplePreviewOpacity={annot.formField?.defaultValue ? 1 : 0.35}
                   tooltip={combinedTooltip}
-                  readOnly={Boolean(annot.formField?.readOnly)}
+                  readOnly={Boolean(isDocumentReadOnly || annot.formField?.readOnly)}
                   tabIndex={
                     isFormMode
                       ? isEditing
                         ? 0
                         : -1
-                      : annot.formField?.readOnly
+                      : isDocumentReadOnly || annot.formField?.readOnly
                       ? -1
                       : undefined
                   }
@@ -20301,8 +20347,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       : 'left'
                   }
                   stopPointerDown={!isFormMode || isEditing}
-                  selectAllOnInitialFocus={!isFormMode && !annot.formField?.readOnly}
+                  selectAllOnInitialFocus={
+                    !isFormMode && !isDocumentReadOnly && !annot.formField?.readOnly
+                  }
                   onFocus={() => {
+                    if (isDocumentReadOnly) return;
                     setFocusedFormFieldId(annot.id);
                     if (isFormMode && !annot.formField?.readOnly) {
                       setEditingAnnotId(annot.id);
@@ -20550,7 +20599,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     })
                   )
                 : rawOptions;
-              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const isReadOnly = Boolean(isDocumentReadOnly || annot.formField?.readOnly);
               const allowCustomText = Boolean(annot.formField?.allowCustomText);
               const rawVal = annot.text || '';
               const defaultVal = annot.formField?.defaultValue || '';
@@ -20979,7 +21028,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     })
                   )
                 : rawOptions;
-              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const isReadOnly = Boolean(isDocumentReadOnly || annot.formField?.readOnly);
               const isMulti = Boolean(annot.formField?.multiSelect);
               const selectedList =
                 isMulti && Array.isArray(annot.formField?.selectedValues)
@@ -21148,7 +21197,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             })()}
 
             {isButtonField && (() => {
-              const isReadOnly = Boolean(annot.formField?.readOnly);
+              const isReadOnly = Boolean(isDocumentReadOnly || annot.formField?.readOnly);
               const caption = annot.formField?.buttonCaption ?? '';
               const actionType = annot.formField?.buttonActionType || 'none';
               const resolvedFontFamily = resolveCanvasFontFamily(annot.style.fontFamily);
@@ -21344,7 +21393,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
             {isSignatureField && (() => {
               const isSigned = Boolean(annot.formField?.isSigned);
-              const isReadOnly = Boolean(annot.formField?.readOnly || isSigned);
+              const isReadOnly = Boolean(isDocumentReadOnly || annot.formField?.readOnly || isSigned);
               const isCoveredBySig = !isFormMode && signatureCoveredTextFieldIds.has(annot.id);
               const hideSignHereCue = isCoveredBySig && !isFormFieldFocused && !isFormFieldHovered;
               const boxWidthPx = annot.width * widthPx;
@@ -23290,12 +23339,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         className="absolute inset-0 pointer-events-none"
         style={{ zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE }}
       >
-        {pageAnnotations.map((annot) => {
-          const isLockedFormField = !isFormMode && isFormFieldType(annot.type);
-          const isSelected = !isLockedFormField && selectedSet.has(annot.id);
-          const isEditing = editingAnnotId === annot.id;
-          const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
-          if (!isSelected || bypassHit) return null;
+        {!isDocumentReadOnly &&
+          pageAnnotations.map((annot) => {
+            const isLockedFormField = !isFormMode && isFormFieldType(annot.type);
+            const isSelected = !isLockedFormField && selectedSet.has(annot.id);
+            const isEditing = editingAnnotId === annot.id;
+            const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
+            if (!isSelected || bypassHit) return null;
 
           const isLineLike =
             annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance';

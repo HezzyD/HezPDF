@@ -1057,6 +1057,8 @@ export interface DetachedTabStatePayload {
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   previousViewMode?: 'default' | 'blueprint';
+  isReadOnly?: boolean;
+  isDuplicateReadOnlyClone?: boolean;
   __insertRestoreMeta?: InsertRestoreMeta | null;
 }
 
@@ -1258,6 +1260,8 @@ export interface PdfDocumentTab {
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   previousViewMode?: 'default' | 'blueprint';
+  isReadOnly?: boolean;
+  isDuplicateReadOnlyClone?: boolean;
   formModeOtherMarkupsMode?: FormModeOtherMarkupsMode;
   pageTabOrders?: Record<number, PageTabOrderMode>;
   tabOrderToolActive?: boolean;

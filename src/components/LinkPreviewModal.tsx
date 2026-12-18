@@ -27,6 +27,7 @@ import {
   subscribeBlueprintSheetMeta,
 } from '../utils/blueprintSheetIndex';
 import { type DesktopPageLink, getDesktopBridge } from '../utils/desktopBridge';
+import { formatUriHoverLabel, isGotoPageLink, isUriPageLink } from '../utils/pdfLinkUtils';
 import { fetchPageLinksViaDesktop } from '../utils/pageDataHub';
 import { detectBlankPageViaPdfium } from '../utils/blankPageDetect';
 import {
@@ -115,6 +116,7 @@ export interface LinkPreviewModalProps {
   tabStripContainerRef?: React.RefObject<HTMLDivElement | null>;
   onChangePage: (pageNumber: number) => void;
   onJumpToPage: (pageNumber: number, targetYNorm?: number) => void;
+  onOpenExternalUri?: (uri: string) => void;
   onClose: () => void;
 }
 
@@ -467,7 +469,7 @@ interface LinkPreviewPageItemProps {
   storedCacheKeysRef: React.MutableRefObject<Set<string>>;
   onLoadingChange: (pageNum: number, loading: boolean) => void;
   onResolvedDim: (pageNum: number, width: number, height: number) => void;
-  onNavigateNestedLink: (targetPage: number, targetYNorm?: number) => void;
+  onNavigateNestedLink: (link: DesktopPageLink) => void;
   onClearHoverTrigger: number;
 }
 
@@ -516,7 +518,7 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
     const [pageLinks, setPageLinks] = useState<DesktopPageLink[]>([]);
     const [hoveredPdfLinkPill, setHoveredPdfLinkPill] = useState<{
       idx: number;
-      targetPage: number;
+      targetPage?: number;
       label: string;
       anchorX: number;
       anchorTop: number;
@@ -1233,7 +1235,7 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
           }
           const dist = Math.hypot(upEv.clientX - pending.startX, upEv.clientY - pending.startY);
           if (!pending.exceededDragThreshold && dist < 5) {
-            onNavigateNestedLinkRef.current(pending.link.targetPage, pending.link.targetYNorm);
+            onNavigateNestedLinkRef.current(pending.link);
           }
         };
 
@@ -1322,25 +1324,41 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                         borderRadius: '3px',
                       };
 
+              const isExternalUri = isUriPageLink(link);
+              const gotoTargetPage = isGotoPageLink(link) ? link.targetPage : undefined;
+              const linkKey = isExternalUri
+                ? `${pageNum}-preview-uri-${idx}`
+                : `${pageNum}-preview-link-${idx}-${gotoTargetPage ?? 0}`;
+              const linkAriaLabel = isExternalUri
+                ? formatUriHoverLabel(link.uri)
+                : `Preview Page ${gotoTargetPage ?? 1}`;
+
               return (
                 <div
-                  key={`${pageNum}-preview-link-${idx}-${link.targetPage}`}
+                  key={linkKey}
                   role="link"
-                  aria-label={`Preview Page ${link.targetPage}`}
-                  data-preview-link-target-page={link.targetPage}
+                  aria-label={linkAriaLabel}
+                  data-preview-link-target-page={gotoTargetPage}
                   onPointerEnter={(e) => {
                     if (isPanning) return;
                     const rect = e.currentTarget.getBoundingClientRect();
-                    const destSheet =
-                      (sheetMetaMap ?? getCachedBlueprintSheetMeta(docKey, docRevision))?.get(
-                        link.targetPage
-                      )?.sheetNumber ?? null;
-                    const label = destSheet
-                      ? `${destSheet} (Page ${link.targetPage})`
-                      : `Page ${link.targetPage}`;
+                    let label: string;
+                    if (isExternalUri) {
+                      label = formatUriHoverLabel(link.uri);
+                    } else if (gotoTargetPage !== undefined) {
+                      const destSheet =
+                        (sheetMetaMap ?? getCachedBlueprintSheetMeta(docKey, docRevision))?.get(
+                          gotoTargetPage
+                        )?.sheetNumber ?? null;
+                      label = destSheet
+                        ? `${destSheet} (Page ${gotoTargetPage})`
+                        : `Page ${gotoTargetPage}`;
+                    } else {
+                      return;
+                    }
                     setHoveredPdfLinkPill({
                       idx,
-                      targetPage: link.targetPage,
+                      targetPage: gotoTargetPage,
                       label,
                       anchorX: rect.left + rect.width / 2,
                       anchorTop: rect.top,
@@ -1438,6 +1456,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     tabStripContainerRef,
     onChangePage,
     onJumpToPage,
+    onOpenExternalUri,
     onClose,
   }) => {
     const effectiveDocKey = docKey || tabId || 'default';
@@ -2663,7 +2682,14 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     );
 
     const handleNavigateNestedLink = useCallback(
-      (destPageRaw: number, destYNorm?: number) => {
+      (link: DesktopPageLink) => {
+        if (isUriPageLink(link)) {
+          onOpenExternalUri?.(link.uri);
+          return;
+        }
+        if (!isGotoPageLink(link)) return;
+        const destPageRaw = link.targetPage;
+        const destYNorm = link.targetYNorm;
         const m = stackMetricsRef.current;
         const curPage = clamp(currentPageRef.current, 1, m.numPages);
         const curView = viewStateRef.current;
@@ -2689,7 +2715,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         navigateToPageInPreview(destPage, destYNorm);
         schedulePreviewBlankPageCheck(destPage);
       },
-      [navigateToPageInPreview, schedulePreviewBlankPageCheck]
+      [navigateToPageInPreview, onOpenExternalUri, schedulePreviewBlankPageCheck]
     );
 
     const handlePreviewBack = useCallback(() => {

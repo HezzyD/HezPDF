@@ -10,6 +10,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   ArrowUpToLine,
+  Check,
   ClipboardPaste,
   Copy,
   ExternalLink,
@@ -20,6 +21,7 @@ import {
   Loader2,
   LocateFixed,
   Lock,
+  ShieldAlert,
   SlidersHorizontal,
   Trash2,
   X,
@@ -289,6 +291,7 @@ import {
 } from './utils/richText';
 import { RibbonToolbar, isCreationToolId } from './components/RibbonToolbar';
 import { TopHeaderAndTabStrip } from './components/TopHeaderAndTabStrip';
+import { ReadOnlyToolPopdown } from './components/ReadOnlyToolPopdown';
 import {
   PdfPageCanvas,
   extractActivePdfTextSelectionGeometry,
@@ -353,13 +356,23 @@ import {
   type DesktopDropTabFilePayload,
   type DesktopHardwareInfo,
   type DesktopOpenedFile,
+  type DesktopPageLink,
   type DesktopRenderEngineStatus,
   type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
+  openExternalUrl,
   prefetchDesktopPrinters,
   startCurrentWindowDragging,
 } from './utils/desktopBridge';
+import {
+  formatUriHoverLabel,
+  getUriSchemeLabel,
+  isAllowedExternalUri,
+  isGotoPageLink,
+  isUriPageLink,
+  sanitizeUriForPlainTextDisplay,
+} from './utils/pdfLinkUtils';
 import { buildTabDetachGhostBitmap } from './utils/tabDetachSnapshot';
 import {
   EmailCompressModal,
@@ -762,6 +775,19 @@ export default function App() {
   );
   const previousViewModeRef = useRef<'default' | 'blueprint' | undefined>(previousViewMode);
   previousViewModeRef.current = previousViewMode;
+  const [activeIsReadOnly, setActiveIsReadOnly] = useState<boolean>(false);
+  const activeIsReadOnlyRef = useRef<boolean>(activeIsReadOnly);
+  activeIsReadOnlyRef.current = activeIsReadOnly;
+  const [activeIsDuplicateReadOnlyClone, setActiveIsDuplicateReadOnlyClone] =
+    useState<boolean>(false);
+  const activeIsDuplicateReadOnlyCloneRef = useRef<boolean>(activeIsDuplicateReadOnlyClone);
+  activeIsDuplicateReadOnlyCloneRef.current = activeIsDuplicateReadOnlyClone;
+  const quickAccessRef = useRef<HTMLDivElement | null>(null);
+  const pendingReadOnlyJumpRef = useRef<{
+    tabId: string;
+    targetPage: number;
+    targetYNorm?: number;
+  } | null>(null);
   const [tabModeMenu, setTabModeMenu] = useState<{
     tabId: string;
     left: number;
@@ -1296,10 +1322,24 @@ export default function App() {
   const [linkContextMenu, setLinkContextMenu] = useState<{
     x: number;
     y: number;
-    targetPage: number;
-    targetYNorm?: number;
+    link: DesktopPageLink;
     sheetNumber?: string | null;
   } | null>(null);
+  const [blockedLinkModalUri, setBlockedLinkModalUri] = useState<string | null>(null);
+  const [blockedLinkCopied, setBlockedLinkCopied] = useState<boolean>(false);
+  useEffect(() => {
+    if (blockedLinkModalUri === null) return;
+    setBlockedLinkCopied(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setBlockedLinkModalUri(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [blockedLinkModalUri]);
   const [linkPreviewState, setLinkPreviewState] = useState<{
     tabId: string;
     targetPage: number;
@@ -3098,6 +3138,7 @@ export default function App() {
     delegatesRef: annotationActionsDelegatesRef,
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
+    isReadOnlyRef: activeIsReadOnlyRef,
   });
 
   const hasBlockingModalForInspectZoom =
@@ -3118,6 +3159,7 @@ export default function App() {
     Boolean(passwordPromptState) ||
     Boolean(exportDiagnostic) ||
     Boolean(exportSanitizationNotice) ||
+    blockedLinkModalUri !== null ||
     printModalOpen ||
     insertionModalOpen;
 
@@ -3819,8 +3861,15 @@ export default function App() {
       const resolvedCurrentPage = tab.currentPage || 1;
       currentPageRef.current = resolvedCurrentPage;
       setCurrentPage(resolvedCurrentPage);
+      const resolvedIsReadOnly = Boolean(tab.isReadOnly);
+      const resolvedIsDuplicateReadOnlyClone = Boolean(tab.isDuplicateReadOnlyClone);
+      activeIsReadOnlyRef.current = resolvedIsReadOnly;
+      setActiveIsReadOnly(resolvedIsReadOnly);
+      activeIsDuplicateReadOnlyCloneRef.current = resolvedIsDuplicateReadOnlyClone;
+      setActiveIsDuplicateReadOnlyClone(resolvedIsDuplicateReadOnlyClone);
+
       const resolvedUserOverridden = Boolean(tab.viewModeUserOverridden);
-      const resolvedViewMode: DocumentViewMode =
+      const rawResolvedViewMode: DocumentViewMode =
         tab.viewMode === 'form'
           ? 'form'
           : resolvedUserOverridden
@@ -3832,6 +3881,11 @@ export default function App() {
         tab.previousViewMode === 'default' || tab.previousViewMode === 'blueprint'
           ? tab.previousViewMode
           : undefined;
+      const resolvedViewMode: DocumentViewMode =
+        resolvedIsReadOnly && rawResolvedViewMode === 'form'
+          ? resolvedPreviousViewMode ??
+            (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default')
+          : rawResolvedViewMode;
       viewModeUserOverriddenRef.current = resolvedUserOverridden;
       setViewModeUserOverridden(resolvedUserOverridden);
       viewModeRef.current = resolvedViewMode;
@@ -3879,7 +3933,12 @@ export default function App() {
       setPendingCursorPaste(null);
       setPendingTypewriterText(null);
       setSelectedSavedChunk(null);
-      if (resolvedViewMode !== 'form') {
+      if (resolvedIsReadOnly) {
+        setLockedTool(null);
+        setActiveTool((prev) =>
+          prev === 'hand' || prev === 'text-select' || prev === 'annot-select' ? prev : 'hand'
+        );
+      } else if (resolvedViewMode !== 'form') {
         setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
         setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
         setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
@@ -3952,6 +4011,8 @@ export default function App() {
               viewModeUserOverridden,
               previousViewMode,
               formModeOtherMarkupsMode,
+              isReadOnly: activeIsReadOnly,
+              isDuplicateReadOnlyClone: activeIsDuplicateReadOnlyClone,
               updatedAt: Date.now(),
             }
           : tab
@@ -3984,6 +4045,8 @@ export default function App() {
       viewModeUserOverridden,
       previousViewMode,
       formModeOtherMarkupsMode,
+      activeIsReadOnly,
+      activeIsDuplicateReadOnlyClone,
     ]
   );
 
@@ -4165,7 +4228,9 @@ export default function App() {
             const restoredToAdd = normalizedTabs.filter((t) => {
               if (existingIds.has(t.id)) return false;
               const normPath = t.filePath?.trim();
-              if (normPath && existingPaths.has(normPath)) return false;
+              if (normPath && !t.isDuplicateReadOnlyClone && existingPaths.has(normPath)) {
+                return false;
+              }
               return true;
             });
             const mergedTabs =
@@ -4228,14 +4293,15 @@ export default function App() {
       };
       return;
     }
-    const isDirty =
-      rustDocAheadByTabRef.current.has(activeDocTabId) ||
-      baseline.pdfBytes !== pdfBytes ||
-      baseline.annotations !== annotations ||
-      baseline.ocrBlocks !== ocrBlocks ||
-      baseline.pageQueuesKey !== pageQueuesKey ||
-      (baseline.printMarginSettingsKey !== undefined &&
-        baseline.printMarginSettingsKey !== printMarginSettingsKey);
+    const isDirty = activeIsReadOnly
+      ? false
+      : rustDocAheadByTabRef.current.has(activeDocTabId) ||
+        baseline.pdfBytes !== pdfBytes ||
+        baseline.annotations !== annotations ||
+        baseline.ocrBlocks !== ocrBlocks ||
+        baseline.pageQueuesKey !== pageQueuesKey ||
+        (baseline.printMarginSettingsKey !== undefined &&
+          baseline.printMarginSettingsKey !== printMarginSettingsKey);
     setDirtyTabIds((prev) => {
       if (Boolean(prev[activeDocTabId]) === isDirty) return prev;
       return { ...prev, [activeDocTabId]: isDirty };
@@ -4243,6 +4309,7 @@ export default function App() {
   }, [
     isRestoringWorkspace,
     activeDocTabId,
+    activeIsReadOnly,
     pdfBytes,
     hasActiveDoc,
     annotations,
@@ -4748,6 +4815,10 @@ export default function App() {
       const tabDims = existingTab?.pageDimensions ?? pageDimensionsRef.current;
 
       if (nextMode === 'form') {
+        if (activeIsReadOnlyRef.current) {
+          showToast('Form Mode is unavailable while Read-Only is enabled.');
+          return;
+        }
         const savedPrevMode: 'default' | 'blueprint' =
           prevMode === 'default' || prevMode === 'blueprint'
             ? prevMode
@@ -5917,15 +5988,52 @@ export default function App() {
       scheduleDiscreteDestinationCapture,
     ]
   );
-  const handleNavigatePdfLink = useCallback(
-    (targetPage: number, targetYNorm?: number) => {
-      jumpToPage(targetPage, {
-        historyLabel: 'Link Jump',
-        targetYNorm,
-      });
+  const handleOpenExternalUri = useCallback(
+    (uri: string) => {
+      if (isAllowedExternalUri(uri)) {
+        void openExternalUrl(uri).then((ok) => {
+          if (!ok) {
+            showToast('Could not open external link.');
+          }
+        });
+      } else {
+        setBlockedLinkCopied(false);
+        setBlockedLinkModalUri(uri);
+      }
     },
-    [jumpToPage]
+    [showToast]
   );
+
+  const handleNavigatePdfLink = useCallback(
+    (link: DesktopPageLink) => {
+      if (isUriPageLink(link)) {
+        handleOpenExternalUri(link.uri);
+        return;
+      }
+      if (isGotoPageLink(link)) {
+        jumpToPage(link.targetPage, {
+          historyLabel: 'Link Jump',
+          targetYNorm: link.targetYNorm,
+        });
+      }
+    },
+    [handleOpenExternalUri, jumpToPage]
+  );
+
+  // Execute deferred jump when an "Open in new tab (Read-Only)" link clone mounts
+  useEffect(() => {
+    const pending = pendingReadOnlyJumpRef.current;
+    if (!pending || pending.tabId !== activeDocTabId || numPages <= 0) return;
+    pendingReadOnlyJumpRef.current = null;
+    const clampedPage = Math.max(1, Math.min(numPages, pending.targetPage));
+    const rafId = window.requestAnimationFrame(() => {
+      jumpToPage(clampedPage, {
+        skipHistory: true,
+        targetYNorm: pending.targetYNorm,
+      });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeDocTabId, numPages, pdfDocRevision, jumpToPage]);
   jumpToPageRef.current = jumpToPage;
   ocrAndSearchDelegatesRef.current = {
     jumpToPage,
@@ -6280,6 +6388,110 @@ export default function App() {
     },
     [buildActiveTabSnapshot, hydrateTabToWorkspace, isTabDocumentBacked]
   );
+
+  const editableSiblingTabIdForActive = useMemo(() => {
+    if (!activeDocTabId) return null;
+    const activeTab = docTabs.find((t) => t.id === activeDocTabId);
+    const normPath = activeTab?.filePath?.trim().toLowerCase();
+    if (!normPath) return null;
+    const sibling = docTabs.find(
+      (t) =>
+        t.id !== activeDocTabId &&
+        !t.isReadOnly &&
+        !t.isDuplicateReadOnlyClone &&
+        t.filePath?.trim().toLowerCase() === normPath
+    );
+    return sibling?.id ?? null;
+  }, [activeDocTabId, docTabs]);
+
+  const handleSwitchToEditableSiblingTab = useCallback(() => {
+    if (!editableSiblingTabIdForActive) return;
+    handleSwitchDocTab(editableSiblingTabIdForActive);
+  }, [editableSiblingTabIdForActive, handleSwitchDocTab]);
+
+  const handleToggleActiveTabReadOnly = useCallback(() => {
+    const targetTabId = activeDocTabIdRef.current;
+    if (!targetTabId) return;
+    const currentlyReadOnly = activeIsReadOnlyRef.current;
+
+    // Duplicate-path clones stay locked Read-Only while an editable sibling tab for the same file is open
+    if (currentlyReadOnly && activeIsDuplicateReadOnlyCloneRef.current && editableSiblingTabIdForActive) {
+      showToast('Read-Only is locked while this file is open for editing in another tab.');
+      return;
+    }
+
+    const nextReadOnly = !currentlyReadOnly;
+    const preservedScrollTop = viewportRef.current?.scrollTop ?? null;
+
+    if (nextReadOnly) {
+      const existingTab = docTabsRef.current.find((t) => t.id === targetTabId);
+      const tabDims = existingTab?.pageDimensions ?? pageDimensionsRef.current;
+      let nextViewMode: DocumentViewMode = viewModeRef.current;
+      if (viewModeRef.current === 'form') {
+        nextViewMode = resolveNonFormFallbackMode(
+          previousViewModeRef.current ?? existingTab?.previousViewMode,
+          tabDims
+        );
+        applyFormModeExitCleanup();
+        viewModeRef.current = nextViewMode;
+        setViewMode(nextViewMode);
+        previousViewModeRef.current = nextViewMode;
+        setPreviousViewMode(nextViewMode);
+      }
+
+      activeIsReadOnlyRef.current = true;
+      setActiveIsReadOnly(true);
+      setLockedTool(null);
+      setActiveTool((prev) =>
+        prev === 'hand' || prev === 'text-select' || prev === 'annot-select' ? prev : 'hand'
+      );
+      setPendingCursorPaste(null);
+      setPendingTypewriterText(null);
+      setFocusedFillFormFieldId(null);
+      setContextMenu(null);
+      setPageContextMenu(null);
+      dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [targetTabId]: false };
+      setDirtyTabIds((prev) => (prev[targetTabId] ? { ...prev, [targetTabId]: false } : prev));
+      setDocTabs((prev) =>
+        prev.map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                isReadOnly: true,
+                viewMode: nextViewMode,
+              }
+            : t
+        )
+      );
+      showToast('Read-Only Mode enabled — hover top-left for Hand / Text / Annot tools');
+    } else {
+      activeIsReadOnlyRef.current = false;
+      setActiveIsReadOnly(false);
+      activeIsDuplicateReadOnlyCloneRef.current = false;
+      setActiveIsDuplicateReadOnlyClone(false);
+      setDocTabs((prev) =>
+        prev.map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                isReadOnly: false,
+                isDuplicateReadOnlyClone: false,
+              }
+            : t
+        )
+      );
+      showToast('Read-Only Mode disabled');
+    }
+
+    if (preservedScrollTop !== null) {
+      window.requestAnimationFrame(() => {
+        const vp = viewportRef.current;
+        if (vp && Math.abs(vp.scrollTop - preservedScrollTop) > 1) {
+          vp.scrollTop = preservedScrollTop;
+        }
+      });
+    }
+  }, [applyFormModeExitCleanup, editableSiblingTabIdForActive, showToast]);
 
   // Open a new tab displaying the initial drag-and-drop target view
   const handleCreateEmptyTab = useCallback(() => {
@@ -6896,6 +7108,7 @@ export default function App() {
     originalRawPdfBytes,
     originalRawPdfBytesRef,
     numPages,
+    isReadOnlyRef: activeIsReadOnlyRef,
     currentPage,
     currentPageRef,
     measureSettings,
@@ -8477,6 +8690,11 @@ export default function App() {
       filePath?: string | null;
       tabStateJson?: string | null;
       insertAtTabIndex?: number | null;
+      allowDuplicatePath?: boolean;
+      isReadOnly?: boolean;
+      isDuplicateReadOnlyClone?: boolean;
+      initialViewMode?: 'default' | 'blueprint';
+      initialJumpTarget?: { pageNumber: number; targetYNorm?: number } | null;
     }>,
     options?: { sourceKind?: 'os' | 'drag-drop' | 'import'; forceCurrentWindow?: boolean }
   ) => {
@@ -8581,7 +8799,7 @@ export default function App() {
       const snapshottedTabs = buildActiveTabSnapshot(docTabsRef.current);
       prevActiveTabIdBeforeOpen = activeDocTabIdRef.current;
 
-      // Deduplicate incoming desktop file opens by exact filePath so OS file-open requests focus existing tabs
+      // Deduplicate incoming desktop file opens by exact filePath so OS file-open requests focus existing editable tabs
       const seenBatchPaths = new Set<string>();
       const sourcesToOpen: Array<{
         name: string;
@@ -8590,13 +8808,21 @@ export default function App() {
         filePath?: string | null;
         tabStateJson?: string | null;
         insertAtTabIndex?: number | null;
+        allowDuplicatePath?: boolean;
+        isReadOnly?: boolean;
+        isDuplicateReadOnlyClone?: boolean;
+        initialViewMode?: 'default' | 'blueprint';
+        initialJumpTarget?: { pageNumber: number; targetYNorm?: number } | null;
       }> = [];
       for (const src of incomingSources) {
         const normalizedPath = src.filePath?.trim() || null;
-        if (normalizedPath) {
+        if (normalizedPath && !src.allowDuplicatePath) {
           const normalizedKey = normalizedPath.toLowerCase();
           const existingMatch = snapshottedTabs.find(
-            (t) => t.filePath?.trim().toLowerCase() === normalizedKey
+            (t) =>
+              !t.isReadOnly &&
+              !t.isDuplicateReadOnlyClone &&
+              t.filePath?.trim().toLowerCase() === normalizedKey
           );
           if (existingMatch) {
             lastMatchedExistingTabId = existingMatch.id;
@@ -8704,9 +8930,15 @@ export default function App() {
           measureSettings: restoredTabState?.measureSettings || { ...defaultMeasureCfg },
           hasEmbeddedHez: Boolean(restoredTabState?.hasEmbeddedHez),
           hasHezDistanceScale: Boolean(restoredTabState?.hasHezDistanceScale),
-          viewMode: restoredTabState?.viewMode,
-          viewModeUserOverridden: Boolean(restoredTabState?.viewModeUserOverridden),
+          viewMode: source.initialViewMode ?? restoredTabState?.viewMode,
+          viewModeUserOverridden: Boolean(
+            source.initialViewMode || restoredTabState?.viewModeUserOverridden
+          ),
           previousViewMode: restoredTabState?.previousViewMode,
+          isReadOnly: Boolean(source.isReadOnly || restoredTabState?.isReadOnly),
+          isDuplicateReadOnlyClone: Boolean(
+            source.isDuplicateReadOnlyClone || restoredTabState?.isDuplicateReadOnlyClone
+          ),
           isLoading: true,
           createdAt: batchNow + idx,
           updatedAt: batchNow + idx,
@@ -8934,8 +9166,13 @@ export default function App() {
                 ? sanitizeDocumentPrintMarginSettings(restoredTabState.printMarginSettings)
                 : loadDefaultPrintMarginSettings();
               const initialFastCurrentPage =
-                typeof restoredTabState?.currentPage === 'number' &&
-                Number.isFinite(restoredTabState.currentPage)
+                source.initialJumpTarget && Number.isFinite(source.initialJumpTarget.pageNumber)
+                  ? Math.max(
+                      1,
+                      Math.min(fast.pageCount, Math.floor(source.initialJumpTarget.pageNumber))
+                    )
+                  : typeof restoredTabState?.currentPage === 'number' &&
+                    Number.isFinite(restoredTabState.currentPage)
                   ? Math.max(1, Math.min(fast.pageCount, Math.floor(restoredTabState.currentPage)))
                   : 1;
               const initialFastScrollLeft =
@@ -8948,6 +9185,12 @@ export default function App() {
                 Number.isFinite(restoredTabState.scrollTop)
                   ? restoredTabState.scrollTop
                   : 0;
+              const resolvedFastReadOnly = Boolean(
+                source.isReadOnly || restoredTabState?.isReadOnly
+              );
+              const resolvedFastDuplicateClone = Boolean(
+                source.isDuplicateReadOnlyClone || restoredTabState?.isDuplicateReadOnlyClone
+              );
               const fastTab: PdfDocumentTab = {
                 id: tabId,
                 fileName: source.name,
@@ -8992,13 +9235,19 @@ export default function App() {
                     ? Boolean(restoredTabState.hasHezDistanceScale)
                     : false,
                 viewMode:
-                  restoredTabState?.viewMode !== undefined
+                  source.initialViewMode !== undefined
+                    ? source.initialViewMode
+                    : restoredTabState?.viewMode !== undefined
                     ? restoredTabState.viewMode
                     : isFastBlueprint
                     ? 'blueprint'
                     : undefined,
-                viewModeUserOverridden: Boolean(restoredTabState?.viewModeUserOverridden),
+                viewModeUserOverridden: Boolean(
+                  source.initialViewMode || restoredTabState?.viewModeUserOverridden
+                ),
                 previousViewMode: restoredTabState?.previousViewMode,
+                isReadOnly: resolvedFastReadOnly,
+                isDuplicateReadOnlyClone: resolvedFastDuplicateClone,
                 isLoading: false,
                 createdAt: nowFast,
                 updatedAt: nowFast,
@@ -9011,7 +9260,7 @@ export default function App() {
               if (source.filePath) {
                 persistTabFilePath(tabId, source.filePath);
               }
-              if (restoredTabState?.isDirty === true) {
+              if (restoredTabState?.isDirty === true && !resolvedFastReadOnly) {
                 cleanBaselineByTabRef.current[tabId] = {
                   pdfBytes: null,
                   annotations: [],
@@ -9052,6 +9301,13 @@ export default function App() {
               );
               docTabsRef.current = updatedFastList;
               setDocTabs(updatedFastList);
+              if (source.initialJumpTarget) {
+                pendingReadOnlyJumpRef.current = {
+                  tabId,
+                  targetPage: initialFastCurrentPage,
+                  targetYNorm: source.initialJumpTarget.targetYNorm,
+                };
+              }
               if (activeDocTabIdRef.current === tabId) {
                 pdfBytesRef.current = null;
                 originalRawPdfBytesRef.current = null;
@@ -9806,14 +10062,15 @@ export default function App() {
                         );
 
                         // Keep digital auto-rotate and auto-scan assessment zero-JS-RAM:
-                        // blueprints immediately skip auto-rotate, and scan assessment uses PDFium RPCs
-                        // (hydrating bytes lazily ONLY if a real scanned PDF needs deskew).
-                        pendingDigitalAutoRotateTabsRef.current.add(tabId);
-                        if (
-                          deferredTab.ocrBlocks.length === 0 &&
-                          Object.keys(deferredTab.ocrPageMeta || {}).length === 0
-                        ) {
-                          void runAutoScanFixPipeline(deferredTab);
+                        // blueprints and read-only tabs skip auto-rotate/auto-scan mutations.
+                        if (!deferredTab.isReadOnly) {
+                          pendingDigitalAutoRotateTabsRef.current.add(tabId);
+                          if (
+                            deferredTab.ocrBlocks.length === 0 &&
+                            Object.keys(deferredTab.ocrPageMeta || {}).length === 0
+                          ) {
+                            void runAutoScanFixPipeline(deferredTab);
+                          }
                         }
                       } else {
                         const rawBytes = await source.readBytes!();
@@ -10630,6 +10887,17 @@ export default function App() {
           Number.isFinite(restoredTabState.scrollTop)
             ? restoredTabState.scrollTop
             : uMod?.scrollTop || 0;
+        const resolvedTargetCurrentPage =
+          source.initialJumpTarget && Number.isFinite(source.initialJumpTarget.pageNumber)
+            ? Math.max(
+                1,
+                Math.min(loaded.pageCount, Math.floor(source.initialJumpTarget.pageNumber))
+              )
+            : restoredCurrentPage;
+        const resolvedTabIsReadOnly = Boolean(source.isReadOnly || restoredTabState?.isReadOnly);
+        const resolvedTabDuplicateClone = Boolean(
+          source.isDuplicateReadOnlyClone || restoredTabState?.isDuplicateReadOnlyClone
+        );
         const tab: PdfDocumentTab = {
           id: tabId,
           fileName: source.name,
@@ -10656,7 +10924,7 @@ export default function App() {
             ? { calculationOrder: loaded.calculationOrder }
             : {}),
           ...(loaded.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
-          currentPage: restoredCurrentPage,
+          currentPage: resolvedTargetCurrentPage,
           scale: restoredScale,
           fitMode: (hasDetachedState ? restoredTabState?.fitMode : undefined) || uMod?.fitMode || 'fit-width',
           zoomMode: (hasDetachedState ? restoredTabState?.zoomMode : undefined) || uMod?.zoomMode || 'fit-width',
@@ -10679,11 +10947,13 @@ export default function App() {
             restoredTabState?.hasHezDistanceScale !== undefined
               ? Boolean(restoredTabState.hasHezDistanceScale)
               : Boolean(isHezRestored && uMod?.distanceScale),
-          viewMode: resolvedViewMode,
-          viewModeUserOverridden: resolvedViewModeUserOverridden,
+          viewMode: source.initialViewMode ?? resolvedViewMode,
+          viewModeUserOverridden: Boolean(source.initialViewMode || resolvedViewModeUserOverridden),
           previousViewMode: hasDetachedState
             ? restoredTabState?.previousViewMode
             : uMod?.previousViewMode,
+          isReadOnly: resolvedTabIsReadOnly,
+          isDuplicateReadOnlyClone: resolvedTabDuplicateClone,
           hasXfaForm: Boolean(loaded.hasXfaForm),
           xfaBannerDismissed: false,
           isLoading: false,
@@ -10699,7 +10969,7 @@ export default function App() {
         if (source.filePath) {
           persistTabFilePath(tabId, source.filePath);
         }
-        if (restoredTabState?.isDirty === true) {
+        if (restoredTabState?.isDirty === true && !resolvedTabIsReadOnly) {
           rustDocAheadByTabRef.current.delete(tabId);
           rustStructuralDirtySinceSaveRef.current.delete(tabId);
           cleanBaselineByTabRef.current[tabId] = {
@@ -10753,6 +11023,13 @@ export default function App() {
             : tab.id,
           updatedList.filter((t) => isTabDocumentBacked(t)).map((t) => t.id)
         );
+        if (source.initialJumpTarget) {
+          pendingReadOnlyJumpRef.current = {
+            tabId,
+            targetPage: resolvedTargetCurrentPage,
+            targetYNorm: source.initialJumpTarget.targetYNorm,
+          };
+        }
         if (activeDocTabIdRef.current === tabId) {
           pdfBytesRef.current = tab.pdfBytes ?? null;
           originalRawPdfBytesRef.current = tab.originalRawPdfBytes ?? null;
@@ -11262,6 +11539,7 @@ export default function App() {
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     rustStructuralDirtySinceSaveRef,
+    isReadOnlyRef: activeIsReadOnlyRef,
     setNativeDialogOverlay,
     showToast,
   });
@@ -12519,6 +12797,7 @@ export default function App() {
     setLinkPreviewState,
     setRevDateModalStateForTab,
     setRevDateLoadingPage,
+    isReadOnlyRef: activeIsReadOnlyRef,
   });
 
   // Annotations CRUD + Smart Contextual Ribbon Flow
@@ -12577,11 +12856,23 @@ export default function App() {
 
   const handleSelectTool = useCallback(
     (tool: ToolId, isMultiClick = false, options?: { keepCurrentTab?: boolean }) => {
+      if (
+        activeIsReadOnlyRef.current &&
+        tool !== 'hand' &&
+        tool !== 'text-select' &&
+        tool !== 'annot-select'
+      ) {
+        return;
+      }
       setPendingCursorPaste(null);
       const keepTab = Boolean(options?.keepCurrentTab);
 
       // Instant Text Highlight or Area Highlight when PDF text is currently selected
-      if ((tool === 'highlight' || tool === 'area-highlight') && !isMultiClick) {
+      if (
+        !activeIsReadOnlyRef.current &&
+        (tool === 'highlight' || tool === 'area-highlight') &&
+        !isMultiClick
+      ) {
         const selectionPages = extractActivePdfTextSelectionGeometry(viewportRef.current);
         if (selectionPages.length > 0) {
           if (viewModeRef.current === 'form') {
@@ -12971,6 +13262,15 @@ export default function App() {
 
   const handleLockTool = useCallback(
     (tool: ToolId | null, options?: { keepCurrentTab?: boolean }) => {
+      if (
+        activeIsReadOnlyRef.current &&
+        tool !== null &&
+        tool !== 'hand' &&
+        tool !== 'text-select' &&
+        tool !== 'annot-select'
+      ) {
+        return;
+      }
       setPendingCursorPaste(null);
       const keepTab = Boolean(options?.keepCurrentTab);
       typewriterFromSavedTextRef.current = false;
@@ -13739,13 +14039,14 @@ export default function App() {
 
   const handleCanvasPageContextMenu = useCallback(
     (e: React.MouseEvent, pageNumber: number, normX: number, normY: number) => {
-      if (!clipboard && !canGoBack) return;
+      const canShowPaste = !activeIsReadOnlyRef.current && Boolean(clipboard);
+      if (!canShowPaste && !canGoBack) return;
       setContextMenu(null);
       setLinkContextMenu(null);
       const menuWidth = 240;
-      const pasteHeight = clipboard ? (clipboard.kind === 'annotation' ? 64 : 32) : 0;
+      const pasteHeight = canShowPaste && clipboard ? (clipboard.kind === 'annotation' ? 64 : 32) : 0;
       const backHeight = canGoBack ? 64 : 0;
-      const dividerHeight = clipboard && canGoBack ? 9 : 0;
+      const dividerHeight = canShowPaste && canGoBack ? 9 : 0;
       const menuHeight = 36 + pasteHeight + dividerHeight + backHeight;
       const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, e.clientX));
       const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, e.clientY));
@@ -13760,23 +14061,109 @@ export default function App() {
     [canGoBack, clipboard]
   );
 
+  const handleOpenLinkInNewReadOnlyTab = useCallback(
+    (targetPage: number, targetYNorm?: number) => {
+      const activeId = activeDocTabIdRef.current;
+      const activeTab = activeId
+        ? docTabsRef.current.find((t) => t.id === activeId)
+        : undefined;
+      const inheritedViewMode: 'default' | 'blueprint' =
+        viewModeRef.current === 'blueprint' ? 'blueprint' : 'default';
+      const resolvedName = activeTab?.fileName || fileNameRef.current || 'document.pdf';
+      const trimmedPath = activeTab?.filePath?.trim() || null;
+
+      if (trimmedPath) {
+        const desktop = getDesktopBridge();
+        const lazyReadBytes = async (): Promise<Uint8Array> => {
+          if (desktop?.readPdfFile) {
+            try {
+              const raw = await desktop.readPdfFile(trimmedPath);
+              if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
+              if (raw instanceof ArrayBuffer && raw.byteLength > 0) return new Uint8Array(raw);
+              if (ArrayBuffer.isView(raw) && raw.byteLength > 0) {
+                return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+              }
+              if (raw && typeof raw === 'object' && 'bytes' in raw && raw.bytes && raw.bytes.byteLength > 0) {
+                return raw.bytes;
+              }
+            } catch {
+              // fall back below
+            }
+          }
+          if (desktop?.readFileFromPath) {
+            const loaded = await desktop.readFileFromPath(trimmedPath);
+            if (loaded?.bytes && loaded.bytes.byteLength > 0) {
+              return loaded.bytes;
+            }
+          }
+          const fallbackBytes = pdfBytesRef.current ?? activeTab?.pdfBytes;
+          if (fallbackBytes && fallbackBytes.byteLength > 0) {
+            return new Uint8Array(fallbackBytes);
+          }
+          throw new Error('Could not read file bytes for Read-Only tab.');
+        };
+
+        void openIncomingPdfSources(
+          [
+            {
+              name: resolvedName,
+              filePath: trimmedPath,
+              readBytes: lazyReadBytes,
+              allowDuplicatePath: true,
+              isReadOnly: true,
+              isDuplicateReadOnlyClone: true,
+              initialViewMode: inheritedViewMode,
+              initialJumpTarget: { pageNumber: targetPage, targetYNorm },
+            },
+          ],
+          { forceCurrentWindow: true }
+        );
+        return;
+      }
+
+      const sourceBytes = pdfBytesRef.current ?? activeTab?.pdfBytes ?? null;
+      if (!sourceBytes || sourceBytes.byteLength === 0) {
+        showToast('Unable to open Read-Only copy — document bytes are unavailable.');
+        return;
+      }
+      const clonedBytes = new Uint8Array(sourceBytes.byteLength);
+      clonedBytes.set(sourceBytes);
+      void openIncomingPdfSources(
+        [
+          {
+            name: resolvedName,
+            bytes: clonedBytes,
+            filePath: null,
+            allowDuplicatePath: true,
+            isReadOnly: true,
+            isDuplicateReadOnlyClone: true,
+            initialViewMode: inheritedViewMode,
+            initialJumpTarget: { pageNumber: targetPage, targetYNorm },
+          },
+        ],
+        { forceCurrentWindow: true }
+      );
+    },
+    [showToast]
+  );
+
   const handleLinkContextMenu = useCallback(
-    (e: React.MouseEvent, targetPage: number, targetYNorm?: number) => {
+    (e: React.MouseEvent, link: DesktopPageLink) => {
       setContextMenu(null);
       setPageContextMenu(null);
       const tabKey = activeDocTabIdRef.current || 'default';
-      const sheetNumber =
-        getCachedBlueprintSheetMeta(tabKey, pdfDocRevisionRef.current)?.get(targetPage)
-          ?.sheetNumber ?? null;
-      const menuWidth = 248;
-      const menuHeight = 148;
+      const sheetNumber = isGotoPageLink(link)
+        ? getCachedBlueprintSheetMeta(tabKey, pdfDocRevisionRef.current)?.get(link.targetPage)
+            ?.sheetNumber ?? null
+        : null;
+      const menuWidth = 256;
+      const menuHeight = isUriPageLink(link) ? 112 : 186;
       const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, e.clientX));
       const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, e.clientY));
       setLinkContextMenu({
         x: clampedX,
         y: clampedY,
-        targetPage,
-        targetYNorm,
+        link,
         sheetNumber,
       });
     },
@@ -14422,6 +14809,7 @@ export default function App() {
         Boolean(passwordPromptState) ||
         Boolean(exportDiagnostic) ||
         Boolean(exportSanitizationNotice) ||
+        blockedLinkModalUri !== null ||
         printModalOpen ||
         insertionModalOpen ||
         commandPaletteOpen;
@@ -14478,6 +14866,7 @@ export default function App() {
       }
 
       if (isMod && (lowerKey === 'z' || (lowerKey === 'y' && !e.shiftKey))) {
+        if (activeIsReadOnlyRef.current) return;
         if (isTextEditableElement(targetEl) || isTextEditableElement(activeEl)) {
           return;
         }
@@ -14589,11 +14978,13 @@ export default function App() {
           e.preventDefault();
         }
       } else if (isMod && lowerKey === 'x' && !e.shiftKey) {
+        if (activeIsReadOnlyRef.current) return;
         const handled = performCopyOrCut(true);
         if (handled) {
           e.preventDefault();
         }
       } else if (isMod && lowerKey === 'v' && !e.shiftKey) {
+        if (activeIsReadOnlyRef.current) return;
         lastPasteKeyRef.current = {
           shift: false,
           ts: Date.now(),
@@ -14611,6 +15002,7 @@ export default function App() {
         (e.key === 'Delete' || e.key === 'Backspace') &&
         selectedAnnotationIds.length > 0
       ) {
+        if (activeIsReadOnlyRef.current) return;
         const isFormMode = viewModeRef.current === 'form';
         const deletableIds = isFormMode
           ? formModeOtherMarkupsModeRef.current !== 'locked'
@@ -14636,6 +15028,7 @@ export default function App() {
           e.key === 'ArrowLeft' ||
           e.key === 'ArrowRight')
       ) {
+        if (activeIsReadOnlyRef.current) return;
         const isFormMode = viewModeRef.current === 'form';
         const movableIds = isFormMode
           ? formModeOtherMarkupsModeRef.current !== 'locked'
@@ -14741,6 +15134,7 @@ export default function App() {
       Boolean(passwordPromptState) ||
       Boolean(exportDiagnostic) ||
       Boolean(exportSanitizationNotice) ||
+      blockedLinkModalUri !== null ||
       printModalOpen ||
       insertionModalOpen;
 
@@ -16158,6 +16552,12 @@ export default function App() {
         handleCloseOtherTabs={handleCloseOtherTabs}
         handleCloseTabsToRight={handleCloseTabsToRight}
         handleSelectTabViewMode={handleSelectTabViewMode}
+        activeIsReadOnly={activeIsReadOnly}
+        activeIsDuplicateReadOnlyClone={activeIsDuplicateReadOnlyClone}
+        editableSiblingTabIdForActive={editableSiblingTabIdForActive}
+        handleToggleActiveTabReadOnly={handleToggleActiveTabReadOnly}
+        handleSwitchToEditableSiblingTab={handleSwitchToEditableSiblingTab}
+        quickAccessRef={quickAccessRef}
         handleTabPointerDown={handleTabPointerDown}
         tabStripContainerRef={tabStripContainerRef}
         tabElementRefs={tabElementRefs}
@@ -16185,7 +16585,8 @@ export default function App() {
         tabDetachPreview={tabDetachPreview}
       />
 
-      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (always rendered below top bar) */}
+      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode; replaced by top-left hover 3-button stack) */}
+      {!activeIsReadOnly && (
       <RibbonToolbar
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -16434,6 +16835,18 @@ export default function App() {
         onToggleUsePrintMarginsAsDefault={handleToggleUsePrintMarginsAsDefault}
         activePrinterMarginInfo={activePrinterMarginInfo}
         onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
+      />
+      )}
+
+      <ReadOnlyToolPopdown
+        isReadOnly={activeIsReadOnly}
+        hasActiveDoc={hasActiveDoc}
+        activeTool={activeTool}
+        columnSelectMode={columnSelectMode}
+        onSelectTool={handleSelectTool}
+        onSelectColumnMode={handleSelectColumnMode}
+        quickAccessRef={quickAccessRef}
+        viewportRef={viewportRef}
       />
 
       {generalSettings.permanentInsertionMode &&
@@ -17034,6 +17447,7 @@ export default function App() {
                                 isPrimaryPage={pageNum === currentPage}
                                 isBlueprintMode={viewMode === 'blueprint'}
                                 isFormMode={viewMode === 'form'}
+                                isReadOnly={activeIsReadOnly}
                                 formModeOtherMarkupsMode={formModeOtherMarkupsMode}
                                 onAutoUnlockOtherMarkupsForTool={maybeAutoUnlockNonFormMarkups}
                                 formModeEditTrigger={formModeEditTrigger}
@@ -17587,6 +18001,20 @@ export default function App() {
               ? `${selectedAnnotationIds.length} annotations`
               : contextMenu.typeLabel}
           </div>
+          {activeIsReadOnly ? (
+            <button
+              type="button"
+              onClick={() => {
+                performCopyOrCut(false);
+                setContextMenu(null);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy</span>
+            </button>
+          ) : (
+            <>
           {viewMode === 'form' &&
             selectedAnnotationIds.length <= 1 &&
             isFormFieldType(contextMenu.annotType) && (
@@ -17671,13 +18099,15 @@ export default function App() {
             <Trash2 className="w-3.5 h-3.5" />
             <span>Delete</span>
           </button>
+            </>
+          )}
             </div>
           )}
         </OverlayPortal>
       )}
 
       {/* RIGHT-CLICK PAGE CONTEXT MENU (PASTE & NAVIGATION ACTIONS) */}
-      {pageContextMenu && (clipboard || canGoBack) && (
+      {pageContextMenu && ((!activeIsReadOnly && Boolean(clipboard)) || canGoBack) && (
         <OverlayPortal id="page-context-menu">
           {({ zIndex, bringToFront }) => (
             <div
@@ -17689,7 +18119,7 @@ export default function App() {
               <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100">
                 Page {pageContextMenu.pageNumber}
               </div>
-              {clipboard && (
+              {!activeIsReadOnly && clipboard && (
                 <>
                   <button
                     type="button"
@@ -17721,7 +18151,7 @@ export default function App() {
                   )}
                 </>
               )}
-              {clipboard && canGoBack && (
+              {!activeIsReadOnly && clipboard && canGoBack && (
                 <div className="my-1 border-t border-slate-100" />
               )}
               {canGoBack && (
@@ -17762,77 +18192,260 @@ export default function App() {
       {/* RIGHT-CLICK PDF LINK CONTEXT MENU */}
       {linkContextMenu && (
         <OverlayPortal id="link-context-menu">
-          {({ zIndex, bringToFront }) => (
-            <div
-              data-link-context-menu="true"
-              onPointerDownCapture={bringToFront}
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{ left: linkContextMenu.x, top: linkContextMenu.y, zIndex }}
-              className="fixed w-62 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
-            >
-              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100 truncate">
-                {linkContextMenu.sheetNumber
-                  ? `Link · Page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
-                  : `Link · Page ${linkContextMenu.targetPage}`}
+          {({ zIndex, bringToFront }) => {
+            const { link } = linkContextMenu;
+            const isUri = isUriPageLink(link);
+            const uriValue = isUri ? link.uri : '';
+            const uriAllowed = isUri ? isAllowedExternalUri(uriValue) : false;
+            return (
+              <div
+                data-link-context-menu="true"
+                onPointerDownCapture={bringToFront}
+                onMouseDown={(e) => e.stopPropagation()}
+                style={{ left: linkContextMenu.x, top: linkContextMenu.y, zIndex }}
+                className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
+              >
+                {isUri ? (
+                  <>
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100 truncate">
+                      {uriAllowed
+                        ? formatUriHoverLabel(uriValue)
+                        : `Blocked Link (${getUriSchemeLabel(uriValue)})`}
+                    </div>
+                    {uriAllowed ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLinkContextMenu(null);
+                          handleOpenExternalUri(uriValue);
+                        }}
+                        className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        <span>Open link in browser</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLinkContextMenu(null);
+                          setBlockedLinkCopied(false);
+                          setBlockedLinkModalUri(uriValue);
+                        }}
+                        className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-amber-50 hover:text-amber-800 text-left font-medium text-amber-700"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span>Inspect blocked link…</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkContextMenu(null);
+                        if (navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(uriValue).then(
+                            () => showToast('Link address copied'),
+                            () => showToast('Could not copy link address')
+                          );
+                        }
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    >
+                      <Copy className="w-3.5 h-3.5 shrink-0" />
+                      <span>Copy link address</span>
+                    </button>
+                  </>
+                ) : isGotoPageLink(link) ? (
+                  <>
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100 truncate">
+                      {linkContextMenu.sheetNumber
+                        ? `Link · Page ${link.targetPage} (${linkContextMenu.sheetNumber})`
+                        : `Link · Page ${link.targetPage}`}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { targetPage, targetYNorm } = link;
+                        setLinkContextMenu(null);
+                        jumpToPage(targetPage, {
+                          historyLabel: 'Link Jump',
+                          targetYNorm,
+                        });
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {linkContextMenu.sheetNumber
+                            ? `Go to Page ${link.targetPage} (${linkContextMenu.sheetNumber})`
+                            : `Go to Page ${link.targetPage}`}
+                        </span>
+                      </span>
+                      <span className="text-[10px] font-normal text-slate-400 shrink-0">Click</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { targetPage, targetYNorm } = link;
+                        const { sheetNumber } = linkContextMenu;
+                        setLinkContextMenu(null);
+                        if (activeDocTabId) {
+                          setLinkPreviewState({
+                            tabId: activeDocTabId,
+                            targetPage,
+                            targetYNorm,
+                            sheetLabel: sheetNumber ?? null,
+                            launchNonce: Date.now(),
+                          });
+                        }
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      <span>Open in preview window</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const { targetPage, targetYNorm } = link;
+                        setLinkContextMenu(null);
+                        handleOpenLinkInNewReadOnlyTab(targetPage, targetYNorm);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    >
+                      <Lock className="w-3.5 h-3.5 shrink-0" />
+                      <span>Open in new tab (Read-Only)</span>
+                    </button>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLinkContextMenu(null);
+                        triggerPreviousViewSpotlight('manual', previousViewPage);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium text-slate-600"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Where&apos;s Previous View?</span>
+                    </button>
+                  </>
+                ) : null}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  const { targetPage, targetYNorm } = linkContextMenu;
-                  setLinkContextMenu(null);
-                  jumpToPage(targetPage, {
-                    historyLabel: 'Link Jump',
-                    targetYNorm,
-                  });
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {linkContextMenu.sheetNumber
-                      ? `Go to Page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
-                      : `Go to Page ${linkContextMenu.targetPage}`}
-                  </span>
-                </span>
-                <span className="text-[10px] font-normal text-slate-400 shrink-0">Click</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const { targetPage, targetYNorm, sheetNumber } = linkContextMenu;
-                  setLinkContextMenu(null);
-                  if (activeDocTabId) {
-                    setLinkPreviewState({
-                      tabId: activeDocTabId,
-                      targetPage,
-                      targetYNorm,
-                      sheetLabel: sheetNumber ?? null,
-                      launchNonce: Date.now(),
-                    });
-                  }
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-              >
-                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                <span>Open in preview window</span>
-              </button>
-              <div className="my-1 border-t border-slate-100" />
-              <button
-                type="button"
-                onClick={() => {
-                  setLinkContextMenu(null);
-                  triggerPreviousViewSpotlight('manual', previousViewPage);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium text-slate-600"
-              >
-                <HelpCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>Where&apos;s Previous View?</span>
-              </button>
-            </div>
-          )}
+            );
+          }}
         </OverlayPortal>
       )}
+
+      {/* SAFE BLOCKED EXTERNAL LINK MODAL (strictly plain-text URI rendering) */}
+      <OverlayPortal id="blocked-link-modal" open={blockedLinkModalUri !== null}>
+        {({ zIndex, bringToFront }) =>
+          blockedLinkModalUri !== null ? (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="blocked-link-modal-title"
+              onPointerDownCapture={bringToFront}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) {
+                  setBlockedLinkModalUri(null);
+                }
+              }}
+              style={{ zIndex }}
+              className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div
+                onMouseDown={(e) => e.stopPropagation()}
+                className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-left"
+              >
+                <div className="px-4 py-3 bg-amber-50/90 border-b border-amber-200/80 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                    <h2
+                      id="blocked-link-modal-title"
+                      className="text-sm font-semibold text-slate-900 truncate"
+                    >
+                      Blocked Link ({getUriSchemeLabel(blockedLinkModalUri)})
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close blocked link dialog"
+                    onClick={() => setBlockedLinkModalUri(null)}
+                    className="p-1 rounded text-slate-500 hover:text-slate-800 hover:bg-amber-100/70 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="p-4 space-y-3">
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    Non-web links (such as <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">file:</code>,{' '}
+                    <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">javascript:</code>, or{' '}
+                    <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">data:</code>) are blocked
+                    automatically because they can execute commands or access local files. Only{' '}
+                    <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">https://</code>,{' '}
+                    <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">http://</code>, and{' '}
+                    <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">mailto:</code> links can open directly.
+                  </p>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="blocked-link-raw-uri"
+                      className="block text-[11px] font-semibold text-slate-600"
+                    >
+                      Raw link target (plain text, read-only)
+                    </label>
+                    <textarea
+                      id="blocked-link-raw-uri"
+                      readOnly
+                      rows={3}
+                      value={sanitizeUriForPlainTextDisplay(blockedLinkModalUri)}
+                      className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-800 resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/40 select-all"
+                    />
+                  </div>
+                </div>
+                <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-emerald-700 font-medium inline-flex items-center gap-1 min-h-[16px]">
+                    {blockedLinkCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                        <span>Link copied</span>
+                      </>
+                    ) : null}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const safeText = sanitizeUriForPlainTextDisplay(blockedLinkModalUri);
+                        if (navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(safeText).then(
+                            () => {
+                              setBlockedLinkCopied(true);
+                              window.setTimeout(() => setBlockedLinkCopied(false), 1800);
+                            },
+                            () => showToast('Could not copy link.')
+                          );
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBlockedLinkModalUri(null)}
+                      className="px-3 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-white transition-colors"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : null
+        }
+      </OverlayPortal>
 
       {/* Previous View "Where's Previous View?" Spotlight & Post-Link-Jump Micro-Hint */}
       {previousViewSpotlight && (
@@ -18767,6 +19380,7 @@ export default function App() {
                 targetYNorm: yNorm,
               });
             }}
+            onOpenExternalUri={handleOpenExternalUri}
             onClose={() => setLinkPreviewState(null)}
           />
         )}

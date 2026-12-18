@@ -7,6 +7,7 @@ import {
   FileText,
   FolderOpen,
   Loader2,
+  Lock,
   Plus,
   Printer,
   RotateCcw,
@@ -66,6 +67,12 @@ export interface TopHeaderAndTabStripProps {
   handleCloseOtherTabs: (keepTabId: string) => void;
   handleCloseTabsToRight: (anchorTabId: string) => void;
   handleSelectTabViewMode: (nextMode: DocumentViewMode) => void;
+  activeIsReadOnly?: boolean;
+  activeIsDuplicateReadOnlyClone?: boolean;
+  editableSiblingTabIdForActive?: string | null;
+  handleToggleActiveTabReadOnly?: () => void;
+  handleSwitchToEditableSiblingTab?: () => void;
+  quickAccessRef?: React.RefObject<HTMLDivElement | null>;
   handleTabPointerDown: (e: React.PointerEvent<HTMLDivElement>, tabId: string) => void;
   tabStripContainerRef: React.MutableRefObject<HTMLDivElement | null>;
   tabElementRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
@@ -163,6 +170,12 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     handleCloseOtherTabs,
     handleCloseTabsToRight,
     handleSelectTabViewMode,
+    activeIsReadOnly = false,
+    activeIsDuplicateReadOnlyClone = false,
+    editableSiblingTabIdForActive = null,
+    handleToggleActiveTabReadOnly,
+    handleSwitchToEditableSiblingTab,
+    quickAccessRef,
     handleTabPointerDown,
     tabStripContainerRef,
     tabElementRefs,
@@ -364,7 +377,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
       const isBlueprintTab = tabViewMode === 'blueprint';
       const isFormTab = tabViewMode === 'form';
-      const isDirty = Boolean(dirtyTabIds[tab.id]);
+      const isReadOnlyTab = isActive ? activeIsReadOnly : Boolean(tab.isReadOnly);
+      const isDirty = !isReadOnlyTab && Boolean(dirtyTabIds[tab.id]);
       const isOpenElsewhere = Boolean(
         tab.filePath && openElsewherePaths.has(tab.filePath.trim().toLowerCase())
       );
@@ -376,6 +390,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         20 +
         22 +
         (isDirty ? 10 : 0) +
+        (isReadOnlyTab ? 58 : 0) +
         (isActive && isBlueprintTab ? 28 : isActive && isFormTab ? 40 : 0) +
         (isOpenElsewhere ? 78 : 0) +
         8;
@@ -428,6 +443,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     docTabs,
     activeDocTabId,
     viewMode,
+    activeIsReadOnly,
     dirtyTabIds,
     openElsewherePaths,
     generalSettings.tabWidthByFilename,
@@ -481,7 +497,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         className="relative h-[36px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 border-b border-slate-800"
       >
         {/* Far-Left Compact Quick Access Toolbar (Save through Print) */}
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div ref={quickAccessRef} className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             disabled={
@@ -492,7 +508,9 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             }
             onClick={() => void handleSavePdf()}
             title={
-              saveUiState?.phase === 'saving'
+              activeIsReadOnly
+                ? 'Read-Only tab — use Save As to save a copy'
+                : saveUiState?.phase === 'saving'
                 ? 'Saving…'
                 : saveUiState?.phase === 'saved'
                 ? 'Saved'
@@ -500,7 +518,9 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             }
             aria-label="Save"
             className={`flex items-center justify-center w-[26px] h-[26px] p-0.5 rounded transition-colors disabled:opacity-40 disabled:hover:bg-transparent shrink-0 ${
-              isFormMode
+              activeIsReadOnly
+                ? 'text-slate-500 hover:bg-slate-800/60 hover:text-slate-300'
+                : isFormMode
                 ? 'text-indigo-200 hover:bg-indigo-600/35 hover:text-indigo-100'
                 : 'text-slate-200 hover:bg-slate-800 hover:text-white'
             }`}
@@ -550,7 +570,11 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
             undoStack={undoStackForControls}
             redoStack={redoStackForControls}
             currentAnnotations={annotations}
-            disabled={isBusy || Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])}
+            disabled={
+              activeIsReadOnly ||
+              isBusy ||
+              Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId])
+            }
             onUndoSteps={handleUndoSteps}
             onRedoSteps={handleRedoSteps}
           />
@@ -624,7 +648,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   (hasBlueprintPageDimensions(tab.pageDimensions) ? 'blueprint' : 'default');
               const isBlueprintTab = tabViewMode === 'blueprint';
               const isFormTab = tabViewMode === 'form';
-              const isDirty = Boolean(dirtyTabIds[tab.id]);
+              const isReadOnlyTab = isActive ? activeIsReadOnly : Boolean(tab.isReadOnly);
+              const isDirty = !isReadOnlyTab && Boolean(dirtyTabIds[tab.id]);
               const isOpenElsewhere = Boolean(
                 tab.filePath && openElsewherePaths.has(tab.filePath.trim().toLowerCase())
               );
@@ -634,16 +659,20 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               const isMicroTab = tabWidthPx < 44;
               const isCompactTab = tabWidthPx >= 44 && tabWidthPx < 64;
               const showFullElsewhereBadge = isOpenElsewhere && tabWidthPx >= 175;
+              const showFullReadOnlyBadge = isReadOnlyTab && tabWidthPx >= 140;
               const isDraggingThis = tabDragVisual?.tabId === tab.id;
               const isDetachingThis = isDraggingThis && Boolean(tabDragVisual?.isDetaching);
               const dragOffsetX = isDraggingThis ? tabDragVisual.offsetX : 0;
               const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
+              const modeSuffix = `${
+                isBlueprintTab ? 'Blueprint Mode' : isFormTab ? 'Form Mode' : 'Default Mode'
+              }${isReadOnlyTab ? ' · Read-Only' : ''}`;
               const tabTooltip = isOpenElsewhere
                 ? openElsewhereTooltip
                 : isActive
-                ? `${tooltipBase}\nClick to switch view mode (${
-                    isBlueprintTab ? 'Blueprint Mode' : isFormTab ? 'Form Mode' : 'Default Mode'
-                  })`
+                ? `${tooltipBase}\nClick to switch view mode (${modeSuffix})`
+                : isReadOnlyTab
+                ? `${tooltipBase}\nRead-Only tab`
                 : tooltipBase;
 
               return (
@@ -856,6 +885,32 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           />
                         </span>
                       ) : null}
+                      {showFullReadOnlyBadge ? (
+                        <span
+                          title="Read-Only tab — ribbon hidden; hover top-left for Hand / Text / Annot tools"
+                          aria-label="Read-Only"
+                          className={`inline-flex items-center gap-0.5 px-1 py-0 rounded text-[9px] font-semibold leading-[14px] whitespace-nowrap shrink-0 border ${
+                            isActive
+                              ? 'bg-slate-200/80 text-slate-700 border-slate-300'
+                              : 'bg-slate-700/80 text-slate-300 border-slate-600'
+                          }`}
+                        >
+                          <Lock className="w-2.5 h-2.5 shrink-0" />
+                          <span>Read-Only</span>
+                        </span>
+                      ) : isReadOnlyTab && !isCompactTab ? (
+                        <span
+                          title="Read-Only tab"
+                          aria-label="Read-Only"
+                          className="inline-flex items-center justify-center shrink-0"
+                        >
+                          <Lock
+                            className={`w-3 h-3 shrink-0 ${
+                              isActive ? 'text-slate-500' : 'text-slate-400'
+                            }`}
+                          />
+                        </span>
+                      ) : null}
                       {isActive && isBlueprintTab && !isCompactTab && (
                         <span
                           title="Blueprint Mode active"
@@ -971,9 +1026,15 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         type="button"
                         role="menuitemradio"
                         aria-checked={viewMode === 'form'}
-                        onClick={() => handleSelectTabViewMode('form')}
+                        disabled={activeIsReadOnly}
+                        onClick={() => {
+                          if (activeIsReadOnly) return;
+                          handleSelectTabViewMode('form');
+                        }}
                         className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
-                          viewMode === 'form'
+                          activeIsReadOnly
+                            ? 'opacity-45 cursor-not-allowed text-slate-400'
+                            : viewMode === 'form'
                             ? 'bg-indigo-50 text-slate-900'
                             : 'text-slate-700 hover:bg-slate-50'
                         }`}
@@ -986,10 +1047,77 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                             Form Mode
                           </span>
                           <span className="block text-[11px] text-slate-500 leading-snug">
-                            Create, move &amp; configure interactive form fields
+                            {activeIsReadOnly
+                              ? 'Unavailable while Read-Only is enabled'
+                              : 'Create, move & configure interactive form fields'}
                           </span>
                         </span>
                       </button>
+
+                      <div className="my-1 border-t border-slate-100" />
+                      <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                        Editing Lock
+                      </div>
+
+                      {activeIsDuplicateReadOnlyClone && editableSiblingTabIdForActive ? (
+                        <div className="px-2.5 py-1.5 space-y-1.5">
+                          <div className="flex items-start gap-2 text-slate-700">
+                            <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-slate-500">
+                              <Lock className="w-3.5 h-3.5" />
+                            </span>
+                            <span className="min-w-0">
+                              <span className="block text-xs font-semibold text-slate-900">
+                                Read-Only (Locked)
+                              </span>
+                              <span className="block text-[11px] text-slate-500 leading-snug">
+                                Already open for editing in another tab so both cannot overwrite the same file.
+                              </span>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setTabModeMenu(null);
+                              handleSwitchToEditableSiblingTab?.();
+                            }}
+                            className="w-full px-2 py-1.5 rounded text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors text-center"
+                          >
+                            Switch to editable tab
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={activeIsReadOnly}
+                          onClick={() => {
+                            setTabModeMenu(null);
+                            handleToggleActiveTabReadOnly?.();
+                          }}
+                          className={`w-full flex items-start gap-2 px-2.5 py-1.5 text-left transition-colors ${
+                            activeIsReadOnly
+                              ? 'bg-slate-100 text-slate-900'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 mt-0.5 flex items-center justify-center shrink-0 text-slate-700">
+                            {activeIsReadOnly ? (
+                              <Check className="w-3.5 h-3.5 text-blue-600" />
+                            ) : (
+                              <Lock className="w-3.5 h-3.5 text-slate-400" />
+                            )}
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-slate-900">
+                              Read-Only
+                            </span>
+                            <span className="block text-[11px] text-slate-500 leading-snug">
+                              Hide ribbon, lock edits &amp; keep hover tool switcher
+                            </span>
+                          </span>
+                        </button>
+                      )}
                     </div>
                   ) : null
               }

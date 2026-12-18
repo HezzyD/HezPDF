@@ -71,6 +71,8 @@ export interface StoredTabState {
   viewMode?: DocumentViewMode;
   viewModeUserOverridden?: boolean;
   previousViewMode?: 'default' | 'blueprint';
+  isReadOnly?: boolean;
+  isDuplicateReadOnlyClone?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -194,6 +196,8 @@ export function extractTabStateForStorage(
     viewMode: tab.viewMode,
     viewModeUserOverridden: tab.viewModeUserOverridden,
     previousViewMode: tab.previousViewMode,
+    ...(tab.isReadOnly ? { isReadOnly: true } : {}),
+    ...(tab.isDuplicateReadOnlyClone ? { isDuplicateReadOnlyClone: true } : {}),
     createdAt: tab.createdAt,
     updatedAt: tab.updatedAt,
   };
@@ -440,6 +444,8 @@ export async function loadPersistedWorkspace(
               st.previousViewMode === 'default' || st.previousViewMode === 'blueprint'
                 ? st.previousViewMode
                 : undefined,
+            ...(st.isReadOnly ? { isReadOnly: true } : {}),
+            ...(st.isDuplicateReadOnlyClone ? { isDuplicateReadOnlyClone: true } : {}),
             createdAt: st.createdAt || Date.now(),
             updatedAt: st.updatedAt || Date.now(),
           });

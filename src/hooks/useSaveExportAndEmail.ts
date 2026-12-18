@@ -27,6 +27,8 @@ import {
 import { resolveOutputPdfFilename } from '../utils/settingsPersistence';
 import { buildIncrementalHezSavePayload, exportPdfWithHezProject } from '../utils/hezProject';
 import { pageRenderCache } from '../utils/pageRenderCache';
+import { clearPageDataHubRevision } from '../utils/pageDataHub';
+import { clearBlueprintSheetMetaCache } from '../utils/blueprintSheetIndex';
 import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
 import { normalizeImportedPageGroups, remapRecordOnPageMap } from '../utils/pageGroups';
@@ -150,6 +152,7 @@ export interface UseSaveExportAndEmailParams {
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
   rustStructuralDirtySinceSaveRef?: React.MutableRefObject<Set<string>>;
+  isReadOnlyRef?: React.MutableRefObject<boolean>;
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
@@ -285,6 +288,7 @@ export function useSaveExportAndEmail({
   awaitTabSanitizationIfPending,
   ensureTabBytesSyncedFromRust,
   rustStructuralDirtySinceSaveRef,
+  isReadOnlyRef,
   setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
@@ -2262,6 +2266,10 @@ export function useSaveExportAndEmail({
     const tabId = activeDocTabId;
     const desktop = getDesktopBridge();
     const activeTab = docTabsRef.current.find((t) => t.id === tabId);
+    if (isReadOnlyRef?.current || activeTab?.isReadOnly) {
+      showToast('Read-Only tab — use Save As to save a copy');
+      return { saved: false };
+    }
     const isDirty = Boolean(dirtyTabIdsRef.current[tabId]);
     const hasExplicitFlattenOption = options?.flattenFormFields !== undefined;
     const hasDesktopInPlaceTarget = Boolean(desktop?.saveFileInPlace && activeTab?.filePath);
@@ -2291,6 +2299,80 @@ export function useSaveExportAndEmail({
       setIsBusy(true);
       beginSaveUi(outName);
       const stepLogs: string[] = [];
+      let releasedReadOnlySiblings: Array<{ id: string; filePath: string }> = [];
+      let inPlaceWriteSucceeded = false;
+
+      const releaseReadOnlySiblingHandlesForPath = async (
+        targetPath: string
+      ): Promise<Array<{ id: string; filePath: string }>> => {
+        const normTarget = targetPath.trim().toLowerCase();
+        if (!normTarget) return [];
+        const siblings = docTabsRef.current
+          .filter(
+            (t) =>
+              t.id !== tabId &&
+              Boolean(t.isReadOnly) &&
+              Boolean(t.filePath) &&
+              t.filePath!.trim().toLowerCase() === normTarget
+          )
+          .map((t) => ({ id: t.id, filePath: t.filePath!.trim() }));
+        for (const sib of siblings) {
+          pageRenderCache.unregisterPdfiumDocument(sib.id);
+          if (desktop.unregisterPdfDoc) {
+            try {
+              await desktop.unregisterPdfDoc(sib.id);
+            } catch {
+              // ignore unregister errors before write
+            }
+          }
+        }
+        return siblings;
+      };
+
+      const reregisterReadOnlySiblingHandles = async (
+        siblings: Array<{ id: string; filePath: string }>,
+        didWriteSucceed: boolean
+      ) => {
+        if (siblings.length === 0) return;
+        const nextRevBySiblingId: Record<string, number> = {};
+        for (const sib of siblings) {
+          try {
+            if (didWriteSucceed) {
+              pageRenderCache.invalidateTab(sib.id);
+            }
+            const nextRev = pageRenderCache.getTabRevision(sib.id);
+            if (didWriteSucceed) {
+              clearPageDataHubRevision(sib.id, nextRev);
+              clearBlueprintSheetMetaCache(sib.id);
+            }
+            await pageRenderCache.registerPdfiumDocument({
+              docKey: sib.id,
+              revision: nextRev,
+              filePath: sib.filePath,
+              useDiskPath: true,
+            });
+            if (didWriteSucceed) {
+              nextRevBySiblingId[sib.id] = nextRev;
+            }
+          } catch (reErr) {
+            console.warn(
+              `[HezPDF] Failed to re-register Read-Only sibling tab ${sib.id} after save:`,
+              reErr
+            );
+          }
+        }
+        const updatedIds = Object.keys(nextRevBySiblingId);
+        if (updatedIds.length > 0) {
+          setDocTabs((prevTabs) =>
+            prevTabs.map((t) =>
+              t.id in nextRevBySiblingId
+                ? { ...t, pdfDocRevision: nextRevBySiblingId[t.id] }
+                : t
+            )
+          );
+        }
+      };
+
       try {
         const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
         const syncedBytes = ensureTabBytesSyncedFromRust
@@ -2320,6 +2402,10 @@ export function useSaveExportAndEmail({
           (hasLastSavedRecord
             ? freshBytes !== lastSavedBytes
             : !hasNeverMutatedPdfBytesSinceOpen);
+
+        // Release any Read-Only sibling PDFium handles for the same file path before writing
+        // so Windows never encounters a file-lock error during in-place save.
+        releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(targetFilePath);
 
         // Fast Rust incremental save path for annotation/metadata edits (with automatic full JS fallback)
         if (
@@ -2413,6 +2499,7 @@ export function useSaveExportAndEmail({
             });
 
             if (incRes?.ok === true) {
+              inPlaceWriteSucceeded = true;
               stepLogs.push(
                 `[${new Date().toISOString()}] Incremental save succeeded (${incRes.bytesAppended ?? 0} bytes appended in ${incRes.elapsedMs ?? 0}ms)`
               );
@@ -2455,6 +2542,7 @@ export function useSaveExportAndEmail({
           `[${new Date().toISOString()}] Saving in-place via desktop bridge (${activeTab.filePath})`
         );
         await desktop.saveFileInPlace(activeTab.filePath, outBytes);
+        inPlaceWriteSucceeded = true;
         recordTabSaveSnapshot(
           tabId,
           freshBytes,
@@ -2487,6 +2575,9 @@ export function useSaveExportAndEmail({
         showToast('Failed to save PDF — opened diagnostic report.');
         return { saved: false };
       } finally {
+        if (releasedReadOnlySiblings.length > 0) {
+          await reregisterReadOnlySiblingHandles(releasedReadOnlySiblings, inPlaceWriteSucceeded);
+        }
         setIsBusy(false);
       }
     }

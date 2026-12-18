@@ -354,11 +354,13 @@ export interface UseStructuralPageOpsParams {
     valueOrUpdater: React.SetStateAction<RevDateModalState>
   ) => void;
   setRevDateLoadingPage: React.Dispatch<React.SetStateAction<number | null>>;
+  isReadOnlyRef?: React.MutableRefObject<boolean>;
 }
 
 export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   const [pageOpActivityStatus, setPageOpActivityStatus] = useState<string | null>(null);
   const {
+    isReadOnlyRef,
     activeDocTabId,
     activeDocTabIdRef,
     docTabsRef,
@@ -733,6 +735,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     position: 'before' | 'after',
     options?: { widthPt?: number; heightPt?: number }
   ): Promise<number | null> => {
+    if (isReadOnlyRef?.current) return null;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return null;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
@@ -1019,6 +1022,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     widthPt: number,
     heightPt: number
   ): Promise<boolean> => {
+    if (isReadOnlyRef?.current) return false;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return false;
     if (
       !Number.isFinite(widthPt) ||
@@ -1181,6 +1185,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   };
 
   const handleMergeExternalPdf = async (file: File, position: 'before' | 'after') => {
+    if (isReadOnlyRef?.current) return;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
@@ -1565,6 +1570,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
       detachedSourceRestore?: DetachedSourceRestoreInfo | null;
     }
   ) => {
+    if (isReadOnlyRef?.current) return;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before inserting pages.');
@@ -2208,6 +2214,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   };
 
   const handleDeletePages = async (rangeStr: string) => {
+    if (isReadOnlyRef?.current) return;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     if (activeDocTabId && deskewJobsByTab[activeDocTabId]) {
       showToast('Wait for active scan deskew to finish before deleting pages.');
@@ -3580,12 +3587,14 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
   // Page group inspection & bulk actions (exposed in Document & Snapping Settings -> Page Groups)
   const handleTogglePinPageGroup = (groupId: string) => {
+    if (isReadOnlyRef?.current) return;
     setImportedPageGroups((prev) =>
       prev.map((g) => (g.id === groupId ? { ...g, isPinned: !g.isPinned } : g))
     );
   };
 
   const handleRotatePageGroup = async (groupId: string, deltaDeg: number) => {
+    if (isReadOnlyRef?.current) return;
     const group = importedPageGroups.find((g) => g.id === groupId);
     if (!group || group.pageNumbers.length === 0) return;
     await rotatePagesInternal(
@@ -3603,6 +3612,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
   };
 
   const handleDeletePageGroup = async (groupId: string) => {
+    if (isReadOnlyRef?.current) return;
     const group = importedPageGroups.find((g) => g.id === groupId);
     if (!group || group.pageNumbers.length === 0) return;
     if (group.isPinned) {
@@ -3621,6 +3631,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
     reorderedGroups: ImportedPageGroup[],
     toastMessage: (nextGroups: ImportedPageGroup[]) => string
   ) => {
+    if (isReadOnlyRef?.current) return;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     const prevTotal = Math.max(1, numPages);
     const newOrderOldPages: number[] = [];
@@ -4083,6 +4094,7 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
 
   // Flatten all annotations into PDF binary
   const handleFlattenDocument = async () => {
+    if (isReadOnlyRef?.current) return;
     if ((!pdfBytes && !(activeDocTabId && numPages > 0)) || annotations.length === 0) return;
     setIsBusy(true);
     try {

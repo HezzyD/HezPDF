@@ -1,5 +1,6 @@
 import type { SavedWindowBounds } from '../types/pdf';
 import type { PdfSizeBreakdown } from './pdfCompressionCore';
+import { isAllowedExternalUri } from './pdfLinkUtils';
 export type { SavedWindowBounds };
 
 export interface DesktopOpenedFile {
@@ -214,12 +215,14 @@ export interface DesktopPageVectorLinesResult {
 }
 
 export interface DesktopPageLink {
+  kind?: 'goto' | 'uri';
   x: number;
   y: number;
   width: number;
   height: number;
-  targetPage: number;
+  targetPage?: number;
   targetYNorm?: number;
+  uri?: string;
 }
 
 export interface DesktopPageLinksResult {
@@ -569,6 +572,7 @@ export interface HezPdfDesktopBridge {
   showTabDetachGhost?: (fileName: string) => Promise<void>;
   showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
+  openExternalUrl?: (url: string) => Promise<void>;
 }
 
 export type DesktopBridge = HezPdfDesktopBridge;
@@ -1098,6 +1102,31 @@ export async function extractPageLinks(args: {
   } catch {
     return null;
   }
+}
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (!isAllowedExternalUri(url)) {
+    return false;
+  }
+  const trimmed = url.trim();
+  const desktop = getDesktopBridge();
+  if (desktop) {
+    if (typeof desktop.openExternalUrl === 'function') {
+      try {
+        await desktop.openExternalUrl(trimmed);
+        return true;
+      } catch (err) {
+        console.warn('Desktop openExternalUrl failed:', err);
+        return false;
+      }
+    }
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  return false;
 }
 
 let cachedDesktopPrinters: DesktopPrinterInfo[] | null = null;

@@ -633,7 +633,29 @@ export function fetchPageLinksViaDesktop(
         !Number.isFinite(link.width) ||
         !Number.isFinite(link.height) ||
         link.width <= 0 ||
-        link.height <= 0 ||
+        link.height <= 0
+      ) {
+        continue;
+      }
+      const clampedRect = {
+        x: Math.max(0, Math.min(1, link.x)),
+        y: Math.max(0, Math.min(1, link.y)),
+        width: Math.max(0, Math.min(1, link.width)),
+        height: Math.max(0, Math.min(1, link.height)),
+      };
+      if (link.kind === 'uri') {
+        const trimmedUri = typeof link.uri === 'string' ? link.uri.trim() : '';
+        if (!trimmedUri) continue;
+        sanitized.push({
+          ...clampedRect,
+          kind: 'uri',
+          uri: trimmedUri,
+        });
+        continue;
+      }
+      if (
+        (link.kind !== undefined && link.kind !== 'goto') ||
+        typeof link.targetPage !== 'number' ||
         !Number.isFinite(link.targetPage) ||
         link.targetPage < 1
       ) {
@@ -647,10 +669,8 @@ export function fetchPageLinksViaDesktop(
           ? link.targetYNorm
           : undefined;
       sanitized.push({
-        x: Math.max(0, Math.min(1, link.x)),
-        y: Math.max(0, Math.min(1, link.y)),
-        width: Math.max(0, Math.min(1, link.width)),
-        height: Math.max(0, Math.min(1, link.height)),
+        ...clampedRect,
+        kind: 'goto',
         targetPage: Math.floor(link.targetPage),
         ...(validTargetYNorm !== undefined ? { targetYNorm: validTargetYNorm } : {}),
       });
