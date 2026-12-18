@@ -3704,7 +3704,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   {entry.sheetNumber}
                                 </span>
                                 <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
-                                  p.{entry.pageNumber}
+                                  p{entry.pageNumber}
                                 </span>
                               </>
                             ) : (
@@ -3804,7 +3804,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     {entry.sheetNumber}
                                   </span>
                                   <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
-                                    p.{entry.pageNumber}
+                                    p{entry.pageNumber}
                                   </span>
                                 </>
                               ) : (

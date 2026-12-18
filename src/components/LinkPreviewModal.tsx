@@ -28,6 +28,7 @@ import {
 } from '../utils/blueprintSheetIndex';
 import { type DesktopPageLink, getDesktopBridge } from '../utils/desktopBridge';
 import { fetchPageLinksViaDesktop } from '../utils/pageDataHub';
+import { detectBlankPageViaPdfium } from '../utils/blankPageDetect';
 import {
   computeInspectZoomScale,
   pageRenderCache,
@@ -1295,30 +1296,26 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
               const pxW = link.width * renderedW;
               const pxH = link.height * renderedH;
               const isWideOrTextLink = pxW / Math.max(1, pxH) >= 1.8 || pxH <= 32;
+              const baselineOffsetPx = Math.min(5, Math.max(1, Math.round(pxH * 0.16)));
               const isHovered = hoveredPdfLinkPill?.idx === idx;
               const showRestCue = !isBlueprintMode;
 
               const cueStyle: React.CSSProperties = isWideOrTextLink
                 ? isHovered
                   ? {
-                      borderBottom: '1.5px solid rgba(37, 99, 235, 0.85)',
                       backgroundColor: 'rgba(37, 99, 235, 0.12)',
                       borderRadius: '2px',
                     }
-                  : showRestCue
-                    ? {
-                        borderBottom: '1px dotted rgba(37, 99, 235, 0.45)',
-                      }
-                    : {}
+                  : {}
                 : isHovered
                   ? {
-                      border: '1px solid rgba(37, 99, 235, 0.78)',
+                      border: '2.5px solid rgba(37, 99, 235, 0.85)',
                       backgroundColor: 'rgba(37, 99, 235, 0.10)',
                       borderRadius: '3px',
                     }
                   : showRestCue
                     ? {
-                        border: '1px solid rgba(37, 99, 235, 0.28)',
+                        border: '1.5px solid rgba(37, 99, 235, 0.34)',
                         borderRadius: '3px',
                       }
                     : {
@@ -1329,7 +1326,7 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                 <div
                   key={`${pageNum}-preview-link-${idx}-${link.targetPage}`}
                   role="link"
-                  aria-label={`Preview page ${link.targetPage}`}
+                  aria-label={`Preview Page ${link.targetPage}`}
                   data-preview-link-target-page={link.targetPage}
                   onPointerEnter={(e) => {
                     if (isPanning) return;
@@ -1339,8 +1336,8 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                         link.targetPage
                       )?.sheetNumber ?? null;
                     const label = destSheet
-                      ? `→ ${destSheet} (p. ${link.targetPage})`
-                      : `→ p. ${link.targetPage}`;
+                      ? `${destSheet} (Page ${link.targetPage})`
+                      : `Page ${link.targetPage}`;
                     setHoveredPdfLinkPill({
                       idx,
                       targetPage: link.targetPage,
@@ -1362,7 +1359,20 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
                     height: `${link.height * 100}%`,
                     ...cueStyle,
                   }}
-                />
+                >
+                  {isWideOrTextLink && (isHovered || showRestCue) && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute left-0 right-0"
+                      style={{
+                        bottom: `${baselineOffsetPx}px`,
+                        borderBottom: isHovered
+                          ? '2.5px solid rgba(37, 99, 235, 0.88)'
+                          : '1.5px dotted rgba(37, 99, 235, 0.50)',
+                      }}
+                    />
+                  )}
+                </div>
               );
             })}
           </div>
@@ -1729,6 +1739,104 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     const [isPanning, setIsPanning] = useState<boolean>(false);
     const [clearHoverTrigger, setClearHoverTrigger] = useState<number>(0);
 
+    // Non-destructive blank-page notice in Link Preview (Default mode, desktop PDFium only)
+    const [blankPageNotice, setBlankPageNotice] = useState<{
+      tabId: string;
+      revision: number;
+      pageNumber: number;
+      nextPageNumber: number;
+    } | null>(null);
+    const blankPageCheckTokenRef = useRef<number>(0);
+    const blankPageCheckTimerRef = useRef<number | null>(null);
+    const openRef = useRef<boolean>(open);
+    openRef.current = open;
+    const isBlueprintModeRef = useRef<boolean>(isBlueprintMode);
+    isBlueprintModeRef.current = isBlueprintMode;
+    const tabIdRef = useRef<string>(tabId);
+    tabIdRef.current = tabId;
+    const docRevisionRef = useRef<number>(docRevision);
+    docRevisionRef.current = docRevision;
+
+    const dismissBlankPageNotice = useCallback(() => {
+      blankPageCheckTokenRef.current += 1;
+      if (blankPageCheckTimerRef.current !== null) {
+        window.clearTimeout(blankPageCheckTimerRef.current);
+        blankPageCheckTimerRef.current = null;
+      }
+      setBlankPageNotice(null);
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        blankPageCheckTokenRef.current += 1;
+        if (blankPageCheckTimerRef.current !== null) {
+          window.clearTimeout(blankPageCheckTimerRef.current);
+          blankPageCheckTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const schedulePreviewBlankPageCheck = useCallback(
+      (targetPageNum: number) => {
+        dismissBlankPageNotice();
+        if (!openRef.current || isBlueprintModeRef.current) return;
+        const m = stackMetricsRef.current;
+        if (targetPageNum < 1 || targetPageNum >= m.numPages) return;
+        const activeTabId = tabIdRef.current;
+        if (!activeTabId) return;
+        const activeRev = docRevisionRef.current;
+        const desktop = getDesktopBridge();
+        if (!desktop?.renderPageRgba || !pageRenderCache.isPdfiumAvailable()) return;
+
+        const token = ++blankPageCheckTokenRef.current;
+        const isStale = () =>
+          blankPageCheckTokenRef.current !== token ||
+          !openRef.current ||
+          isBlueprintModeRef.current ||
+          tabIdRef.current !== activeTabId ||
+          docRevisionRef.current !== activeRev ||
+          currentPageRef.current !== targetPageNum;
+
+        blankPageCheckTimerRef.current = window.setTimeout(() => {
+          blankPageCheckTimerRef.current = null;
+          if (isStale()) return;
+
+          void (async () => {
+            const curMetrics = stackMetricsRef.current;
+            const dim =
+              targetPageNum >= 1 && targetPageNum <= curMetrics.numPages
+                ? {
+                    width: curMetrics.pageWidths[targetPageNum - 1],
+                    height: curMetrics.pageHeights[targetPageNum - 1],
+                  }
+                : null;
+            const fallbackDim =
+              curMetrics.numPages >= 1
+                ? { width: curMetrics.pageWidths[0], height: curMetrics.pageHeights[0] }
+                : null;
+
+            const isBlank = await detectBlankPageViaPdfium({
+              tabId: activeTabId,
+              revision: activeRev,
+              pageNumber: targetPageNum,
+              pageDimensions: dim,
+              fallbackDimensions: fallbackDim,
+              isStale,
+            });
+            if (!isBlank || isStale()) return;
+
+            setBlankPageNotice({
+              tabId: activeTabId,
+              revision: activeRev,
+              pageNumber: targetPageNum,
+              nextPageNumber: targetPageNum + 1,
+            });
+          })();
+        }, 140);
+      },
+      [dismissBlankPageNotice]
+    );
+
     const handleLoadingChange = useCallback((pageNum: number, loading: boolean) => {
       setLoadingPages((prev) => {
         const has = prev.has(pageNum);
@@ -1794,6 +1902,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     useLayoutEffect(() => {
       if (!open) {
         lastLaunchKeyRef.current = '';
+        dismissBlankPageNotice();
         return;
       }
       // Consume self-reported page updates caused by continuous scrolling/internal navigation
@@ -1832,7 +1941,32 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       setIsMinimized(false);
       activeZInspectRef.current = null;
       lockedZInspectReturnRef.current = null;
-    }, [open, safeTargetPage, targetYNorm, launchNonce, effectiveDocKey, docRevision, activeBounds.width, activeBounds.height]);
+      schedulePreviewBlankPageCheck(safeTargetPage);
+    }, [
+      open,
+      safeTargetPage,
+      targetYNorm,
+      launchNonce,
+      effectiveDocKey,
+      docRevision,
+      activeBounds.width,
+      activeBounds.height,
+      dismissBlankPageNotice,
+      schedulePreviewBlankPageCheck,
+    ]);
+
+    useEffect(() => {
+      if (!blankPageNotice) return;
+      if (
+        !open ||
+        isBlueprintMode ||
+        tabId !== blankPageNotice.tabId ||
+        docRevision !== blankPageNotice.revision ||
+        currentPage !== blankPageNotice.pageNumber
+      ) {
+        setBlankPageNotice(null);
+      }
+    }, [blankPageNotice, open, isBlueprintMode, tabId, docRevision, currentPage]);
 
     // Sync currentPage from viewport center as user scrolls/pans/zooms continuously
     const syncCurrentPageFromView = useCallback((view: PreviewViewState, hH: number) => {
@@ -2503,6 +2637,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       (destPageRaw: number, destYNorm?: number, overrideZoom?: number, overrideCenterPtX?: number) => {
         const m = stackMetricsRef.current;
         const destPage = clamp(Math.round(destPageRaw || 1), 1, m.numPages);
+        dismissBlankPageNotice();
         activeZInspectRef.current = null;
         lockedZInspectReturnRef.current = null;
         setClearHoverTrigger((c) => c + 1);
@@ -2524,7 +2659,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         pendingSelfReportedPageRef.current = destPage;
         onChangePageRef.current(destPage);
       },
-      []
+      [dismissBlankPageNotice]
     );
 
     const handleNavigateNestedLink = useCallback(
@@ -2550,9 +2685,11 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
             ? next.slice(next.length - MAX_PREVIEW_BACK_STACK)
             : next;
         });
-        navigateToPageInPreview(destPageRaw, destYNorm);
+        const destPage = clamp(Math.round(destPageRaw || 1), 1, m.numPages);
+        navigateToPageInPreview(destPage, destYNorm);
+        schedulePreviewBlankPageCheck(destPage);
       },
-      [navigateToPageInPreview]
+      [navigateToPageInPreview, schedulePreviewBlankPageCheck]
     );
 
     const handlePreviewBack = useCallback(() => {
@@ -3025,7 +3162,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => onJumpToPage(currentPage, currentTopYNorm)}
-                      title={`Jump main view to page ${currentPage}`}
+                      title={`Jump main view to Page ${currentPage}`}
                       className="h-6 px-2 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold inline-flex items-center gap-1 shadow-sm transition-colors"
                     >
                       <ArrowUpRight className="w-3 h-3 shrink-0" />
@@ -3190,6 +3327,49 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
                   <div className="pointer-events-none absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-slate-900/65 text-white text-[10px] font-medium tabular-nums">
                     {currentPage} / {safeNumPages}
                   </div>
+
+                  {/* Non-destructive Blank-Page Notice Pill */}
+                  {blankPageNotice &&
+                    !isBlueprintMode &&
+                    tabId === blankPageNotice.tabId &&
+                    docRevision === blankPageNotice.revision &&
+                    currentPage === blankPageNotice.pageNumber && (
+                      <div className="pointer-events-none absolute top-2.5 left-0 right-0 z-30 flex justify-center px-2">
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          className="pointer-events-auto inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full bg-slate-900/92 text-white text-xs shadow-lg border border-slate-700/80 select-none max-w-full"
+                        >
+                          <span className="text-slate-200 font-medium whitespace-nowrap">
+                            Blank page ·
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextPage = blankPageNotice.nextPageNumber;
+                              dismissBlankPageNotice();
+                              navigateToPageInPreview(nextPage);
+                            }}
+                            className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            {hostSize.w < 320
+                              ? `Next (p${blankPageNotice.nextPageNumber}) →`
+                              : `Next (Page ${blankPageNotice.nextPageNumber}) →`}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={dismissBlankPageNotice}
+                            title="Dismiss blank page notice"
+                            aria-label="Dismiss blank page notice"
+                            className="p-0.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-700/80 transition-colors cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 
