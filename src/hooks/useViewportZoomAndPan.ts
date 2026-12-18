@@ -1582,10 +1582,14 @@ export function useViewportZoomAndPan({
     const vp = viewportRef.current;
     if (!vp) return;
 
-    const textSpanEl = target?.closest<HTMLElement>('.pdf-text-layer span[data-text-span]');
+    const linkHitboxEl = target?.closest<HTMLElement>('[data-pdf-link-target-page]');
+    const textSpanEl = linkHitboxEl
+      ? null
+      : target?.closest<HTMLElement>('.pdf-text-layer span[data-text-span]');
     const textLayerEl = textSpanEl?.closest<HTMLElement>('.pdf-text-layer');
     const isStartingOverActiveSelectableText = Boolean(
-      textSpanEl &&
+      !linkHitboxEl &&
+        textSpanEl &&
         textLayerEl &&
         !textLayerEl.classList.contains('disabled') &&
         !textLayerEl.classList.contains('annot-hover') &&

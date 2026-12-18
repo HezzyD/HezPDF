@@ -29,6 +29,8 @@ export const BASE_TIER_Z = {
     SEARCH_MATCH: 5,
     OCR_BLOCK: 6,
     TEXT_LAYER: 10,
+    /** Internal PDF /Link hitbox layer (above text spans, below user annotations) */
+    LINK_LAYER: 12,
     /** Vector PdfAnnotation layer (preserves annotations[] / reorderAnnotations order) */
     VECTOR_ANNOTATIONS: 15,
     /** Interactive HTML PdfAnnotation layer (preserves annotations[] / reorderAnnotations order) */
