@@ -65,26 +65,66 @@ function resolvePdfObj(doc: PDFDocument, value: unknown): unknown {
   return curr;
 }
 
-function isJavaScriptActionDict(doc: PDFDocument, actionObj: unknown, depth = 0): boolean {
+const DANGEROUS_ACTION_SUBTYPES = new Set([
+  'JavaScript',
+  'Launch',
+  'ImportData',
+  'SubmitForm',
+  'RichMediaExecute',
+  'Rendition',
+  'Sound',
+  'Movie',
+  'GoToE',
+]);
+
+const DANGEROUS_CATALOG_KEYS = [
+  'OpenAction',
+  'AA',
+  'Collection',
+  'NeedsRendering',
+  'JavaScript',
+  'EmbeddedFiles',
+  'RichMedia',
+] as const;
+
+const DANGEROUS_NAMES_SUBTREES = [
+  'JavaScript',
+  'EmbeddedFiles',
+  'Renditions',
+  'AlternatePresentations',
+] as const;
+
+const DANGEROUS_ANNOT_SUBTYPES = new Set(['RichMedia']);
+
+function isDangerousActionDict(
+  doc: PDFDocument,
+  actionObj: unknown,
+  depth = 0,
+  visited: Set<PDFDict> = new Set()
+): boolean {
   if (depth > 8) return false;
   const dict = resolvePdfObj(doc, actionObj);
-  if (!(dict instanceof PDFDict)) return false;
+  if (!(dict instanceof PDFDict) || visited.has(dict)) return false;
+  visited.add(dict);
 
   const sVal = resolvePdfObj(doc, dict.get(PDFName.of('S')));
-  if (sVal instanceof PDFName && sVal.decodeText() === 'JavaScript') {
-    return true;
+  if (sVal instanceof PDFName) {
+    const actionType = sVal.decodeText().replace(/^\//, '');
+    if (DANGEROUS_ACTION_SUBTYPES.has(actionType)) {
+      return true;
+    }
   }
   if (dict.has(PDFName.of('JS'))) {
     return true;
   }
 
-  // Prune /Next action chains containing JavaScript triggers
+  // Prune /Next action chains containing dangerous triggers while keeping safe actions (e.g., /GoTo, /URI)
   const nextVal = resolvePdfObj(doc, dict.get(PDFName.of('Next')));
   if (nextVal instanceof PDFArray) {
     const kept: Array<ReturnType<PDFArray['get']>> = [];
     for (let i = 0; i < nextVal.size(); i++) {
       const entry = nextVal.get(i);
-      if (!isJavaScriptActionDict(doc, entry, depth + 1)) {
+      if (!isDangerousActionDict(doc, entry, depth + 1, visited)) {
         kept.push(entry);
       }
     }
@@ -95,7 +135,7 @@ function isJavaScriptActionDict(doc: PDFDocument, actionObj: unknown, depth = 0)
         dict.set(PDFName.of('Next'), doc.context.obj(kept));
       }
     }
-  } else if (nextVal && isJavaScriptActionDict(doc, nextVal, depth + 1)) {
+  } else if (nextVal && isDangerousActionDict(doc, nextVal, depth + 1, visited)) {
     dict.delete(PDFName.of('Next'));
   }
 
@@ -133,29 +173,140 @@ function getInheritableFieldType(doc: PDFDocument, dict: PDFDict): string | null
   return null;
 }
 
+function scrubOutlinesInPlace(doc: PDFDocument): void {
+  const outlinesRoot = resolvePdfObj(doc, doc.catalog.get(PDFName.of('Outlines')));
+  if (!(outlinesRoot instanceof PDFDict)) return;
+
+  const stack: PDFDict[] = [];
+  const firstRoot = resolvePdfObj(doc, outlinesRoot.get(PDFName.of('First')));
+  if (firstRoot instanceof PDFDict) {
+    stack.push(firstRoot);
+  }
+
+  const visited = new Set<PDFDict>();
+  const MAX_OUTLINE_NODES = 50000;
+
+  while (stack.length > 0 && visited.size < MAX_OUTLINE_NODES) {
+    const item = stack.pop()!;
+    if (visited.has(item)) continue;
+    visited.add(item);
+
+    item.delete(PDFName.of('AA'));
+    const action = item.get(PDFName.of('A'));
+    if (action && isDangerousActionDict(doc, action)) {
+      item.delete(PDFName.of('A'));
+    }
+
+    const nextSibling = resolvePdfObj(doc, item.get(PDFName.of('Next')));
+    if (nextSibling instanceof PDFDict && !visited.has(nextSibling)) {
+      stack.push(nextSibling);
+    }
+    const firstChild = resolvePdfObj(doc, item.get(PDFName.of('First')));
+    if (firstChild instanceof PDFDict && !visited.has(firstChild)) {
+      stack.push(firstChild);
+    }
+  }
+}
+
+function scrubCatalogInPlace(doc: PDFDocument): void {
+  for (const key of DANGEROUS_CATALOG_KEYS) {
+    doc.catalog.delete(PDFName.of(key));
+  }
+
+  // Scrub executable/embedded subtrees under /Names while explicitly preserving /Names -> /Dests
+  const namesDict = resolvePdfObj(doc, doc.catalog.get(PDFName.of('Names')));
+  if (namesDict instanceof PDFDict) {
+    for (const subtree of DANGEROUS_NAMES_SUBTREES) {
+      namesDict.delete(PDFName.of(subtree));
+    }
+    if (namesDict.entries().length === 0) {
+      doc.catalog.delete(PDFName.of('Names'));
+    }
+  }
+
+  // Scrub static /XFA packet and stale /SigFlags from /AcroForm while keeping form fields intact
+  const acroForm = resolvePdfObj(doc, doc.catalog.get(PDFName.of('AcroForm')));
+  if (acroForm instanceof PDFDict) {
+    acroForm.delete(PDFName.of('XFA'));
+
+    const fieldsArr = resolvePdfObj(doc, acroForm.get(PDFName.of('Fields')));
+    let hasSigField = false;
+    if (fieldsArr instanceof PDFArray) {
+      const hasSigFieldInTree = (dict: PDFDict, visited: Set<PDFDict>, depth: number): boolean => {
+        if (depth > 16 || visited.has(dict)) return false;
+        visited.add(dict);
+        if (getInheritableFieldType(doc, dict) === 'Sig') return true;
+        const kids = resolvePdfObj(doc, dict.get(PDFName.of('Kids')));
+        if (kids instanceof PDFArray) {
+          for (let i = 0; i < kids.size(); i++) {
+            const kidDict = resolvePdfObj(doc, kids.get(i));
+            if (kidDict instanceof PDFDict && hasSigFieldInTree(kidDict, visited, depth + 1)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      const sigVisited = new Set<PDFDict>();
+      for (let i = 0; i < fieldsArr.size(); i++) {
+        const fieldDict = resolvePdfObj(doc, fieldsArr.get(i));
+        if (fieldDict instanceof PDFDict && hasSigFieldInTree(fieldDict, sigVisited, 0)) {
+          hasSigField = true;
+          break;
+        }
+      }
+    }
+    if (!hasSigField) {
+      acroForm.delete(PDFName.of('SigFlags'));
+    }
+  }
+
+  // Preserve /Outlines bookmarks while scrubbing any dangerous /A or /AA actions on outline items
+  scrubOutlinesInPlace(doc);
+}
+
 function stripPageDangerousActions(doc: PDFDocument, page: ReturnType<PDFDocument['getPages']>[number]): void {
   // Strip page-level Additional Actions (/AA) that can carry JavaScript triggers
   page.node.delete(PDFName.of('AA'));
 
-  // Strip /AA and /A /JavaScript actions on non-widget /Annots while preserving all /Subtype /Widget
-  // annotations (including /FT /Sig digital signatures, icon pushbuttons, and AF* format/calc scripts).
-  // HezPDF never executes untrusted JS and needs widget metadata intact for ingestion and lossless save.
+  // Strip /AA, dangerous /A actions, and /RichMedia on non-widget /Annots while preserving all /Subtype /Widget
+  // annotations (including /FT /Sig digital signatures, icon pushbuttons, and AF* format/calc scripts),
+  // as well as /Link annotations, internal /GoTo actions, /Dest targets, and /URI actions.
   const annotsArr = resolvePdfObj(doc, page.node.get(PDFName.of('Annots')));
   if (annotsArr instanceof PDFArray) {
+    let removedAny = false;
+    const keptEntries: Array<ReturnType<PDFArray['get']>> = [];
+
     for (let i = 0; i < annotsArr.size(); i++) {
       const entry = annotsArr.get(i);
       const annotDict = resolvePdfObj(doc, entry);
       if (annotDict instanceof PDFDict) {
         const subtype = resolvePdfObj(doc, annotDict.get(PDFName.of('Subtype')));
-        const isWidget =
-          subtype instanceof PDFName && subtype.decodeText().replace(/^\//, '') === 'Widget';
-        if (!isWidget) {
+        const subtypeName =
+          subtype instanceof PDFName ? subtype.decodeText().replace(/^\//, '') : '';
+
+        if (DANGEROUS_ANNOT_SUBTYPES.has(subtypeName)) {
+          removedAny = true;
+          continue;
+        }
+
+        if (subtypeName !== 'Widget') {
           annotDict.delete(PDFName.of('AA'));
           const primaryAction = annotDict.get(PDFName.of('A'));
-          if (primaryAction && isJavaScriptActionDict(doc, primaryAction)) {
+          if (primaryAction && isDangerousActionDict(doc, primaryAction)) {
             annotDict.delete(PDFName.of('A'));
           }
         }
+      }
+      keptEntries.push(entry);
+    }
+
+    if (removedAny) {
+      if (keptEntries.length === 0) {
+        page.node.delete(PDFName.of('Annots'));
+      } else {
+        page.node.set(PDFName.of('Annots'), doc.context.obj(keptEntries));
       }
     }
   }
@@ -667,6 +818,64 @@ async function verifySanitizedImagesWithPdfJs(
   }
 }
 
+async function sanitizePdfInPlaceWithPdfLib(
+  srcDoc: PDFDocument,
+  tier: 1 | 2,
+  onProgress?: SanitizeProgressCallback
+): Promise<{
+  cleanPdfBytes: Uint8Array;
+  cleanDoc: PDFDocument;
+}> {
+  const pages = srcDoc.getPages();
+  const pageCount = pages.length;
+
+  onProgress?.({
+    status: 'running',
+    tier,
+    stage: 'Cleaning document actions',
+    completed: 0,
+    total: pageCount,
+    fraction: 0.15,
+  });
+
+  scrubCatalogInPlace(srcDoc);
+
+  const PROGRESS_BATCH_SIZE = 64;
+  for (let start = 0; start < pageCount; start += PROGRESS_BATCH_SIZE) {
+    const end = Math.min(pageCount, start + PROGRESS_BATCH_SIZE);
+    for (let idx = start; idx < end; idx++) {
+      stripPageDangerousActions(srcDoc, pages[idx]);
+    }
+    onProgress?.({
+      status: 'running',
+      tier,
+      stage: 'Cleaning page actions',
+      completed: end,
+      total: pageCount,
+      fraction: 0.2 + 0.55 * (end / pageCount),
+    });
+    if (end < pageCount) {
+      await yieldToMain();
+    }
+  }
+
+  onProgress?.({
+    status: 'running',
+    tier,
+    stage: 'Finalizing PDF',
+    completed: pageCount,
+    total: pageCount,
+    fraction: 0.8,
+  });
+  await yieldToMain();
+
+  const cleanPdfBytes = await srcDoc.save({
+    useObjectStreams: false,
+    updateFieldAppearances: false,
+  });
+  return { cleanPdfBytes, cleanDoc: srcDoc };
+}
+
 async function rebuildCleanPdfWithPdfLib(
   srcDoc: PDFDocument,
   tier: 1 | 2,
@@ -738,6 +947,39 @@ async function rebuildCleanPdfWithPdfLib(
     updateFieldAppearances: false,
   });
   return { cleanPdfBytes, cleanDoc };
+}
+
+async function sanitizeOrRebuildPdfWithPdfLib(
+  srcDoc: PDFDocument,
+  sourceBytes: Uint8Array,
+  tier: 1 | 2,
+  onProgress?: SanitizeProgressCallback
+): Promise<{
+  cleanPdfBytes: Uint8Array;
+  cleanDoc: PDFDocument;
+}> {
+  const pageCount = srcDoc.getPageCount();
+  if (pageCount <= 0) {
+    throw new Error('PDF document contains zero pages.');
+  }
+  if (hasDynamicXfaPlaceholder(srcDoc)) {
+    throw new Error('Dynamic XFA form requires Tier 3 visual sanitization.');
+  }
+
+  try {
+    return await sanitizePdfInPlaceWithPdfLib(srcDoc, tier, onProgress);
+  } catch (inPlaceErr) {
+    console.warn(
+      `[HezPDF Sanitizer] In-place Tier ${tier} sanitization failed; falling back to copyPages() rebuild:`,
+      inPlaceErr
+    );
+    const fallbackSrcDoc = await PDFDocument.load(sourceBytes, {
+      ignoreEncryption: false,
+      throwOnInvalidObject: false,
+      updateMetadata: false,
+    });
+    return rebuildCleanPdfWithPdfLib(fallbackSrcDoc, tier, onProgress);
+  }
 }
 
 function isMonochromeLineArtCanvas(
@@ -934,7 +1176,12 @@ async function runTier1OnMainThread(
     throw new Error('PDF has no pages; escalating to Tier 2.');
   }
 
-  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(srcDoc, 1, onProgress);
+  const { cleanPdfBytes, cleanDoc } = await sanitizeOrRebuildPdfWithPdfLib(
+    srcDoc,
+    rawBytes,
+    1,
+    onProgress
+  );
   const specialFilterPages = findImageXObjectPages(cleanDoc).filter(
     (p) => p.hasSpecialFilter || p.hasJbig2Globals
   );
@@ -1121,7 +1368,12 @@ async function runTier2QpdfSanitization(
     throw new Error('Repaired PDF remains encrypted or has zero pages.');
   }
 
-  const { cleanPdfBytes, cleanDoc } = await rebuildCleanPdfWithPdfLib(repairedDoc, 2, onProgress);
+  const { cleanPdfBytes, cleanDoc } = await sanitizeOrRebuildPdfWithPdfLib(
+    repairedDoc,
+    normalizedBytes,
+    2,
+    onProgress
+  );
   const specialFilterPages = findImageXObjectPages(cleanDoc).filter(
     (p) => p.hasSpecialFilter || p.hasJbig2Globals
   );

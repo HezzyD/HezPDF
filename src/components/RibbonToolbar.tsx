@@ -3629,7 +3629,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         <div className="flex items-center gap-0.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
           {/* Previous View / Next View Split Buttons */}
           <div className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden">
-            <div ref={prevViewWrapRef} className="flex items-center h-full">
+            <div
+              ref={prevViewWrapRef}
+              data-previous-view-button="true"
+              className="flex items-center h-full"
+            >
               <button
                 type="button"
                 disabled={!canGoBack}

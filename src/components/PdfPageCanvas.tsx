@@ -492,6 +492,7 @@ export interface PdfPageCanvasProps {
   onPageDimensions: (pageNumber: number, width: number, height: number, rotation: number) => void;
   onAnnotationContextMenu: (e: React.MouseEvent, annot: PdfAnnotation) => void;
   hasClipboardContent?: boolean;
+  canGoBack?: boolean;
   onPageContextMenu?: (
     e: React.MouseEvent,
     pageNumber: number,
@@ -532,6 +533,11 @@ export interface PdfPageCanvasProps {
   activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
   onOpenPrintMarginSettings?: () => void;
   onNavigatePdfLink?: (targetPage: number, targetYNorm?: number) => void;
+  onLinkContextMenu?: (
+    e: React.MouseEvent,
+    targetPage: number,
+    targetYNorm?: number
+  ) => void;
 }
 
 interface TextSpanItem {
@@ -5818,6 +5824,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onPageDimensions,
   onAnnotationContextMenu,
   hasClipboardContent = false,
+  canGoBack = false,
   onPageContextMenu,
   onSnapshotCaptured,
   onTextCopied,
@@ -5844,6 +5851,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   activePrinterMarginInfo,
   onOpenPrintMarginSettings,
   onNavigatePdfLink,
+  onLinkContextMenu,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -17222,7 +17230,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }}
       onPointerDown={handleCanvasPointerDown}
       onContextMenu={(e) => {
-        if (e.defaultPrevented || !hasClipboardContent || !onPageContextMenu) return;
+        if (e.defaultPrevented || (!hasClipboardContent && !canGoBack) || !onPageContextMenu) return;
         const targetEl = e.target as HTMLElement | null;
         const tag = targetEl?.tagName;
         if (
@@ -17459,6 +17467,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               title={`Go to page ${link.targetPage}`}
               data-pdf-link-target-page={link.targetPage}
               onPointerDown={(e) => handlePdfLinkPointerDown(e, link)}
+              onContextMenu={(e) => {
+                if (!isLinkLayerInteractive || !onLinkContextMenu) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onLinkContextMenu(e, link.targetPage, link.targetYNorm);
+              }}
               className={`absolute rounded-[2px] transition-colors ${
                 isLinkLayerInteractive
                   ? 'pointer-events-auto cursor-pointer hover:bg-blue-500/15 hover:outline hover:outline-1 hover:outline-blue-500/45'

@@ -6,12 +6,16 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
+  ArrowLeft,
   ArrowUp,
+  ArrowUpRight,
   ArrowUpToLine,
   ClipboardPaste,
   Copy,
+  ExternalLink,
   FilePlus2,
   FileUp,
+  HelpCircle,
   Info,
   Loader2,
   LocateFixed,
@@ -298,6 +302,7 @@ import {
 import { BlankPageSetupPanel } from './components/BlankPageSetupPanel';
 import { CachedGroupThumbnail, PagesFloatingPanel } from './components/PagesFloatingPanel';
 import { RevisionDateModal } from './components/RevisionDateModal';
+import { LinkPreviewModal } from './components/LinkPreviewModal';
 import { PageQueueWidget } from './components/PageQueueWidget';
 import { UiSnapSeamOverlay } from './components/UiSnapSeamOverlay';
 import { PageSizePillPopover, PageSizeSeamRow } from './components/PageSizeSeamPills';
@@ -1281,6 +1286,19 @@ export default function App() {
     pageNumber: number;
     normX: number;
     normY: number;
+  } | null>(null);
+  const [linkContextMenu, setLinkContextMenu] = useState<{
+    x: number;
+    y: number;
+    targetPage: number;
+    targetYNorm?: number;
+    sheetNumber?: string | null;
+  } | null>(null);
+  const [linkPreviewState, setLinkPreviewState] = useState<{
+    tabId: string;
+    targetPage: number;
+    targetYNorm?: number;
+    sheetLabel?: string | null;
   } | null>(null);
 
   const activeStyle = toolStyles[activeTool] || DEFAULT_STYLE;
@@ -2444,6 +2462,10 @@ export default function App() {
   >({});
   const [viewHistory, setViewHistory] = useState<ViewHistoryEntry[]>([]);
   const [viewHistoryIndex, setViewHistoryIndex] = useState<number>(-1);
+  const canGoBack = viewHistoryIndex > 0;
+  const previousViewPage = canGoBack
+    ? viewHistory[viewHistoryIndex - 1]?.pageNumber ?? null
+    : null;
   const isRestoringViewRef = useRef<boolean>(false);
   const viewHistoryRestoreNonceRef = useRef<number>(0);
   const viewHistoryRestoreTimerRef = useRef<number | null>(null);
@@ -2519,6 +2541,166 @@ export default function App() {
     },
     []
   );
+
+  // Previous View "Where's Previous View?" manual spotlight + post-Link-Jump micro-hint
+  const HIDE_LINK_JUMP_BACK_HINT_STORAGE_KEY = 'hezpdf_hide_link_jump_back_hint';
+  const [previousViewSpotlight, setPreviousViewSpotlight] = useState<{
+    mode: 'manual' | 'post-jump';
+    prevPage: number | null;
+    nonce: number;
+    rect: {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    };
+  } | null>(null);
+  const previousViewSpotlightNonceRef = useRef<number>(0);
+  const previousViewHintRafRef = useRef<number | null>(null);
+
+  const dismissPreviousViewSpotlight = useCallback(() => {
+    if (previousViewHintRafRef.current !== null) {
+      window.cancelAnimationFrame(previousViewHintRafRef.current);
+      previousViewHintRafRef.current = null;
+    }
+    setPreviousViewSpotlight(null);
+  }, []);
+
+  const triggerPreviousViewSpotlight = useCallback(
+    (mode: 'manual' | 'post-jump', explicitPrevPage?: number | null) => {
+      if (mode === 'post-jump') {
+        try {
+          if (localStorage.getItem(HIDE_LINK_JUMP_BACK_HINT_STORAGE_KEY) === '1') {
+            return;
+          }
+        } catch {
+          // ignore localStorage read errors
+        }
+      }
+
+      const tabId = activeDocTabIdRef.current;
+      const bucket = tabId ? viewHistoryByTabRef.current[tabId] : undefined;
+      const resolvedPrevPage =
+        explicitPrevPage !== undefined
+          ? explicitPrevPage
+          : bucket && bucket.index > 0
+            ? bucket.entries[bucket.index - 1]?.pageNumber ?? null
+            : null;
+
+      const el = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
+      const r = el?.getBoundingClientRect();
+      if (!el || !r || r.width <= 0 || r.height <= 0) {
+        const pageSuffix = resolvedPrevPage ? ` to p. ${resolvedPrevPage}` : '';
+        showToast(
+          mode === 'manual'
+            ? `Return${pageSuffix} with Alt+← or mouse Back.`
+            : `Back${pageSuffix} · Alt+← or mouse Back`,
+          { durationMs: 3600 }
+        );
+        return;
+      }
+
+      const nonce = ++previousViewSpotlightNonceRef.current;
+      setPreviousViewSpotlight({
+        mode,
+        prevPage: resolvedPrevPage,
+        nonce,
+        rect: {
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: r.height,
+        },
+      });
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (previousViewHintRafRef.current !== null) {
+        window.cancelAnimationFrame(previousViewHintRafRef.current);
+        previousViewHintRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previousViewSpotlight) return;
+    const mode = previousViewSpotlight.mode;
+    const targetEl = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
+    if (!targetEl) {
+      setPreviousViewSpotlight(null);
+      return;
+    }
+
+    const updateRect = () => {
+      const el = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
+      const r = el?.getBoundingClientRect();
+      if (!el || !r || r.width <= 0 || r.height <= 0) {
+        setPreviousViewSpotlight(null);
+        return;
+      }
+      setPreviousViewSpotlight((prev) =>
+        prev
+          ? {
+              ...prev,
+              rect: {
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height,
+              },
+            }
+          : null
+      );
+    };
+
+    const dismiss = () => {
+      setPreviousViewSpotlight(null);
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        dismiss();
+      }
+    };
+
+    let rafId: number | null = null;
+    let handleGlobalPointerDown: (() => void) | null = null;
+    let autoDismissTimer: number | null = null;
+
+    if (mode === 'manual') {
+      let armed = false;
+      rafId = window.requestAnimationFrame(() => {
+        armed = true;
+      });
+      handleGlobalPointerDown = () => {
+        if (!armed) return;
+        dismiss();
+      };
+      window.addEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
+    } else {
+      autoDismissTimer = window.setTimeout(dismiss, 5000);
+    }
+
+    targetEl.addEventListener('click', dismiss, { capture: true });
+    window.addEventListener('resize', updateRect);
+    window.addEventListener('scroll', updateRect, { capture: true });
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (autoDismissTimer !== null) window.clearTimeout(autoDismissTimer);
+      if (handleGlobalPointerDown) {
+        window.removeEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
+      }
+      targetEl.removeEventListener('click', dismiss, { capture: true });
+      window.removeEventListener('resize', updateRect);
+      window.removeEventListener('scroll', updateRect, { capture: true });
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [previousViewSpotlight?.nonce, previousViewSpotlight?.mode]);
 
   const maybeAutoUnlockNonFormMarkups = useCallback(
     (tool: ToolId | AnnotationType | null | undefined): boolean => {
@@ -5434,6 +5616,7 @@ export default function App() {
       if (viewHistoryDiscreteTimerRef.current !== null) {
         window.clearTimeout(viewHistoryDiscreteTimerRef.current);
       }
+      const capturedTabId = activeDocTabIdRef.current;
       viewHistoryDiscreteTimerRef.current = window.setTimeout(() => {
         viewHistoryDiscreteTimerRef.current = null;
         if (viewHistoryScrollDebounceRef.current !== null) {
@@ -5442,9 +5625,24 @@ export default function App() {
         }
         if (isRestoringViewRef.current) return;
         recordViewHistorySnapshot('discrete-destination', label, targetPage);
+        if (label === 'Link Jump' && capturedTabId && activeDocTabIdRef.current === capturedTabId) {
+          if (previousViewHintRafRef.current !== null) {
+            window.cancelAnimationFrame(previousViewHintRafRef.current);
+          }
+          previousViewHintRafRef.current = window.requestAnimationFrame(() => {
+            previousViewHintRafRef.current = null;
+            if (activeDocTabIdRef.current !== capturedTabId) return;
+            const bucket = viewHistoryByTabRef.current[capturedTabId];
+            if (!bucket || bucket.index <= 0) return;
+            if (bucket.entries[bucket.index]?.label !== 'Link Jump') return;
+            const prevEntry = bucket.entries[bucket.index - 1];
+            if (!prevEntry) return;
+            triggerPreviousViewSpotlight('post-jump', prevEntry.pageNumber);
+          });
+        }
       }, delayMs);
     },
-    [recordViewHistorySnapshot]
+    [recordViewHistorySnapshot, triggerPreviousViewSpotlight]
   );
 
   // Jump to page instantly with staggered ±2 mounting when jumping outside the current virtual window
@@ -5703,6 +5901,7 @@ export default function App() {
   );
 
   const handlePreviousView = useCallback(() => {
+    dismissPreviousViewSpotlight();
     const tabId = activeDocTabIdRef.current;
     if (!tabId) return;
     if (viewHistoryScrollDebounceRef.current !== null && !isRestoringViewRef.current) {
@@ -5713,15 +5912,16 @@ export default function App() {
     const bucket = viewHistoryByTabRef.current[tabId];
     if (!bucket || bucket.index <= 0) return;
     restoreViewHistoryIndex(bucket.index - 1);
-  }, [recordViewHistorySnapshot, restoreViewHistoryIndex]);
+  }, [dismissPreviousViewSpotlight, recordViewHistorySnapshot, restoreViewHistoryIndex]);
 
   const handleNextView = useCallback(() => {
+    dismissPreviousViewSpotlight();
     const tabId = activeDocTabIdRef.current;
     if (!tabId) return;
     const bucket = viewHistoryByTabRef.current[tabId];
     if (!bucket || bucket.index < 0 || bucket.index >= bucket.entries.length - 1) return;
     restoreViewHistoryIndex(bucket.index + 1);
-  }, [restoreViewHistoryIndex]);
+  }, [dismissPreviousViewSpotlight, restoreViewHistoryIndex]);
 
   // Debounced view-history recording on scale changes and initial document settle
   useEffect(() => {
@@ -13341,10 +13541,11 @@ export default function App() {
 
   // Close right-click context menus on outside click, resize, Escape, or tab switch
   useEffect(() => {
-    if (!contextMenu && !pageContextMenu) return;
+    if (!contextMenu && !pageContextMenu && !linkContextMenu) return;
     const close = () => {
       setContextMenu(null);
       setPageContextMenu(null);
+      setLinkContextMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -13357,18 +13558,32 @@ export default function App() {
       window.removeEventListener('resize', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu, pageContextMenu]);
+  }, [contextMenu, pageContextMenu, linkContextMenu]);
 
   useEffect(() => {
     setPageContextMenu(null);
-  }, [activeDocTabId]);
+    setLinkContextMenu(null);
+    dismissPreviousViewSpotlight();
+  }, [activeDocTabId, dismissPreviousViewSpotlight]);
+
+  // Close link preview if its originating tab is closed (switching tabs merely hides it)
+  useEffect(() => {
+    if (!linkPreviewState) return;
+    if (!docTabs.some((t) => t.id === linkPreviewState.tabId)) {
+      setLinkPreviewState(null);
+    }
+  }, [docTabs, linkPreviewState]);
 
   const handleCanvasPageContextMenu = useCallback(
     (e: React.MouseEvent, pageNumber: number, normX: number, normY: number) => {
-      if (!clipboard) return;
+      if (!clipboard && !canGoBack) return;
       setContextMenu(null);
-      const menuWidth = 196;
-      const menuHeight = clipboard.kind === 'annotation' ? 104 : 72;
+      setLinkContextMenu(null);
+      const menuWidth = 240;
+      const pasteHeight = clipboard ? (clipboard.kind === 'annotation' ? 64 : 32) : 0;
+      const backHeight = canGoBack ? 64 : 0;
+      const dividerHeight = clipboard && canGoBack ? 9 : 0;
+      const menuHeight = 36 + pasteHeight + dividerHeight + backHeight;
       const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, e.clientX));
       const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, e.clientY));
       setPageContextMenu({
@@ -13379,7 +13594,30 @@ export default function App() {
         normY,
       });
     },
-    [clipboard]
+    [canGoBack, clipboard]
+  );
+
+  const handleLinkContextMenu = useCallback(
+    (e: React.MouseEvent, targetPage: number, targetYNorm?: number) => {
+      setContextMenu(null);
+      setPageContextMenu(null);
+      const tabKey = activeDocTabIdRef.current || 'default';
+      const sheetNumber =
+        getCachedBlueprintSheetMeta(tabKey, pdfDocRevisionRef.current)?.get(targetPage)
+          ?.sheetNumber ?? null;
+      const menuWidth = 248;
+      const menuHeight = 148;
+      const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, e.clientX));
+      const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, e.clientY));
+      setLinkContextMenu({
+        x: clampedX,
+        y: clampedY,
+        targetPage,
+        targetYNorm,
+        sheetNumber,
+      });
+    },
+    []
   );
 
   const handleCanvasAnnotationContextMenuWithClose = useCallback(
@@ -13388,6 +13626,7 @@ export default function App() {
         return;
       }
       setPageContextMenu(null);
+      setLinkContextMenu(null);
       handleCanvasAnnotationContextMenu(e, annot);
     },
     [handleCanvasAnnotationContextMenu]
@@ -16419,6 +16658,7 @@ export default function App() {
                   handleViewportScroll();
                   if (contextMenu) setContextMenu(null);
                   if (pageContextMenu) setPageContextMenu(null);
+                  if (linkContextMenu) setLinkContextMenu(null);
                 }}
                 onPointerEnter={handleViewportPointerEnter}
                 onPointerDown={handleViewportPointerDown}
@@ -16683,6 +16923,7 @@ export default function App() {
                                 onPageDimensions={handlePageDimensions}
                                 onAnnotationContextMenu={handleCanvasAnnotationContextMenuWithClose}
                                 hasClipboardContent={Boolean(clipboard)}
+                                canGoBack={canGoBack}
                                 onPageContextMenu={handleCanvasPageContextMenu}
                                 onSnapshotCaptured={handleCanvasSnapshotCaptured}
                                 onTextCopied={handleCanvasTextCopied}
@@ -16712,6 +16953,7 @@ export default function App() {
                                 activePrinterMarginInfo={activePrinterMarginInfo}
                                 onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
                                 onNavigatePdfLink={handleNavigatePdfLink}
+                                onLinkContextMenu={handleLinkContextMenu}
                               />
                             </PdfPageErrorBoundary>
                           ) : (
@@ -17237,49 +17479,255 @@ export default function App() {
         </OverlayPortal>
       )}
 
-      {/* RIGHT-CLICK PAGE CONTEXT MENU (PASTE ACTIONS) */}
-      {pageContextMenu && clipboard && (
+      {/* RIGHT-CLICK PAGE CONTEXT MENU (PASTE & NAVIGATION ACTIONS) */}
+      {pageContextMenu && (clipboard || canGoBack) && (
         <OverlayPortal id="page-context-menu">
           {({ zIndex, bringToFront }) => (
             <div
               onPointerDownCapture={bringToFront}
               onMouseDown={(e) => e.stopPropagation()}
               style={{ left: pageContextMenu.x, top: pageContextMenu.y, zIndex }}
-              className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
+              className="fixed w-60 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
             >
               <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100">
                 Page {pageContextMenu.pageNumber}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  pasteAtPoint(
-                    pageContextMenu.pageNumber,
-                    pageContextMenu.normX,
-                    pageContextMenu.normY
-                  );
-                  setPageContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-              >
-                <ClipboardPaste className="w-3.5 h-3.5" />
-                <span>Paste Here</span>
-              </button>
-              {clipboard.kind === 'annotation' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    pasteInPlace(undefined, pageContextMenu.pageNumber);
-                    setPageContextMenu(null);
-                  }}
-                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-                >
-                  <LocateFixed className="w-3.5 h-3.5" />
-                  <span>Paste in Place</span>
-                </button>
+              {clipboard && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pasteAtPoint(
+                        pageContextMenu.pageNumber,
+                        pageContextMenu.normX,
+                        pageContextMenu.normY
+                      );
+                      setPageContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
+                    <span>Paste Here</span>
+                  </button>
+                  {clipboard.kind === 'annotation' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        pasteInPlace(undefined, pageContextMenu.pageNumber);
+                        setPageContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    >
+                      <LocateFixed className="w-3.5 h-3.5 shrink-0" />
+                      <span>Paste in Place</span>
+                    </button>
+                  )}
+                </>
+              )}
+              {clipboard && canGoBack && (
+                <div className="my-1 border-t border-slate-100" />
+              )}
+              {canGoBack && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPageContextMenu(null);
+                      handlePreviousView();
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {previousViewPage
+                          ? `Previous View (p. ${previousViewPage})`
+                          : 'Previous View'}
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-normal text-slate-400 shrink-0">
+                      Alt+←
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPageContextMenu(null);
+                      triggerPreviousViewSpotlight('manual', previousViewPage);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium text-slate-600"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Where&apos;s Previous View?</span>
+                  </button>
+                </>
               )}
             </div>
           )}
+        </OverlayPortal>
+      )}
+
+      {/* RIGHT-CLICK PDF LINK CONTEXT MENU */}
+      {linkContextMenu && (
+        <OverlayPortal id="link-context-menu">
+          {({ zIndex, bringToFront }) => (
+            <div
+              onPointerDownCapture={bringToFront}
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{ left: linkContextMenu.x, top: linkContextMenu.y, zIndex }}
+              className="fixed w-62 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
+            >
+              <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100 truncate">
+                {linkContextMenu.sheetNumber
+                  ? `Link · Page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
+                  : `Link · Page ${linkContextMenu.targetPage}`}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const { targetPage, targetYNorm } = linkContextMenu;
+                  setLinkContextMenu(null);
+                  jumpToPage(targetPage, {
+                    historyLabel: 'Link Jump',
+                    targetYNorm,
+                  });
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {linkContextMenu.sheetNumber
+                      ? `Go to page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
+                      : `Go to page ${linkContextMenu.targetPage}`}
+                  </span>
+                </span>
+                <span className="text-[10px] font-normal text-slate-400 shrink-0">Click</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { targetPage, targetYNorm, sheetNumber } = linkContextMenu;
+                  setLinkContextMenu(null);
+                  if (activeDocTabId) {
+                    setLinkPreviewState({
+                      tabId: activeDocTabId,
+                      targetPage,
+                      targetYNorm,
+                      sheetLabel: sheetNumber ?? null,
+                    });
+                  }
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Open in preview window</span>
+              </button>
+              <div className="my-1 border-t border-slate-100" />
+              <button
+                type="button"
+                onClick={() => {
+                  setLinkContextMenu(null);
+                  triggerPreviousViewSpotlight('manual', previousViewPage);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium text-slate-600"
+              >
+                <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>Where&apos;s Previous View?</span>
+              </button>
+            </div>
+          )}
+        </OverlayPortal>
+      )}
+
+      {/* Previous View "Where's Previous View?" Spotlight & Post-Link-Jump Micro-Hint */}
+      {previousViewSpotlight && (
+        <OverlayPortal id="previous-view-spotlight">
+          {({ zIndex: spotZ }) => {
+            const pad = 4;
+            const ringLeft = previousViewSpotlight.rect.left - pad;
+            const ringTop = previousViewSpotlight.rect.top - pad;
+            const ringWidth = previousViewSpotlight.rect.width + pad * 2;
+            const ringHeight = previousViewSpotlight.rect.height + pad * 2;
+            const centerX =
+              previousViewSpotlight.rect.left + previousViewSpotlight.rect.width / 2;
+            const calloutWidth = 284;
+            const calloutLeft = Math.max(
+              8,
+              Math.min(
+                Math.round(centerX - calloutWidth / 2),
+                (typeof window !== 'undefined' ? window.innerWidth : 1280) - calloutWidth - 8
+              )
+            );
+            const arrowOffsetX = Math.max(
+              14,
+              Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
+            );
+            const calloutTop = ringTop + ringHeight + 8;
+
+            return (
+              <div
+                style={{ zIndex: Math.max(spotZ, OVERLAY_TIER_Z.TOAST) }}
+                className="fixed inset-0 pointer-events-none select-none"
+              >
+                {/* Pulsing Blue Spotlight Ring */}
+                <div
+                  style={{
+                    left: ringLeft,
+                    top: ringTop,
+                    width: ringWidth,
+                    height: ringHeight,
+                  }}
+                  className="fixed rounded-md ring-2 ring-blue-500 border-2 border-blue-600 shadow-[0_0_0_4px_rgba(37,99,235,0.28),0_0_18px_rgba(37,99,235,0.65)] animate-pulse"
+                />
+
+                {/* Floating Arrow Callout */}
+                <div
+                  style={{
+                    left: calloutLeft,
+                    top: calloutTop,
+                    width: calloutWidth,
+                  }}
+                  className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
+                >
+                  <span
+                    style={{ left: arrowOffsetX - 6 }}
+                    className="absolute -top-1.5 w-3 h-3 rotate-45 bg-blue-600 border-l border-t border-blue-400"
+                  />
+                  {previousViewSpotlight.mode === 'manual' ? (
+                    <span className="relative z-10">
+                      {previousViewSpotlight.prevPage
+                        ? `Click Previous View to return to p. ${previousViewSpotlight.prevPage} (or press Alt+← / mouse Back).`
+                        : 'Click Previous View to return (or press Alt+← / mouse Back).'}
+                    </span>
+                  ) : (
+                    <span className="relative z-10 flex flex-col items-center gap-1">
+                      <span>
+                        {previousViewSpotlight.prevPage
+                          ? `Back to p. ${previousViewSpotlight.prevPage} · Alt+← or mouse Back`
+                          : 'Previous View · Alt+← or mouse Back'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          try {
+                            localStorage.setItem(HIDE_LINK_JUMP_BACK_HINT_STORAGE_KEY, '1');
+                          } catch {
+                            // ignore localStorage write errors
+                          }
+                          setPreviousViewSpotlight(null);
+                        }}
+                        className="pointer-events-auto text-[10px] font-medium text-blue-100 hover:text-white underline underline-offset-2 cursor-pointer transition-colors"
+                      >
+                        Don&apos;t show again
+                      </button>
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          }}
         </OverlayPortal>
       )}
 
@@ -18059,6 +18507,57 @@ export default function App() {
             tabStripContainerRef={tabStripContainerRef}
             onLoadingPageChange={setRevDateLoadingPage}
             onMergePageOcrBlocks={handleMergeRevDateOcrBlocks}
+          />
+        )}
+
+      {linkPreviewState &&
+        activeDocTabId === linkPreviewState.tabId &&
+        hasActiveDoc &&
+        docTabs.length > 0 && (
+          <LinkPreviewModal
+            open={true}
+            tabId={linkPreviewState.tabId}
+            docKey={linkPreviewState.tabId}
+            docRevision={pdfDocRevision}
+            numPages={Math.max(1, numPages)}
+            pageDimensions={pageDimensions}
+            targetPage={linkPreviewState.targetPage}
+            targetYNorm={linkPreviewState.targetYNorm}
+            sheetLabel={
+              linkPreviewState.sheetLabel ??
+              getCachedBlueprintSheetMeta(linkPreviewState.tabId, pdfDocRevision)?.get(
+                linkPreviewState.targetPage
+              )?.sheetNumber ??
+              null
+            }
+            viewportRef={viewportRef}
+            onChangePage={(nextPage) => {
+              const clamped = Math.max(
+                1,
+                Math.min(Math.max(1, numPagesRef.current || numPages), nextPage)
+              );
+              const nextSheet =
+                getCachedBlueprintSheetMeta(linkPreviewState.tabId, pdfDocRevisionRef.current)?.get(
+                  clamped
+                )?.sheetNumber ?? null;
+              setLinkPreviewState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      targetPage: clamped,
+                      targetYNorm: undefined,
+                      sheetLabel: nextSheet,
+                    }
+                  : null
+              );
+            }}
+            onJumpToPage={(pageNum, yNorm) => {
+              jumpToPage(pageNum, {
+                historyLabel: 'Link Jump',
+                targetYNorm: yNorm,
+              });
+            }}
+            onClose={() => setLinkPreviewState(null)}
           />
         )}
 
