@@ -1,12 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  Hand,
-  Type,
-  MousePointer,
   Camera,
   Clipboard,
   Maximize2,
   Mail,
+  PanelTopClose,
   FileText,
   MoveHorizontal,
   Scan,
@@ -211,6 +209,7 @@ import {
   getKnownPageSizePt,
   resizeSingleLineBoxAroundBaselinePt,
 } from '../utils/formFieldFit';
+import { ModeToolStack } from './ModeToolStack';
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -406,6 +405,8 @@ interface RibbonToolbarProps {
   hasFormFields?: boolean;
   isFixFormApplied?: boolean;
   onOpenFixFormModal?: () => void;
+  isReadOnly?: boolean;
+  onHideRibbon?: () => void;
 }
 
 interface LargeButtonProps {
@@ -1205,6 +1206,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   hasFormFields = false,
   isFixFormApplied = false,
   onOpenFixFormModal,
+  isReadOnly = false,
+  onHideRibbon,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -1325,10 +1328,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [rotateMenuOpen, setRotateMenuOpen] = useState(false);
   const [rotateMenuPos, setRotateMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-  const [textColumnMenuOpen, setTextColumnMenuOpen] = useState(false);
-  const [textColumnMenuPos, setTextColumnMenuPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-  const textColumnWrapRef = useRef<HTMLDivElement>(null);
-  const textColumnMenuRef = useRef<HTMLDivElement>(null);
 
   // Format & Align Dropdowns
   const [snapDropOpen, setSnapDropOpen] = useState(false);
@@ -1684,7 +1683,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     nextViewMenuOpen ||
     zoomMenuOpen ||
     rotateMenuOpen ||
-    textColumnMenuOpen ||
     fontDropOpen ||
     moreTextOpen ||
     textColorOpen ||
@@ -1752,13 +1750,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         !rotateMenuRef.current?.contains(target)
       ) {
         setRotateMenuOpen(false);
-      }
-      if (
-        textColumnMenuOpen &&
-        !textColumnWrapRef.current?.contains(target) &&
-        !textColumnMenuRef.current?.contains(target)
-      ) {
-        setTextColumnMenuOpen(false);
       }
       if (
         fontDropOpen &&
@@ -1959,7 +1950,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setNextViewMenuOpen(false);
         setZoomMenuOpen(false);
         setRotateMenuOpen(false);
-        setTextColumnMenuOpen(false);
         setFontDropOpen(false);
         setMoreTextOpen(false);
         setTextColorOpen(false);
@@ -2001,7 +1991,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     nextViewMenuOpen,
     zoomMenuOpen,
     rotateMenuOpen,
-    textColumnMenuOpen,
     fontDropOpen,
     moreTextOpen,
     textColorOpen,
@@ -2319,38 +2308,61 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const showFixFormInFormatTab =
     !isFormMode && hasFormFields && Boolean(formatTool && isFormFieldType(formatTool));
 
-  const renderFixFormGroup = () => (
-    <RibbonGroup label="Fix Form" isLast>
-      <button
-        type="button"
-        disabled={isBusy}
-        title={
-          isFixFormApplied
-            ? 'Form layout adjusted — click to view changes or restore original'
-            : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form'
-        }
-        onClick={() => onOpenFixFormModal?.()}
-        className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-blue-600 ${
-          isBusy
-            ? 'opacity-40 cursor-not-allowed text-slate-400'
-            : isFixFormApplied
-            ? 'bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
-            : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-        }`}
-      >
-        {isFixFormApplied && (
-          <span
-            aria-hidden="true"
-            className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white pointer-events-none"
+  useEffect(() => {
+    if (!isReadOnly) return;
+    setRotateMenuOpen(false);
+    setNudgeOpen(false);
+    setSigDropOpen(false);
+    setStampDropOpen(false);
+    setQuickTagOpen(false);
+    setFormRecogMenuOpen(false);
+    if (activeTab !== 'home') {
+      onTabChange('home');
+    }
+  }, [isReadOnly, activeTab, onTabChange]);
+
+  const renderFixFormGroup = () => {
+    const fixFormDisabled = isBusy || isReadOnly;
+    return (
+      <RibbonGroup label="Fix Form" isLast>
+        <button
+          type="button"
+          disabled={fixFormDisabled}
+          title={
+            isReadOnly
+              ? 'Disabled in Read-Only mode'
+              : isFixFormApplied
+              ? 'Form layout adjusted — click to view changes or restore original'
+              : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form'
+          }
+          onClick={() => {
+            if (fixFormDisabled) return;
+            onOpenFixFormModal?.();
+          }}
+          className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+            fixFormDisabled
+              ? 'opacity-40 cursor-not-allowed text-slate-400'
+              : isFixFormApplied
+              ? 'cursor-pointer bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
+              : 'cursor-pointer text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+          }`}
+        >
+          {isFixFormApplied && !isReadOnly && (
+            <span
+              aria-hidden="true"
+              className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white pointer-events-none"
+            />
+          )}
+          <Wand2
+            className={`w-[18px] h-[18px] shrink-0 ${
+              isFixFormApplied && !isReadOnly ? 'text-emerald-600' : ''
+            }`}
           />
-        )}
-        <Wand2
-          className={`w-[18px] h-[18px] shrink-0 ${isFixFormApplied ? 'text-emerald-600' : ''}`}
-        />
-        <span>Fix Form</span>
-      </button>
-    </RibbonGroup>
-  );
+          <span>Fix Form</span>
+        </button>
+      </RibbonGroup>
+    );
+  };
 
   const getToolButtonMeta = (
     tool: ToolId
@@ -2665,7 +2677,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     <div
       ref={typewriterSplitRef}
       className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
-        lockedTool === 'typewriter'
+        isReadOnly
+          ? 'opacity-40 border-transparent text-slate-400'
+          : lockedTool === 'typewriter'
           ? 'bg-blue-50 text-blue-700 border-amber-400'
           : activeTool === 'typewriter' || savedTextWidgetOpen
           ? 'bg-blue-50 text-blue-700 border-blue-300'
@@ -2674,24 +2688,33 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     >
       <button
         type="button"
-        title="Typewriter — Click to place once, double-click to lock"
-        onClick={(e) =>
+        disabled={isReadOnly}
+        title={
+          isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Typewriter — Click to place once, double-click to lock'
+        }
+        onClick={(e) => {
+          if (isReadOnly) return;
           onSelectTool(
             'typewriter',
             e.detail >= 2,
             keepCurrentTab ? { keepCurrentTab: true } : undefined
-          )
-        }
-        onDoubleClick={() =>
-          onLockTool('typewriter', keepCurrentTab ? { keepCurrentTab: true } : undefined)
-        }
+          );
+        }}
+        onDoubleClick={() => {
+          if (isReadOnly) return;
+          onLockTool('typewriter', keepCurrentTab ? { keepCurrentTab: true } : undefined);
+        }}
         className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
-          activeTool === 'typewriter' || lockedTool === 'typewriter'
+          isReadOnly
+            ? 'cursor-not-allowed text-slate-400'
+            : activeTool === 'typewriter' || lockedTool === 'typewriter'
             ? 'bg-blue-50 text-blue-700'
             : 'hover:bg-slate-100 hover:text-slate-950'
         }`}
       >
-        {lockedTool === 'typewriter' && (
+        {!isReadOnly && lockedTool === 'typewriter' && (
           <span
             className="absolute top-1 right-1 text-amber-600 pointer-events-none"
             title="Locked in multi-use sticky mode"
@@ -2705,13 +2728,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       <button
         ref={homeSavedTextBtnRef}
         type="button"
+        disabled={isReadOnly}
         data-saved-text-trigger="true"
         title={
-          savedTextCount === 0
+          isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : savedTextCount === 0
             ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
             : 'Open Saved Text presets dropdown (draggable widget)'
         }
         onClick={() => {
+          if (isReadOnly) return;
           const rect = typewriterSplitRef.current?.getBoundingClientRect();
           onToggleSavedTextWidget(
             rect
@@ -2723,7 +2750,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           );
         }}
         className={`flex-1 w-full border-t flex items-center justify-center gap-0.5 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap ${
-          savedTextWidgetOpen
+          isReadOnly
+            ? 'cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+            : savedTextWidgetOpen
             ? 'bg-blue-600 text-white border-blue-500'
             : activeTool === 'typewriter' || lockedTool === 'typewriter'
             ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
@@ -2831,25 +2860,35 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       ) : (
         <button
           type="button"
+          disabled={isReadOnly}
           title={
-            activeSignature
+            isReadOnly
+              ? 'Disabled in Read-Only mode'
+              : activeSignature
               ? `Signatures (${activeSignature.label}) — Click to choose or edit`
               : 'Signatures — Choose or manage signatures'
           }
-          onClick={(e) => toggleSigDropdown(e.currentTarget)}
+          onClick={(e) => {
+            if (isReadOnly) return;
+            toggleSigDropdown(e.currentTarget);
+          }}
           className={
             stacked
               ? `relative ${
                   compact ? 'h-[20px]' : 'flex-1 min-h-0'
                 } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-                  lockedTool === 'signature'
+                  isReadOnly
+                    ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                    : lockedTool === 'signature'
                     ? 'bg-blue-50 text-blue-700 border-amber-400'
                     : activeTool === 'signature' || sigDropOpen
                     ? 'bg-blue-50 text-blue-700 border-blue-300'
                     : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
                 }`
               : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
-                  lockedTool === 'signature'
+                  isReadOnly
+                    ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                    : lockedTool === 'signature'
                     ? 'bg-blue-50 text-blue-700 border-amber-400'
                     : activeTool === 'signature' ||
                       sigDropOpen ||
@@ -3040,20 +3079,29 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         <>
           <button
             type="button"
+            disabled={isReadOnly}
             title={
-              activeStamp
+              isReadOnly
+                ? 'Disabled in Read-Only mode'
+                : activeStamp
                 ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
                 : `Stamps — ${stampLockTooltip}`
             }
             onClick={(e) => {
+              if (isReadOnly) return;
               if (e.detail >= 2) return;
               openOrToggleStampDropdown(e.currentTarget);
             }}
-            onDoubleClick={handleDoubleClickStampButton}
+            onDoubleClick={() => {
+              if (isReadOnly) return;
+              handleDoubleClickStampButton();
+            }}
             className={`relative ${
               compact ? 'h-[20px]' : 'h-full'
             } flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-              isStampLocked
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                : isStampLocked
                 ? 'bg-blue-50 text-blue-700 border-amber-400'
                 : activeTool === 'stamp' || stampDropOpen
                 ? 'bg-blue-50 text-blue-700 border-blue-300'
@@ -3068,14 +3116,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </button>
           <button
             type="button"
-            title={stampLockTooltip}
+            disabled={isReadOnly}
+            title={isReadOnly ? 'Disabled in Read-Only mode' : stampLockTooltip}
             aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
             aria-pressed={isStampLocked}
-            onClick={handleToggleLockClick}
+            onClick={(e) => {
+              if (isReadOnly) return;
+              handleToggleLockClick(e);
+            }}
             className={`${
               compact ? 'h-[20px] w-[20px]' : 'h-full w-[22px]'
             } flex items-center justify-center rounded border transition-colors shrink-0 ${
-              isStampLocked
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
+                : isStampLocked
                 ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
                 : 'bg-white text-slate-500 border-slate-200 hover:text-amber-700 hover:border-amber-300 hover:bg-amber-50/60'
             }`}
@@ -3532,26 +3586,38 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 e.currentTarget.blur();
               }
             }}
-            disabled={numPages === 0}
+            disabled={numPages === 0 || isReadOnly}
             placeholder="Tag..."
-            title="Type short tag text and press Enter to place centered at top of current page"
+            title={
+              isReadOnly
+                ? 'Disabled in Read-Only mode'
+                : 'Type short tag text and press Enter to place centered at top of current page'
+            }
             aria-label="Quick tag input"
-            className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:bg-slate-100"
+            className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:cursor-not-allowed disabled:bg-slate-100"
           />
           <button
             ref={quickTagBtnRef}
             type="button"
+            disabled={isReadOnly}
             onClick={() => {
+              if (isReadOnly) return;
               if (!quickTagOpen && quickTagBtnRef.current) {
                 setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
               }
               setQuickTagOpen((v) => !v);
             }}
-            title="Quick Tag Settings (top margin, font size, color, background)"
+            title={
+              isReadOnly
+                ? 'Disabled in Read-Only mode'
+                : 'Quick Tag Settings (top margin, font size, color, background)'
+            }
             aria-label="Quick Tag settings"
             aria-expanded={quickTagOpen}
             className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
-              quickTagOpen
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
+                : quickTagOpen
                 ? 'bg-blue-50 text-blue-700 border-blue-300'
                 : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
             }`}
@@ -3591,9 +3657,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onTabChange('format')}
+            disabled={isReadOnly}
+            title={isReadOnly ? 'Disabled in Read-Only mode' : undefined}
+            onClick={() => {
+              if (isReadOnly) return;
+              onTabChange('format');
+            }}
             className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'format'
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed text-slate-400'
+                : activeTab === 'format'
                 ? 'bg-white text-blue-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
             }`}
@@ -3602,9 +3675,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onTabChange('align')}
+            disabled={isReadOnly}
+            title={isReadOnly ? 'Disabled in Read-Only mode' : undefined}
+            onClick={() => {
+              if (isReadOnly) return;
+              onTabChange('align');
+            }}
             className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'align'
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed text-slate-400'
+                : activeTab === 'align'
                 ? 'bg-white text-blue-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
             }`}
@@ -3614,9 +3694,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {isFormMode && (
             <button
               type="button"
-              onClick={() => onTabChange('forms')}
+              disabled={isReadOnly}
+              title={isReadOnly ? 'Disabled in Read-Only mode' : undefined}
+              onClick={() => {
+                if (isReadOnly) return;
+                onTabChange('forms');
+              }}
               className={`px-3.5 h-7 text-xs font-semibold rounded-t-md transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'forms'
+                isReadOnly
+                  ? 'opacity-40 cursor-not-allowed text-slate-400'
+                  : activeTab === 'forms'
                   ? 'bg-white text-indigo-700 border-t border-x border-slate-200 -mb-[5px] pb-[5px]'
                   : 'text-indigo-700/85 hover:text-indigo-900 hover:bg-indigo-100/60'
               }`}
@@ -3958,12 +4045,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <button
             type="button"
             data-page-queue-trigger="true"
-            disabled={numPages === 0}
+            disabled={numPages === 0 || isReadOnly}
             aria-pressed={pageQueueModeActive}
-            title="Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets"
-            onClick={() => onTogglePageQueueMode?.()}
+            title={
+              isReadOnly
+                ? 'Disabled in Read-Only mode'
+                : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
+            }
+            onClick={() => {
+              if (isReadOnly) return;
+              onTogglePageQueueMode?.();
+            }}
             className={`flex items-center gap-1 px-1.5 h-6 rounded border text-[11px] font-medium leading-none transition-colors whitespace-nowrap shrink-0 ${
-              numPages === 0
+              numPages === 0 || isReadOnly
                 ? 'cursor-not-allowed border-slate-200 bg-white text-slate-400 opacity-40'
                 : pageQueueModeActive
                 ? 'bg-red-600 text-white border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700'
@@ -4411,16 +4505,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <div ref={rotateWrapRef} className="relative">
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || isReadOnly}
               onClick={(e) => {
+                if (isReadOnly) return;
                 if (!rotateMenuOpen) {
                   setRotateMenuPos(computeFixedRightPos(e.currentTarget, 208));
                 }
                 setRotateMenuOpen((v) => !v);
               }}
-              title="Rotate Page Options"
+              title={isReadOnly ? 'Disabled in Read-Only mode' : 'Rotate Page Options'}
               aria-label="Rotate Page Options"
-              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 ${
+              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                 rotateMenuOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -4527,14 +4622,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <div ref={nudgeWrapRef} className="relative">
             <button
               type="button"
+              disabled={isReadOnly}
               onClick={(e) => {
+                if (isReadOnly) return;
                 if (!nudgeOpen) {
                   setNudgePos(computeFixedRightPos(e.currentTarget, 240));
                 }
                 setNudgeOpen((v) => !v);
               }}
-              title={`Nudge Step Settings (Current: ${nudgeStepPt} pt)`}
-              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors ${
+              title={
+                isReadOnly
+                  ? 'Disabled in Read-Only mode'
+                  : `Nudge Step Settings (Current: ${nudgeStepPt} pt)`
+              }
+              className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                 nudgeOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -4684,6 +4785,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </>
             )}
           </div>
+          {isReadOnly && onHideRibbon && (
+            <button
+              type="button"
+              onClick={onHideRibbon}
+              title="Collapse the toolbar ribbon (hover top-left for Hand / Text / Annot tools)"
+              className="ml-1 inline-flex items-center gap-1 px-2 h-6 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0"
+            >
+              <PanelTopClose className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Hide ribbon</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -4709,347 +4821,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         >
         {/* Permanently Fixed Vertical 3-Button Navigation Stack (Hand, Text, Annot) */}
         <RibbonGroup label="Mode" compact>
-          <div className="flex flex-col justify-center gap-0.5">
-            <SmallRibbonButton
-              icon={<Hand className="w-3.5 h-3.5" />}
-              label="Hand"
-              title="Hand Tool — Pan & scroll document"
-              active={activeTool === 'hand'}
-              onClick={() => onSelectTool('hand')}
-            />
-            <div ref={textColumnWrapRef} className="relative flex items-center h-[21px] shrink-0">
-              <button
-                type="button"
-                title={
-                  activeTool === 'text-select' && columnSelectMode === 'single'
-                    ? 'Area Select active — Drag a rectangle to extract text (Esc to return to standard Text Select)'
-                    : activeTool === 'text-select' && columnSelectMode === 'multi'
-                    ? 'Select Multiple Columns active — Drag across tables to auto-split or add columns (Esc to exit)'
-                    : 'Select Text — Drag over text to select, or drag blank space / hold Alt + drag for Area Select'
-                }
-                onClick={() => {
-                  setTextColumnMenuOpen(false);
-                  if (activeTool === 'text-select' && columnSelectMode !== 'none') {
-                    onSelectColumnMode?.('none');
-                  } else {
-                    onSelectTool('text-select');
-                  }
-                }}
-                className={`relative flex items-center gap-1.5 pl-2 pr-1.5 h-[21px] rounded-l text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                  activeTool === 'text-select'
-                    ? columnSelectMode !== 'none'
-                      ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-400/90'
-                      : 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
-                    : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-                }`}
-              >
-                <span className="flex items-center justify-center w-3.5 h-3.5 shrink-0">
-                  <Type className="w-3.5 h-3.5" />
-                </span>
-                <span>Text</span>
-                {activeTool === 'text-select' && columnSelectMode !== 'none' && (
-                  <span className="inline-flex items-center justify-center px-1 h-[13px] rounded bg-blue-600 text-white text-[9px] font-bold leading-none">
-                    {columnSelectMode === 'multi' ? 'M' : 'A'}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label="Text and area selection modes"
-                title="Text Selection Mode, Copy Format & Options"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!textColumnMenuOpen && textColumnWrapRef.current) {
-                    const rect = textColumnWrapRef.current.getBoundingClientRect();
-                    setTextColumnMenuPos({
-                      top: rect.bottom + 4,
-                      left: Math.max(8, Math.min(rect.left, window.innerWidth - 264)),
-                    });
-                  }
-                  setTextColumnMenuOpen((v) => !v);
-                }}
-                className={`flex items-center justify-center w-[15px] h-[21px] rounded-r border-l transition-colors select-none shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                  textColumnMenuOpen
-                    ? 'bg-blue-600 text-white border-blue-500'
-                    : activeTool === 'text-select'
-                    ? columnSelectMode !== 'none'
-                      ? 'bg-blue-100/80 text-blue-700 border-blue-200 ring-1 ring-blue-400/90 hover:bg-blue-100'
-                      : 'bg-blue-100/60 text-blue-700 border-blue-200 ring-1 ring-blue-300/80 hover:bg-blue-100'
-                    : 'text-slate-500 border-slate-200/80 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <ChevronDown className="w-2.5 h-2.5" />
-              </button>
-
-              <OverlayPortal id="ribbon-text-column-menu" open={textColumnMenuOpen}>
-                {({ zIndex, bringToFront }) => (
-                  <div
-                    ref={textColumnMenuRef}
-                    onPointerDownCapture={bringToFront}
-                    style={{ top: textColumnMenuPos.top, left: textColumnMenuPos.left, zIndex }}
-                    className="fixed w-[256px] bg-white border border-slate-200 rounded-md shadow-xl py-1 text-left text-xs text-slate-700 select-none"
-                  >
-                    {/* Section 1: MODE */}
-                    <div className="px-2.5 pt-1 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-                      Mode
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectColumnMode?.('none');
-                        setTextColumnMenuOpen(false);
-                      }}
-                      className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-left transition-colors ${
-                        activeTool === 'text-select' && columnSelectMode === 'none'
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'hover:bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      <span className="flex items-center justify-center w-4 h-4 shrink-0 text-blue-600">
-                        <Type className="w-3.5 h-3.5" />
-                      </span>
-                      <span className="flex-1 font-medium text-[11.5px] leading-tight">
-                        Standard Text
-                      </span>
-                      {activeTool === 'text-select' && columnSelectMode === 'none' && (
-                        <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectColumnMode?.('single');
-                        setTextColumnMenuOpen(false);
-                      }}
-                      className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-left transition-colors ${
-                        activeTool === 'text-select' && columnSelectMode === 'single'
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'hover:bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      <span className="flex items-center justify-center w-4 h-4 shrink-0 text-blue-600">
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-                          <rect
-                            x="3.5"
-                            y="2"
-                            width="9"
-                            height="12"
-                            rx="1.2"
-                            stroke="currentColor"
-                            strokeWidth="1.4"
-                            strokeDasharray="2.2 1.6"
-                          />
-                          <line x1="5.8" y1="5" x2="10.2" y2="5" stroke="currentColor" strokeWidth="1.2" />
-                          <line x1="5.8" y1="8" x2="10.2" y2="8" stroke="currentColor" strokeWidth="1.2" />
-                          <line x1="5.8" y1="11" x2="9.2" y2="11" stroke="currentColor" strokeWidth="1.2" />
-                        </svg>
-                      </span>
-                      <span className="flex-1 font-medium text-[11.5px] leading-tight">
-                        Area Select
-                      </span>
-                      {activeTool === 'text-select' && columnSelectMode === 'single' ? (
-                        <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                      ) : (
-                        <span className="text-[10px] font-mono text-slate-400">Alt + Drag</span>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectColumnMode?.('multi');
-                        setTextColumnMenuOpen(false);
-                      }}
-                      className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-left transition-colors ${
-                        activeTool === 'text-select' && columnSelectMode === 'multi'
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'hover:bg-slate-50 text-slate-700'
-                      }`}
-                    >
-                      <span className="flex items-center justify-center w-4 h-4 shrink-0 text-blue-600">
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-                          <rect
-                            x="1.5"
-                            y="2"
-                            width="5.5"
-                            height="12"
-                            rx="1"
-                            stroke="currentColor"
-                            strokeWidth="1.35"
-                            strokeDasharray="2 1.4"
-                          />
-                          <rect
-                            x="9"
-                            y="2"
-                            width="5.5"
-                            height="12"
-                            rx="1"
-                            stroke="currentColor"
-                            strokeWidth="1.35"
-                            strokeDasharray="2 1.4"
-                          />
-                          <line x1="3" y1="5.5" x2="5.5" y2="5.5" stroke="currentColor" strokeWidth="1.15" />
-                          <line x1="3" y1="8.5" x2="5.5" y2="8.5" stroke="currentColor" strokeWidth="1.15" />
-                          <line x1="10.5" y1="5.5" x2="13" y2="5.5" stroke="currentColor" strokeWidth="1.15" />
-                          <line x1="10.5" y1="8.5" x2="13" y2="8.5" stroke="currentColor" strokeWidth="1.15" />
-                        </svg>
-                      </span>
-                      <span className="flex-1 font-medium text-[11.5px] leading-tight">
-                        Select Multiple Columns
-                      </span>
-                      {activeTool === 'text-select' && columnSelectMode === 'multi' && (
-                        <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                      )}
-                    </button>
-
-                    {/* Section 2: COPY FORMAT */}
-                    <div className="mt-1 pt-1 border-t border-slate-100">
-                      <div className="px-2.5 pt-0.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-                        Copy Format
-                      </div>
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={textSelectCopyFormat === 'plain'}
-                        onClick={() => {
-                          onChangeTextSelectCopyFormat?.('plain');
-                          setTextColumnMenuOpen(false);
-                        }}
-                        className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-left transition-colors ${
-                          textSelectCopyFormat === 'plain'
-                            ? 'bg-blue-50 text-blue-700'
-                            : 'hover:bg-slate-50 text-slate-700'
-                        }`}
-                      >
-                        <span
-                          className={`flex items-center justify-center w-3.5 h-3.5 rounded-full border shrink-0 transition-colors ${
-                            textSelectCopyFormat === 'plain'
-                              ? 'border-blue-600'
-                              : 'border-slate-300'
-                          }`}
-                        >
-                          {textSelectCopyFormat === 'plain' && (
-                            <span className="w-2 h-2 rounded-full bg-blue-600" />
-                          )}
-                        </span>
-                        <span className="flex-1 text-[11.5px] font-medium leading-tight">
-                          Plain Text{' '}
-                          <span className="text-[10px] font-normal text-slate-400">(Default)</span>
-                        </span>
-                        {textSelectCopyFormat === 'plain' && (
-                          <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={textSelectCopyFormat === 'rich'}
-                        onClick={() => {
-                          onChangeTextSelectCopyFormat?.('rich');
-                          setTextColumnMenuOpen(false);
-                        }}
-                        className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-left transition-colors ${
-                          textSelectCopyFormat === 'rich'
-                            ? 'bg-blue-50 text-blue-700'
-                            : 'hover:bg-slate-50 text-slate-700'
-                        }`}
-                      >
-                        <span
-                          className={`flex items-center justify-center w-3.5 h-3.5 rounded-full border shrink-0 transition-colors ${
-                            textSelectCopyFormat === 'rich'
-                              ? 'border-blue-600'
-                              : 'border-slate-300'
-                          }`}
-                        >
-                          {textSelectCopyFormat === 'rich' && (
-                            <span className="w-2 h-2 rounded-full bg-blue-600" />
-                          )}
-                        </span>
-                        <span className="flex-1 text-[11.5px] font-medium leading-tight">
-                          Rich Text{' '}
-                          <span className="text-[10px] font-normal text-slate-400">
-                            (Bold, Italic, Color)
-                          </span>
-                        </span>
-                        {textSelectCopyFormat === 'rich' && (
-                          <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        )}
-                      </button>
-                    </div>
-
-                    {/* Section 3: OPTIONS */}
-                    <div className="mt-1 pt-1 border-t border-slate-100">
-                      <div className="px-2.5 pt-0.5 pb-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-                        Options
-                      </div>
-                      <button
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={textSelectIncludeTextAnnots}
-                        title="Applies to Standard Text & Area Select"
-                        onClick={() => {
-                          onToggleTextSelectIncludeTextAnnots?.();
-                        }}
-                        className="w-full px-2.5 py-1.5 flex items-start gap-2 text-left transition-colors hover:bg-slate-50 text-slate-700"
-                      >
-                        <span
-                          className={`mt-0.5 flex items-center justify-center w-3.5 h-3.5 rounded-[3px] border shrink-0 transition-colors ${
-                            textSelectIncludeTextAnnots
-                              ? 'bg-blue-600 border-blue-600 text-white'
-                              : 'bg-white border-slate-300 text-transparent'
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[11.5px] font-medium leading-tight text-slate-700">
-                            Include Typewriter &amp; Textbox
-                          </div>
-                          <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
-                            Applies to Standard Text &amp; Area Select
-                          </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitemcheckbox"
-                        aria-checked={showNearTextAltHint}
-                        title='Show floating "Hold Alt for Area Select" hint when hovering near text'
-                        onClick={() => {
-                          onToggleShowNearTextAltHint?.();
-                        }}
-                        className="w-full px-2.5 py-1.5 flex items-start gap-2 text-left transition-colors hover:bg-slate-50 text-slate-700"
-                      >
-                        <span
-                          className={`mt-0.5 flex items-center justify-center w-3.5 h-3.5 rounded-[3px] border shrink-0 transition-colors ${
-                            showNearTextAltHint
-                              ? 'bg-blue-600 border-blue-600 text-white'
-                              : 'bg-white border-slate-300 text-transparent'
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[11.5px] font-medium leading-tight text-slate-700">
-                            Show &ldquo;Hold Alt for Area Select&rdquo; hint
-                          </div>
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </OverlayPortal>
-            </div>
-            <SmallRibbonButton
-              icon={<MousePointer className="w-3.5 h-3.5" />}
-              label="Annot"
-              title="Annotation Selection — Click or drag marquee box to select & move markups"
-              active={activeTool === 'annot-select'}
-              onClick={() => onSelectTool('annot-select')}
-            />
-          </div>
+          <ModeToolStack
+            activeTool={activeTool}
+            onSelectTool={onSelectTool}
+            columnSelectMode={columnSelectMode}
+            onSelectColumnMode={onSelectColumnMode}
+            textSelectCopyFormat={textSelectCopyFormat}
+            onChangeTextSelectCopyFormat={onChangeTextSelectCopyFormat}
+            textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
+            onToggleTextSelectIncludeTextAnnots={onToggleTextSelectIncludeTextAnnots}
+            showNearTextAltHint={showNearTextAltHint}
+            onToggleShowNearTextAltHint={onToggleShowNearTextAltHint}
+            isReadOnly={isReadOnly}
+          />
         </RibbonGroup>
 
         {/* =================================================================== */}
@@ -5064,9 +4848,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <LargeRibbonButton
                   icon={<Ruler className="w-[18px] h-[18px]" />}
                   label="Measure"
-                  title="Measure Tool — Click to place once, double-click to lock"
-                  active={activeTool === 'distance'}
-                  locked={lockedTool === 'distance'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Measure Tool — Click to place once, double-click to lock'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'distance'}
+                  locked={!isReadOnly && lockedTool === 'distance'}
                   onClick={(e) => onSelectTool('distance', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('distance')}
                 />
@@ -5077,9 +4866,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Highlighter className="w-3.5 h-3.5" />}
                   label="Text Highlight"
-                  title="Text Highlight — Highlight selected text, or drag over text (double-click to lock)"
-                  active={activeTool === 'highlight'}
-                  locked={lockedTool === 'highlight'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Text Highlight — Highlight selected text, or drag over text (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'highlight'}
+                  locked={!isReadOnly && lockedTool === 'highlight'}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => onSelectTool('highlight', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('highlight')}
@@ -5087,9 +4881,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<SquareDashed className="w-3.5 h-3.5" />}
                   label="Area Highlight"
-                  title="Area Highlight — Box selected text, or drag translucent box (double-click to lock)"
-                  active={activeTool === 'area-highlight'}
-                  locked={lockedTool === 'area-highlight'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Area Highlight — Box selected text, or drag translucent box (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'area-highlight'}
+                  locked={!isReadOnly && lockedTool === 'area-highlight'}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => onSelectTool('area-highlight', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('area-highlight')}
@@ -5107,27 +4906,38 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Square className="w-3.5 h-3.5" />}
                   label="Rectangle"
-                  title="Draw Rectangle (double-click to lock)"
-                  active={activeTool === 'rect'}
-                  locked={lockedTool === 'rect'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Draw Rectangle (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'rect'}
+                  locked={!isReadOnly && lockedTool === 'rect'}
                   onClick={(e) => onSelectTool('rect', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('rect')}
                 />
                 <SmallRibbonButton
                   icon={<ArrowUpRight className="w-3.5 h-3.5" />}
                   label="Arrow"
-                  title="Draw Arrow (double-click to lock)"
-                  active={activeTool === 'arrow'}
-                  locked={lockedTool === 'arrow'}
+                  title={
+                    isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Arrow (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'arrow'}
+                  locked={!isReadOnly && lockedTool === 'arrow'}
                   onClick={(e) => onSelectTool('arrow', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('arrow')}
                 />
                 <SmallRibbonButton
                   icon={<Minus className="w-3.5 h-3.5" />}
                   label="Line"
-                  title="Draw Line (double-click to lock)"
-                  active={activeTool === 'line'}
-                  locked={lockedTool === 'line'}
+                  title={
+                    isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Line (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'line'}
+                  locked={!isReadOnly && lockedTool === 'line'}
                   onClick={(e) => onSelectTool('line', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('line')}
                 />
@@ -5137,27 +4947,42 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Circle className="w-3.5 h-3.5" />}
                   label="Oval"
-                  title="Draw Oval / Ellipse (double-click to lock)"
-                  active={activeTool === 'oval'}
-                  locked={lockedTool === 'oval'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Draw Oval / Ellipse (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'oval'}
+                  locked={!isReadOnly && lockedTool === 'oval'}
                   onClick={(e) => onSelectTool('oval', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('oval')}
                 />
                 <SmallRibbonButton
                   icon={<Cloud className="w-3.5 h-3.5" />}
                   label="Cloud"
-                  title="Draw Revision Cloud (double-click to lock)"
-                  active={activeTool === 'cloud'}
-                  locked={lockedTool === 'cloud'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Draw Revision Cloud (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'cloud'}
+                  locked={!isReadOnly && lockedTool === 'cloud'}
                   onClick={(e) => onSelectTool('cloud', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('cloud')}
                 />
                 <SmallRibbonButton
                   icon={<MessageSquare className="w-3.5 h-3.5" />}
                   label="Callout"
-                  title="Place Callout with Leader Arrow (double-click to lock)"
-                  active={activeTool === 'callout'}
-                  locked={lockedTool === 'callout'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Place Callout with Leader Arrow (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'callout'}
+                  locked={!isReadOnly && lockedTool === 'callout'}
                   onClick={(e) => onSelectTool('callout', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('callout')}
                 />
@@ -5167,25 +4992,40 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<TextCursorInput className="w-3.5 h-3.5" />}
                   label="Textbox"
-                  title="Draw Bordered Textbox (double-click to lock)"
-                  active={activeTool === 'textbox'}
-                  locked={lockedTool === 'textbox'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Draw Bordered Textbox (double-click to lock)'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'textbox'}
+                  locked={!isReadOnly && lockedTool === 'textbox'}
                   onClick={(e) => onSelectTool('textbox', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('textbox')}
                 />
                 <SmallRibbonButton
                   icon={<ScanText className="w-3.5 h-3.5" />}
                   label={ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan'}
-                  title="Fix Scan — Run or revert orientation, deskew, and OCR on selected or all pages"
-                  active={ocrRunning || deskewRunning}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Fix Scan — Run or revert orientation, deskew, and OCR on selected or all pages'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && (ocrRunning || deskewRunning)}
                   onClick={onOpenFixScanModal}
                 />
                 <SmallRibbonButton
                   icon={<Ruler className="w-3.5 h-3.5" />}
                   label="Measure"
-                  title="Measure Tool — Click to place once, double-click to lock"
-                  active={activeTool === 'distance'}
-                  locked={lockedTool === 'distance'}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Measure Tool — Click to place once, double-click to lock'
+                  }
+                  disabled={isReadOnly}
+                  active={!isReadOnly && activeTool === 'distance'}
+                  locked={!isReadOnly && lockedTool === 'distance'}
                   onClick={(e) => onSelectTool('distance', e.detail >= 2)}
                   onDoubleClick={() => onLockTool('distance')}
                 />
@@ -5197,13 +5037,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<FilePlus2 className="w-3.5 h-3.5" />}
                   label={insertionMode ? 'Inserting' : 'Insert'}
-                  dangerGlow={insertionMode}
+                  dangerGlow={!isReadOnly && insertionMode}
                   title={
-                    insertionMode
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : insertionMode
                       ? 'Insertion Mode Active — Click to Import or Turn Off'
                       : 'Insert Blank Page or Merge PDF'
                   }
-                  disabled={isBusy}
+                  disabled={isBusy || isReadOnly}
                   onClick={() =>
                     insertionMode && onOpenInsertionModeModal
                       ? onOpenInsertionModeModal()
@@ -5213,8 +5055,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Trash2 className="w-3.5 h-3.5" />}
                   label="Delete"
-                  title="Delete Pages from Document"
-                  disabled={isBusy}
+                  title={
+                    isReadOnly ? 'Disabled in Read-Only mode' : 'Delete Pages from Document'
+                  }
+                  disabled={isBusy || isReadOnly}
                   onClick={onOpenDeleteModal}
                 />
                 <SmallRibbonButton
@@ -5233,7 +5077,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     ? 'border-transparent opacity-40 text-slate-400'
                     : pagesPanelOpen
                     ? 'bg-blue-50 text-blue-700 border-blue-300'
-                    : pageQueueModeActive
+                    : pageQueueModeActive && !isReadOnly
                     ? 'border-red-300 text-slate-700'
                     : 'border-transparent text-slate-700 hover:border-slate-200'
                 }`}
@@ -5267,13 +5111,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <button
                   type="button"
                   data-page-queue-trigger="true"
-                  disabled={numPages === 0}
+                  disabled={numPages === 0 || isReadOnly}
                   aria-pressed={pageQueueModeActive}
-                  title="Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets"
-                  onClick={() => onTogglePageQueueMode?.()}
+                  title={
+                    isReadOnly
+                      ? 'Disabled in Read-Only mode'
+                      : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
+                  }
+                  onClick={() => {
+                    if (isReadOnly) return;
+                    onTogglePageQueueMode?.();
+                  }}
                   className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                    numPages === 0
-                      ? 'cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+                    numPages === 0 || isReadOnly
+                      ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
                       : pageQueueModeActive
                       ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
                       : pagesPanelOpen
@@ -5336,12 +5187,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 icon={<FormInput className="w-[18px] h-[18px]" />}
                 label="Create Forms"
                 title={
-                  isFormMode
+                  isReadOnly
+                    ? 'Disabled in Read-Only mode'
+                    : isFormMode
                     ? 'Form Mode active — Switch to Form Fields tab'
                     : 'Enter Form Mode to create, move & configure interactive form fields'
                 }
-                active={isFormMode}
-                disabled={isBusy}
+                active={!isReadOnly && isFormMode}
+                disabled={isBusy || isReadOnly}
                 onClick={() => onEnterFormMode?.()}
               />
             </RibbonGroup>

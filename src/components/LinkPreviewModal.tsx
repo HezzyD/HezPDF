@@ -1767,6 +1767,9 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     } | null>(null);
     const blankPageCheckTokenRef = useRef<number>(0);
     const blankPageCheckTimerRef = useRef<number | null>(null);
+    const dismissedBlankPageKeyRef = useRef<string | null>(null);
+    const blankPageNoticeRef = useRef(blankPageNotice);
+    blankPageNoticeRef.current = blankPageNotice;
     const openRef = useRef<boolean>(open);
     openRef.current = open;
     const isBlueprintModeRef = useRef<boolean>(isBlueprintMode);
@@ -1785,6 +1788,15 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       setBlankPageNotice(null);
     }, []);
 
+    const handleUserDismissBlankPageNotice = useCallback(() => {
+      const notice = blankPageNoticeRef.current;
+      const key = notice
+        ? `${notice.tabId}:${notice.revision}:${notice.pageNumber}`
+        : `${tabIdRef.current}:${docRevisionRef.current}:${currentPageRef.current}`;
+      dismissedBlankPageKeyRef.current = key;
+      dismissBlankPageNotice();
+    }, [dismissBlankPageNotice]);
+
     useEffect(() => {
       return () => {
         blankPageCheckTokenRef.current += 1;
@@ -1796,14 +1808,41 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     }, []);
 
     const schedulePreviewBlankPageCheck = useCallback(
-      (targetPageNum: number) => {
-        dismissBlankPageNotice();
-        if (!openRef.current || isBlueprintModeRef.current) return;
+      (targetPageNum: number, delayMs = 250) => {
+        blankPageCheckTokenRef.current += 1;
+        if (blankPageCheckTimerRef.current !== null) {
+          window.clearTimeout(blankPageCheckTimerRef.current);
+          blankPageCheckTimerRef.current = null;
+        }
+        if (!openRef.current || isBlueprintModeRef.current) {
+          setBlankPageNotice(null);
+          return;
+        }
         const m = stackMetricsRef.current;
-        if (targetPageNum < 1 || targetPageNum >= m.numPages) return;
+        if (targetPageNum < 1 || targetPageNum >= m.numPages) {
+          setBlankPageNotice(null);
+          return;
+        }
         const activeTabId = tabIdRef.current;
-        if (!activeTabId) return;
+        if (!activeTabId) {
+          setBlankPageNotice(null);
+          return;
+        }
         const activeRev = docRevisionRef.current;
+        const pageKey = `${activeTabId}:${activeRev}:${targetPageNum}`;
+        if (dismissedBlankPageKeyRef.current === pageKey) {
+          setBlankPageNotice(null);
+          return;
+        }
+        const curNotice = blankPageNoticeRef.current;
+        if (
+          curNotice &&
+          (curNotice.tabId !== activeTabId ||
+            curNotice.revision !== activeRev ||
+            curNotice.pageNumber !== targetPageNum)
+        ) {
+          setBlankPageNotice(null);
+        }
         const desktop = getDesktopBridge();
         if (!desktop?.renderPageRgba || !pageRenderCache.isPdfiumAvailable()) return;
 
@@ -1814,7 +1853,8 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
           isBlueprintModeRef.current ||
           tabIdRef.current !== activeTabId ||
           docRevisionRef.current !== activeRev ||
-          currentPageRef.current !== targetPageNum;
+          currentPageRef.current !== targetPageNum ||
+          dismissedBlankPageKeyRef.current === pageKey;
 
         blankPageCheckTimerRef.current = window.setTimeout(() => {
           blankPageCheckTimerRef.current = null;
@@ -1842,7 +1882,11 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
               fallbackDimensions: fallbackDim,
               isStale,
             });
-            if (!isBlank || isStale()) return;
+            if (isStale()) return;
+            if (!isBlank) {
+              setBlankPageNotice(null);
+              return;
+            }
 
             setBlankPageNotice({
               tabId: activeTabId,
@@ -1851,9 +1895,9 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
               nextPageNumber: targetPageNum + 1,
             });
           })();
-        }, 140);
+        }, delayMs);
       },
-      [dismissBlankPageNotice]
+      []
     );
 
     const handleLoadingChange = useCallback((pageNum: number, loading: boolean) => {
@@ -1960,7 +2004,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       setIsMinimized(false);
       activeZInspectRef.current = null;
       lockedZInspectReturnRef.current = null;
-      schedulePreviewBlankPageCheck(safeTargetPage);
+      schedulePreviewBlankPageCheck(safeTargetPage, 140);
     }, [
       open,
       safeTargetPage,
@@ -1975,30 +2019,52 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     ]);
 
     useEffect(() => {
-      if (!blankPageNotice) return;
+      const currentKey = `${tabId}:${docRevision}:${currentPage}`;
+      if (dismissedBlankPageKeyRef.current && dismissedBlankPageKeyRef.current !== currentKey) {
+        dismissedBlankPageKeyRef.current = null;
+      }
+      if (!open || isBlueprintMode) {
+        dismissedBlankPageKeyRef.current = null;
+        dismissBlankPageNotice();
+        return;
+      }
       if (
-        !open ||
-        isBlueprintMode ||
-        tabId !== blankPageNotice.tabId ||
-        docRevision !== blankPageNotice.revision ||
-        currentPage !== blankPageNotice.pageNumber
+        blankPageNotice &&
+        (tabId !== blankPageNotice.tabId ||
+          docRevision !== blankPageNotice.revision ||
+          currentPage !== blankPageNotice.pageNumber)
       ) {
         setBlankPageNotice(null);
       }
-    }, [blankPageNotice, open, isBlueprintMode, tabId, docRevision, currentPage]);
+      schedulePreviewBlankPageCheck(currentPage, 250);
+    }, [
+      open,
+      isBlueprintMode,
+      tabId,
+      docRevision,
+      currentPage,
+      dismissBlankPageNotice,
+      schedulePreviewBlankPageCheck,
+    ]);
 
     // Sync currentPage from viewport center as user scrolls/pans/zooms continuously
-    const syncCurrentPageFromView = useCallback((view: PreviewViewState, hH: number) => {
-      const m = stackMetricsRef.current;
-      const centerStackY = view.scrollTop + hH * 0.5;
-      const nextPage = clamp(findPageAtStackY(m, centerStackY, view.zoom), 1, m.numPages);
-      if (nextPage !== currentPageRef.current) {
-        currentPageRef.current = nextPage;
-        setCurrentPage(nextPage);
-        pendingSelfReportedPageRef.current = nextPage;
-        onChangePageRef.current(nextPage);
-      }
-    }, []);
+    const syncCurrentPageFromView = useCallback(
+      (view: PreviewViewState, hH: number) => {
+        const m = stackMetricsRef.current;
+        const centerStackY = view.scrollTop + hH * 0.5;
+        const nextPage = clamp(findPageAtStackY(m, centerStackY, view.zoom), 1, m.numPages);
+        if (nextPage !== currentPageRef.current) {
+          currentPageRef.current = nextPage;
+          setCurrentPage(nextPage);
+          pendingSelfReportedPageRef.current = nextPage;
+          onChangePageRef.current(nextPage);
+        }
+        if (openRef.current && !isBlueprintModeRef.current) {
+          schedulePreviewBlankPageCheck(nextPage, 250);
+        }
+      },
+      [schedulePreviewBlankPageCheck]
+    );
 
     // Keep view clamped when stackMetrics changes (e.g., page dimensions resolved)
     useEffect(() => {
@@ -2713,7 +2779,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         });
         const destPage = clamp(Math.round(destPageRaw || 1), 1, m.numPages);
         navigateToPageInPreview(destPage, destYNorm);
-        schedulePreviewBlankPageCheck(destPage);
+        schedulePreviewBlankPageCheck(destPage, 140);
       },
       [navigateToPageInPreview, onOpenExternalUri, schedulePreviewBlankPageCheck]
     );
@@ -3386,7 +3452,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
                           </button>
                           <button
                             type="button"
-                            onClick={dismissBlankPageNotice}
+                            onClick={handleUserDismissBlankPageNotice}
                             title="Dismiss blank page notice"
                             aria-label="Dismiss blank page notice"
                             className="p-0.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-700/80 transition-colors cursor-pointer shrink-0"

@@ -339,7 +339,7 @@ import {
   getPageUniversalData,
   startUniversalIndexPass,
 } from './utils/pageDataHub';
-import { detectBlankPageViaPdfium } from './utils/blankPageDetect';
+import { clearBlankPageCacheForTab, detectBlankPageViaPdfium } from './utils/blankPageDetect';
 import {
   ensurePdfJsDocForTab,
   hasActiveDocument,
@@ -1340,6 +1340,22 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [blockedLinkModalUri]);
+  const [showRibbonInReadOnlyByTab, setShowRibbonInReadOnlyByTab] = useState<
+    Record<string, boolean>
+  >({});
+  const [readOnlyDuplicateModalOpen, setReadOnlyDuplicateModalOpen] = useState<boolean>(false);
+  useEffect(() => {
+    if (!readOnlyDuplicateModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setReadOnlyDuplicateModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [readOnlyDuplicateModalOpen]);
   const [linkPreviewState, setLinkPreviewState] = useState<{
     tabId: string;
     targetPage: number;
@@ -2669,15 +2685,18 @@ export default function App() {
     [showToast]
   );
 
-  // Non-destructive blank-page notice after a Link Jump in Default mode (desktop PDFium only)
+  // Non-destructive blank-page notice across all non-Blueprint viewports (desktop PDFium only)
   const [blankPageNotice, setBlankPageNotice] = useState<{
     tabId: string;
     revision: number;
     pageNumber: number;
     nextPageNumber: number;
   } | null>(null);
+  const blankPageNoticeRef = useRef(blankPageNotice);
+  blankPageNoticeRef.current = blankPageNotice;
   const blankPageCheckTokenRef = useRef<number>(0);
   const blankPageCheckTimerRef = useRef<number | null>(null);
+  const dismissedBlankPageKeyRef = useRef<string | null>(null);
 
   const dismissBlankPageNotice = useCallback(() => {
     blankPageCheckTokenRef.current += 1;
@@ -2688,15 +2707,52 @@ export default function App() {
     setBlankPageNotice(null);
   }, []);
 
-  const scheduleBlankPageCheckAfterLinkJump = useCallback(
-    (targetPage: number, effectiveTotalPages: number) => {
-      dismissBlankPageNotice();
-      if (viewModeRef.current !== 'default') return;
-      if (targetPage < 1 || targetPage >= effectiveTotalPages) return;
+  const handleUserDismissBlankPageNotice = useCallback(() => {
+    const notice = blankPageNoticeRef.current;
+    const key = notice
+      ? `${notice.tabId}:${notice.revision}:${notice.pageNumber}`
+      : `${activeDocTabIdRef.current ?? ''}:${pdfDocRevisionRef.current}:${currentPageRef.current}`;
+    dismissedBlankPageKeyRef.current = key;
+    dismissBlankPageNotice();
+  }, [dismissBlankPageNotice]);
+
+  const scheduleBlankPageCheck = useCallback(
+    (targetPage: number, effectiveTotalPages: number, delayMs = 250) => {
+      blankPageCheckTokenRef.current += 1;
+      if (blankPageCheckTimerRef.current !== null) {
+        window.clearTimeout(blankPageCheckTimerRef.current);
+        blankPageCheckTimerRef.current = null;
+      }
+      if (viewModeRef.current === 'blueprint') {
+        setBlankPageNotice(null);
+        return;
+      }
+      if (targetPage < 1 || targetPage >= effectiveTotalPages) {
+        setBlankPageNotice(null);
+        return;
+      }
 
       const tabId = activeDocTabIdRef.current;
-      if (!tabId) return;
+      if (!tabId) {
+        setBlankPageNotice(null);
+        return;
+      }
       const revision = pdfDocRevisionRef.current;
+      const pageKey = `${tabId}:${revision}:${targetPage}`;
+      if (dismissedBlankPageKeyRef.current === pageKey) {
+        setBlankPageNotice(null);
+        return;
+      }
+      const curNotice = blankPageNoticeRef.current;
+      if (
+        curNotice &&
+        (curNotice.tabId !== tabId ||
+          curNotice.revision !== revision ||
+          curNotice.pageNumber !== targetPage)
+      ) {
+        setBlankPageNotice(null);
+      }
+
       const desktop = getDesktopBridge();
       if (!desktop?.renderPageRgba || !pageRenderCache.isPdfiumAvailable()) return;
 
@@ -2705,8 +2761,9 @@ export default function App() {
         blankPageCheckTokenRef.current !== token ||
         activeDocTabIdRef.current !== tabId ||
         pdfDocRevisionRef.current !== revision ||
-        viewModeRef.current !== 'default' ||
-        currentPageRef.current !== targetPage;
+        viewModeRef.current === 'blueprint' ||
+        currentPageRef.current !== targetPage ||
+        dismissedBlankPageKeyRef.current === pageKey;
 
       blankPageCheckTimerRef.current = window.setTimeout(() => {
         blankPageCheckTimerRef.current = null;
@@ -2721,7 +2778,11 @@ export default function App() {
             fallbackDimensions: pageDimensionsRef.current[1] || null,
             isStale,
           });
-          if (!isBlank || isStale()) return;
+          if (isStale()) return;
+          if (!isBlank) {
+            setBlankPageNotice(null);
+            return;
+          }
 
           setBlankPageNotice({
             tabId,
@@ -2730,9 +2791,16 @@ export default function App() {
             nextPageNumber: targetPage + 1,
           });
         })();
-      }, 140);
+      }, delayMs);
     },
-    [dismissBlankPageNotice]
+    []
+  );
+
+  const scheduleBlankPageCheckAfterLinkJump = useCallback(
+    (targetPage: number, effectiveTotalPages: number) => {
+      scheduleBlankPageCheck(targetPage, effectiveTotalPages, 140);
+    },
+    [scheduleBlankPageCheck]
   );
 
   useEffect(() => {
@@ -2749,17 +2817,33 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!blankPageNotice) return;
+    const currentKey = `${activeDocTabId ?? ''}:${pdfDocRevision}:${currentPage}`;
+    if (dismissedBlankPageKeyRef.current && dismissedBlankPageKeyRef.current !== currentKey) {
+      dismissedBlankPageKeyRef.current = null;
+    }
+    if (!hasActiveDoc || viewMode === 'blueprint' || !activeDocTabId || currentPage >= numPages) {
+      dismissBlankPageNotice();
+      return;
+    }
     if (
-      !hasActiveDoc ||
-      viewMode !== 'default' ||
-      activeDocTabId !== blankPageNotice.tabId ||
-      pdfDocRevision !== blankPageNotice.revision ||
-      currentPage !== blankPageNotice.pageNumber
+      blankPageNoticeRef.current &&
+      (activeDocTabId !== blankPageNoticeRef.current.tabId ||
+        pdfDocRevision !== blankPageNoticeRef.current.revision ||
+        currentPage !== blankPageNoticeRef.current.pageNumber)
     ) {
       setBlankPageNotice(null);
     }
-  }, [blankPageNotice, hasActiveDoc, viewMode, activeDocTabId, pdfDocRevision, currentPage]);
+    scheduleBlankPageCheck(currentPage, numPages, 250);
+  }, [
+    hasActiveDoc,
+    viewMode,
+    activeDocTabId,
+    pdfDocRevision,
+    currentPage,
+    numPages,
+    dismissBlankPageNotice,
+    scheduleBlankPageCheck,
+  ]);
 
   useEffect(() => {
     if (!previousViewSpotlight) return;
@@ -3160,6 +3244,7 @@ export default function App() {
     Boolean(exportDiagnostic) ||
     Boolean(exportSanitizationNotice) ||
     blockedLinkModalUri !== null ||
+    readOnlyDuplicateModalOpen ||
     printModalOpen ||
     insertionModalOpen;
 
@@ -5968,12 +6053,16 @@ export default function App() {
         scheduleDiscreteDestinationCapture(clamped, options?.historyLabel || 'Page Jump', 90);
       }
 
-      if (
-        options?.historyLabel === 'Link Jump' &&
-        !options?.skipHistory &&
-        !isRestoringViewRef.current
-      ) {
-        scheduleBlankPageCheckAfterLinkJump(clamped, effectiveTotalPages);
+      if (viewModeRef.current !== 'blueprint' && clamped < effectiveTotalPages) {
+        if (
+          options?.historyLabel === 'Link Jump' &&
+          !options?.skipHistory &&
+          !isRestoringViewRef.current
+        ) {
+          scheduleBlankPageCheckAfterLinkJump(clamped, effectiveTotalPages);
+        } else {
+          scheduleBlankPageCheck(clamped, effectiveTotalPages, 250);
+        }
       } else {
         dismissBlankPageNotice();
       }
@@ -5984,6 +6073,7 @@ export default function App() {
       numPages,
       recordViewHistorySnapshot,
       runJumpExpandStep1,
+      scheduleBlankPageCheck,
       scheduleBlankPageCheckAfterLinkJump,
       scheduleDiscreteDestinationCapture,
     ]
@@ -6389,10 +6479,29 @@ export default function App() {
     [buildActiveTabSnapshot, hydrateTabToWorkspace, isTabDocumentBacked]
   );
 
+  const showRibbonInReadOnly = Boolean(
+    activeDocTabId && showRibbonInReadOnlyByTab[activeDocTabId]
+  );
+
+  const findLiveEditableSiblingTabId = useCallback((targetTabId: string): string | null => {
+    const tabs = docTabsRef.current;
+    const targetTab = tabs.find((t) => t.id === targetTabId);
+    const normPath = targetTab?.filePath?.trim().toLowerCase();
+    if (!normPath) return null;
+    const sibling = tabs.find(
+      (t) =>
+        t.id !== targetTabId &&
+        !t.isReadOnly &&
+        !t.isDuplicateReadOnlyClone &&
+        t.filePath?.trim().toLowerCase() === normPath
+    );
+    return sibling?.id ?? null;
+  }, []);
+
   const editableSiblingTabIdForActive = useMemo(() => {
     if (!activeDocTabId) return null;
-    const activeTab = docTabs.find((t) => t.id === activeDocTabId);
-    const normPath = activeTab?.filePath?.trim().toLowerCase();
+    const activeTabItem = docTabs.find((t) => t.id === activeDocTabId);
+    const normPath = activeTabItem?.filePath?.trim().toLowerCase();
     if (!normPath) return null;
     const sibling = docTabs.find(
       (t) =>
@@ -6405,19 +6514,45 @@ export default function App() {
   }, [activeDocTabId, docTabs]);
 
   const handleSwitchToEditableSiblingTab = useCallback(() => {
-    if (!editableSiblingTabIdForActive) return;
-    handleSwitchDocTab(editableSiblingTabIdForActive);
-  }, [editableSiblingTabIdForActive, handleSwitchDocTab]);
+    const targetTabId = activeDocTabIdRef.current;
+    const liveSiblingId = targetTabId
+      ? findLiveEditableSiblingTabId(targetTabId)
+      : editableSiblingTabIdForActive;
+    if (!liveSiblingId) return;
+    setReadOnlyDuplicateModalOpen(false);
+    handleSwitchDocTab(liveSiblingId);
+  }, [editableSiblingTabIdForActive, findLiveEditableSiblingTabId, handleSwitchDocTab]);
+
+  const handleToggleShowRibbonInReadOnly = useCallback(() => {
+    const targetTabId = activeDocTabIdRef.current;
+    if (!targetTabId) return;
+    const preservedScrollTop = viewportRef.current?.scrollTop ?? null;
+    setShowRibbonInReadOnlyByTab((prev) => ({
+      ...prev,
+      [targetTabId]: !prev[targetTabId],
+    }));
+    if (preservedScrollTop !== null) {
+      window.requestAnimationFrame(() => {
+        const vp = viewportRef.current;
+        if (vp && Math.abs(vp.scrollTop - preservedScrollTop) > 1) {
+          vp.scrollTop = preservedScrollTop;
+        }
+      });
+    }
+  }, []);
 
   const handleToggleActiveTabReadOnly = useCallback(() => {
     const targetTabId = activeDocTabIdRef.current;
     if (!targetTabId) return;
     const currentlyReadOnly = activeIsReadOnlyRef.current;
 
-    // Duplicate-path clones stay locked Read-Only while an editable sibling tab for the same file is open
-    if (currentlyReadOnly && activeIsDuplicateReadOnlyCloneRef.current && editableSiblingTabIdForActive) {
-      showToast('Read-Only is locked while this file is open for editing in another tab.');
-      return;
+    // Live-check against current docTabs whether another editable tab for the same file is open
+    if (currentlyReadOnly) {
+      const liveEditableSiblingId = findLiveEditableSiblingTabId(targetTabId);
+      if (liveEditableSiblingId) {
+        setReadOnlyDuplicateModalOpen(true);
+        return;
+      }
     }
 
     const nextReadOnly = !currentlyReadOnly;
@@ -6441,6 +6576,10 @@ export default function App() {
 
       activeIsReadOnlyRef.current = true;
       setActiveIsReadOnly(true);
+      setActiveTab('home');
+      setShowRibbonInReadOnlyByTab((prev) =>
+        prev[targetTabId] ? { ...prev, [targetTabId]: false } : prev
+      );
       setLockedTool(null);
       setActiveTool((prev) =>
         prev === 'hand' || prev === 'text-select' || prev === 'annot-select' ? prev : 'hand'
@@ -6469,6 +6608,9 @@ export default function App() {
       setActiveIsReadOnly(false);
       activeIsDuplicateReadOnlyCloneRef.current = false;
       setActiveIsDuplicateReadOnlyClone(false);
+      setShowRibbonInReadOnlyByTab((prev) =>
+        prev[targetTabId] ? { ...prev, [targetTabId]: false } : prev
+      );
       setDocTabs((prev) =>
         prev.map((t) =>
           t.id === targetTabId
@@ -6491,7 +6633,12 @@ export default function App() {
         }
       });
     }
-  }, [applyFormModeExitCleanup, editableSiblingTabIdForActive, showToast]);
+  }, [applyFormModeExitCleanup, findLiveEditableSiblingTabId, setActiveTab, showToast]);
+
+  const handleRequestTurnOffReadOnly = useCallback(() => {
+    if (!activeIsReadOnlyRef.current) return;
+    handleToggleActiveTabReadOnly();
+  }, [handleToggleActiveTabReadOnly]);
 
   // Open a new tab displaying the initial drag-and-drop target view
   const handleCreateEmptyTab = useCallback(() => {
@@ -7178,6 +7325,7 @@ export default function App() {
         void deleteUndoBlobsForTab(tabId);
         clearBlueprintSheetMetaCache(tabId);
         clearPageDataHubTab(tabId);
+        clearBlankPageCacheForTab(tabId);
         getOcrGeometryEngine().clearDocCache(tabId);
         delete bgSanitizePromisesRef.current[tabId];
         delete tabScrollMapRef.current[tabId];
@@ -7213,6 +7361,7 @@ export default function App() {
       setOcrJobsByTab(omitClosedTabs);
       setDeskewJobsByTab(omitClosedTabs);
       setPostOcrHeadsUpByTab(omitClosedTabs);
+      setShowRibbonInReadOnlyByTab(omitClosedTabs);
       setAutoScanCompletePillByTab(omitClosedTabs);
       setDeskewDiagnosticsByTab(omitClosedTabs);
       setDeskewBatchSummaryByTab(omitClosedTabs);
@@ -14810,6 +14959,7 @@ export default function App() {
         Boolean(exportDiagnostic) ||
         Boolean(exportSanitizationNotice) ||
         blockedLinkModalUri !== null ||
+        readOnlyDuplicateModalOpen ||
         printModalOpen ||
         insertionModalOpen ||
         commandPaletteOpen;
@@ -15090,6 +15240,7 @@ export default function App() {
     printModalOpen,
     isRenderingExactPrint,
     insertionModalOpen,
+    readOnlyDuplicateModalOpen,
     commandPaletteOpen,
     isBusy,
     activeDocTabId,
@@ -15135,6 +15286,7 @@ export default function App() {
       Boolean(exportDiagnostic) ||
       Boolean(exportSanitizationNotice) ||
       blockedLinkModalUri !== null ||
+      readOnlyDuplicateModalOpen ||
       printModalOpen ||
       insertionModalOpen;
 
@@ -15203,6 +15355,7 @@ export default function App() {
     exportSanitizationNotice,
     printModalOpen,
     insertionModalOpen,
+    readOnlyDuplicateModalOpen,
     handlePreviousView,
     handleNextView,
   ]);
@@ -16585,9 +16738,11 @@ export default function App() {
         tabDetachPreview={tabDetachPreview}
       />
 
-      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode; replaced by top-left hover 3-button stack) */}
-      {!activeIsReadOnly && (
+      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode unless explicitly shown) */}
+      {(!activeIsReadOnly || showRibbonInReadOnly) && (
       <RibbonToolbar
+        isReadOnly={activeIsReadOnly}
+        onHideRibbon={activeIsReadOnly ? handleToggleShowRibbonInReadOnly : undefined}
         activeTab={activeTab}
         onTabChange={setActiveTab}
         activeTool={activeTool}
@@ -16841,10 +16996,20 @@ export default function App() {
       <ReadOnlyToolPopdown
         isReadOnly={activeIsReadOnly}
         hasActiveDoc={hasActiveDoc}
+        suppressed={showRibbonInReadOnly}
         activeTool={activeTool}
         columnSelectMode={columnSelectMode}
         onSelectTool={handleSelectTool}
         onSelectColumnMode={handleSelectColumnMode}
+        textSelectCopyFormat={textSelectCopyFormat}
+        onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
+        textSelectIncludeTextAnnots={textSelectIncludeTextAnnots}
+        onToggleTextSelectIncludeTextAnnots={handleToggleTextSelectIncludeTextAnnots}
+        showNearTextAltHint={showNearTextAltHint}
+        onToggleShowNearTextAltHint={handleToggleShowNearTextAltHint}
+        showRibbonInReadOnly={showRibbonInReadOnly}
+        onToggleShowRibbonInReadOnly={handleToggleShowRibbonInReadOnly}
+        onRequestTurnOffReadOnly={handleRequestTurnOffReadOnly}
         quickAccessRef={quickAccessRef}
         viewportRef={viewportRef}
       />
@@ -17224,7 +17389,7 @@ export default function App() {
                 );
               })()}
               {blankPageNotice &&
-                viewMode === 'default' &&
+                viewMode !== 'blueprint' &&
                 activeDocTabId === blankPageNotice.tabId &&
                 currentPage === blankPageNotice.pageNumber && (
                   <div className="pointer-events-none absolute top-3 left-0 right-0 z-30 flex justify-center px-3">
@@ -17247,7 +17412,7 @@ export default function App() {
                       </button>
                       <button
                         type="button"
-                        onClick={dismissBlankPageNotice}
+                        onClick={handleUserDismissBlankPageNotice}
                         title="Dismiss blank page notice"
                         aria-label="Dismiss blank page notice"
                         className="p-0.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-700/80 transition-colors cursor-pointer"
@@ -17266,6 +17431,9 @@ export default function App() {
                     viewportRef.current.scrollLeft = 0;
                   }
                   handleViewportScroll();
+                  if (viewModeRef.current !== 'blueprint' && numPagesRef.current > 1) {
+                    scheduleBlankPageCheck(currentPageRef.current, numPagesRef.current, 250);
+                  }
                   if (contextMenu) setContextMenu(null);
                   if (pageContextMenu) setPageContextMenu(null);
                   if (linkContextMenu) setLinkContextMenu(null);
@@ -18440,6 +18608,81 @@ export default function App() {
                       Close
                     </button>
                   </div>
+                </div>
+              </div>
+            </div>
+          ) : null
+        }
+      </OverlayPortal>
+
+      {/* READ-ONLY DUPLICATE-FILE GUARD MODAL */}
+      <OverlayPortal id="readonly-duplicate-modal" open={readOnlyDuplicateModalOpen}>
+        {({ zIndex, bringToFront }) =>
+          readOnlyDuplicateModalOpen ? (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="readonly-duplicate-modal-title"
+              onPointerDownCapture={bringToFront}
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) {
+                  setReadOnlyDuplicateModalOpen(false);
+                }
+              }}
+              style={{ zIndex }}
+              className="fixed inset-0 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div
+                onMouseDown={(e) => e.stopPropagation()}
+                className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden text-left"
+              >
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Lock className="w-4 h-4 text-slate-700 shrink-0" />
+                    <h2
+                      id="readonly-duplicate-modal-title"
+                      className="text-sm font-semibold text-slate-900 truncate"
+                    >
+                      Read-Only Locked for Duplicate Tab
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close Read-Only notice"
+                    onClick={() => setReadOnlyDuplicateModalOpen(false)}
+                    className="p-1 rounded text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="p-4 space-y-2">
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    Read-Only mode cannot be turned off while an editable copy of this same file is
+                    open in another tab. Keeping duplicate tabs Read-Only prevents two tabs from
+                    overwriting each other&apos;s changes.
+                  </p>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Switch to the editable tab to make edits, or close the editable tab first if you
+                    want to edit this tab instead.
+                  </p>
+                </div>
+                <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReadOnlyDuplicateModalOpen(false)}
+                    className="px-3 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors"
+                  >
+                    Close
+                  </button>
+                  {editableSiblingTabIdForActive && (
+                    <button
+                      type="button"
+                      onClick={handleSwitchToEditableSiblingTab}
+                      className="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-xs font-semibold text-white transition-colors"
+                    >
+                      Switch to editable tab
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
