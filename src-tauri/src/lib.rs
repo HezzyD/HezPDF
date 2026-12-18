@@ -2756,6 +2756,15 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     });
   }
 
+  async function extractPageLinks(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_extract_page_links', {
+      docKey: String(p.docKey),
+      revision: Number(p.revision) >>> 0,
+      pageIndex: Number(p.pageIndex) >>> 0,
+    });
+  }
+
   async function extractTitleBlockTextBatch(params) {
     const p = params || {};
     const rawIndices = Array.isArray(p.pageIndices) ? p.pageIndices : [];
@@ -3030,6 +3039,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     cancelRenderPrefetch,
     extractPageText,
     extractPageVectorLines,
+    extractPageLinks,
     extractTitleBlockTextBatch,
     getDocOutlineAndLabels,
     prewarmSearchIndex,
@@ -3276,6 +3286,7 @@ pub fn run() {
             desktop_render::desktop_render_cancel_prefetch,
             desktop_render::desktop_extract_page_text,
             desktop_render::desktop_extract_page_vector_lines,
+            desktop_render::desktop_extract_page_links,
             desktop_render::desktop_extract_title_block_text_batch,
             desktop_render::desktop_get_doc_outline_and_labels,
             desktop_render::desktop_prewarm_search_index,

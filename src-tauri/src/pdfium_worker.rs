@@ -65,6 +65,12 @@ pub enum WorkerRequest {
         revision: u32,
         page_index: u32,
     },
+    #[serde(rename = "ExtractPageLinks", rename_all = "camelCase")]
+    ExtractPageLinks {
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+    },
     #[serde(rename = "ExtractTitleBlockTextBatch", rename_all = "camelCase")]
     ExtractTitleBlockTextBatch {
         doc_key: String,
@@ -286,6 +292,25 @@ pub struct DesktopPageVectorLinesResult {
     pub height: f32,
     pub has_images: bool,
     pub vector_lines: Vec<DesktopVectorLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPageLink {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub target_page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_y_norm: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPageLinksResult {
+    pub page_index: u32,
+    pub links: Vec<DesktopPageLink>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +892,7 @@ const MAX_OUTLINE_ITEMS: usize = 5000;
 const MAX_OUTLINE_VISITED: usize = 25000;
 const MAX_SEARCH_MATCHES: usize = 5000;
 const MAX_VECTOR_FORM_DEPTH: usize = 16;
+const MAX_PAGE_LINKS: usize = 4096;
 const PDFACTION_GOTO_TYPE: c_ulong = 1;
 const FPDF_MATCHCASE_FLAG: c_ulong = 0x0000_0001;
 const FPDF_PAGEOBJ_PATH_TYPE: c_int = 2;
@@ -3374,6 +3400,211 @@ fn walk_page_object_for_vectors(
     }
 }
 
+fn extract_page_links_internal(
+    bindings: &dyn PdfiumLibraryBindings,
+    raw_doc: FPDF_DOCUMENT,
+    page_index: u32,
+) -> Result<DesktopPageLinksResult, String> {
+    let page_idx_i32 =
+        i32::try_from(page_index).map_err(|_| format!("Page index {page_index} out of range"))?;
+    let raw_count = bindings.FPDF_GetPageCount(raw_doc);
+    let page_count = if raw_count > 0 { raw_count as u32 } else { 0 };
+    if page_index >= page_count {
+        return Ok(DesktopPageLinksResult {
+            page_index,
+            links: Vec::new(),
+        });
+    }
+
+    let page_handle = bindings.FPDF_LoadPage(raw_doc, page_idx_i32);
+    if page_handle.is_null() {
+        return Err(format!("Failed to load page {page_index} for link extraction"));
+    }
+    let _page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+
+    let page_w = bindings.FPDF_GetPageWidthF(page_handle);
+    let page_h = bindings.FPDF_GetPageHeightF(page_handle);
+    if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0.0 || page_h <= 0.0 {
+        return Ok(DesktopPageLinksResult {
+            page_index,
+            links: Vec::new(),
+        });
+    }
+
+    let page_w_f64 = page_w as f64;
+    let page_h_f64 = page_h as f64;
+    let source_display = PageDisplayTransform::from_page(bindings, page_handle, page_w, page_h);
+
+    let mut target_transforms: HashMap<i32, Option<(PageDisplayTransform, f64)>> = HashMap::new();
+    target_transforms.insert(page_idx_i32, Some((source_display, page_h_f64)));
+
+    let mut links = Vec::new();
+    let mut start_pos: c_int = 0;
+
+    while links.len() < MAX_PAGE_LINKS {
+        let prev_pos = start_pos;
+        let mut link: FPDF_LINK = std::ptr::null_mut();
+        if !bindings.is_true(bindings.FPDFLink_Enumerate(
+            page_handle,
+            &mut start_pos,
+            &mut link,
+        )) {
+            break;
+        }
+        if start_pos <= prev_pos {
+            break;
+        }
+        if link.is_null() {
+            continue;
+        }
+
+        // Resolve internal /GoTo destination ONLY; skip /URI and all other action types silently.
+        let mut dest = bindings.FPDFLink_GetDest(raw_doc, link);
+        if dest.is_null() {
+            let action = bindings.FPDFLink_GetAction(link);
+            if action.is_null() || bindings.FPDFAction_GetType(action) != PDFACTION_GOTO_TYPE {
+                continue;
+            }
+            dest = bindings.FPDFAction_GetDest(raw_doc, action);
+        }
+        if dest.is_null() {
+            continue;
+        }
+
+        let target_idx = bindings.FPDFDest_GetDestPageIndex(raw_doc, dest);
+        if target_idx < 0 || (target_idx as u32) >= page_count {
+            continue;
+        }
+
+        let mut rect = FS_RECTF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        if !bindings.is_true(bindings.FPDFLink_GetAnnotRect(link, &mut rect)) {
+            continue;
+        }
+        if !rect.left.is_finite()
+            || !rect.top.is_finite()
+            || !rect.right.is_finite()
+            || !rect.bottom.is_finite()
+        {
+            continue;
+        }
+
+        let corners = source_display.transform_rect_corners(
+            rect.left as f64,
+            rect.bottom as f64,
+            rect.right as f64,
+            rect.top as f64,
+        );
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            if cx < min_x {
+                min_x = cx;
+            }
+            if cx > max_x {
+                max_x = cx;
+            }
+            if cy < min_y {
+                min_y = cy;
+            }
+            if cy > max_y {
+                max_y = cy;
+            }
+        }
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            continue;
+        }
+
+        let nx0 = (min_x / page_w_f64).clamp(0.0, 1.0);
+        let nx1 = (max_x / page_w_f64).clamp(0.0, 1.0);
+        let ny0 = (min_y / page_h_f64).clamp(0.0, 1.0);
+        let ny1 = (max_y / page_h_f64).clamp(0.0, 1.0);
+        let nw = nx1 - nx0;
+        let nh = ny1 - ny0;
+        if !nw.is_finite() || !nh.is_finite() || nw <= 0.0 || nh <= 0.0 {
+            continue;
+        }
+
+        let mut has_x: FPDF_BOOL = 0;
+        let mut has_y: FPDF_BOOL = 0;
+        let mut has_zoom: FPDF_BOOL = 0;
+        let mut dest_x: FS_FLOAT = 0.0;
+        let mut dest_y: FS_FLOAT = 0.0;
+        let mut dest_zoom: FS_FLOAT = 0.0;
+        let mut target_y_norm: Option<f32> = None;
+
+        if bindings.is_true(bindings.FPDFDest_GetLocationInPage(
+            dest,
+            &mut has_x,
+            &mut has_y,
+            &mut has_zoom,
+            &mut dest_x,
+            &mut dest_y,
+            &mut dest_zoom,
+        )) {
+            let has_x_val = bindings.is_true(has_x) && dest_x.is_finite();
+            let has_y_val = bindings.is_true(has_y) && dest_y.is_finite();
+            if has_x_val || has_y_val {
+                let cached = *target_transforms.entry(target_idx).or_insert_with(|| {
+                    let target_handle = bindings.FPDF_LoadPage(raw_doc, target_idx);
+                    if target_handle.is_null() {
+                        return None;
+                    }
+                    let _target_guard = RawPdfPageGuard {
+                        bindings,
+                        handle: target_handle,
+                    };
+                    let tw = bindings.FPDF_GetPageWidthF(target_handle);
+                    let th = bindings.FPDF_GetPageHeightF(target_handle);
+                    if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
+                        return None;
+                    }
+                    let td = PageDisplayTransform::from_page(bindings, target_handle, tw, th);
+                    Some((td, th as f64))
+                });
+
+                if let Some((target_display, target_h_f64)) = cached {
+                    // Only emit target_y_norm when the PDF axis contributing to upright vertical
+                    // position was actually specified (has_y on 0°/180°, has_x on 90°/270°).
+                    let needs_x = target_display.m_xy.abs() > 1e-3;
+                    let needs_y = target_display.m_yy.abs() > 1e-3;
+                    if (needs_x || needs_y)
+                        && (!needs_x || has_x_val)
+                        && (!needs_y || has_y_val)
+                    {
+                        let px = if has_x_val { dest_x as f64 } else { 0.0 };
+                        let py = if has_y_val { dest_y as f64 } else { 0.0 };
+                        let (_, vis_y) = target_display.transform_point(px, py);
+                        if vis_y.is_finite() && target_h_f64 > 0.0 {
+                            target_y_norm = Some((vis_y / target_h_f64).clamp(0.0, 1.0) as f32);
+                        }
+                    }
+                }
+            }
+        }
+
+        links.push(DesktopPageLink {
+            x: nx0 as f32,
+            y: ny0 as f32,
+            width: nw as f32,
+            height: nh as f32,
+            target_page: (target_idx as u32) + 1,
+            target_y_norm,
+        });
+    }
+
+    Ok(DesktopPageLinksResult { page_index, links })
+}
+
 fn extract_page_vector_lines_internal(
     bindings: &dyn PdfiumLibraryBindings,
     raw_doc: FPDF_DOCUMENT,
@@ -3732,6 +3963,37 @@ pub fn run_pdfium_worker() -> i32 {
                         .and_then(|payload| {
                             serde_json::to_vec(&payload).map_err(|e| {
                                 format!("Failed to serialize ExtractPageVectorLines payload: {e}")
+                            })
+                        });
+                    match res {
+                        Ok(json_bytes) => (WorkerResponse::ok(), json_bytes),
+                        Err(e) => (WorkerResponse::err(e), Vec::new()),
+                    }
+                }
+                _ => (
+                    WorkerResponse::err_with_code(
+                        "DOC_NOT_OPEN",
+                        format!("Document '{doc_key}' rev {revision} is not open in worker"),
+                    ),
+                    Vec::new(),
+                ),
+            },
+            WorkerRequest::ExtractPageLinks {
+                doc_key,
+                revision,
+                page_index,
+            } => match open_docs.get_mut(&doc_key) {
+                Some(entry) if entry.revision == revision => {
+                    access_counter = access_counter.wrapping_add(1);
+                    entry.last_used = access_counter;
+                    let res = entry
+                        .ensure_raw_doc(pdfium.bindings())
+                        .and_then(|raw_doc| {
+                            extract_page_links_internal(pdfium.bindings(), raw_doc, page_index)
+                        })
+                        .and_then(|payload| {
+                            serde_json::to_vec(&payload).map_err(|e| {
+                                format!("Failed to serialize ExtractPageLinks payload: {e}")
                             })
                         });
                     match res {

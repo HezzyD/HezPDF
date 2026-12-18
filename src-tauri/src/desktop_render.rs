@@ -1,8 +1,8 @@
 use crate::desktop_hw;
 pub use crate::pdfium_worker::{
-    CompactSearchRun, DesktopDocOutlineAndLabelsResult, DesktopPageTextResult,
-    DesktopPageVectorLinesResult, DesktopSearchDocumentResult, DesktopSearchMatch,
-    DesktopVectorLine, FastOpenPageDim, PageSearchIndex,
+    CompactSearchRun, DesktopDocOutlineAndLabelsResult, DesktopPageLinksResult,
+    DesktopPageTextResult, DesktopPageVectorLinesResult, DesktopSearchDocumentResult,
+    DesktopSearchMatch, DesktopVectorLine, FastOpenPageDim, PageSearchIndex,
 };
 use crate::pdfium_worker::{
     normalize_search_text, read_frame, write_frame, SearchPageIndexBatchResult,
@@ -2770,6 +2770,26 @@ pub async fn desktop_extract_page_vector_lines(
         .map_err(|_| "Background worker dropped ExtractPageVectorLines channel".to_string())??;
     serde_json::from_slice(&bytes)
         .map_err(|e| format!("Invalid ExtractPageVectorLines worker JSON payload: {e}"))
+}
+
+#[tauri::command]
+pub async fn desktop_extract_page_links(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    revision: u32,
+    page_index: u32,
+) -> Result<DesktopPageLinksResult, String> {
+    let req = WorkerRequest::ExtractPageLinks {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index,
+    };
+    let rx = state.enqueue_query(doc_key, revision, 2, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Background worker dropped ExtractPageLinks channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid ExtractPageLinks worker JSON payload: {e}"))
 }
 
 #[tauri::command]
