@@ -129,12 +129,14 @@ import {
   renderPageToImageBitmapViaPdfium,
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
-import { desktopBridge, getDesktopBridge } from '../utils/desktopBridge';
+import { desktopBridge, getDesktopBridge, type DesktopPageLink } from '../utils/desktopBridge';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import {
   buildPageUniversalData,
   ensurePageTextColors,
+  fetchPageLinksViaDesktop,
   fetchPageUniversalDataViaDesktop,
+  getCachedPageLinks,
   getPageUniversalData,
   setPageVerticalBarrierLines,
   type PageUniversalData,
@@ -529,6 +531,7 @@ export interface PdfPageCanvasProps {
   effectivePrintMarginsIn?: PrintMarginSidesIn;
   activePrinterMarginInfo?: ActivePrinterMarginInfo | null;
   onOpenPrintMarginSettings?: () => void;
+  onNavigatePdfLink?: (targetPage: number, targetYNorm?: number) => void;
 }
 
 interface TextSpanItem {
@@ -5840,6 +5843,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   effectivePrintMarginsIn,
   activePrinterMarginInfo,
   onOpenPrintMarginSettings,
+  onNavigatePdfLink,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -5850,12 +5854,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const onSanitizationNoticeRef = useRef(onSanitizationNotice);
   const onPageTriageRef = useRef(onPageTriage);
   const onDetectedRasterLinesRef = useRef(onDetectedRasterLines);
+  const onNavigatePdfLinkRef = useRef(onNavigatePdfLink);
   const hasCachedRasterLinesRef = useRef<boolean>(detectedRasterLines !== undefined);
   const skipAutoLineDetectRef = useRef<boolean>(skipAutoLineDetect);
   onRenderErrorRef.current = onRenderError;
   onSanitizationNoticeRef.current = onSanitizationNotice;
   onPageTriageRef.current = onPageTriage;
   onDetectedRasterLinesRef.current = onDetectedRasterLines;
+  onNavigatePdfLinkRef.current = onNavigatePdfLink;
   hasCachedRasterLinesRef.current = detectedRasterLines !== undefined;
   skipAutoLineDetectRef.current = skipAutoLineDetect;
 
@@ -7029,6 +7035,139 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     }
   }, [editingAnnotId, pageAnnotations, baseSize.width, baseSize.height, onUpdateAnnotation]);
+
+  // Lazy per-page internal PDF /Link extraction (desktop PDFium only; never wakes PDF.js or hydrates pdfBytes)
+  const [pageLinks, setPageLinks] = useState<DesktopPageLink[]>(() =>
+    getCachedPageLinks(docKey, docRevision, pageNumber) ?? []
+  );
+  const pendingLinkGestureRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    exceededDragThreshold: boolean;
+    link: DesktopPageLink;
+    cleanup: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pendingLinkGestureRef.current) {
+        pendingLinkGestureRef.current.cleanup();
+        pendingLinkGestureRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const cached = getCachedPageLinks(docKey, docRevision, pageNumber);
+    if (cached !== undefined) {
+      setPageLinks(cached);
+      return;
+    }
+    setPageLinks([]);
+
+    const desktop = getDesktopBridge();
+    if (
+      !desktop ||
+      typeof desktop.extractPageLinks !== 'function' ||
+      !pageRenderCache.isPdfiumAvailable()
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const registered = await pageRenderCache.waitForPdfiumDocRegistered(docKey, docRevision);
+      if (cancelled || !registered) return;
+      const links = await fetchPageLinksViaDesktop(docKey, docRevision, pageNumber);
+      if (cancelled) return;
+      setPageLinks(links ?? []);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [docKey, docRevision, pageNumber]);
+
+  const handlePdfLinkPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, link: DesktopPageLink) => {
+      if (
+        e.button !== 0 ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.altKey ||
+        activeToolRef.current !== 'hand'
+      ) {
+        return;
+      }
+      // Allow pointerDown to bubble to viewport handleViewportPointerDown so users can start a pan drag on a link.
+      if (pendingLinkGestureRef.current) {
+        pendingLinkGestureRef.current.cleanup();
+        pendingLinkGestureRef.current = null;
+      }
+
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+
+      const onWindowPointerMove = (moveEv: PointerEvent) => {
+        const pending = pendingLinkGestureRef.current;
+        if (!pending || moveEv.pointerId !== pending.pointerId) return;
+        if (Math.hypot(moveEv.clientX - pending.startX, moveEv.clientY - pending.startY) >= 5) {
+          pending.exceededDragThreshold = true;
+        }
+      };
+
+      const finish = () => {
+        window.removeEventListener('pointermove', onWindowPointerMove, true);
+        window.removeEventListener('pointerup', onWindowPointerUp, false);
+        window.removeEventListener('pointercancel', onWindowPointerCancel, false);
+      };
+
+      const onWindowPointerUp = (upEv: PointerEvent) => {
+        const pending = pendingLinkGestureRef.current;
+        if (!pending || upEv.pointerId !== pending.pointerId) return;
+        finish();
+        pendingLinkGestureRef.current = null;
+        if (
+          upEv.button !== 0 ||
+          upEv.ctrlKey ||
+          upEv.metaKey ||
+          upEv.shiftKey ||
+          upEv.altKey ||
+          activeToolRef.current !== 'hand'
+        ) {
+          return;
+        }
+        const dist = Math.hypot(upEv.clientX - pending.startX, upEv.clientY - pending.startY);
+        if (!pending.exceededDragThreshold && dist < 5) {
+          onNavigatePdfLinkRef.current?.(pending.link.targetPage, pending.link.targetYNorm);
+        }
+      };
+
+      const onWindowPointerCancel = (cancelEv: PointerEvent) => {
+        const pending = pendingLinkGestureRef.current;
+        if (!pending || cancelEv.pointerId !== pending.pointerId) return;
+        finish();
+        pendingLinkGestureRef.current = null;
+      };
+
+      pendingLinkGestureRef.current = {
+        pointerId,
+        startX,
+        startY,
+        exceededDragThreshold: false,
+        link,
+        cleanup: finish,
+      };
+
+      window.addEventListener('pointermove', onWindowPointerMove, true);
+      window.addEventListener('pointerup', onWindowPointerUp, false);
+      window.addEventListener('pointercancel', onWindowPointerCancel, false);
+    },
+    []
+  );
 
   // Load PDF page metadata and text layer spans (snap targets are loaded via priority queue)
   useEffect(() => {
@@ -17017,6 +17156,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     .filter(Boolean)
     .join(' ');
 
+  const isLinkLayerInteractive =
+    activeTool === 'hand' &&
+    !isViewportHandPanning &&
+    !pendingCursorPaste &&
+    !inspectorPickActive &&
+    !isColumnSelectArmed &&
+    !drawDraft;
+
   const vectorDebugLines = useMemo(() => {
     if (!showVectorLineDebugOverlay) return [];
     return baseSnapTargets.vectorLines.filter(
@@ -17296,6 +17443,36 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           onMouseUp={stableTextLayerMouseUp}
           onCopy={stableTextLayerCopy}
         />
+      )}
+
+      {/* 3a. Internal PDF /Link Hitbox Layer (above text spans, below user annotations; interactive only in Hand mode) */}
+      {pageLinks.length > 0 && (
+        <div
+          className="absolute inset-0 pointer-events-none"
+          style={{ zIndex: BASE_TIER_Z.CANVAS.LINK_LAYER }}
+        >
+          {pageLinks.map((link, idx) => (
+            <div
+              key={`${pageNumber}-link-${idx}-${link.targetPage}`}
+              role="link"
+              aria-label={`Go to page ${link.targetPage}`}
+              title={`Go to page ${link.targetPage}`}
+              data-pdf-link-target-page={link.targetPage}
+              onPointerDown={(e) => handlePdfLinkPointerDown(e, link)}
+              className={`absolute rounded-[2px] transition-colors ${
+                isLinkLayerInteractive
+                  ? 'pointer-events-auto cursor-pointer hover:bg-blue-500/15 hover:outline hover:outline-1 hover:outline-blue-500/45'
+                  : 'pointer-events-none'
+              }`}
+              style={{
+                left: `${link.x * 100}%`,
+                top: `${link.y * 100}%`,
+                width: `${link.width * 100}%`,
+                height: `${link.height * 100}%`,
+              }}
+            />
+          ))}
+        </div>
       )}
 
       {/* 3b. Shared Hidden SVG Defs for Hover Glow Filter (mounted only while hovering an SVG glow annotation) */}

@@ -5455,6 +5455,7 @@ export default function App() {
         skipHistory?: boolean;
         historyLabel?: string;
         totalPagesOverride?: number;
+        targetYNorm?: number;
       }
     ) => {
       if (!options?.skipHistory && !isRestoringViewRef.current) {
@@ -5499,7 +5500,21 @@ export default function App() {
       const destEl = pageRefs.current[clamped];
       if (destEl) {
         const vp = viewportRef.current;
-        if (viewModeRef.current === 'blueprint') {
+        const hasTargetYNorm =
+          typeof options?.targetYNorm === 'number' &&
+          Number.isFinite(options.targetYNorm) &&
+          options.targetYNorm >= 0 &&
+          options.targetYNorm <= 1;
+        if (hasTargetYNorm && vp) {
+          const destTop =
+            destEl.offsetParent === vp ? destEl.offsetTop : destEl.offsetTop - vp.offsetTop;
+          const maxScrollTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+          const targetScrollTop = Math.max(
+            0,
+            Math.min(maxScrollTop, destTop + options.targetYNorm! * destEl.offsetHeight - 20)
+          );
+          vp.scrollTop = targetScrollTop;
+        } else if (viewModeRef.current === 'blueprint') {
           const curEl = pageRefs.current[prevPageNum];
           if (vp && curEl && curEl.offsetWidth > 0 && curEl.offsetHeight > 0) {
             const curTop =
@@ -5546,6 +5561,15 @@ export default function App() {
       runJumpExpandStep1,
       scheduleDiscreteDestinationCapture,
     ]
+  );
+  const handleNavigatePdfLink = useCallback(
+    (targetPage: number, targetYNorm?: number) => {
+      jumpToPage(targetPage, {
+        historyLabel: 'Link Jump',
+        targetYNorm,
+      });
+    },
+    [jumpToPage]
   );
   jumpToPageRef.current = jumpToPage;
   ocrAndSearchDelegatesRef.current = {
@@ -16687,6 +16711,7 @@ export default function App() {
                                 effectivePrintMarginsIn={effectivePrintMarginsIn}
                                 activePrinterMarginInfo={activePrinterMarginInfo}
                                 onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
+                                onNavigatePdfLink={handleNavigatePdfLink}
                               />
                             </PdfPageErrorBoundary>
                           ) : (

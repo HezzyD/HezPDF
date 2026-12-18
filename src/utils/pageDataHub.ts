@@ -1,6 +1,11 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import { getDesktopBridge, type DesktopPageTextResult } from './desktopBridge';
+import {
+  extractPageLinks,
+  getDesktopBridge,
+  type DesktopPageLink,
+  type DesktopPageTextResult,
+} from './desktopBridge';
 import { pageRenderCache } from './pageRenderCache';
 import {
   segmentAndOrderPageTextItems,
@@ -103,6 +108,10 @@ const inFlightDesktopText = new Map<string, Promise<PageUniversalData | null>>()
 const hasImagesByPage = new Map<string, boolean>();
 /** Cached vertical vector/raster barrier lines per page keyed by `${tabId}:${revision}:${pageNumber}` */
 const verticalLinesByPage = new Map<string, VerticalBarrierLine[]>();
+/** Cached internal PDF /Link annotations per page keyed by `${tabId}:${revision}:${pageNumber}` */
+const pageLinksByPage = new Map<string, DesktopPageLink[]>();
+/** Shared on-demand in-flight desktop extractPageLinks() promises keyed by `${tabId}:${revision}:${pageNumber}` */
+const inFlightDesktopLinks = new Map<string, Promise<DesktopPageLink[] | null>>();
 
 function computeVerticalLinesFingerprint(lines: VerticalBarrierLine[] | undefined): string {
   if (!lines || lines.length === 0) return '0';
@@ -547,6 +556,120 @@ export function fetchPageUniversalDataViaDesktop(
     });
 
   inFlightDesktopText.set(pageKey, promise);
+  return promise;
+}
+
+/**
+ * Returns cached internal PDF /Link annotations for (tabId, revision, pageNumber) if already fetched.
+ */
+export function getCachedPageLinks(
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): DesktopPageLink[] | undefined {
+  if (!tabId || pageNumber < 1) return undefined;
+  const direct = pageLinksByPage.get(makePageKey(tabId, revision, pageNumber));
+  if (direct !== undefined) return direct;
+  const pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+  if (pdfiumRev !== revision) {
+    return pageLinksByPage.get(makePageKey(tabId, pdfiumRev, pageNumber));
+  }
+  return undefined;
+}
+
+/**
+ * Lazily fetches and caches internal PDF /Link annotations for (tabId, revision, pageNumber)
+ * via desktop PDFium with in-flight deduplication. Never wakes PDF.js or hydrates pdfBytes.
+ */
+export function fetchPageLinksViaDesktop(
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): Promise<DesktopPageLink[] | null> {
+  if (!tabId || pageNumber < 1) {
+    return Promise.resolve(null);
+  }
+  const cached = getCachedPageLinks(tabId, revision, pageNumber);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+
+  const desktop = getDesktopBridge();
+  if (!desktop || typeof desktop.extractPageLinks !== 'function') {
+    return Promise.resolve(null);
+  }
+  if (!pageRenderCache.isPdfiumAvailable()) {
+    return Promise.resolve(null);
+  }
+
+  const pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+  const pageKey = makePageKey(tabId, pdfiumRev, pageNumber);
+  const inFlight = inFlightDesktopLinks.get(pageKey);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const promise = (async (): Promise<DesktopPageLink[] | null> => {
+    const registered = await pageRenderCache.waitForPdfiumDocRegistered(tabId, pdfiumRev);
+    if (!registered) return null;
+    const activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    if (!pageRenderCache.isPdfiumDocRegistered(tabId, activeRev)) {
+      return null;
+    }
+    const raw = await extractPageLinks({
+      docKey: tabId,
+      revision: activeRev,
+      pageIndex: Math.max(0, pageNumber - 1),
+    });
+    if (!raw) return null;
+
+    const sanitized: DesktopPageLink[] = [];
+    for (let i = 0; i < raw.links.length; i++) {
+      const link = raw.links[i];
+      if (
+        !link ||
+        !Number.isFinite(link.x) ||
+        !Number.isFinite(link.y) ||
+        !Number.isFinite(link.width) ||
+        !Number.isFinite(link.height) ||
+        link.width <= 0 ||
+        link.height <= 0 ||
+        !Number.isFinite(link.targetPage) ||
+        link.targetPage < 1
+      ) {
+        continue;
+      }
+      const validTargetYNorm =
+        typeof link.targetYNorm === 'number' &&
+        Number.isFinite(link.targetYNorm) &&
+        link.targetYNorm >= 0 &&
+        link.targetYNorm <= 1
+          ? link.targetYNorm
+          : undefined;
+      sanitized.push({
+        x: Math.max(0, Math.min(1, link.x)),
+        y: Math.max(0, Math.min(1, link.y)),
+        width: Math.max(0, Math.min(1, link.width)),
+        height: Math.max(0, Math.min(1, link.height)),
+        targetPage: Math.floor(link.targetPage),
+        ...(validTargetYNorm !== undefined ? { targetYNorm: validTargetYNorm } : {}),
+      });
+    }
+
+    pageLinksByPage.set(makePageKey(tabId, revision, pageNumber), sanitized);
+    if (activeRev !== revision) {
+      pageLinksByPage.set(makePageKey(tabId, activeRev, pageNumber), sanitized);
+    }
+    return sanitized;
+  })()
+    .catch(() => null)
+    .finally(() => {
+      if (inFlightDesktopLinks.get(pageKey) === promise) {
+        inFlightDesktopLinks.delete(pageKey);
+      }
+    });
+
+  inFlightDesktopLinks.set(pageKey, promise);
   return promise;
 }
 
@@ -1701,6 +1824,12 @@ export function clearPageDataHubTab(tabId: string): void {
   for (const key of Array.from(verticalLinesByPage.keys())) {
     if (key.startsWith(prefix)) verticalLinesByPage.delete(key);
   }
+  for (const key of Array.from(pageLinksByPage.keys())) {
+    if (key.startsWith(prefix)) pageLinksByPage.delete(key);
+  }
+  for (const key of Array.from(inFlightDesktopLinks.keys())) {
+    if (key.startsWith(prefix)) inFlightDesktopLinks.delete(key);
+  }
 }
 
 export function clearPageDataHubRevision(tabId: string, keepRevision: number): void {
@@ -1734,6 +1863,12 @@ export function clearPageDataHubRevision(tabId: string, keepRevision: number): v
   }
   for (const key of Array.from(verticalLinesByPage.keys())) {
     if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) verticalLinesByPage.delete(key);
+  }
+  for (const key of Array.from(pageLinksByPage.keys())) {
+    if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) pageLinksByPage.delete(key);
+  }
+  for (const key of Array.from(inFlightDesktopLinks.keys())) {
+    if (key.startsWith(prefix) && !key.startsWith(keepPagePrefix)) inFlightDesktopLinks.delete(key);
   }
 }
 
@@ -1794,6 +1929,13 @@ export function evictInactivePageDataHubTabs(activeTabId: string | null): number
     for (const key of Array.from(verticalLinesByPage.keys())) {
       if (key.startsWith(pagePrefix)) verticalLinesByPage.delete(key);
     }
+  }
+
+  for (const key of Array.from(pageLinksByPage.keys())) {
+    if (!activePrefix || !key.startsWith(activePrefix)) pageLinksByPage.delete(key);
+  }
+  for (const key of Array.from(inFlightDesktopLinks.keys())) {
+    if (!activePrefix || !key.startsWith(activePrefix)) inFlightDesktopLinks.delete(key);
   }
 
   return freedBytes;

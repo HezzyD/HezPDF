@@ -213,6 +213,20 @@ export interface DesktopPageVectorLinesResult {
   vectorLines: DesktopVectorLine[];
 }
 
+export interface DesktopPageLink {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  targetPage: number;
+  targetYNorm?: number;
+}
+
+export interface DesktopPageLinksResult {
+  pageIndex: number;
+  links: DesktopPageLink[];
+}
+
 export interface DesktopNativeOcrWord {
   text: string;
   x: number;
@@ -516,6 +530,11 @@ export interface HezPdfDesktopBridge {
     pageIndex: number;
     priority?: 'high' | 'low';
   }) => Promise<DesktopPageVectorLinesResult>;
+  extractPageLinks?: (args: {
+    docKey: string;
+    revision: number;
+    pageIndex: number;
+  }) => Promise<DesktopPageLinksResult | null>;
   extractTitleBlockTextBatch?: (params: {
     docKey: string;
     revision: number;
@@ -1059,6 +1078,26 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     return bridge;
   }
   return null;
+}
+
+export async function extractPageLinks(args: {
+  docKey: string;
+  revision: number;
+  pageIndex: number;
+}): Promise<DesktopPageLinksResult | null> {
+  const desktop = getDesktopBridge();
+  if (!desktop || typeof desktop.extractPageLinks !== 'function') {
+    return null;
+  }
+  try {
+    const res = await desktop.extractPageLinks(args);
+    if (!res || !Array.isArray(res.links)) {
+      return null;
+    }
+    return res;
+  } catch {
+    return null;
+  }
 }
 
 let cachedDesktopPrinters: DesktopPrinterInfo[] | null = null;
