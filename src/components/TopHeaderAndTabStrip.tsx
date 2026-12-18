@@ -3,6 +3,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   AlertTriangle,
   Check,
+  Copy,
   Download,
   FileText,
   FolderOpen,
@@ -72,6 +73,7 @@ export interface TopHeaderAndTabStripProps {
   editableSiblingTabIdForActive?: string | null;
   handleToggleActiveTabReadOnly?: () => void;
   handleSwitchToEditableSiblingTab?: () => void;
+  handleDuplicateTabReadOnly?: (sourceTabId: string) => void;
   quickAccessRef?: React.RefObject<HTMLDivElement | null>;
   handleTabPointerDown: (e: React.PointerEvent<HTMLDivElement>, tabId: string) => void;
   tabStripContainerRef: React.MutableRefObject<HTMLDivElement | null>;
@@ -175,6 +177,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     editableSiblingTabIdForActive = null,
     handleToggleActiveTabReadOnly,
     handleSwitchToEditableSiblingTab,
+    handleDuplicateTabReadOnly,
     quickAccessRef,
     handleTabPointerDown,
     tabStripContainerRef,
@@ -462,7 +465,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     const menuWidth = 232;
     const prevRows = Math.min(reopenableClosedTabs.length, 6);
     const menuHeight =
-      (tabId ? 268 : 200) +
+      (tabId ? 304 : 200) +
       (tabId && filePath ? 36 : 0) +
       (prevRows > 0 ? 32 + prevRows * 28 : 48);
     const left = Math.max(8, Math.min(e.clientX, window.innerWidth - menuWidth - 8));
@@ -1128,6 +1131,12 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 tabContextMenu ? (() => {
                   const desktopReveal = getDesktopBridge()?.revealInExplorer;
                   const targetTabId = tabContextMenu.tabId;
+                  const targetTab = targetTabId
+                    ? docTabs.find((t) => t.id === targetTabId)
+                    : undefined;
+                  const canDuplicateReadOnly = Boolean(
+                    targetTab && isTabBacked(targetTab) && !targetTab.isLoading
+                  );
                   const revealPath = targetTabId ? tabContextMenu.filePath : null;
                   const canCloseAll = !(docTabs.length <= 1 && !isTabBacked(docTabs[0]));
                   const canCloseOthers = Boolean(targetTabId) && docTabs.length > 1;
@@ -1150,6 +1159,26 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                       }}
                       className="w-56 bg-white border border-slate-200 rounded-lg shadow-xl py-1 text-left select-none"
                     >
+                      {targetTabId && handleDuplicateTabReadOnly && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!canDuplicateReadOnly}
+                            onClick={() => {
+                              if (!canDuplicateReadOnly) return;
+                              setTabContextMenu(null);
+                              setTabModeMenu(null);
+                              handleDuplicateTabReadOnly(targetTabId);
+                            }}
+                            className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700"
+                          >
+                            <Copy className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span>Duplicate tab (Read-Only)</span>
+                          </button>
+                          <div className="my-1 border-t border-slate-100" />
+                        </>
+                      )}
                       <button
                         type="button"
                         role="menuitem"

@@ -333,18 +333,47 @@ function getOrCreateEntry(tabId: string, revision: number): DocSheetIndexEntry {
   if (existing && existing.revision === revision) {
     return existing;
   }
+
+  const carriedMetaByPage = new Map<number, BlueprintSheetMeta>();
+  const carriedHydratedPages = new Set<number>();
+  const carriedFallbackResolvedPages = new Set<number>();
+  const carriedTitleBlockRegions = new Map<number, PageTitleBlockRegions>();
+
+  // Preserve existing sheet metadata across non-structural revision bumps (e.g. background
+  // sanitization) as soft-hydrated entries so the UI & discipline buttons never flash empty
+  // while the new revision silently refreshes in place.
+  if (existing && existing.metaByPage.size > 0) {
+    for (const [pageNum, meta] of existing.metaByPage.entries()) {
+      carriedMetaByPage.set(pageNum, { ...meta });
+      carriedHydratedPages.add(pageNum);
+    }
+    for (const pageNum of existing.hydratedPages) {
+      carriedHydratedPages.add(pageNum);
+    }
+    for (const pageNum of existing.fallbackResolvedPages) {
+      carriedFallbackResolvedPages.add(pageNum);
+    }
+    for (const [pageNum, region] of existing.titleBlockRegionsByPage.entries()) {
+      carriedTitleBlockRegions.set(pageNum, {
+        ...region,
+        sheetNumberBox: region.sheetNumberBox ? { ...region.sheetNumberBox } : undefined,
+        titleBox: region.titleBox ? { ...region.titleBox } : undefined,
+      });
+    }
+  }
+
   const fresh: DocSheetIndexEntry = {
     revision,
-    metaByPage: new Map<number, BlueprintSheetMeta>(),
-    hydratedPages: new Set<number>(),
-    fallbackResolvedPages: new Set<number>(),
+    metaByPage: carriedMetaByPage,
+    hydratedPages: carriedHydratedPages,
+    fallbackResolvedPages: carriedFallbackResolvedPages,
     fallbackOcrCompletedPages: new Set<number>(),
     fallbackOcrRunning: false,
     outlineLoaded: false,
     outlineSuspiciousDescPages: new Set<number>(),
     pageLabelsLoaded: false,
     pageLabelFallbacks: new Map<number, { sheetNumber: string | null; description: string | null }>(),
-    titleBlockRegionsByPage: new Map<number, PageTitleBlockRegions>(),
+    titleBlockRegionsByPage: carriedTitleBlockRegions,
     sidebarSampled: false,
     sidebarDividerCandidatesBySize: new Map<string, number[]>(),
     sheetConsensusBySize: new Map<string, SheetConsensusAnchor>(),
@@ -984,14 +1013,14 @@ function selectSidebarDividerFromCandidates(
   return candidates[0];
 }
 
-function resolveCachedSidebarLeftBoundary(
+function resolveCachedSidebarLeftBoundaryInfo(
   tabId: string,
   revision: number,
   pageNumber: number,
   pageW: number,
   pageH: number,
   entry: DocSheetIndexEntry
-): number {
+): { leftPt: number; fromVectorDivider: boolean } {
   const sizeKey = makeSizeKey(pageW, pageH);
 
   // 1. Per-page-size cached vector sidebar divider candidates (detected once from 1-2 sample pages)
@@ -1013,17 +1042,44 @@ function resolveCachedSidebarLeftBoundary(
   }
 
   if (candidates && candidates.length > 0) {
-    return selectSidebarDividerFromCandidates(candidates, pageW, entry.boilerplateRightOffsetPt);
+    return {
+      leftPt: selectSidebarDividerFromCandidates(candidates, pageW, entry.boilerplateRightOffsetPt),
+      fromVectorDivider: true,
+    };
   }
 
   // 3. Fallback to minimum x of repeated cross-page boilerplate text in right 18% (clamped to [pageW - 324, pageW - 108])
   if (entry.boilerplateRightOffsetPt !== null) {
     const candidateX = pageW - entry.boilerplateRightOffsetPt;
-    return Math.max(pageW - 324, Math.min(pageW - 108, candidateX));
+    return {
+      leftPt: Math.max(pageW - 324, Math.min(pageW - 108, candidateX)),
+      fromVectorDivider: false,
+    };
   }
 
   // 4. Final fallback: ~3.5" max (or 14% of width on narrower sheets)
-  return pageW - Math.min(252, pageW * 0.14);
+  return {
+    leftPt: pageW - Math.min(252, pageW * 0.14),
+    fromVectorDivider: false,
+  };
+}
+
+function resolveCachedSidebarLeftBoundary(
+  tabId: string,
+  revision: number,
+  pageNumber: number,
+  pageW: number,
+  pageH: number,
+  entry: DocSheetIndexEntry
+): number {
+  return resolveCachedSidebarLeftBoundaryInfo(
+    tabId,
+    revision,
+    pageNumber,
+    pageW,
+    pageH,
+    entry
+  ).leftPt;
 }
 
 /**
@@ -1644,6 +1700,114 @@ function computeTitleConsensusBySize(entry: DocSheetIndexEntry): Set<string> {
   return changedSizeKeys;
 }
 
+const SUBTOKEN_DISQUALIFYING_PREV_RE =
+  /^(?:SCALE|DATE|ISSUED|PLOT|REV\.?|REVISION|JOB|PROJECT|PROJ\.?|CLIENT|TEL\.?|FAX|ZIP|SUITE|STE\.?|BLDG\.?|FLOOR|FLR\.?|ROOM|RM\.?)$/i;
+const SUBTOKEN_SHEET_LABEL_RE = /^(?:SHEET|DWG\.?|DRAWING)$/i;
+const SUBTOKEN_LABEL_BRIDGE_RE = /^(?:NO\.?|NUMBER|#|ID|CODE|:)$/i;
+const SUBTOKEN_INLINE_SHEET_LABEL_RE = /^(?:SHEET|DWG\.?|DRAWING)\s*[:#]\s*(.+)$/i;
+const SUBTOKEN_DATE_SCALE_DIM_RE =
+  /(?:[/'"=×]|^\d+(?:\.\d+)?(?:MM|CM|IN|FT|M|YD|SF|SQ|CF|LB|LBS|PSI|CFM|GPM|KW|KVA|AMP|HZ|DEG)$|\b\d+:\d+\b)/i;
+
+function resolveSheetNumberCandidateFromLine(
+  rawText: string,
+  boilerplateStrings: Set<string>
+): { code: string; penalty: number } | null {
+  const trimmed = rawText.trim().replace(/\s+/g, ' ');
+  if (!trimmed) return null;
+
+  const norm = normalizeUpper(trimmed);
+  if (boilerplateStrings.has(norm)) return null;
+
+  // Priority 0 (top priority): exact strict whole-line or labeled match
+  if (isValidSheetNumber(trimmed)) {
+    const code = normalizeSheetNumber(trimmed);
+    if (!boilerplateStrings.has(code)) {
+      return { code, penalty: 0 };
+    }
+  } else {
+    const labeled = trimmed.match(SHEET_NUMBER_LABELED_RE);
+    if (labeled && isValidSheetNumber(labeled[1])) {
+      const code = normalizeSheetNumber(labeled[1]);
+      if (!boilerplateStrings.has(code)) {
+        return { code, penalty: 0 };
+      }
+    }
+  }
+
+  // Fallback 1: Spaced CAD-glyph compaction (e.g. "A - 1 0 1", "S 1 . 0 2") -> -5 tiebreaker penalty
+  if (
+    trimmed.length <= 18 &&
+    trimmed.includes(' ') &&
+    !isPureDateOrScaleOrRevision(norm) &&
+    (/\s+[-.]|[-.]\s+/.test(trimmed) ||
+      /(?:^|\s)[A-Za-z0-9]\s+[A-Za-z0-9](?:\s|$)/.test(trimmed))
+  ) {
+    const compacted = trimmed.replace(/\s+/g, '');
+    if (isValidSheetNumber(compacted)) {
+      const code = normalizeSheetNumber(compacted);
+      if (!boilerplateStrings.has(code)) {
+        return { code, penalty: 5 };
+      }
+    }
+  }
+
+  // Fallback 2: Same-Y merged sub-token fallback -> -10 tiebreaker penalty
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length >= 2 || SUBTOKEN_INLINE_SHEET_LABEL_RE.test(trimmed)) {
+    let bestLabeledCode: string | null = null;
+    let bestRightmostCode: string | null = null;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const rawTok = tokens[i];
+      let candidateRaw = rawTok;
+      let afterSheetLabel = false;
+
+      const inlineSheetMatch = rawTok.match(SUBTOKEN_INLINE_SHEET_LABEL_RE);
+      if (inlineSheetMatch) {
+        candidateRaw = inlineSheetMatch[1];
+        afterSheetLabel = true;
+      } else {
+        // Inspect nearest non-bridge preceding token (e.g. "SHEET NO. A1.01" vs "PROJECT NO. P2401")
+        let prevIdx = i - 1;
+        while (prevIdx >= 0 && SUBTOKEN_LABEL_BRIDGE_RE.test(tokens[prevIdx])) {
+          prevIdx--;
+        }
+        if (prevIdx >= 0) {
+          const prevClean = tokens[prevIdx].replace(/[:#]+$/, '');
+          if (SUBTOKEN_DISQUALIFYING_PREV_RE.test(prevClean)) {
+            continue;
+          }
+          if (SUBTOKEN_SHEET_LABEL_RE.test(prevClean)) {
+            afterSheetLabel = true;
+          }
+        }
+      }
+
+      if (SUBTOKEN_DATE_SCALE_DIM_RE.test(candidateRaw)) continue;
+      if (isPureDateOrScaleOrRevision(normalizeUpper(candidateRaw))) continue;
+
+      const cleanedTok = candidateRaw.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+      if (!cleanedTok || !isValidSheetNumber(cleanedTok)) continue;
+
+      const code = normalizeSheetNumber(cleanedTok);
+      if (boilerplateStrings.has(code)) continue;
+
+      if (afterSheetLabel) {
+        bestLabeledCode = code;
+      } else {
+        bestRightmostCode = code;
+      }
+    }
+
+    const chosen = bestLabeledCode ?? bestRightmostCode;
+    if (chosen) {
+      return { code: chosen, penalty: 10 };
+    }
+  }
+
+  return null;
+}
+
 function extractSheetMetaFromLines(
   pageNumber: number,
   lines: GroupedTextLine[],
@@ -1652,44 +1816,40 @@ function extractSheetMetaFromLines(
   boilerplateStrings: Set<string>,
   sheetConsensus?: SheetConsensusAnchor,
   titleConsensus?: TitleConsensusAnchor,
-  disciplineRepeatedStrings?: Set<string>
+  disciplineRepeatedStrings?: Set<string>,
+  options?: {
+    sheetCandidateLines?: GroupedTextLine[];
+    bottomThresholdY?: number;
+  }
 ): {
   meta: BlueprintSheetMeta;
   sheetNumberBox?: TitleBlockRegionBox;
   titleBox?: TitleBlockRegionBox;
 } {
-  if (lines.length === 0) {
+  const sheetLines = options?.sheetCandidateLines ?? lines;
+  if (lines.length === 0 && sheetLines.length === 0) {
     return {
       meta: { pageNumber, sheetNumber: null, description: null, source: 'none' },
     };
   }
 
-  // 1. Sheet Number: largest-font valid sheet code in the bottom 3.5" (252pt) of the sidebar
-  const bottomThresholdY = pageH - 252;
+  // 1. Sheet Number: largest-font valid sheet code in the bottom 3.5" (252pt) of the sidebar / bottom-right corner
+  const bottomThresholdY = options?.bottomThresholdY ?? pageH - 252;
   let bestSheetNumber: string | null = null;
   let bestSheetScore = -Infinity;
   let bestSheetLine: GroupedTextLine | null = null;
 
-  for (const line of lines) {
+  for (const line of sheetLines) {
     if (line.maxY < bottomThresholdY && line.centerY < bottomThresholdY) continue;
-    const norm = normalizeUpper(line.text);
-    if (boilerplateStrings.has(norm)) continue;
 
-    let candidateCode: string | null = null;
-    if (isValidSheetNumber(line.text)) {
-      candidateCode = normalizeSheetNumber(line.text);
-    } else {
-      const labeled = line.text.match(SHEET_NUMBER_LABELED_RE);
-      if (labeled && isValidSheetNumber(labeled[1])) {
-        candidateCode = normalizeSheetNumber(labeled[1]);
-      }
-    }
-    if (!candidateCode) continue;
+    const resolved = resolveSheetNumberCandidateFromLine(line.text, boilerplateStrings);
+    if (!resolved) continue;
+    const candidateCode = resolved.code;
 
     // Prefer largest font size; break ties by closer to bottom-right corner
     const cornerBonus =
       (line.centerY / Math.max(1, pageH)) * 1.5 + (line.centerX / Math.max(1, pageW)) * 0.5;
-    let score = line.fontSizePt * 10 + cornerBonus;
+    let score = line.fontSizePt * 10 + cornerBonus - resolved.penalty;
 
     // Cross-page consensus anchor prevents stray left-of-titleblock callouts (e.g. "A1") from winning
     if (sheetConsensus) {
@@ -1868,7 +2028,7 @@ function extractSinglePageMetaFromHubData(
     return { pageNumber, sheetNumber: null, description: null, source: 'none' };
   }
 
-  const sidebarLeftPt = resolveCachedSidebarLeftBoundary(
+  const { leftPt: sidebarLeftPt, fromVectorDivider } = resolveCachedSidebarLeftBoundaryInfo(
     tabId,
     revision,
     pageNumber,
@@ -1876,20 +2036,49 @@ function extractSinglePageMetaFromHubData(
     pageH,
     entry
   );
+  // Use 4pt slack for verified vector dividers, 20pt slack for boilerplate/percentage fallback boundaries
+  const leftSlackPt = fromVectorDivider ? 4 : 20;
 
-  let sidebarItems = allItems.filter((it) => it.x >= sidebarLeftPt - 4);
+  let sidebarItems: RawTransformedTextItem[] = [];
+  const bottomRightItems: RawTransformedTextItem[] = [];
+  const sheetPoolItems: RawTransformedTextItem[] = [];
+
+  for (let i = 0; i < allItems.length; i++) {
+    const it = allItems[i];
+    const itemWidth = Math.max(0, it.widthPt || 0);
+    const itemRight = it.x + itemWidth;
+    const itemCenterX = it.x + itemWidth * 0.5;
+
+    const inSidebar =
+      it.x >= sidebarLeftPt - leftSlackPt || itemCenterX >= sidebarLeftPt - 4;
+    const inBottomRight = it.y >= pageH - 252 && itemRight >= pageW - 360;
+
+    if (inSidebar) {
+      sidebarItems.push(it);
+    }
+    if (inBottomRight) {
+      bottomRightItems.push(it);
+    }
+    if (inSidebar || inBottomRight) {
+      sheetPoolItems.push(it);
+    }
+  }
+
   if (sidebarItems.length === 0) {
     // Fallback for bottom-edge title blocks
-    sidebarItems = allItems.filter(
-      (it) => it.y >= pageH - 180 && it.x >= pageW - 360
-    );
+    sidebarItems = bottomRightItems;
   }
 
   const groupedLines = groupSidebarTextLines(sidebarItems);
+  const sheetCandidateLines =
+    sheetPoolItems.length === sidebarItems.length
+      ? groupedLines
+      : groupSidebarTextLines(sheetPoolItems);
+
   const sizeKey = makeSizeKey(pageW, pageH);
   const sheetConsensus = entry.sheetConsensusBySize.get(sizeKey);
   const titleConsensus = entry.titleConsensusBySize.get(sizeKey);
-  const extracted = extractSheetMetaFromLines(
+  let extracted = extractSheetMetaFromLines(
     pageNumber,
     groupedLines,
     pageW,
@@ -1897,8 +2086,50 @@ function extractSinglePageMetaFromHubData(
     entry.boilerplateStrings,
     sheetConsensus,
     titleConsensus,
-    entry.disciplineRepeatedStrings
+    entry.disciplineRepeatedStrings,
+    { sheetCandidateLines }
   );
+
+  // Per-page widening retry: if primary pass missed sheetNumber, run ONE lightweight retry
+  // with widened bottom-right bounds and consensus penalties disabled before falling back to OCR.
+  if (!extracted.meta.sheetNumber && allItems.length > 0) {
+    const widenedLeftX = Math.min(pageW * 0.65, pageW - 360);
+    const widenedItems = allItems.filter((it) => {
+      const itemRight = it.x + Math.max(0, it.widthPt || 0);
+      return it.y >= pageH - 320 && itemRight >= widenedLeftX;
+    });
+    if (widenedItems.length > 0) {
+      const widenedLines = groupSidebarTextLines(widenedItems);
+      const retryExtracted = extractSheetMetaFromLines(
+        pageNumber,
+        groupedLines.length > 0 ? groupedLines : widenedLines,
+        pageW,
+        pageH,
+        entry.boilerplateStrings,
+        undefined,
+        titleConsensus,
+        entry.disciplineRepeatedStrings,
+        {
+          sheetCandidateLines: widenedLines,
+          bottomThresholdY: pageH - 320,
+        }
+      );
+      if (retryExtracted.meta.sheetNumber) {
+        const mergedDescription =
+          extracted.meta.description ?? retryExtracted.meta.description;
+        extracted = {
+          meta: {
+            pageNumber,
+            sheetNumber: retryExtracted.meta.sheetNumber,
+            description: mergedDescription,
+            source: 'titleblock',
+          },
+          sheetNumberBox: retryExtracted.sheetNumberBox,
+          titleBox: extracted.titleBox ?? retryExtracted.titleBox,
+        };
+      }
+    }
+  }
 
   // Record learned title-block bounding boxes strictly in memory for consensus & neighbor-guided OCR
   if (extracted.sheetNumberBox || extracted.titleBox) {
@@ -2034,6 +2265,10 @@ export function extractBlueprintSheetMetaFromHub(
         existing && (entry.hydratedPages.has(p) || entry.fallbackResolvedPages.has(p))
           ? existing
           : undefined;
+      // Never downgrade a previously extracted non-null sheetNumber to null during mid-stream
+      // boilerplate or consensus re-extraction (only replace with another valid non-null code).
+      const preservedSheetNumber =
+        existing?.sheetNumber && existing.sheetNumber.trim() ? existing.sheetNumber : null;
 
       let finalMeta: BlueprintSheetMeta;
       if (existing && existing.source === 'outline') {
@@ -2066,6 +2301,7 @@ export function extractBlueprintSheetMetaFromHub(
       } else {
         const sheetNumber =
           extracted.sheetNumber ??
+          preservedSheetNumber ??
           preservedBackup?.sheetNumber ??
           labelFallback?.sheetNumber ??
           null;
@@ -2741,12 +2977,23 @@ function parseOcrSheetNumberCandidate(
       return normalizeSheetNumber(raw);
     }
 
-    // Handle minor OCR spacing around dashes/dots (e.g. "A 1.01" or "P - 101")
+    // Handle minor OCR spacing around dashes/dots or CAD-spaced glyphs (e.g. "A 1.01", "A - 1 0 1")
     const compacted = raw
       .replace(/\s*([-./])\s*/g, '$1')
       .replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/gi, '');
-    if (isValidSheetNumber(compacted)) {
+    if (isValidSheetNumber(compacted) && !boilerplateStrings.has(normalizeUpper(compacted))) {
       return normalizeSheetNumber(compacted);
+    }
+    if (
+      raw.length <= 18 &&
+      raw.includes(' ') &&
+      !isPureDateOrScaleOrRevision(norm) &&
+      (/\s+[-.]|[-.]\s+/.test(raw) || /(?:^|\s)[A-Za-z0-9]\s+[A-Za-z0-9](?:\s|$)/.test(raw))
+    ) {
+      const cadCompacted = raw.replace(/\s+/g, '').replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/gi, '');
+      if (isValidSheetNumber(cadCompacted) && !boilerplateStrings.has(normalizeUpper(cadCompacted))) {
+        return normalizeSheetNumber(cadCompacted);
+      }
     }
 
     const parsedCombined = parseOutlineTitle(raw);
@@ -3250,7 +3497,7 @@ export async function runNeighborGuidedTitleBlockOcr(
           }
         }
 
-        // Tier 3: Neighbor-Guided Cropped Title-Block OCR for any field still missing
+        // Tier 3: Neighbor-Guided Cropped Title-Block OCR (with standalone bottom-right corner fallback)
         if (!resolvedSheetNumber && !signal?.aborted) {
           const sheetBoxes = findNeighborCandidateBoxes(
             entry,
@@ -3259,16 +3506,32 @@ export async function runNeighborGuidedTitleBlockOcr(
             pageH,
             'sheetNumberBox'
           );
+          const cropBoxesToOcr: Array<{
+            xPt: number;
+            yPt: number;
+            wPt: number;
+            hPt: number;
+            angleDeg: number;
+          }> =
+            sheetBoxes.length > 0
+              ? sheetBoxes.map((box) =>
+                  expandTitleBlockCropBox(box, pageW, pageH, sidebarLeftPt, 'sheetNumber')
+                )
+              : [
+                  // Standalone bottom-right corner fallback (rightmost 22% width x bottom 18% height)
+                  // when no same-size neighbor has a known sheetNumberBox.
+                  {
+                    xPt: Math.max(0, pageW - Math.max(16, pageW * 0.22)),
+                    yPt: Math.max(0, pageH - Math.max(16, pageH * 0.18)),
+                    wPt: Math.min(pageW, Math.max(16, pageW * 0.22)),
+                    hPt: Math.min(pageH, Math.max(16, pageH * 0.18)),
+                    angleDeg: 0,
+                  },
+                ];
+
           let bestSheet: { value: string; confidence: number } | null = null;
-          for (let bIdx = 0; bIdx < sheetBoxes.length; bIdx++) {
+          for (let bIdx = 0; bIdx < cropBoxesToOcr.length; bIdx++) {
             if (signal?.aborted) break;
-            const expanded = expandTitleBlockCropBox(
-              sheetBoxes[bIdx],
-              pageW,
-              pageH,
-              sidebarLeftPt,
-              'sheetNumber'
-            );
             const ocrRes = await renderAndOcrTitleBlockBox({
               page,
               tabId,
@@ -3276,7 +3539,7 @@ export async function runNeighborGuidedTitleBlockOcr(
               pageNumber: pageNum,
               pageW,
               pageH,
-              cropBox: expanded,
+              cropBox: cropBoxesToOcr[bIdx],
               signal,
             });
             if (signal?.aborted) break;
