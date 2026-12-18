@@ -152,6 +152,7 @@ export interface UseRotationAndScanFixParams {
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
   bgSanitizePromisesRef?: React.MutableRefObject<Record<string, Promise<Uint8Array | null>>>;
+  isReadOnlyRef?: React.MutableRefObject<boolean>;
 }
 
 export function useRotationAndScanFix({
@@ -213,6 +214,7 @@ export function useRotationAndScanFix({
   ensureTabBytesSyncedFromRust,
   markTabRustDocAhead,
   bgSanitizePromisesRef,
+  isReadOnlyRef,
 }: UseRotationAndScanFixParams) {
   const [deskewDiagnosticsByTab, setDeskewDiagnosticsByTab] = useState<
     Record<string, Record<number, DeskewRunDiagnostics>>
@@ -250,6 +252,7 @@ export function useRotationAndScanFix({
     delta: number,
     toastLabel?: string
   ): Promise<boolean> => {
+    if (isReadOnlyRef?.current) return false;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return false;
     const targetPages = Array.from(new Set(targetPagesRaw))
       .filter((p) => p >= 1 && p <= Math.max(1, numPages))
@@ -582,6 +585,7 @@ export function useRotationAndScanFix({
 
   // Rotate current page AND transform all overlays/annotations on that page
   const handleRotateCurrent = async (delta: number) => {
+    if (isReadOnlyRef?.current) return;
     await rotatePagesInternal([currentPage], delta);
   };
 
@@ -605,6 +609,7 @@ export function useRotationAndScanFix({
 
   // Revert any auto-applied rotation (scanned coarse auto-rotate or digital text-angle auto-rotate)
   const handleRevertAutoRotate = async () => {
+    if (isReadOnlyRef?.current) return;
     const targetTabId = activeDocTabIdRef.current;
     const preBytes = pdfBytesRef.current;
     if (!targetTabId || (!preBytes && numPages <= 0)) return;
@@ -842,6 +847,14 @@ export function useRotationAndScanFix({
     workingDimensions: Record<number, PageDimension>;
     pdfiumSyncedRevision: number | null;
   } | null> => {
+    const targetTabForReadOnly = options.explicitContext?.tabId ?? activeDocTabIdRef.current;
+    if (
+      (!options.explicitContext && isReadOnlyRef?.current) ||
+      (targetTabForReadOnly &&
+        docTabsRef.current.some((t) => t.id === targetTabForReadOnly && t.isReadOnly))
+    ) {
+      return null;
+    }
     const effectiveColorMode: ScanColorMode = options.colorMode ?? 'auto-clean';
     const tabId = options.explicitContext?.tabId ?? activeDocTabId;
     let initialBytes = options.explicitContext?.initialBytes ?? pdfBytesRef.current ?? pdfBytes;
@@ -2036,6 +2049,7 @@ export function useRotationAndScanFix({
     scope: 'current' | 'all' | 'custom',
     customRange: string
   ) => {
+    if (isReadOnlyRef?.current) return;
     if (!pdfBytes && !(activeDocTabId && numPages > 0)) return;
     const targetPages =
       scope === 'current'
@@ -2066,6 +2080,7 @@ export function useRotationAndScanFix({
     runOcr: boolean;
     ocrSpeedMode: OcrSpeedMode;
   }) => {
+    if (isReadOnlyRef?.current) return;
     if ((!pdfBytes && numPages <= 0) || !activeDocTabId) return;
     const targetTabId = activeDocTabId;
     const targetPages = Array.from(new Set(params.pages)).sort((a, b) => a - b);
@@ -2293,6 +2308,7 @@ export function useRotationAndScanFix({
     revertOcr: boolean;
     revertDetectedLines: boolean;
   }) => {
+    if (isReadOnlyRef?.current) return;
     if ((!pdfBytes && numPages <= 0) || !activeDocTabId) return;
     const targetTabId = activeDocTabId;
     const targetPages = Array.from(new Set(params.pages)).sort((a, b) => a - b);

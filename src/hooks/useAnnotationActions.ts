@@ -218,6 +218,7 @@ export interface UseAnnotationActionsParams {
   delegatesRef: React.MutableRefObject<AnnotationActionsDelegates | null>;
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
+  isReadOnlyRef?: React.MutableRefObject<boolean>;
 }
 
 export function useAnnotationActions(params: UseAnnotationActionsParams) {
@@ -289,6 +290,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     delegatesRef,
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
+    isReadOnlyRef,
   } = params;
 
   // Annotations & multi-selection + rich text inline selection
@@ -1413,13 +1415,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   );
 
   const handleUndoSteps = useCallback(
-    (steps = 1) => runUndoRedoSteps('undo', steps),
-    [runUndoRedoSteps]
+    (steps = 1) => {
+      if (isReadOnlyRef?.current) return;
+      return runUndoRedoSteps('undo', steps);
+    },
+    [isReadOnlyRef, runUndoRedoSteps]
   );
 
   const handleRedoSteps = useCallback(
-    (steps = 1) => runUndoRedoSteps('redo', steps),
-    [runUndoRedoSteps]
+    (steps = 1) => {
+      if (isReadOnlyRef?.current) return;
+      return runUndoRedoSteps('redo', steps);
+    },
+    [isReadOnlyRef, runUndoRedoSteps]
   );
 
   const handleUndo = useCallback(() => handleUndoSteps(1), [handleUndoSteps]);
@@ -1481,6 +1489,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleAddAnnotation = useCallback(
     (annot: PdfAnnotation) => {
+      if (isReadOnlyRef?.current) return;
       if (viewModeRef.current === 'form' && !isFormFieldType(annot.type)) {
         onAutoUnlockOtherMarkupsForTool?.(annot.type);
       }
@@ -1496,6 +1505,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     },
     [
       activeTool,
+      isReadOnlyRef,
       lockedTool,
       onAutoUnlockOtherMarkupsForTool,
       recordHistory,
@@ -1509,6 +1519,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleUpdateAnnotation = useCallback(
     (id: string, patch: Partial<PdfAnnotation>, options?: { skipHistory?: boolean }) => {
+      if (isReadOnlyRef?.current) return;
       const updater = (prev: PdfAnnotation[]) => {
         const target = prev.find((a) => a.id === id);
         if (!target) return prev;
@@ -1755,6 +1766,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       updates: Array<{ id: string; patch: Partial<PdfAnnotation> }>,
       options?: { skipHistory?: boolean }
     ) => {
+      if (isReadOnlyRef?.current) return;
       const map = new Map(updates.map((u) => [u.id, u.patch]));
       const updater = (prev: PdfAnnotation[]) =>
         prev.map((a) => {
@@ -1767,11 +1779,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         commitAnnotationsEdit(updater);
       }
     },
-    [commitAnnotationsEdit, setAnnotations]
+    [commitAnnotationsEdit, isReadOnlyRef, setAnnotations]
   );
 
   const handleDeleteAnnotations = useCallback(
     (ids: string[]) => {
+      if (isReadOnlyRef?.current) return;
       if (ids.length === 0) return;
       const isFormMode = viewModeRef.current === 'form';
       const deletableIds = isFormMode
@@ -2608,14 +2621,16 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handleReorderSelected = useCallback(
     (direction: LayerDirection) => {
+      if (isReadOnlyRef?.current) return;
       if (selectedAnnotationIds.length === 0) return;
       commitAnnotationsEdit((prev) => reorderAnnotations(prev, selectedAnnotationIds, direction));
       setContextMenu(null);
     },
-    [selectedAnnotationIds, commitAnnotationsEdit, setContextMenu]
+    [selectedAnnotationIds, commitAnnotationsEdit, isReadOnlyRef, setContextMenu]
   );
 
   const handleDuplicateSelected = () => {
+    if (isReadOnlyRef?.current) return;
     if (selectedAnnotations.length === 0) return;
     const clones: PdfAnnotation[] = selectedAnnotations.map((orig, idx) => {
       const deep = cloneAnnotationDeep(orig);
@@ -2730,6 +2745,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const performCopyOrCut = useCallback(
     (isCut: boolean): boolean => {
+      if (isCut && isReadOnlyRef?.current) return false;
       const effectiveSelectedAnnotations =
         viewModeRef.current === 'form'
           ? selectedAnnotations
@@ -2967,6 +2983,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const pasteAtCursor = useCallback(
     (item?: ClipboardPayload): boolean => {
+      if (isReadOnlyRef?.current) return false;
       setClipboardModalOpen(false);
       const activeClip = item !== undefined ? item : clipboard;
       if (!activeClip) return false;
@@ -3034,6 +3051,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const pasteInPlace = useCallback(
     (item?: ClipboardPayload, targetPageOverride?: number): boolean => {
+      if (isReadOnlyRef?.current) return false;
       setClipboardModalOpen(false);
       const activeClip = item !== undefined ? item : clipboard;
       if (!activeClip || activeClip.kind !== 'annotation') return false;
@@ -3086,6 +3104,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const pasteInView = useCallback(
     (item?: ClipboardPayload, targetPageOverride?: number): boolean => {
+      if (isReadOnlyRef?.current) return false;
       setClipboardModalOpen(false);
       const activeClip = item !== undefined ? item : clipboard;
       if (!activeClip || activeClip.kind !== 'annotation') return false;
@@ -3150,6 +3169,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const pasteAtPoint = useCallback(
     (targetPage: number, normX: number, normY: number, item?: ClipboardPayload): boolean => {
+      if (isReadOnlyRef?.current) return false;
       const activeClip = item !== undefined ? item : clipboard;
       if (!activeClip) return false;
       if (item !== undefined) {
@@ -3241,6 +3261,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const executeInternalClipboardPaste = useCallback(
     (_forceCursor: boolean, overridePayload?: ClipboardPayload | null): boolean => {
+      if (isReadOnlyRef?.current) return false;
       const activeClip = overridePayload !== undefined ? overridePayload : clipboard;
       if (!activeClip) return false;
 
@@ -3297,6 +3318,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const handlePlaceCursorPaste = useCallback(
     (targetPage: number, normX: number, normY: number) => {
+      if (isReadOnlyRef?.current) return;
       if (!pendingCursorPaste) return;
       if (pendingCursorPaste.kind === 'external-image') {
         const dim = pageDimensionsRef.current[targetPage] || { width: 612, height: 792 };
