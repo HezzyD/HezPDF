@@ -2369,7 +2369,6 @@ export default function App() {
             delete diskSyncedBytesByTabRef.current[tabId];
             pageRenderCache.invalidateTab(tabId);
             const repairedRev = pageRenderCache.getTabRevision(tabId);
-            clearBlueprintSheetMetaCache(tabId);
             clearPageDataHubRevision(tabId, repairedRev);
             invalidateDocSnapTargets(tabId);
             registerTabWithPdfium(tabId, repairedRev, finalBytes, null);
@@ -7954,7 +7953,6 @@ export default function App() {
             delete diskSyncedBytesByTabRef.current[tabId];
             pageRenderCache.invalidateTab(tabId);
             const sanitizedRev = pageRenderCache.getTabRevision(tabId);
-            clearBlueprintSheetMetaCache(tabId);
             clearPageDataHubRevision(tabId, sanitizedRev);
             invalidateDocSnapTargets(tabId);
             registerTabWithPdfium(tabId, sanitizedRev, workingBytes, updatedTab?.filePath ?? null);
@@ -14210,16 +14208,43 @@ export default function App() {
     [canGoBack, clipboard]
   );
 
-  const handleOpenLinkInNewReadOnlyTab = useCallback(
-    (targetPage: number, targetYNorm?: number) => {
-      const activeId = activeDocTabIdRef.current;
-      const activeTab = activeId
-        ? docTabsRef.current.find((t) => t.id === activeId)
-        : undefined;
+  const openReadOnlyCloneOfTab = useCallback(
+    (sourceTabId: string, jumpOverride?: { pageNumber: number; targetYNorm?: number }) => {
+      const sourceIdx = docTabsRef.current.findIndex((t) => t.id === sourceTabId);
+      const sourceTab = sourceIdx >= 0 ? docTabsRef.current[sourceIdx] : undefined;
+      if (!sourceTab || !isTabDocumentBacked(sourceTab)) {
+        return;
+      }
+
+      const isSourceActive = sourceTab.id === activeDocTabIdRef.current;
+      const rawSourceViewMode = isSourceActive ? viewModeRef.current : sourceTab.viewMode;
+      const sourcePrevMode = isSourceActive
+        ? previousViewModeRef.current ?? sourceTab.previousViewMode
+        : sourceTab.previousViewMode;
+      const effectiveMode =
+        rawSourceViewMode === 'form'
+          ? sourcePrevMode === 'blueprint'
+            ? 'blueprint'
+            : 'default'
+          : rawSourceViewMode;
       const inheritedViewMode: 'default' | 'blueprint' =
-        viewModeRef.current === 'blueprint' ? 'blueprint' : 'default';
-      const resolvedName = activeTab?.fileName || fileNameRef.current || 'document.pdf';
-      const trimmedPath = activeTab?.filePath?.trim() || null;
+        effectiveMode === 'blueprint' ||
+        (effectiveMode === undefined && hasBlueprintPageDimensions(sourceTab.pageDimensions))
+          ? 'blueprint'
+          : 'default';
+
+      const targetPage = Math.max(
+        1,
+        Math.floor(
+          jumpOverride?.pageNumber ??
+            (isSourceActive ? currentPageRef.current : sourceTab.currentPage || 1)
+        )
+      );
+      const targetYNorm = jumpOverride?.targetYNorm;
+      const insertAtTabIndex = sourceIdx >= 0 ? sourceIdx + 1 : undefined;
+      const resolvedName =
+        sourceTab.fileName || (isSourceActive ? fileNameRef.current : '') || 'document.pdf';
+      const trimmedPath = sourceTab.filePath?.trim() || null;
 
       if (trimmedPath) {
         const desktop = getDesktopBridge();
@@ -14232,7 +14257,13 @@ export default function App() {
               if (ArrayBuffer.isView(raw) && raw.byteLength > 0) {
                 return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
               }
-              if (raw && typeof raw === 'object' && 'bytes' in raw && raw.bytes && raw.bytes.byteLength > 0) {
+              if (
+                raw &&
+                typeof raw === 'object' &&
+                'bytes' in raw &&
+                raw.bytes &&
+                raw.bytes.byteLength > 0
+              ) {
                 return raw.bytes;
               }
             } catch {
@@ -14245,7 +14276,7 @@ export default function App() {
               return loaded.bytes;
             }
           }
-          const fallbackBytes = pdfBytesRef.current ?? activeTab?.pdfBytes;
+          const fallbackBytes = (isSourceActive ? pdfBytesRef.current : null) ?? sourceTab.pdfBytes;
           if (fallbackBytes && fallbackBytes.byteLength > 0) {
             return new Uint8Array(fallbackBytes);
           }
@@ -14258,6 +14289,7 @@ export default function App() {
               name: resolvedName,
               filePath: trimmedPath,
               readBytes: lazyReadBytes,
+              insertAtTabIndex,
               allowDuplicatePath: true,
               isReadOnly: true,
               isDuplicateReadOnlyClone: true,
@@ -14270,7 +14302,7 @@ export default function App() {
         return;
       }
 
-      const sourceBytes = pdfBytesRef.current ?? activeTab?.pdfBytes ?? null;
+      const sourceBytes = (isSourceActive ? pdfBytesRef.current : null) ?? sourceTab.pdfBytes ?? null;
       if (!sourceBytes || sourceBytes.byteLength === 0) {
         showToast('Unable to open Read-Only copy — document bytes are unavailable.');
         return;
@@ -14283,6 +14315,7 @@ export default function App() {
             name: resolvedName,
             bytes: clonedBytes,
             filePath: null,
+            insertAtTabIndex,
             allowDuplicatePath: true,
             isReadOnly: true,
             isDuplicateReadOnlyClone: true,
@@ -14293,7 +14326,23 @@ export default function App() {
         { forceCurrentWindow: true }
       );
     },
-    [showToast]
+    [isTabDocumentBacked, showToast]
+  );
+
+  const handleDuplicateTabReadOnly = useCallback(
+    (sourceTabId: string) => {
+      openReadOnlyCloneOfTab(sourceTabId);
+    },
+    [openReadOnlyCloneOfTab]
+  );
+
+  const handleOpenLinkInNewReadOnlyTab = useCallback(
+    (targetPage: number, targetYNorm?: number) => {
+      const activeId = activeDocTabIdRef.current;
+      if (!activeId) return;
+      openReadOnlyCloneOfTab(activeId, { pageNumber: targetPage, targetYNorm });
+    },
+    [openReadOnlyCloneOfTab]
   );
 
   const handleLinkContextMenu = useCallback(
@@ -16710,6 +16759,7 @@ export default function App() {
         editableSiblingTabIdForActive={editableSiblingTabIdForActive}
         handleToggleActiveTabReadOnly={handleToggleActiveTabReadOnly}
         handleSwitchToEditableSiblingTab={handleSwitchToEditableSiblingTab}
+        handleDuplicateTabReadOnly={handleDuplicateTabReadOnly}
         quickAccessRef={quickAccessRef}
         handleTabPointerDown={handleTabPointerDown}
         tabStripContainerRef={tabStripContainerRef}
