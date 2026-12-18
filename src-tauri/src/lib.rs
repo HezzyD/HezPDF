@@ -2019,6 +2019,10 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     await tauriInvoke('desktop_reveal_in_explorer', { path });
   }
 
+  async function openExternalUrl(url) {
+    await tauriInvoke('desktop_open_external_url', { url: String(url || '') });
+  }
+
   async function renameFile(oldPath, newPath) {
     await tauriInvoke('desktop_rename_file', { oldPath, newPath });
   }
@@ -2997,6 +3001,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     pickFolderDialog,
     writeFilesToFolder,
     revealInExplorer,
+    openExternalUrl,
     renameFile,
     listPrinters,
     openPrinterProperties,
@@ -3051,6 +3056,59 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
   });
 })();
 "#;
+
+#[tauri::command]
+fn desktop_open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("Invalid URL length".into());
+    }
+    if trimmed.chars().any(|c| {
+        let code = c as u32;
+        code < 0x20 || code == 0x7F
+    }) {
+        return Err("URL contains invalid control characters".into());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let is_allowed_scheme = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:");
+    if !is_allowed_scheme {
+        return Err("Blocked URL scheme".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = hinst.0 as isize;
+        if code <= 32 {
+            return Err(format!("ShellExecuteW failed with code {code}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+        Err("External URL opening is not supported on this platform".into())
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -3236,6 +3294,7 @@ pub fn run() {
             desktop_restore_window_at_bounds,
             desktop_restore_tab_to_window,
             desktop_take_pending_open_files,
+            desktop_open_external_url,
             desktop_fs::desktop_open_file_dialog,
             desktop_fs::desktop_read_file_bytes,
             desktop_fs::desktop_write_file_bytes,

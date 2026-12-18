@@ -297,13 +297,17 @@ pub struct DesktopPageVectorLinesResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopPageLink {
+    pub kind: String,
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
-    pub target_page: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_page: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_y_norm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -893,7 +897,9 @@ const MAX_OUTLINE_VISITED: usize = 25000;
 const MAX_SEARCH_MATCHES: usize = 5000;
 const MAX_VECTOR_FORM_DEPTH: usize = 16;
 const MAX_PAGE_LINKS: usize = 4096;
+const MAX_LINK_URI_BYTES: usize = 4096;
 const PDFACTION_GOTO_TYPE: c_ulong = 1;
+const PDFACTION_URI_TYPE: c_ulong = 3;
 const FPDF_MATCHCASE_FLAG: c_ulong = 0x0000_0001;
 const FPDF_PAGEOBJ_PATH_TYPE: c_int = 2;
 const FPDF_PAGEOBJ_IMAGE_TYPE: c_int = 3;
@@ -3400,6 +3406,34 @@ fn walk_page_object_for_vectors(
     }
 }
 
+fn sanitize_link_uri(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            let code = c as u32;
+            if code < 0x20 || code == 0x7F {
+                return false;
+            }
+            if matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn extract_page_links_internal(
     bindings: &dyn PdfiumLibraryBindings,
     raw_doc: FPDF_DOCUMENT,
@@ -3461,23 +3495,75 @@ fn extract_page_links_internal(
             continue;
         }
 
-        // Resolve internal /GoTo destination ONLY; skip /URI and all other action types silently.
-        let mut dest = bindings.FPDFLink_GetDest(raw_doc, link);
-        if dest.is_null() {
-            let action = bindings.FPDFLink_GetAction(link);
-            if action.is_null() || bindings.FPDFAction_GetType(action) != PDFACTION_GOTO_TYPE {
-                continue;
-            }
-            dest = bindings.FPDFAction_GetDest(raw_doc, action);
-        }
-        if dest.is_null() {
-            continue;
+        enum ResolvedLinkTarget {
+            Goto {
+                dest: FPDF_DEST,
+                target_idx: i32,
+            },
+            Uri(String),
         }
 
-        let target_idx = bindings.FPDFDest_GetDestPageIndex(raw_doc, dest);
-        if target_idx < 0 || (target_idx as u32) >= page_count {
-            continue;
-        }
+        // Resolve internal /GoTo destination or external /URI action; skip all other action types silently.
+        let mut dest = bindings.FPDFLink_GetDest(raw_doc, link);
+        let resolved_target = if !dest.is_null() {
+            let target_idx = bindings.FPDFDest_GetDestPageIndex(raw_doc, dest);
+            if target_idx < 0 || (target_idx as u32) >= page_count {
+                continue;
+            }
+            ResolvedLinkTarget::Goto { dest, target_idx }
+        } else {
+            let action = bindings.FPDFLink_GetAction(link);
+            if action.is_null() {
+                continue;
+            }
+            match bindings.FPDFAction_GetType(action) {
+                PDFACTION_GOTO_TYPE => {
+                    dest = bindings.FPDFAction_GetDest(raw_doc, action);
+                    if dest.is_null() {
+                        continue;
+                    }
+                    let target_idx = bindings.FPDFDest_GetDestPageIndex(raw_doc, dest);
+                    if target_idx < 0 || (target_idx as u32) >= page_count {
+                        continue;
+                    }
+                    ResolvedLinkTarget::Goto { dest, target_idx }
+                }
+                PDFACTION_URI_TYPE => {
+                    let required_len = bindings.FPDFAction_GetURIPath(
+                        raw_doc,
+                        action,
+                        std::ptr::null_mut(),
+                        0,
+                    ) as usize;
+                    if required_len == 0 || required_len > MAX_LINK_URI_BYTES {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; required_len];
+                    let written = bindings.FPDFAction_GetURIPath(
+                        raw_doc,
+                        action,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as c_ulong,
+                    ) as usize;
+                    if written == 0 {
+                        continue;
+                    }
+                    let mut end = written.min(buf.len());
+                    while end > 0 && buf[end - 1] == 0 {
+                        end -= 1;
+                    }
+                    if end == 0 {
+                        continue;
+                    }
+                    let decoded = String::from_utf8_lossy(&buf[..end]);
+                    let Some(sanitized_uri) = sanitize_link_uri(&decoded) else {
+                        continue;
+                    };
+                    ResolvedLinkTarget::Uri(sanitized_uri)
+                }
+                _ => continue,
+            }
+        };
 
         let mut rect = FS_RECTF {
             left: 0.0,
@@ -3534,72 +3620,92 @@ fn extract_page_links_internal(
             continue;
         }
 
-        let mut has_x: FPDF_BOOL = 0;
-        let mut has_y: FPDF_BOOL = 0;
-        let mut has_zoom: FPDF_BOOL = 0;
-        let mut dest_x: FS_FLOAT = 0.0;
-        let mut dest_y: FS_FLOAT = 0.0;
-        let mut dest_zoom: FS_FLOAT = 0.0;
-        let mut target_y_norm: Option<f32> = None;
+        match resolved_target {
+            ResolvedLinkTarget::Goto { dest, target_idx } => {
+                let mut has_x: FPDF_BOOL = 0;
+                let mut has_y: FPDF_BOOL = 0;
+                let mut has_zoom: FPDF_BOOL = 0;
+                let mut dest_x: FS_FLOAT = 0.0;
+                let mut dest_y: FS_FLOAT = 0.0;
+                let mut dest_zoom: FS_FLOAT = 0.0;
+                let mut target_y_norm: Option<f32> = None;
 
-        if bindings.is_true(bindings.FPDFDest_GetLocationInPage(
-            dest,
-            &mut has_x,
-            &mut has_y,
-            &mut has_zoom,
-            &mut dest_x,
-            &mut dest_y,
-            &mut dest_zoom,
-        )) {
-            let has_x_val = bindings.is_true(has_x) && dest_x.is_finite();
-            let has_y_val = bindings.is_true(has_y) && dest_y.is_finite();
-            if has_x_val || has_y_val {
-                let cached = *target_transforms.entry(target_idx).or_insert_with(|| {
-                    let target_handle = bindings.FPDF_LoadPage(raw_doc, target_idx);
-                    if target_handle.is_null() {
-                        return None;
-                    }
-                    let _target_guard = RawPdfPageGuard {
-                        bindings,
-                        handle: target_handle,
-                    };
-                    let tw = bindings.FPDF_GetPageWidthF(target_handle);
-                    let th = bindings.FPDF_GetPageHeightF(target_handle);
-                    if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
-                        return None;
-                    }
-                    let td = PageDisplayTransform::from_page(bindings, target_handle, tw, th);
-                    Some((td, th as f64))
-                });
+                if bindings.is_true(bindings.FPDFDest_GetLocationInPage(
+                    dest,
+                    &mut has_x,
+                    &mut has_y,
+                    &mut has_zoom,
+                    &mut dest_x,
+                    &mut dest_y,
+                    &mut dest_zoom,
+                )) {
+                    let has_x_val = bindings.is_true(has_x) && dest_x.is_finite();
+                    let has_y_val = bindings.is_true(has_y) && dest_y.is_finite();
+                    if has_x_val || has_y_val {
+                        let cached = *target_transforms.entry(target_idx).or_insert_with(|| {
+                            let target_handle = bindings.FPDF_LoadPage(raw_doc, target_idx);
+                            if target_handle.is_null() {
+                                return None;
+                            }
+                            let _target_guard = RawPdfPageGuard {
+                                bindings,
+                                handle: target_handle,
+                            };
+                            let tw = bindings.FPDF_GetPageWidthF(target_handle);
+                            let th = bindings.FPDF_GetPageHeightF(target_handle);
+                            if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
+                                return None;
+                            }
+                            let td =
+                                PageDisplayTransform::from_page(bindings, target_handle, tw, th);
+                            Some((td, th as f64))
+                        });
 
-                if let Some((target_display, target_h_f64)) = cached {
-                    // Only emit target_y_norm when the PDF axis contributing to upright vertical
-                    // position was actually specified (has_y on 0°/180°, has_x on 90°/270°).
-                    let needs_x = target_display.m_xy.abs() > 1e-3;
-                    let needs_y = target_display.m_yy.abs() > 1e-3;
-                    if (needs_x || needs_y)
-                        && (!needs_x || has_x_val)
-                        && (!needs_y || has_y_val)
-                    {
-                        let px = if has_x_val { dest_x as f64 } else { 0.0 };
-                        let py = if has_y_val { dest_y as f64 } else { 0.0 };
-                        let (_, vis_y) = target_display.transform_point(px, py);
-                        if vis_y.is_finite() && target_h_f64 > 0.0 {
-                            target_y_norm = Some((vis_y / target_h_f64).clamp(0.0, 1.0) as f32);
+                        if let Some((target_display, target_h_f64)) = cached {
+                            // Only emit target_y_norm when the PDF axis contributing to upright vertical
+                            // position was actually specified (has_y on 0°/180°, has_x on 90°/270°).
+                            let needs_x = target_display.m_xy.abs() > 1e-3;
+                            let needs_y = target_display.m_yy.abs() > 1e-3;
+                            if (needs_x || needs_y)
+                                && (!needs_x || has_x_val)
+                                && (!needs_y || has_y_val)
+                            {
+                                let px = if has_x_val { dest_x as f64 } else { 0.0 };
+                                let py = if has_y_val { dest_y as f64 } else { 0.0 };
+                                let (_, vis_y) = target_display.transform_point(px, py);
+                                if vis_y.is_finite() && target_h_f64 > 0.0 {
+                                    target_y_norm =
+                                        Some((vis_y / target_h_f64).clamp(0.0, 1.0) as f32);
+                                }
+                            }
                         }
                     }
                 }
+
+                links.push(DesktopPageLink {
+                    kind: "goto".to_string(),
+                    x: nx0 as f32,
+                    y: ny0 as f32,
+                    width: nw as f32,
+                    height: nh as f32,
+                    target_page: Some((target_idx as u32) + 1),
+                    target_y_norm,
+                    uri: None,
+                });
+            }
+            ResolvedLinkTarget::Uri(sanitized_uri) => {
+                links.push(DesktopPageLink {
+                    kind: "uri".to_string(),
+                    x: nx0 as f32,
+                    y: ny0 as f32,
+                    width: nw as f32,
+                    height: nh as f32,
+                    target_page: None,
+                    target_y_norm: None,
+                    uri: Some(sanitized_uri),
+                });
             }
         }
-
-        links.push(DesktopPageLink {
-            x: nx0 as f32,
-            y: ny0 as f32,
-            width: nw as f32,
-            height: nh as f32,
-            target_page: (target_idx as u32) + 1,
-            target_y_norm,
-        });
     }
 
     Ok(DesktopPageLinksResult { page_index, links })
