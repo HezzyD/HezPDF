@@ -510,6 +510,19 @@ impl Drop for RawPdfSearchGuard<'_> {
     }
 }
 
+struct RawPdfWebLinksGuard<'a> {
+    bindings: &'a dyn PdfiumLibraryBindings,
+    handle: FPDF_PAGELINK,
+}
+
+impl Drop for RawPdfWebLinksGuard<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            self.bindings.FPDFLink_CloseWebLinks(self.handle);
+        }
+    }
+}
+
 enum RawDocSource {
     Path(String),
     Bytes(Box<[u8]>),
@@ -898,6 +911,7 @@ const MAX_SEARCH_MATCHES: usize = 5000;
 const MAX_VECTOR_FORM_DEPTH: usize = 16;
 const MAX_PAGE_LINKS: usize = 4096;
 const MAX_LINK_URI_BYTES: usize = 4096;
+const MAX_WEBLINK_UTF16_UNITS: usize = 2048;
 const PDFACTION_GOTO_TYPE: c_ulong = 1;
 const PDFACTION_URI_TYPE: c_ulong = 3;
 const FPDF_MATCHCASE_FLAG: c_ulong = 0x0000_0001;
@@ -3406,6 +3420,205 @@ fn walk_page_object_for_vectors(
     }
 }
 
+const SAFE_WEB_TLDS: &[&str] = &[
+    "com", "org", "net", "edu", "gov", "mil", "io", "co", "ai", "app", "dev", "us", "uk", "ca",
+    "de", "fr", "au", "jp", "info", "biz", "me", "tv", "xyz", "site", "online", "store", "tech",
+    "cloud", "gg", "ly", "news", "page", "link",
+];
+
+fn has_explicit_uri_scheme(raw: &str) -> bool {
+    let Some(colon_idx) = raw.find(':') else {
+        return false;
+    };
+    if colon_idx == 0 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes[1..colon_idx]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    // Distinguish bare `host.tld:port` (e.g. `example.com:8080/path`) from an explicit URI scheme.
+    let prefix = &raw[..colon_idx];
+    if prefix.contains('.') {
+        let after_colon = &raw[colon_idx + 1..];
+        let port_end = after_colon
+            .find(['/', '?', '#'])
+            .unwrap_or(after_colon.len());
+        let port = &after_colon[..port_end];
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_ascii_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.contains('.')
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn extract_host_stripping_port(authority: &str) -> Option<&str> {
+    if let Some((host, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(authority)
+    }
+}
+
+fn normalize_web_uri(raw: &str) -> String {
+    if raw.is_empty()
+        || has_explicit_uri_scheme(raw)
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.starts_with('.')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return raw.to_string();
+    }
+
+    let authority_end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+    let authority = &raw[..authority_end];
+
+    // Bare `www.` host (case-insensitive) with at least one more `.` in the host portion.
+    if raw.len() > 4 && raw[..4].eq_ignore_ascii_case("www.") {
+        if let Some(host) = extract_host_stripping_port(authority) {
+            if host.len() > 4 && host[4..].contains('.') && is_valid_ascii_hostname(host) {
+                return format!("https://{raw}");
+            }
+        }
+    }
+
+    // Bare email address (`local@domain.tld`) with no `/`, `?`, or `#`.
+    if !raw.contains('/') && !raw.contains('?') && !raw.contains('#') {
+        if let Some((local, domain)) = raw.split_once('@') {
+            if !local.is_empty() && !domain.contains('@') && is_valid_ascii_hostname(domain) {
+                return format!("mailto:{raw}");
+            }
+        }
+    }
+
+    // Bare domain with a safe web-TLD allowlist (avoids file extensions like .pdf, .exe, .dwg).
+    if let Some(host) = extract_host_stripping_port(authority) {
+        if is_valid_ascii_hostname(host) {
+            if let Some(tld) = host.rsplit('.').next() {
+                let tld_lower = tld.to_ascii_lowercase();
+                if SAFE_WEB_TLDS.contains(&tld_lower.as_str()) {
+                    return format!("https://{raw}");
+                }
+            }
+        }
+    }
+
+    raw.to_string()
+}
+
+fn is_allowed_auto_web_uri(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        uri.len() > "https://".len()
+    } else if lower.starts_with("http://") {
+        uri.len() > "http://".len()
+    } else if lower.starts_with("mailto:") {
+        uri.len() > "mailto:".len()
+    } else {
+        false
+    }
+}
+
+fn normalize_page_rect(
+    source_display: &PageDisplayTransform,
+    page_w_f64: f64,
+    page_h_f64: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !left.is_finite() || !bottom.is_finite() || !right.is_finite() || !top.is_finite() {
+        return None;
+    }
+    let corners = source_display.transform_rect_corners(left, bottom, right, top);
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (cx, cy) in corners {
+        if cx < min_x {
+            min_x = cx;
+        }
+        if cx > max_x {
+            max_x = cx;
+        }
+        if cy < min_y {
+            min_y = cy;
+        }
+        if cy > max_y {
+            max_y = cy;
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+    let nx0 = (min_x / page_w_f64).clamp(0.0, 1.0);
+    let nx1 = (max_x / page_w_f64).clamp(0.0, 1.0);
+    let ny0 = (min_y / page_h_f64).clamp(0.0, 1.0);
+    let ny1 = (max_y / page_h_f64).clamp(0.0, 1.0);
+    let nw = nx1 - nx0;
+    let nh = ny1 - ny0;
+    if !nw.is_finite() || !nh.is_finite() || nw <= 0.0 || nh <= 0.0 {
+        return None;
+    }
+    Some((nx0, ny0, nw, nh))
+}
+
+fn overlaps_any_rect_half(
+    rect: (f64, f64, f64, f64),
+    existing: &[(f64, f64, f64, f64)],
+) -> bool {
+    let (ax, ay, aw, ah) = rect;
+    let a_area = aw * ah;
+    if a_area <= 0.0 {
+        return true;
+    }
+    for &(bx, by, bw, bh) in existing {
+        let ix0 = ax.max(bx);
+        let iy0 = ay.max(by);
+        let ix1 = (ax + aw).min(bx + bw);
+        let iy1 = (ay + ah).min(by + bh);
+        if ix1 > ix0 && iy1 > iy0 {
+            let inter_area = (ix1 - ix0) * (iy1 - iy0);
+            let min_area = a_area.min(bw * bh);
+            if min_area > 0.0 && inter_area >= 0.5 * min_area {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn sanitize_link_uri(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
@@ -3476,6 +3689,7 @@ fn extract_page_links_internal(
     target_transforms.insert(page_idx_i32, Some((source_display, page_h_f64)));
 
     let mut links = Vec::new();
+    let mut explicit_link_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut start_pos: c_int = 0;
 
     while links.len() < MAX_PAGE_LINKS {
@@ -3559,7 +3773,7 @@ fn extract_page_links_internal(
                     let Some(sanitized_uri) = sanitize_link_uri(&decoded) else {
                         continue;
                     };
-                    ResolvedLinkTarget::Uri(sanitized_uri)
+                    ResolvedLinkTarget::Uri(normalize_web_uri(&sanitized_uri))
                 }
                 _ => continue,
             }
@@ -3682,6 +3896,7 @@ fn extract_page_links_internal(
                     }
                 }
 
+                explicit_link_rects.push((nx0, ny0, nw, nh));
                 links.push(DesktopPageLink {
                     kind: "goto".to_string(),
                     x: nx0 as f32,
@@ -3694,6 +3909,7 @@ fn extract_page_links_internal(
                 });
             }
             ResolvedLinkTarget::Uri(sanitized_uri) => {
+                explicit_link_rects.push((nx0, ny0, nw, nh));
                 links.push(DesktopPageLink {
                     kind: "uri".to_string(),
                     x: nx0 as f32,
@@ -3704,6 +3920,111 @@ fn extract_page_links_internal(
                     target_y_norm: None,
                     uri: Some(sanitized_uri),
                 });
+            }
+        }
+    }
+
+    // Auto-detect plain-text web links via PDFium's FPDFLink_LoadWebLinks and deduplicate
+    // against explicit /Link annotations on this page.
+    if links.len() < MAX_PAGE_LINKS {
+        let text_page = bindings.FPDFText_LoadPage(page_handle);
+        if !text_page.is_null() {
+            let _text_guard = RawPdfTextPageGuard {
+                bindings,
+                handle: text_page,
+            };
+            let web_links = bindings.FPDFLink_LoadWebLinks(text_page);
+            if !web_links.is_null() {
+                let _web_links_guard = RawPdfWebLinksGuard {
+                    bindings,
+                    handle: web_links,
+                };
+                let web_link_count = bindings.FPDFLink_CountWebLinks(web_links);
+                for link_idx in 0..web_link_count {
+                    if links.len() >= MAX_PAGE_LINKS {
+                        break;
+                    }
+                    let req_units = bindings.FPDFLink_GetURL(
+                        web_links,
+                        link_idx,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    if req_units <= 0 || (req_units as usize) > MAX_WEBLINK_UTF16_UNITS {
+                        continue;
+                    }
+                    let mut utf16_buf = vec![0u16; req_units as usize];
+                    let written = bindings.FPDFLink_GetURL(
+                        web_links,
+                        link_idx,
+                        utf16_buf.as_mut_ptr() as *mut c_ushort,
+                        utf16_buf.len() as c_int,
+                    );
+                    if written <= 0 {
+                        continue;
+                    }
+                    let mut end = (written as usize).min(utf16_buf.len());
+                    while end > 0 && utf16_buf[end - 1] == 0 {
+                        end -= 1;
+                    }
+                    if end == 0 {
+                        continue;
+                    }
+                    let decoded = String::from_utf16_lossy(&utf16_buf[..end]);
+                    let Some(sanitized) = sanitize_link_uri(&decoded) else {
+                        continue;
+                    };
+                    let normalized = normalize_web_uri(&sanitized);
+                    if !is_allowed_auto_web_uri(&normalized) {
+                        continue;
+                    }
+
+                    let rect_count = bindings.FPDFLink_CountRects(web_links, link_idx);
+                    for rect_idx in 0..rect_count {
+                        if links.len() >= MAX_PAGE_LINKS {
+                            break;
+                        }
+                        let mut left: c_double = 0.0;
+                        let mut top: c_double = 0.0;
+                        let mut right: c_double = 0.0;
+                        let mut bottom: c_double = 0.0;
+                        if !bindings.is_true(bindings.FPDFLink_GetRect(
+                            web_links,
+                            link_idx,
+                            rect_idx,
+                            &mut left,
+                            &mut top,
+                            &mut right,
+                            &mut bottom,
+                        )) {
+                            continue;
+                        }
+                        let Some((nx0, ny0, nw, nh)) = normalize_page_rect(
+                            &source_display,
+                            page_w_f64,
+                            page_h_f64,
+                            left,
+                            bottom,
+                            right,
+                            top,
+                        ) else {
+                            continue;
+                        };
+                        if overlaps_any_rect_half((nx0, ny0, nw, nh), &explicit_link_rects) {
+                            continue;
+                        }
+                        links.push(DesktopPageLink {
+                            kind: "uri".to_string(),
+                            x: nx0 as f32,
+                            y: ny0 as f32,
+                            width: nw as f32,
+                            height: nh as f32,
+                            target_page: None,
+                            target_y_norm: None,
+                            uri: Some(normalized.clone()),
+                        });
+                    }
+                }
             }
         }
     }
