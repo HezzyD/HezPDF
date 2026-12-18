@@ -6,6 +6,7 @@ import { pageRenderCache } from './pageRenderCache';
 import { ensurePdfJsDoc, isPdfDocDestroyed } from './pdfJsLazyLoader';
 import { getCachedSnapTargets } from './snapTargetQueue';
 import {
+  fetchPageUniversalDataViaDesktop,
   getAllPageUniversalData,
   getPageUniversalData,
   getSharedOperatorList,
@@ -2016,28 +2017,40 @@ function extractSheetMetaFromLines(
   };
 }
 
-function extractSinglePageMetaFromHubData(
-  tabId: string,
-  revision: number,
-  pageData: PageUniversalData,
-  entry: DocSheetIndexEntry
-): BlueprintSheetMeta {
-  const { pageNumber, width: pageW, height: pageH } = pageData;
-  const allItems = convertHubItemsToRawTextItems(pageData);
-  if (allItems.length === 0) {
-    return { pageNumber, sheetNumber: null, description: null, source: 'none' };
-  }
-
-  const { leftPt: sidebarLeftPt, fromVectorDivider } = resolveCachedSidebarLeftBoundaryInfo(
-    tabId,
-    revision,
+function extractSheetMetaFromRawItemsCore(params: {
+  pageNumber: number;
+  allItems: RawTransformedTextItem[];
+  pageW: number;
+  pageH: number;
+  sidebarLeftPt: number;
+  leftSlackPt: number;
+  boilerplateStrings: Set<string>;
+  disciplineRepeatedStrings?: Set<string>;
+  sheetConsensus?: SheetConsensusAnchor;
+  titleConsensus?: TitleConsensusAnchor;
+}): {
+  meta: BlueprintSheetMeta;
+  sheetNumberBox?: TitleBlockRegionBox;
+  titleBox?: TitleBlockRegionBox;
+} {
+  const {
     pageNumber,
+    allItems,
     pageW,
     pageH,
-    entry
-  );
-  // Use 4pt slack for verified vector dividers, 20pt slack for boilerplate/percentage fallback boundaries
-  const leftSlackPt = fromVectorDivider ? 4 : 20;
+    sidebarLeftPt,
+    leftSlackPt,
+    boilerplateStrings,
+    disciplineRepeatedStrings,
+    sheetConsensus,
+    titleConsensus,
+  } = params;
+
+  if (allItems.length === 0) {
+    return {
+      meta: { pageNumber, sheetNumber: null, description: null, source: 'none' },
+    };
+  }
 
   let sidebarItems: RawTransformedTextItem[] = [];
   const bottomRightItems: RawTransformedTextItem[] = [];
@@ -2075,22 +2088,19 @@ function extractSinglePageMetaFromHubData(
       ? groupedLines
       : groupSidebarTextLines(sheetPoolItems);
 
-  const sizeKey = makeSizeKey(pageW, pageH);
-  const sheetConsensus = entry.sheetConsensusBySize.get(sizeKey);
-  const titleConsensus = entry.titleConsensusBySize.get(sizeKey);
   let extracted = extractSheetMetaFromLines(
     pageNumber,
     groupedLines,
     pageW,
     pageH,
-    entry.boilerplateStrings,
+    boilerplateStrings,
     sheetConsensus,
     titleConsensus,
-    entry.disciplineRepeatedStrings,
+    disciplineRepeatedStrings,
     { sheetCandidateLines }
   );
 
-  // Per-page widening retry: if primary pass missed sheetNumber, run ONE lightweight retry
+  // Per-page widening retry (Plan B): if primary pass missed sheetNumber, run ONE lightweight retry
   // with widened bottom-right bounds and consensus penalties disabled before falling back to OCR.
   if (!extracted.meta.sheetNumber && allItems.length > 0) {
     const widenedLeftX = Math.min(pageW * 0.65, pageW - 360);
@@ -2105,10 +2115,10 @@ function extractSinglePageMetaFromHubData(
         groupedLines.length > 0 ? groupedLines : widenedLines,
         pageW,
         pageH,
-        entry.boilerplateStrings,
+        boilerplateStrings,
         undefined,
         titleConsensus,
-        entry.disciplineRepeatedStrings,
+        disciplineRepeatedStrings,
         {
           sheetCandidateLines: widenedLines,
           bottomThresholdY: pageH - 320,
@@ -2130,6 +2140,181 @@ function extractSinglePageMetaFromHubData(
       }
     }
   }
+
+  return extracted;
+}
+
+function extractInsetEmbeddedSheetMeta(params: {
+  pageNumber: number;
+  fullPageData: PageUniversalData;
+  cLeft: number;
+  cTop: number;
+  cW: number;
+  cH: number;
+  fullPageW: number;
+  fullPageH: number;
+  entry: DocSheetIndexEntry;
+}): {
+  meta: BlueprintSheetMeta;
+  sheetNumberBox?: TitleBlockRegionBox;
+  titleBox?: TitleBlockRegionBox;
+} | null {
+  const {
+    pageNumber,
+    fullPageData,
+    cLeft,
+    cTop,
+    cW,
+    cH,
+    fullPageW,
+    fullPageH,
+    entry,
+  } = params;
+
+  const rawItems = fullPageData.textItems;
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return null;
+
+  const INSET_TOL_PT = 8;
+  const minAllowedX = cLeft - INSET_TOL_PT;
+  const maxAllowedX = cLeft + cW + INSET_TOL_PT;
+  const minAllowedY = cTop - INSET_TOL_PT;
+  const maxAllowedY = cTop + cH + INSET_TOL_PT;
+
+  const localItems: RawTransformedTextItem[] = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const it = rawItems[i];
+    if (!it.str || !it.str.trim()) continue;
+    if (!Number.isFinite(it.x) || !Number.isFinite(it.y)) continue;
+    if (!Number.isFinite(it.fontSizePt) || it.fontSizePt < 1 || it.fontSizePt > 400) continue;
+
+    const itemWidth = Math.max(0, it.width || 0);
+    const itemHeight = Math.max(0, it.height || it.fontSizePt || 0);
+    let itemMinX: number;
+    let itemMaxX: number;
+    let itemMinY: number;
+    let itemMaxY: number;
+
+    if (Math.abs(it.angleDeg) <= 15) {
+      itemMinX = it.x;
+      itemMaxX = it.x + itemWidth;
+      itemMinY = it.y - itemHeight;
+      itemMaxY = it.y;
+    } else if (it.angleDeg < 0) {
+      itemMinX = it.x - itemHeight;
+      itemMaxX = it.x;
+      itemMinY = it.y - itemWidth;
+      itemMaxY = it.y;
+    } else {
+      itemMinX = it.x;
+      itemMaxX = it.x + itemHeight;
+      itemMinY = it.y;
+      itemMaxY = it.y + itemWidth;
+    }
+
+    if (
+      itemMaxX < minAllowedX ||
+      itemMinX > maxAllowedX ||
+      itemMaxY < minAllowedY ||
+      itemMinY > maxAllowedY
+    ) {
+      continue;
+    }
+
+    // Shift into the inset box's local [0..cW, 0..cH] coordinate space
+    localItems.push({
+      str: it.str,
+      x: it.x - cLeft,
+      y: it.y - cTop,
+      widthPt: itemWidth,
+      fontSizePt: it.fontSizePt,
+      angleDeg: it.angleDeg,
+    });
+  }
+
+  if (localItems.length === 0) return null;
+
+  // Use inset-local sidebar boundary and disable outer-page consensus so full-page
+  // coordinates never clip or penalize the centered/inset sheet.
+  const insetSidebarLeftPt = cW - Math.min(252, cW * 0.14);
+  const extracted = extractSheetMetaFromRawItemsCore({
+    pageNumber,
+    allItems: localItems,
+    pageW: cW,
+    pageH: cH,
+    sidebarLeftPt: insetSidebarLeftPt,
+    leftSlackPt: 20,
+    boilerplateStrings: entry.boilerplateStrings,
+    disciplineRepeatedStrings: entry.disciplineRepeatedStrings,
+    sheetConsensus: undefined,
+    titleConsensus: undefined,
+  });
+
+  if (!extracted.meta.sheetNumber) {
+    return null;
+  }
+
+  const translateToFullPage = (
+    box: TitleBlockRegionBox | undefined
+  ): TitleBlockRegionBox | undefined => {
+    if (!box) return undefined;
+    const xPt = Math.max(0, Math.min(fullPageW - 4, box.xPt + cLeft));
+    const yPt = Math.max(0, Math.min(fullPageH - 4, box.yPt + cTop));
+    const maxW = Math.max(4, fullPageW - xPt);
+    const maxH = Math.max(4, fullPageH - yPt);
+    return {
+      ...box,
+      xPt,
+      yPt,
+      wPt: Math.max(4, Math.min(maxW, box.wPt)),
+      hPt: Math.max(4, Math.min(maxH, box.hPt)),
+    };
+  };
+
+  return {
+    meta: extracted.meta,
+    sheetNumberBox: translateToFullPage(extracted.sheetNumberBox),
+    titleBox: translateToFullPage(extracted.titleBox),
+  };
+}
+
+function extractSinglePageMetaFromHubData(
+  tabId: string,
+  revision: number,
+  pageData: PageUniversalData,
+  entry: DocSheetIndexEntry
+): BlueprintSheetMeta {
+  const { pageNumber, width: pageW, height: pageH } = pageData;
+  const allItems = convertHubItemsToRawTextItems(pageData);
+  if (allItems.length === 0) {
+    return { pageNumber, sheetNumber: null, description: null, source: 'none' };
+  }
+
+  const { leftPt: sidebarLeftPt, fromVectorDivider } = resolveCachedSidebarLeftBoundaryInfo(
+    tabId,
+    revision,
+    pageNumber,
+    pageW,
+    pageH,
+    entry
+  );
+  // Use 4pt slack for verified vector dividers, 20pt slack for boilerplate/percentage fallback boundaries
+  const leftSlackPt = fromVectorDivider ? 4 : 20;
+
+  const sizeKey = makeSizeKey(pageW, pageH);
+  const sheetConsensus = entry.sheetConsensusBySize.get(sizeKey);
+  const titleConsensus = entry.titleConsensusBySize.get(sizeKey);
+  const extracted = extractSheetMetaFromRawItemsCore({
+    pageNumber,
+    allItems,
+    pageW,
+    pageH,
+    sidebarLeftPt,
+    leftSlackPt,
+    boilerplateStrings: entry.boilerplateStrings,
+    disciplineRepeatedStrings: entry.disciplineRepeatedStrings,
+    sheetConsensus,
+    titleConsensus,
+  });
 
   // Record learned title-block bounding boxes strictly in memory for consensus & neighbor-guided OCR
   if (extracted.sheetNumberBox || extracted.titleBox) {
@@ -3035,6 +3220,261 @@ function parseOcrDescriptionCandidate(
   return cleanDescription(kept.join(' '));
 }
 
+const CROP_INK_RATIO_THRESHOLD = 0.004;
+
+function hasEnoughCropInk(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number
+): boolean {
+  const totalPixels = width * height;
+  if (totalPixels <= 0 || rgba.length < totalPixels * 4) return false;
+  let sampled = 0;
+  let inkCount = 0;
+  const maxByte = totalPixels * 4;
+  // Stride every 2nd pixel (step = 8 bytes) across the crop RGBA buffer
+  for (let i = 0; i < maxByte; i += 8) {
+    sampled += 1;
+    const a = rgba[i + 3];
+    if (a > 20 && (rgba[i] < 235 || rgba[i + 1] < 235 || rgba[i + 2] < 235)) {
+      inkCount += 1;
+    }
+  }
+  return sampled > 0 && inkCount / sampled >= CROP_INK_RATIO_THRESHOLD;
+}
+
+interface InsetContentBounds {
+  contentMinX: number;
+  contentMaxX: number;
+  contentMinY: number;
+  contentMaxY: number;
+}
+
+function scanInsetContentBoundsFromRgba(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number
+): InsetContentBounds | null {
+  if (width < 4 || height < 4 || pixels.length < width * height * 4) return null;
+
+  const rowCounts = new Uint32Array(height);
+  const colCounts = new Uint32Array(width);
+
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * width * 4;
+    let rowInk = 0;
+    for (let x = 0; x < width; x++) {
+      const idx = rowOffset + x * 4;
+      const a = pixels[idx + 3];
+      if (a > 20 && (pixels[idx] < 225 || pixels[idx + 1] < 225 || pixels[idx + 2] < 225)) {
+        rowInk += 1;
+        colCounts[x] += 1;
+      }
+    }
+    rowCounts[y] = rowInk;
+  }
+
+  // Require >= 3 ink pixels per row/column to ignore isolated 1-2px scan dust
+  const MIN_EDGE_INK_PX = 3;
+
+  let minX = -1;
+  for (let x = 0; x < width; x++) {
+    if (colCounts[x] >= MIN_EDGE_INK_PX) {
+      minX = x;
+      break;
+    }
+  }
+  if (minX < 0) return null;
+
+  let maxX = -1;
+  for (let x = width - 1; x >= minX; x--) {
+    if (colCounts[x] >= MIN_EDGE_INK_PX) {
+      maxX = x;
+      break;
+    }
+  }
+
+  let minY = -1;
+  for (let y = 0; y < height; y++) {
+    if (rowCounts[y] >= MIN_EDGE_INK_PX) {
+      minY = y;
+      break;
+    }
+  }
+  if (minY < 0) return null;
+
+  let maxY = -1;
+  for (let y = height - 1; y >= minY; y--) {
+    if (rowCounts[y] >= MIN_EDGE_INK_PX) {
+      maxY = y;
+      break;
+    }
+  }
+
+  const contentMinX = minX / width;
+  const contentMaxX = (maxX + 1) / width;
+  const contentMinY = minY / height;
+  const contentMaxY = (maxY + 1) / height;
+
+  if (contentMaxX <= contentMinX || contentMaxY <= contentMinY) {
+    return null;
+  }
+
+  const contentAreaRatio = (contentMaxX - contentMinX) * (contentMaxY - contentMinY);
+  if (contentAreaRatio < 0.04) {
+    return null;
+  }
+
+  // Inset gate: only proceed when large empty margins exist on the right or bottom
+  if (contentMaxX >= 0.86 && contentMaxY >= 0.86) {
+    return null;
+  }
+
+  return {
+    contentMinX,
+    contentMaxX,
+    contentMinY,
+    contentMaxY,
+  };
+}
+
+/**
+ * Plan D: Renders a tiny ~200px-wide thumbnail (desktop PDFium via `renderPageRgba` with
+ * `tier: 'prefetch-low'`, never waking PDF.js on desktop) and scans ink bounds to locate
+ * smaller sheets centered/inset on larger pages (e.g., 11x17 scanned onto 24x36).
+ */
+async function detectInsetContentBounds(params: {
+  page?: PDFPageProxy | null;
+  tabId: string;
+  revision: number;
+  pageNumber: number;
+  pageW: number;
+  pageH: number;
+  signal?: AbortSignal;
+}): Promise<InsetContentBounds | null> {
+  const { page, tabId, revision, pageNumber, pageW, pageH, signal } = params;
+  const isStale = () => Boolean(signal?.aborted || docCache.get(tabId)?.revision !== revision);
+  if (isStale() || !(pageW > 0 && pageH > 0)) return null;
+
+  const targetW = 200;
+  const targetH = Math.max(16, Math.min(800, Math.round((targetW * pageH) / pageW)));
+
+  // Desktop-safe PDFium path (zero PDF.js wake-up)
+  const desktop = getDesktopBridge();
+  if (pageRenderCache.isPdfiumAvailable()) {
+    const renderPageRgba = desktop?.renderPageRgba;
+    if (!renderPageRgba) return null;
+
+    let pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+    if (!pageRenderCache.isPdfiumDocRegistered(tabId, pdfiumRev)) {
+      const registered = await pageRenderCache.waitForPdfiumDocRegistered(tabId, pdfiumRev);
+      if (!registered || isStale()) return null;
+      pdfiumRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+      if (!pageRenderCache.isPdfiumDocRegistered(tabId, pdfiumRev)) return null;
+    }
+
+    try {
+      const rawBuf = await renderPageRgba({
+        docKey: tabId,
+        revision: pdfiumRev,
+        pageIndex: Math.max(0, pageNumber - 1),
+        widthPx: targetW,
+        heightPx: targetH,
+        tier: 'prefetch-low',
+      });
+      if (isStale()) return null;
+
+      let buf: ArrayBuffer;
+      let byteOffset = 0;
+      let byteLength = 0;
+      if (rawBuf instanceof ArrayBuffer) {
+        buf = rawBuf;
+        byteLength = rawBuf.byteLength;
+      } else if (ArrayBuffer.isView(rawBuf)) {
+        const viewBuf = rawBuf as ArrayBufferView;
+        buf = viewBuf.buffer as ArrayBuffer;
+        byteOffset = viewBuf.byteOffset;
+        byteLength = viewBuf.byteLength;
+      } else {
+        return null;
+      }
+      if (byteLength < 8) return null;
+
+      // Fast path for Rust's 12-byte solid-white sentinel ("WHIT")
+      if (
+        byteLength === 12 &&
+        new DataView(buf, byteOffset, 12).getUint32(8, true) === 0x54494857
+      ) {
+        return null;
+      }
+
+      const header = new DataView(buf, byteOffset, 8);
+      const w = header.getUint32(0, true);
+      const h = header.getUint32(4, true);
+      const totalBytes = w * h * 4;
+      if (w <= 0 || h <= 0 || byteLength < 8 + totalBytes) {
+        return null;
+      }
+
+      const pixels = new Uint8ClampedArray(buf, byteOffset + 8, totalBytes);
+      return scanInsetContentBoundsFromRgba(pixels, w, h);
+    } catch {
+      return null;
+    }
+  }
+
+  // Web/PDF.js fallback only when a PDFPageProxy is already open (never wakes PDF.js)
+  if (!page) return null;
+  let thumbCanvas: HTMLCanvasElement | null = null;
+  try {
+    const scale = targetW / pageW;
+    const vp = page.getViewport({ scale });
+    const canvasW = Math.max(4, Math.round(vp.width));
+    const canvasH = Math.max(4, Math.round(vp.height));
+
+    thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = canvasW;
+    thumbCanvas.height = canvasH;
+    const ctx = thumbCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) return null;
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    const renderTask = page.render({
+      canvas: thumbCanvas,
+      canvasContext: ctx,
+      viewport: vp,
+    });
+    const onAbort = () => {
+      try {
+        renderTask.cancel();
+      } catch {
+        // ignore
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      await renderTask.promise;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (isStale()) return null;
+
+    const imageData = ctx.getImageData(0, 0, canvasW, canvasH);
+    return scanInsetContentBoundsFromRgba(imageData.data, canvasW, canvasH);
+  } catch {
+    return null;
+  } finally {
+    if (thumbCanvas) {
+      thumbCanvas.width = 0;
+      thumbCanvas.height = 0;
+      thumbCanvas = null;
+    }
+  }
+}
+
 async function renderAndOcrTitleBlockBox(params: {
   page?: PDFPageProxy | null;
   tabId: string;
@@ -3044,9 +3484,14 @@ async function renderAndOcrTitleBlockBox(params: {
   pageH: number;
   cropBox: { xPt: number; yPt: number; wPt: number; hPt: number; angleDeg: number };
   signal?: AbortSignal;
-}): Promise<{ text: string; lines: Array<{ text: string; confidence: number }>; avgConfidence: number }> {
+}): Promise<{
+  text: string;
+  lines: Array<{ text: string; confidence: number }>;
+  avgConfidence: number;
+  wasBlankCrop: boolean;
+}> {
   const { page, tabId, revision, pageNumber, pageW, pageH, cropBox, signal } = params;
-  const empty = { text: '', lines: [], avgConfidence: 0 };
+  const empty = { text: '', lines: [], avgConfidence: 0, wasBlankCrop: false };
   if (signal?.aborted) return empty;
   if (!(cropBox.wPt > 0 && cropBox.hPt > 0)) return empty;
 
@@ -3215,7 +3660,7 @@ async function renderAndOcrTitleBlockBox(params: {
 
       // Skip OCR when Rust returns its 1x1 solid-white clipped-tile sentinel
       if (pdfiumBitmap.width <= 1 && pdfiumBitmap.height <= 1 && (clipW > 2 || clipH > 2)) {
-        return empty;
+        return { ...empty, wasBlankCrop: true };
       }
 
       const isFullPageBitmap =
@@ -3245,8 +3690,25 @@ async function renderAndOcrTitleBlockBox(params: {
 
     if (!paddedCanvas || signal?.aborted) return empty;
 
+    // Fast blank-crop short-circuit before OCR: check the inner crop region (excluding quiet-zone padding)
+    const innerW = Math.max(1, paddedCanvas.width - QUIET_ZONE_PX * 2);
+    const innerH = Math.max(1, paddedCanvas.height - QUIET_ZONE_PX * 2);
+    const paddedCtx = paddedCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (paddedCtx) {
+      const innerImageData = paddedCtx.getImageData(
+        QUIET_ZONE_PX,
+        QUIET_ZONE_PX,
+        innerW,
+        innerH
+      );
+      if (!hasEnoughCropInk(innerImageData.data, innerW, innerH)) {
+        return { ...empty, wasBlankCrop: true };
+      }
+    }
+
     const ocrEngine = getOcrGeometryEngine();
-    return await ocrEngine.recognizeCanvasCrop({ canvas: paddedCanvas, signal });
+    const ocrResult = await ocrEngine.recognizeCanvasCrop({ canvas: paddedCanvas, signal });
+    return { ...ocrResult, wasBlankCrop: false };
   } catch {
     return empty;
   } finally {
@@ -3556,6 +4018,149 @@ export async function runNeighborGuidedTitleBlockOcr(
           if (bestSheet) {
             resolvedSheetNumber = bestSheet.value;
             pageChanged = true;
+          }
+
+          // Plan D (strictly gated): if sheetNumber is STILL null after embedded text (Plans A & B)
+          // and primary neighbor-guided / outer-corner OCR (Plan C), run a tiny ~200px thumbnail
+          // ink-bounds scan to catch smaller sheets inset on larger pages (e.g. 11x17 on 24x36).
+          if (!resolvedSheetNumber && !signal?.aborted) {
+            const insetBounds = await detectInsetContentBounds({
+              page,
+              tabId,
+              revision,
+              pageNumber: pageNum,
+              pageW,
+              pageH,
+              signal,
+            });
+            if (insetBounds && !signal?.aborted) {
+              const cLeft = Math.max(0, Math.min(pageW, insetBounds.contentMinX * pageW));
+              const cTop = Math.max(0, Math.min(pageH, insetBounds.contentMinY * pageH));
+              const cRight = Math.max(cLeft, Math.min(pageW, insetBounds.contentMaxX * pageW));
+              const cBottom = Math.max(cTop, Math.min(pageH, insetBounds.contentMaxY * pageH));
+              const cW = cRight - cLeft;
+              const cH = cBottom - cTop;
+
+              if (cW > 16 && cH > 16) {
+                // Step D1: Full-page embedded text check on the virtual inset page BEFORE OCR.
+                // Earlier desktop extractTitleBlockTextBatch used title_block_only=true, which
+                // omitted text inside centered inset sheets. fetchPageUniversalDataViaDesktop
+                // bypasses any isTitleBlockOnly cache entry and fetches full-page PDFium text.
+                let fullPageData: PageUniversalData | null | undefined =
+                  getPageUniversalData(tabId, revision, pageNum);
+                if (!fullPageData || fullPageData.isTitleBlockOnly) {
+                  if (pdfiumAvailable) {
+                    if (signal?.aborted || docCache.get(tabId)?.revision !== revision) break;
+                    fullPageData = await fetchPageUniversalDataViaDesktop(
+                      tabId,
+                      revision,
+                      pageNum
+                    );
+                    if (signal?.aborted || docCache.get(tabId)?.revision !== revision) break;
+                  } else {
+                    fullPageData = null;
+                  }
+                }
+
+                if (
+                  fullPageData &&
+                  !fullPageData.isTitleBlockOnly &&
+                  fullPageData.textItems.length > 0
+                ) {
+                  const insetEmbedded = extractInsetEmbeddedSheetMeta({
+                    pageNumber: pageNum,
+                    fullPageData,
+                    cLeft,
+                    cTop,
+                    cW,
+                    cH,
+                    fullPageW: pageW,
+                    fullPageH: pageH,
+                    entry,
+                  });
+                  if (insetEmbedded?.meta.sheetNumber) {
+                    resolvedSheetNumber = insetEmbedded.meta.sheetNumber;
+                    if (!resolvedDescription && insetEmbedded.meta.description) {
+                      resolvedDescription = insetEmbedded.meta.description;
+                    }
+                    pageChanged = true;
+
+                    // Propagate translated full-page inset boxes to titleBlockRegionsByPage
+                    // so subsequent pages in a full inset set reuse the exact inset location.
+                    if (insetEmbedded.sheetNumberBox || insetEmbedded.titleBox) {
+                      const prevRegion = entry.titleBlockRegionsByPage.get(pageNum);
+                      entry.titleBlockRegionsByPage.set(pageNum, {
+                        pageWidthPt: pageW,
+                        pageHeightPt: pageH,
+                        sheetNumberBox:
+                          insetEmbedded.sheetNumberBox ?? prevRegion?.sheetNumberBox,
+                        titleBox: insetEmbedded.titleBox ?? prevRegion?.titleBox,
+                        titleText: insetEmbedded.titleBox
+                          ? insetEmbedded.meta.description ?? undefined
+                          : prevRegion?.titleText,
+                      });
+                    }
+                  }
+                }
+
+                // Step D2: Fall through to snapped inset bottom-right corner OCR only when
+                // embedded text inside the inset box had 0 items or still yielded null.
+                if (!resolvedSheetNumber && !signal?.aborted) {
+                  // Bottom-right corner of the detected content box: rightmost 24% of cW x bottom 20% of cH
+                  const cropW = Math.max(16, cW * 0.24);
+                  const cropH = Math.max(16, cH * 0.2);
+                  const x0 = Math.max(0, Math.min(pageW - 8, cRight - cropW));
+                  const y0 = Math.max(0, Math.min(pageH - 8, cBottom - cropH));
+                  const x1 = Math.max(x0 + 8, Math.min(pageW, cRight));
+                  const y1 = Math.max(y0 + 8, Math.min(pageH, cBottom));
+
+                  const snappedInsetBox: TitleBlockRegionBox = {
+                    xPt: x0,
+                    yPt: y0,
+                    wPt: x1 - x0,
+                    hPt: y1 - y0,
+                    angleDeg: 0,
+                  };
+
+                  // renderAndOcrTitleBlockBox checks hasEnoughCropInk before invoking OCR
+                  const insetOcrRes = await renderAndOcrTitleBlockBox({
+                    page,
+                    tabId,
+                    revision,
+                    pageNumber: pageNum,
+                    pageW,
+                    pageH,
+                    cropBox: snappedInsetBox,
+                    signal,
+                  });
+                  if (
+                    !signal?.aborted &&
+                    !insetOcrRes.wasBlankCrop &&
+                    insetOcrRes.lines.length > 0 &&
+                    insetOcrRes.avgConfidence >= 0.3
+                  ) {
+                    const parsedInsetCode = parseOcrSheetNumberCandidate(
+                      insetOcrRes.lines,
+                      entry.boilerplateStrings
+                    );
+                    if (parsedInsetCode) {
+                      resolvedSheetNumber = parsedInsetCode;
+                      pageChanged = true;
+                      // Propagate resolved inset sheetNumberBox into titleBlockRegionsByPage so
+                      // subsequent pages in a full inset set hit this box directly via Plan C.
+                      const prevRegion = entry.titleBlockRegionsByPage.get(pageNum);
+                      entry.titleBlockRegionsByPage.set(pageNum, {
+                        pageWidthPt: pageW,
+                        pageHeightPt: pageH,
+                        sheetNumberBox: snappedInsetBox,
+                        titleBox: prevRegion?.titleBox,
+                        titleText: prevRegion?.titleText,
+                      });
+                    }
+                  }
+                }
+              }
+            }
           }
         }
 
