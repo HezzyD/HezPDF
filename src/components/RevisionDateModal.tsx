@@ -5002,7 +5002,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               </span>
               {sheetMeta?.sheetNumber && (
                 <span className="text-[10px] font-medium text-slate-600 bg-slate-200/80 px-1 py-px rounded tabular-nums shrink-0">
-                  p.{targetPage}
+                  p{targetPage}
                 </span>
               )}
               {isScanningTitleBlock && (

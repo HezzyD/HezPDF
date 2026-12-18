@@ -336,6 +336,7 @@ import {
   getPageUniversalData,
   startUniversalIndexPass,
 } from './utils/pageDataHub';
+import { detectBlankPageViaPdfium } from './utils/blankPageDetect';
 import {
   ensurePdfJsDocForTab,
   hasActiveDocument,
@@ -2554,6 +2555,7 @@ export default function App() {
   const HIDE_LINK_JUMP_BACK_HINT_STORAGE_KEY = 'hezpdf_hide_link_jump_back_hint';
   const [previousViewSpotlight, setPreviousViewSpotlight] = useState<{
     mode: 'manual' | 'post-jump';
+    tabId: string;
     prevPage: number | null;
     nonce: number;
     rect: {
@@ -2565,12 +2567,17 @@ export default function App() {
   } | null>(null);
   const previousViewSpotlightNonceRef = useRef<number>(0);
   const previousViewHintRafRef = useRef<number | null>(null);
+  const previousViewPillRef = useRef<HTMLDivElement | null>(null);
+  const [previousViewPillWidth, setPreviousViewPillWidth] = useState<number>(0);
+  const hasHoveredPillRef = useRef<boolean>(false);
 
   const dismissPreviousViewSpotlight = useCallback(() => {
     if (previousViewHintRafRef.current !== null) {
       window.cancelAnimationFrame(previousViewHintRafRef.current);
       previousViewHintRafRef.current = null;
     }
+    hasHoveredPillRef.current = false;
+    setPreviousViewPillWidth(0);
     setPreviousViewSpotlight(null);
   }, []);
 
@@ -2587,7 +2594,8 @@ export default function App() {
       }
 
       const tabId = activeDocTabIdRef.current;
-      const bucket = tabId ? viewHistoryByTabRef.current[tabId] : undefined;
+      if (!tabId) return;
+      const bucket = viewHistoryByTabRef.current[tabId];
       const resolvedPrevPage =
         explicitPrevPage !== undefined
           ? explicitPrevPage
@@ -2603,8 +2611,11 @@ export default function App() {
       }
 
       const nonce = ++previousViewSpotlightNonceRef.current;
+      hasHoveredPillRef.current = false;
+      setPreviousViewPillWidth(0);
       setPreviousViewSpotlight({
         mode,
+        tabId,
         prevPage: resolvedPrevPage,
         nonce,
         rect: {
@@ -2662,111 +2673,22 @@ export default function App() {
         if (isStale()) return;
 
         void (async () => {
-          try {
-            let activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
-            const registered =
-              pageRenderCache.isPdfiumDocRegistered(tabId, activeRev) ||
-              (await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev));
-            if (!registered || isStale()) return;
-            activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+          const isBlank = await detectBlankPageViaPdfium({
+            tabId,
+            revision,
+            pageNumber: targetPage,
+            pageDimensions: pageDimensionsRef.current[targetPage] || null,
+            fallbackDimensions: pageDimensionsRef.current[1] || null,
+            isStale,
+          });
+          if (!isBlank || isStale()) return;
 
-            const dim =
-              pageDimensionsRef.current[targetPage] ||
-              pageDimensionsRef.current[1] || { width: 612, height: 792 };
-            const maxPt = Math.max(1, dim.width, dim.height);
-            const scale160 = 160 / maxPt;
-            const widthPx = Math.max(8, Math.round(dim.width * scale160));
-            const heightPx = Math.max(8, Math.round(dim.height * scale160));
-
-            const [rawBuf, textData] = await Promise.all([
-              desktop.renderPageRgba!({
-                docKey: tabId,
-                revision: activeRev,
-                pageIndex: targetPage - 1,
-                widthPx,
-                heightPx,
-                tier: 'prefetch-low',
-              }),
-              desktop.extractPageText
-                ? fetchPageUniversalDataViaDesktop(tabId, revision, targetPage)
-                : Promise.resolve(null),
-            ]);
-            if (isStale()) return;
-
-            let buf: ArrayBuffer;
-            let byteOffset = 0;
-            let byteLength = 0;
-            if (rawBuf instanceof ArrayBuffer) {
-              buf = rawBuf;
-              byteLength = rawBuf.byteLength;
-            } else if (ArrayBuffer.isView(rawBuf)) {
-              const viewBuf = rawBuf as ArrayBufferView;
-              buf = viewBuf.buffer as ArrayBuffer;
-              byteOffset = viewBuf.byteOffset;
-              byteLength = viewBuf.byteLength;
-            } else {
-              return;
-            }
-            if (byteLength < 8) return;
-
-            let nearWhiteRatio = 0;
-            if (
-              byteLength === 12 &&
-              new DataView(buf, byteOffset, 12).getUint32(8, true) === 0x54494857
-            ) {
-              nearWhiteRatio = 1;
-            } else {
-              const header = new DataView(buf, byteOffset, 8);
-              const w = header.getUint32(0, true);
-              const h = header.getUint32(4, true);
-              const totalPixels = w * h;
-              if (w <= 0 || h <= 0 || byteLength < 8 + totalPixels * 4) return;
-              const pixels = new Uint8ClampedArray(buf, byteOffset + 8, totalPixels * 4);
-              let nearWhiteCount = 0;
-              for (let i = 0; i < pixels.length; i += 4) {
-                const a = pixels[i + 3];
-                if (a < 10 || (pixels[i] >= 245 && pixels[i + 1] >= 245 && pixels[i + 2] >= 245)) {
-                  nearWhiteCount += 1;
-                }
-              }
-              nearWhiteRatio = nearWhiteCount / totalPixels;
-            }
-
-            if (nearWhiteRatio < 0.985) return;
-
-            const combinedText = (textData?.textItems ?? [])
-              .map((item) => item.str)
-              .join(' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-
-            const isExplicitIntentionallyBlank =
-              /^(this\s+)?page\s+(is\s+)?intentionally\s+(left\s+)?blank\.?$/i.test(combinedText);
-            const isBarePageNumber =
-              /^\d{1,4}$/.test(combinedText) ||
-              (combinedText.length > 0 &&
-                combinedText.length <= 7 &&
-                /^(?:m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))$/i.test(
-                  combinedText
-                ));
-
-            const isBlankText =
-              combinedText.length === 0 || isBarePageNumber || isExplicitIntentionallyBlank;
-            const meetsPixelThreshold = isExplicitIntentionallyBlank
-              ? nearWhiteRatio >= 0.985
-              : nearWhiteRatio >= 0.998;
-
-            if (!isBlankText || !meetsPixelThreshold || isStale()) return;
-
-            setBlankPageNotice({
-              tabId,
-              revision,
-              pageNumber: targetPage,
-              nextPageNumber: targetPage + 1,
-            });
-          } catch {
-            // ignore transient PDFium errors
-          }
+          setBlankPageNotice({
+            tabId,
+            revision,
+            pageNumber: targetPage,
+            nextPageNumber: targetPage + 1,
+          });
         })();
       }, 140);
     },
@@ -2801,10 +2723,33 @@ export default function App() {
 
   useEffect(() => {
     if (!previousViewSpotlight) return;
+    if (!hasActiveDoc || !activeDocTabId || activeDocTabId !== previousViewSpotlight.tabId) {
+      dismissPreviousViewSpotlight();
+    }
+  }, [previousViewSpotlight, hasActiveDoc, activeDocTabId, dismissPreviousViewSpotlight]);
+
+  useLayoutEffect(() => {
+    if (!previousViewSpotlight) return;
+    const pillEl = previousViewPillRef.current;
+    if (!pillEl) return;
+    const measured = Math.round(pillEl.offsetWidth);
+    if (measured > 0) {
+      setPreviousViewPillWidth((prev) => (prev !== measured ? measured : prev));
+    }
+  }, [
+    previousViewSpotlight?.nonce,
+    previousViewSpotlight?.mode,
+    previousViewSpotlight?.prevPage,
+    previousViewSpotlight?.rect.left,
+    previousViewSpotlight?.rect.width,
+  ]);
+
+  useEffect(() => {
+    if (!previousViewSpotlight) return;
     const mode = previousViewSpotlight.mode;
     const targetEl = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
     if (!targetEl) {
-      setPreviousViewSpotlight(null);
+      dismissPreviousViewSpotlight();
       return;
     }
 
@@ -2812,7 +2757,7 @@ export default function App() {
       const el = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
       const r = el?.getBoundingClientRect();
       if (!el || !r || r.width <= 0 || r.height <= 0) {
-        setPreviousViewSpotlight(null);
+        dismissPreviousViewSpotlight();
         return;
       }
       setPreviousViewSpotlight((prev) =>
@@ -2831,7 +2776,7 @@ export default function App() {
     };
 
     const dismiss = () => {
-      setPreviousViewSpotlight(null);
+      dismissPreviousViewSpotlight();
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -2842,7 +2787,7 @@ export default function App() {
 
     let rafId: number | null = null;
     let handleGlobalPointerDown: (() => void) | null = null;
-    let autoDismissTimer: number | null = null;
+    let handlePostJumpPointerMove: ((e: PointerEvent) => void) | null = null;
 
     if (mode === 'manual') {
       let armed = false;
@@ -2855,7 +2800,31 @@ export default function App() {
       };
       window.addEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
     } else {
-      autoDismissTimer = window.setTimeout(dismiss, 5000);
+      hasHoveredPillRef.current = false;
+      handlePostJumpPointerMove = (e: PointerEvent) => {
+        if (!hasHoveredPillRef.current) return;
+        const pillEl = previousViewPillRef.current;
+        if (!pillEl) return;
+        const rect = pillEl.getBoundingClientRect();
+        const dx = Math.max(rect.left - e.clientX, 0, e.clientX - rect.right);
+        const dy = Math.max(rect.top - e.clientY, 0, e.clientY - rect.bottom);
+        const dist = Math.hypot(dx, dy);
+        if (dist <= 24) return;
+
+        const btnEl = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
+        const btnRect = btnEl?.getBoundingClientRect();
+        const insidePrevButton = Boolean(
+          btnRect &&
+            e.clientX >= btnRect.left &&
+            e.clientX <= btnRect.right &&
+            e.clientY >= btnRect.top &&
+            e.clientY <= btnRect.bottom
+        );
+        if (!insidePrevButton) {
+          dismiss();
+        }
+      };
+      window.addEventListener('pointermove', handlePostJumpPointerMove, { passive: true });
     }
 
     targetEl.addEventListener('click', dismiss, { capture: true });
@@ -2865,16 +2834,18 @@ export default function App() {
 
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      if (autoDismissTimer !== null) window.clearTimeout(autoDismissTimer);
       if (handleGlobalPointerDown) {
         window.removeEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
+      }
+      if (handlePostJumpPointerMove) {
+        window.removeEventListener('pointermove', handlePostJumpPointerMove);
       }
       targetEl.removeEventListener('click', dismiss, { capture: true });
       window.removeEventListener('resize', updateRect);
       window.removeEventListener('scroll', updateRect, { capture: true });
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
     };
-  }, [previousViewSpotlight?.nonce, previousViewSpotlight?.mode]);
+  }, [previousViewSpotlight?.nonce, previousViewSpotlight?.mode, dismissPreviousViewSpotlight]);
 
   const maybeAutoUnlockNonFormMarkups = useCallback(
     (tool: ToolId | AnnotationType | null | undefined): boolean => {
@@ -16859,7 +16830,7 @@ export default function App() {
                         }}
                         className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors cursor-pointer"
                       >
-                        Next page (p. {blankPageNotice.nextPageNumber}) →
+                        Next (Page {blankPageNotice.nextPageNumber}) →
                       </button>
                       <button
                         type="button"
@@ -17766,7 +17737,7 @@ export default function App() {
                     <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">
                       {previousViewPage
-                        ? `Previous View (p. ${previousViewPage})`
+                        ? `Previous View (Page ${previousViewPage})`
                         : 'Previous View'}
                     </span>
                   </button>
@@ -17820,8 +17791,8 @@ export default function App() {
                   <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
                     {linkContextMenu.sheetNumber
-                      ? `Go to page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
-                      : `Go to page ${linkContextMenu.targetPage}`}
+                      ? `Go to Page ${linkContextMenu.targetPage} (${linkContextMenu.sheetNumber})`
+                      : `Go to Page ${linkContextMenu.targetPage}`}
                   </span>
                 </span>
                 <span className="text-[10px] font-normal text-slate-400 shrink-0">Click</span>
@@ -17874,19 +17845,19 @@ export default function App() {
             const ringHeight = previousViewSpotlight.rect.height + pad * 2;
             const centerX =
               previousViewSpotlight.rect.left + previousViewSpotlight.rect.width / 2;
-            const calloutWidth = 284;
+            const fallbackWidth = previousViewSpotlight.mode === 'manual' ? 216 : 124;
+            const pillWidth = previousViewPillWidth > 0 ? previousViewPillWidth : fallbackWidth;
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
             const calloutLeft = Math.max(
               8,
-              Math.min(
-                Math.round(centerX - calloutWidth / 2),
-                (typeof window !== 'undefined' ? window.innerWidth : 1280) - calloutWidth - 8
-              )
+              Math.min(Math.round(centerX - pillWidth / 2), Math.max(8, vw - pillWidth - 8))
             );
             const arrowOffsetX = Math.max(
               14,
-              Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
+              Math.min(pillWidth - 14, Math.round(centerX - calloutLeft))
             );
             const calloutTop = ringTop + ringHeight + 8;
+            const isPostJump = previousViewSpotlight.mode === 'post-jump';
 
             return (
               <div
@@ -17906,12 +17877,22 @@ export default function App() {
 
                 {/* Floating Arrow Callout */}
                 <div
+                  ref={previousViewPillRef}
                   style={{
                     left: calloutLeft,
                     top: calloutTop,
-                    width: calloutWidth,
                   }}
-                  className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
+                  onClick={isPostJump ? dismissPreviousViewSpotlight : undefined}
+                  onPointerEnter={
+                    isPostJump
+                      ? () => {
+                          hasHoveredPillRef.current = true;
+                        }
+                      : undefined
+                  }
+                  className={`fixed w-max max-w-[240px] px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug ${
+                    isPostJump ? 'pointer-events-auto cursor-pointer' : ''
+                  }`}
                 >
                   <span
                     style={{ left: arrowOffsetX - 6 }}
@@ -17920,14 +17901,14 @@ export default function App() {
                   {previousViewSpotlight.mode === 'manual' ? (
                     <span className="relative z-10">
                       {previousViewSpotlight.prevPage
-                        ? `Click Previous View to return to p. ${previousViewSpotlight.prevPage}.`
+                        ? `Click Previous View to return to Page ${previousViewSpotlight.prevPage}.`
                         : 'Click Previous View to go back.'}
                     </span>
                   ) : (
                     <span className="relative z-10 flex flex-col items-center gap-1">
                       <span>
                         {previousViewSpotlight.prevPage
-                          ? `Back to p. ${previousViewSpotlight.prevPage}`
+                          ? `Back to Page ${previousViewSpotlight.prevPage}`
                           : 'Previous View'}
                       </span>
                       <button
@@ -17939,7 +17920,7 @@ export default function App() {
                           } catch {
                             // ignore localStorage write errors
                           }
-                          setPreviousViewSpotlight(null);
+                          dismissPreviousViewSpotlight();
                         }}
                         className="pointer-events-auto text-[10px] font-medium text-blue-100 hover:text-white underline underline-offset-2 cursor-pointer transition-colors"
                       >

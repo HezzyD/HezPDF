@@ -17495,6 +17495,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const pxW = link.width * widthPx;
             const pxH = link.height * heightPx;
             const isWideOrTextLink = pxW / Math.max(1, pxH) >= 1.8 || pxH <= 32;
+            const baselineOffsetPx = Math.min(5, Math.max(1, Math.round(pxH * 0.16)));
             const isHovered = isLinkLayerInteractive && hoveredPdfLinkPill?.idx === idx;
             const showRestCue = isLinkLayerInteractive && !isBlueprintMode;
 
@@ -17503,24 +17504,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               : isWideOrTextLink
                 ? isHovered
                   ? {
-                      borderBottom: '1.5px solid rgba(37, 99, 235, 0.85)',
                       backgroundColor: 'rgba(37, 99, 235, 0.12)',
                       borderRadius: '2px',
                     }
-                  : showRestCue
-                    ? {
-                        borderBottom: '1px dotted rgba(37, 99, 235, 0.45)',
-                      }
-                    : {}
+                  : {}
                 : isHovered
                   ? {
-                      border: '1px solid rgba(37, 99, 235, 0.78)',
+                      border: '2.5px solid rgba(37, 99, 235, 0.85)',
                       backgroundColor: 'rgba(37, 99, 235, 0.10)',
                       borderRadius: '3px',
                     }
                   : showRestCue
                     ? {
-                        border: '1px solid rgba(37, 99, 235, 0.28)',
+                        border: '1.5px solid rgba(37, 99, 235, 0.34)',
                         borderRadius: '3px',
                       }
                     : {
@@ -17531,7 +17527,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               <div
                 key={`${pageNumber}-link-${idx}-${link.targetPage}`}
                 role="link"
-                aria-label={`Go to page ${link.targetPage}`}
+                aria-label={`Go to Page ${link.targetPage}`}
                 data-pdf-link-target-page={link.targetPage}
                 onPointerEnter={(e) => {
                   if (!isLinkLayerInteractive) return;
@@ -17541,8 +17537,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       link.targetPage
                     )?.sheetNumber ?? null;
                   const label = sheetLabel
-                    ? `→ ${sheetLabel} (p. ${link.targetPage})`
-                    : `→ p. ${link.targetPage}`;
+                    ? `${sheetLabel} (Page ${link.targetPage})`
+                    : `Page ${link.targetPage}`;
                   setHoveredPdfLinkPill({
                     idx,
                     targetPage: link.targetPage,
@@ -17573,7 +17569,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   height: `${link.height * 100}%`,
                   ...cueStyle,
                 }}
-              />
+              >
+                {isLinkLayerInteractive && isWideOrTextLink && (isHovered || showRestCue) && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-0 right-0"
+                    style={{
+                      bottom: `${baselineOffsetPx}px`,
+                      borderBottom: isHovered
+                        ? '2.5px solid rgba(37, 99, 235, 0.88)'
+                        : '1.5px dotted rgba(37, 99, 235, 0.50)',
+                    }}
+                  />
+                )}
+              </div>
             );
           })}
         </div>
