@@ -492,6 +492,11 @@ export default function App() {
   );
 
   const revDateModalState = activeTabUi.revDateModalState;
+  const setRevDateModalStateForTab = useCallback(
+    (tabId: string | null | undefined, v: React.SetStateAction<RevDateModalState>) =>
+      setTabUiFieldForTab(tabId, 'revDateModalState', v),
+    [setTabUiFieldForTab]
+  );
   const setRevDateModalState: React.Dispatch<React.SetStateAction<RevDateModalState>> = useCallback(
     (v) => setTabUiFieldForTab(activeDocTabIdRef.current, 'revDateModalState', v),
     [setTabUiFieldForTab]
@@ -1299,7 +1304,10 @@ export default function App() {
     targetPage: number;
     targetYNorm?: number;
     sheetLabel?: string | null;
+    launchNonce?: number;
   } | null>(null);
+  const linkPreviewStateRef = useRef(linkPreviewState);
+  linkPreviewStateRef.current = linkPreviewState;
 
   const activeStyle = toolStyles[activeTool] || DEFAULT_STYLE;
 
@@ -12534,6 +12542,12 @@ export default function App() {
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     bgSanitizePromisesRef,
+    viewHistoryByTabRef,
+    setTabViewHistory,
+    linkPreviewStateRef,
+    setLinkPreviewState,
+    setRevDateModalStateForTab,
+    setRevDateLoadingPage,
   });
 
   // Annotations CRUD + Smart Contextual Ribbon Flow
@@ -17779,6 +17793,7 @@ export default function App() {
         <OverlayPortal id="link-context-menu">
           {({ zIndex, bringToFront }) => (
             <div
+              data-link-context-menu="true"
               onPointerDownCapture={bringToFront}
               onMouseDown={(e) => e.stopPropagation()}
               style={{ left: linkContextMenu.x, top: linkContextMenu.y, zIndex }}
@@ -17822,6 +17837,7 @@ export default function App() {
                       targetPage,
                       targetYNorm,
                       sheetLabel: sheetNumber ?? null,
+                      launchNonce: Date.now(),
                     });
                   }
                 }}
@@ -18707,6 +18723,8 @@ export default function App() {
             isDesktopPdfiumActive={isDesktopPdfiumActive}
             pageDimensions={pageDimensions}
             ocrBlocksByPage={ocrBlocksByPage}
+            mainCurrentPage={currentPage}
+            numPages={Math.max(1, numPages)}
             mainZoomScale={scale}
             inspectZoomSettings={inspectZoomSettings}
             onUpdateInspectZoomSettings={handleUpdateInspectZoomSettings}
@@ -18737,7 +18755,11 @@ export default function App() {
               )?.sheetNumber ??
               null
             }
+            launchNonce={linkPreviewState.launchNonce}
+            viewMode={viewMode}
+            inspectZoomSettings={inspectZoomSettings}
             viewportRef={viewportRef}
+            tabStripContainerRef={tabStripContainerRef}
             onChangePage={(nextPage) => {
               const clamped = Math.max(
                 1,

@@ -73,6 +73,11 @@ const MIN_MODAL_HEIGHT = 220;
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 32.0;
 const SHOW_HIGHLIGHT_STORAGE_KEY = 'hezpdf.revDateShowHighlight.v1';
+const FOLLOW_MAIN_PAGE_STORAGE_KEY = 'hezpdf.revDateFollowMainPage.v1';
+const MULTI_PAGE_SCROLL_STORAGE_KEY = 'hezpdf.revDateMultiPageScroll.v1';
+const PAGE_GAP_PX = 16;
+const STACK_PAD_TOP = 12;
+const STACK_PAD_BOTTOM = 12;
 
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type ModalZoomMode = 'custom' | 'actual' | 'fit-page' | 'fit-width' | 'fit-visible';
@@ -86,6 +91,22 @@ interface HiResRegionMeta {
   normH: number;
 }
 
+interface RevDateStackView {
+  zoom: number;
+  /** Horizontal offset from stack center in unscaled PDF points (0 = centered). */
+  centerPtX: number;
+  /** Vertical scroll offset from top of continuous stack in CSS px. */
+  scrollTop: number;
+}
+
+interface StackMetrics {
+  numPages: number;
+  pageWidths: Float64Array;
+  pageHeights: Float64Array;
+  prefixTopUnscaled: Float64Array;
+  totalUnscaledH: number;
+}
+
 export interface RevisionDateModalProps {
   state: RevDateModalState;
   onUpdateState: (updater: (prev: RevDateModalState) => RevDateModalState) => void;
@@ -95,6 +116,8 @@ export interface RevisionDateModalProps {
   isDesktopPdfiumActive: boolean;
   pageDimensions: Record<number, PageDimension>;
   ocrBlocksByPage: Record<number, OcrResultBlock[]>;
+  mainCurrentPage: number;
+  numPages: number;
   mainZoomScale: number;
   inspectZoomSettings: InspectZoomSettings;
   onUpdateInspectZoomSettings?: (patch: Partial<InspectZoomSettings>) => void;
@@ -657,6 +680,1080 @@ function computeModalMatchFramingCenter(params: {
   };
 }
 
+function buildStackMetrics(
+  numPages: number,
+  pageDimensions: Record<number, PageDimension>,
+  resolvedDims: Record<number, { width: number; height: number }>
+): StackMetrics {
+  const safeN = Math.max(1, numPages);
+  const fallback = pageDimensions[1] ?? { width: 2592, height: 1728 };
+  const pageWidths = new Float64Array(safeN);
+  const pageHeights = new Float64Array(safeN);
+  const prefixTopUnscaled = new Float64Array(safeN);
+
+  let runningTop = 0;
+  for (let i = 0; i < safeN; i++) {
+    const pNum = i + 1;
+    const d = resolvedDims[pNum] ?? pageDimensions[pNum] ?? fallback;
+    const w = Math.max(1, Number.isFinite(d.width) && d.width > 0 ? d.width : fallback.width || 2592);
+    const h = Math.max(1, Number.isFinite(d.height) && d.height > 0 ? d.height : fallback.height || 1728);
+    pageWidths[i] = w;
+    pageHeights[i] = h;
+    prefixTopUnscaled[i] = runningTop;
+    runningTop += h;
+  }
+
+  return {
+    numPages: safeN,
+    pageWidths,
+    pageHeights,
+    prefixTopUnscaled,
+    totalUnscaledH: runningTop,
+  };
+}
+
+function getPageTopCss(metrics: StackMetrics, pageNum: number, zoom: number): number {
+  const idx = clamp(pageNum - 1, 0, metrics.numPages - 1);
+  return STACK_PAD_TOP + metrics.prefixTopUnscaled[idx] * zoom + idx * PAGE_GAP_PX;
+}
+
+function getPageBottomCss(metrics: StackMetrics, pageNum: number, zoom: number): number {
+  const idx = clamp(pageNum - 1, 0, metrics.numPages - 1);
+  return getPageTopCss(metrics, pageNum, zoom) + metrics.pageHeights[idx] * zoom;
+}
+
+function getTotalStackHeightCss(metrics: StackMetrics, zoom: number): number {
+  return (
+    STACK_PAD_TOP +
+    metrics.totalUnscaledH * zoom +
+    Math.max(0, metrics.numPages - 1) * PAGE_GAP_PX +
+    STACK_PAD_BOTTOM
+  );
+}
+
+function findPageAtStackY(metrics: StackMetrics, stackY: number, zoom: number): number {
+  const n = metrics.numPages;
+  if (n <= 1) return 1;
+  if (stackY <= getPageBottomCss(metrics, 1, zoom)) return 1;
+  if (stackY >= getPageTopCss(metrics, n, zoom)) return n;
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const midBottom = getPageBottomCss(metrics, mid + 1, zoom);
+    if (stackY <= midBottom) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const page = lo + 1;
+  if (page > 1) {
+    const topCur = getPageTopCss(metrics, page, zoom);
+    if (stackY < topCur) {
+      const prevBottom = getPageBottomCss(metrics, page - 1, zoom);
+      return stackY - prevBottom < topCur - stackY ? page - 1 : page;
+    }
+  }
+  return page;
+}
+
+function getVisiblePageRange(
+  metrics: StackMetrics,
+  scrollTop: number,
+  hostH: number,
+  zoom: number,
+  overscanPx = 80
+): { startPage: number; endPage: number } {
+  const topY = scrollTop - overscanPx;
+  const bottomY = scrollTop + hostH + overscanPx;
+  const startPage = findPageAtStackY(metrics, topY, zoom);
+  const endPage = findPageAtStackY(metrics, bottomY, zoom);
+  return {
+    startPage: clamp(Math.min(startPage, endPage), 1, metrics.numPages),
+    endPage: clamp(Math.max(startPage, endPage), 1, metrics.numPages),
+  };
+}
+
+function getMaxWidthInRange(
+  metrics: StackMetrics,
+  scrollTop: number,
+  hostH: number,
+  zoom: number
+): number {
+  const { startPage, endPage } = getVisiblePageRange(metrics, scrollTop, hostH, zoom, 0);
+  let maxW = 1;
+  for (let p = startPage; p <= endPage; p++) {
+    const w = metrics.pageWidths[p - 1];
+    if (w > maxW) maxW = w;
+  }
+  return maxW;
+}
+
+function clampStackView(
+  view: RevDateStackView,
+  metrics: StackMetrics,
+  hostW: number,
+  hostH: number
+): RevDateStackView {
+  const zoom = clamp(Number.isFinite(view.zoom) ? view.zoom : 1, MIN_ZOOM, MAX_ZOOM);
+  const totalH = getTotalStackHeightCss(metrics, zoom);
+
+  const scrollTop =
+    totalH <= hostH
+      ? (totalH - hostH) * 0.5
+      : clamp(Number.isFinite(view.scrollTop) ? view.scrollTop : 0, 0, totalH - hostH);
+
+  const maxVisW = getMaxWidthInRange(metrics, scrollTop, hostH, zoom);
+  const renderedMaxW = maxVisW * zoom;
+  let centerPtX = 0;
+  if (renderedMaxW > hostW - 24) {
+    const maxOffsetPx = Math.max(0, (renderedMaxW - (hostW - 24)) * 0.5);
+    const maxCenterPtX = maxOffsetPx / zoom;
+    centerPtX = clamp(
+      Number.isFinite(view.centerPtX) ? view.centerPtX : 0,
+      -maxCenterPtX,
+      maxCenterPtX
+    );
+  }
+
+  return { zoom, centerPtX, scrollTop };
+}
+
+function singleViewToStackView(params: {
+  metrics: StackMetrics;
+  pageNum: number;
+  view: RevDateRememberedView;
+  hostW: number;
+  hostH: number;
+}): RevDateStackView {
+  const { metrics, pageNum, view, hostW, hostH } = params;
+  const safeP = clamp(Math.round(pageNum || 1), 1, metrics.numPages);
+  const pageW = metrics.pageWidths[safeP - 1];
+  const pageH = metrics.pageHeights[safeP - 1];
+  const zoom = clamp(Number.isFinite(view.zoom) ? view.zoom : 1, MIN_ZOOM, MAX_ZOOM);
+  const centerPtX = (view.normCenterX - 0.5) * pageW;
+  const pageTop = getPageTopCss(metrics, safeP, zoom);
+  const stackCenterY = pageTop + view.normCenterY * (pageH * zoom);
+  const rawScrollTop = stackCenterY - hostH * 0.5;
+  return clampStackView({ zoom, centerPtX, scrollTop: rawScrollTop }, metrics, hostW, hostH);
+}
+
+function stackViewToSingleView(params: {
+  metrics: StackMetrics;
+  stack: RevDateStackView;
+  hostH: number;
+}): { pageNum: number; view: RevDateRememberedView } {
+  const { metrics, stack, hostH } = params;
+  const stackCenterY = stack.scrollTop + hostH * 0.5;
+  const pageNum = findPageAtStackY(metrics, stackCenterY, stack.zoom);
+  const pageW = Math.max(1, metrics.pageWidths[pageNum - 1]);
+  const pageH = Math.max(1, metrics.pageHeights[pageNum - 1]);
+  const pageTop = getPageTopCss(metrics, pageNum, stack.zoom);
+  const renderedH = Math.max(1, pageH * stack.zoom);
+  const normCenterY = clamp((stackCenterY - pageTop) / renderedH, 0, 1);
+  const normCenterX = clamp(0.5 + stack.centerPtX / pageW, 0, 1);
+  return {
+    pageNum,
+    view: {
+      zoom: stack.zoom,
+      normCenterX,
+      normCenterY,
+    },
+  };
+}
+
+function findKeywordMatchFromDataOnly(params: {
+  tabId: string;
+  revision: number;
+  pageNumber: number;
+  pageW: number;
+  pageH: number;
+  cachedOcrBlocks: readonly OcrResultBlock[];
+  pageData: PageUniversalData | null;
+}): RevDateKeywordMatch | null {
+  const { tabId, revision, pageNumber, pageW, pageH, cachedOcrBlocks, pageData } = params;
+  const region = resolveTitleBlockSearchRegion(tabId, revision, pageNumber, pageW, pageH);
+  const nativeItems = pageData?.textItems ?? [];
+  const nativeW = pageData?.width || pageW;
+  const nativeH = pageData?.height || pageH;
+
+  for (let tierIndex = 0; tierIndex < REV_DATE_SEARCH_KEYWORDS.length; tierIndex++) {
+    const keyword = REV_DATE_SEARCH_KEYWORDS[tierIndex];
+    const tierMatches: RevDateKeywordMatch[] = [];
+    if (cachedOcrBlocks.length > 0) {
+      tierMatches.push(
+        ...collectOcrMatchesForTier(cachedOcrBlocks, tierIndex, keyword, region, pageW, pageH)
+      );
+    }
+    if (nativeItems.length > 0) {
+      tierMatches.push(
+        ...collectUniversalTextMatchesForTier(
+          nativeItems,
+          tierIndex,
+          keyword,
+          region,
+          nativeW,
+          nativeH
+        )
+      );
+    }
+    if (tierMatches.length > 0) {
+      return pickLowestMatchInWinningTier(tierMatches);
+    }
+  }
+  return null;
+}
+
+interface RevisionDateStackPageItemProps {
+  open: boolean;
+  isMinimized: boolean;
+  docKey: string;
+  docRevision: number;
+  pdfDoc: PDFDocumentProxy | null;
+  isDesktopPdfiumActive: boolean;
+  pageNum: number;
+  pageW: number;
+  pageH: number;
+  pageLeftPx: number;
+  pageTopPx: number;
+  renderedW: number;
+  renderedH: number;
+  zoom: number;
+  hostW: number;
+  hostH: number;
+  isPanning: boolean;
+  isResizing: boolean;
+  blueprintInspectScale: number;
+  showHighlightMatch: boolean;
+  highlightMatch: RevDateKeywordMatch | null | undefined;
+  pageOcrBlocks: readonly OcrResultBlock[] | undefined;
+  storedCacheKeysRef: React.MutableRefObject<Set<string>>;
+  onLoadingChange: (pageNum: number, loading: boolean) => void;
+  onResolvedDim: (pageNum: number, width: number, height: number) => void;
+  onResolveHighlightMatch: (pageKey: string, match: RevDateKeywordMatch | null) => void;
+}
+
+const RevisionDateStackPageItem: React.FC<RevisionDateStackPageItemProps> = React.memo(
+  ({
+    open,
+    isMinimized,
+    docKey,
+    docRevision,
+    pdfDoc,
+    isDesktopPdfiumActive,
+    pageNum,
+    pageW,
+    pageH,
+    pageLeftPx,
+    pageTopPx,
+    renderedW,
+    renderedH,
+    zoom,
+    hostW,
+    hostH,
+    isPanning,
+    isResizing,
+    blueprintInspectScale,
+    showHighlightMatch,
+    highlightMatch,
+    pageOcrBlocks,
+    storedCacheKeysRef,
+    onLoadingChange,
+    onResolvedDim,
+    onResolveHighlightMatch,
+  }) => {
+    const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const hiResCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const backingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const hiResBackingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const renderedBackingScaleRef = useRef<number>(0);
+    const renderedPageKeyRef = useRef<string>('');
+    const requestIdRef = useRef<number>(0);
+    const hiResReqIdRef = useRef<number>(0);
+    const hiResAbortRef = useRef<AbortController | null>(null);
+    const activePdfRenderTaskRef = useRef<RenderTask | null>(null);
+    const activeHiResPdfTaskRef = useRef<RenderTask | null>(null);
+    const [isRendered, setIsRendered] = useState(false);
+    const [hiResRegion, setHiResRegion] = useState<HiResRegionMeta | null>(null);
+    const hiResRegionRef = useRef<HiResRegionMeta | null>(null);
+
+    const onLoadingChangeRef = useRef(onLoadingChange);
+    onLoadingChangeRef.current = onLoadingChange;
+    const onResolvedDimRef = useRef(onResolvedDim);
+    onResolvedDimRef.current = onResolvedDim;
+    const onResolveHighlightMatchRef = useRef(onResolveHighlightMatch);
+    onResolveHighlightMatchRef.current = onResolveHighlightMatch;
+    const pdfDocRef = useRef(pdfDoc);
+    pdfDocRef.current = pdfDoc;
+    const isDesktopPdfiumActiveRef = useRef(isDesktopPdfiumActive);
+    isDesktopPdfiumActiveRef.current = isDesktopPdfiumActive;
+
+    const paintDisplayCanvasFromBacking = useCallback(() => {
+      const display = displayCanvasRef.current;
+      const backing = backingCanvasRef.current;
+      if (!display || !backing || backing.width <= 0 || backing.height <= 0) return;
+      if (display.width !== backing.width || display.height !== backing.height) {
+        display.width = backing.width;
+        display.height = backing.height;
+      }
+      const ctx = display.getContext('2d', { alpha: false });
+      if (!ctx) return;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, display.width, display.height);
+      ctx.drawImage(backing, 0, 0);
+    }, []);
+
+    const paintHiResCanvasFromBacking = useCallback(() => {
+      const display = hiResCanvasRef.current;
+      const backing = hiResBackingCanvasRef.current;
+      if (!display || !backing || backing.width <= 0 || backing.height <= 0) return;
+      if (display.width !== backing.width || display.height !== backing.height) {
+        display.width = backing.width;
+        display.height = backing.height;
+      }
+      const ctx = display.getContext('2d', { alpha: false });
+      if (!ctx) return;
+      ctx.drawImage(backing, 0, 0);
+    }, []);
+
+    useLayoutEffect(() => {
+      if (open && !isMinimized && hiResRegion) {
+        paintHiResCanvasFromBacking();
+      }
+    }, [open, isMinimized, hiResRegion, paintHiResCanvasFromBacking]);
+
+    useEffect(() => {
+      if (open && !isMinimized && isRendered) {
+        paintDisplayCanvasFromBacking();
+      }
+    }, [open, isMinimized, isRendered, paintDisplayCanvasFromBacking]);
+
+    const computeBackingTargets = useCallback(
+      (w: number, h: number, desiredZoom: number) => {
+        const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+        const effectiveCssScale = Math.max(desiredZoom, blueprintInspectScale);
+        const rawBackingScale = effectiveCssScale * dpr;
+        const maxDim = Math.max(1, w, h);
+        const resolvedMaxDimPx = pageRenderCache.resolveSinglePassMaxDimPx(
+          w,
+          h,
+          rawBackingScale,
+          4096
+        );
+        let cappedAtMaxDim = maxDim * rawBackingScale > resolvedMaxDimPx;
+        let targetBackingScale = cappedAtMaxDim ? resolvedMaxDimPx / maxDim : rawBackingScale;
+        if (Math.round(w * targetBackingScale) * Math.round(h * targetBackingScale) > 16_777_216) {
+          cappedAtMaxDim = maxDim * rawBackingScale > 4096;
+          targetBackingScale = cappedAtMaxDim ? 4096 / maxDim : rawBackingScale;
+        }
+        const inspectBackingScale =
+          resolveInspectBackingScale(blueprintInspectScale, w, h, dpr) * dpr;
+        const minAcceptableBackingScale = Math.min(targetBackingScale, inspectBackingScale);
+        const singlePassCapPx = pageRenderCache.resolveSinglePassMaxDimPx(
+          w,
+          h,
+          desiredZoom * dpr,
+          4096
+        );
+        const areaCapScale = Math.sqrt(16_777_216 / Math.max(1, w * h));
+        const singlePassMaxScale = Math.min(singlePassCapPx / maxDim, areaCapScale);
+
+        return {
+          effectiveCssScale,
+          targetBackingScale,
+          inspectBackingScale,
+          minAcceptableBackingScale,
+          singlePassMaxScale,
+          cappedAtMaxDim,
+          neededBacking: desiredZoom * dpr,
+        };
+      },
+      [blueprintInspectScale]
+    );
+
+    // Base render: L1 cache read-first -> PDFium 'fg' (L1 write-back at >= Inspect scale) -> PDF.js fallback only if PDFium unavailable
+    useEffect(() => {
+      if (!open || isMinimized) return;
+
+      const pageKey = `${docKey}:${docRevision}:${pageNum}`;
+      const {
+        effectiveCssScale,
+        targetBackingScale,
+        inspectBackingScale,
+        minAcceptableBackingScale,
+        singlePassMaxScale,
+        cappedAtMaxDim,
+        neededBacking,
+      } = computeBackingTargets(pageW, pageH, zoom);
+
+      const alreadySharpEnough =
+        renderedPageKeyRef.current === pageKey &&
+        renderedBackingScaleRef.current >= Math.min(neededBacking, singlePassMaxScale) * 0.88 &&
+        (renderedBackingScaleRef.current >= targetBackingScale * 0.88 ||
+          neededBacking > singlePassMaxScale * 1.04);
+      if (alreadySharpEnough) {
+        return;
+      }
+
+      const reqId = ++requestIdRef.current;
+      const isCancelled = () => requestIdRef.current !== reqId;
+
+      if (activePdfRenderTaskRef.current) {
+        try {
+          activePdfRenderTaskRef.current.cancel();
+        } catch {
+          // ignore
+        }
+        activePdfRenderTaskRef.current = null;
+      }
+
+      const cachedEntry = pageRenderCache.getL1EntryAtLeastScale(
+        docKey,
+        docRevision,
+        pageNum,
+        minAcceptableScaleOrFallback(minAcceptableBackingScale, neededBacking, singlePassMaxScale),
+        0.05
+      );
+      if (cachedEntry?.bitmap) {
+        const bmp = cachedEntry.bitmap;
+        const backing = backingCanvasRef.current ?? document.createElement('canvas');
+        backing.width = bmp.width;
+        backing.height = bmp.height;
+        const bCtx = backing.getContext('2d', { alpha: false });
+        if (bCtx) {
+          bCtx.fillStyle = '#FFFFFF';
+          bCtx.fillRect(0, 0, backing.width, backing.height);
+          bCtx.drawImage(bmp, 0, 0);
+          backingCanvasRef.current = backing;
+          renderedBackingScaleRef.current = cachedEntry.scale;
+          renderedPageKeyRef.current = pageKey;
+          setIsRendered(true);
+          paintDisplayCanvasFromBacking();
+          onLoadingChangeRef.current(pageNum, false);
+          if (neededBacking <= cachedEntry.scale * 1.18 || neededBacking > singlePassMaxScale * 1.04) {
+            return;
+          }
+        }
+      }
+
+      const run = async () => {
+        onLoadingChangeRef.current(pageNum, true);
+        const widthPx = Math.max(1, Math.round(pageW * targetBackingScale));
+        const heightPx = Math.max(1, Math.round(pageH * targetBackingScale));
+        const storeDedupeKey = `${docKey}:${docRevision}:${pageNum}:${Math.round(targetBackingScale * 1000)}`;
+
+        const canStoreNewlyRendered = (): boolean => {
+          if (isCancelled()) return false;
+          if (targetBackingScale < inspectBackingScale * 0.94) return false;
+          if (storedCacheKeysRef.current.has(storeDedupeKey)) return false;
+          const existingAtOrAbove = pageRenderCache.getL1EntryAtLeastScale(
+            docKey,
+            docRevision,
+            pageNum,
+            targetBackingScale,
+            0.02
+          );
+          return !existingAtOrAbove;
+        };
+
+        if (
+          (isDesktopPdfiumActiveRef.current ||
+            isDesktopPdfiumActiveForDoc(docKey) ||
+            pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)) &&
+          pageRenderCache.isPdfiumAvailable() &&
+          Boolean(getDesktopBridge()?.renderPageRgba)
+        ) {
+          try {
+            let activeRev = pageRenderCache.getPdfiumDocRevision(docKey, docRevision);
+            const registered =
+              pageRenderCache.isPdfiumDocRegistered(docKey, activeRev) ||
+              (await pageRenderCache.waitForPdfiumDocRegistered(docKey, activeRev));
+            if (registered && !isCancelled()) {
+              activeRev = pageRenderCache.getPdfiumDocRevision(docKey, docRevision);
+              const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+                docKey,
+                revision: activeRev,
+                pageIndex: pageNum - 1,
+                widthPx,
+                heightPx,
+                tier: 'fg',
+              });
+              pageRenderCache.recordPdfiumRender();
+              if (isCancelled()) {
+                try {
+                  bmp.close();
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+              const backing = backingCanvasRef.current ?? document.createElement('canvas');
+              const isWhiteSentinel =
+                bmp.width <= 1 && bmp.height <= 1 && (widthPx > 2 || heightPx > 2);
+              backing.width = isWhiteSentinel ? widthPx : bmp.width;
+              backing.height = isWhiteSentinel ? heightPx : bmp.height;
+              const bCtx = backing.getContext('2d', { alpha: false });
+              if (bCtx) {
+                bCtx.fillStyle = '#FFFFFF';
+                bCtx.fillRect(0, 0, backing.width, backing.height);
+                if (!isWhiteSentinel) {
+                  bCtx.drawImage(bmp, 0, 0);
+                }
+                backingCanvasRef.current = backing;
+                renderedBackingScaleRef.current = targetBackingScale;
+                renderedPageKeyRef.current = pageKey;
+                setIsRendered(true);
+                paintDisplayCanvasFromBacking();
+              }
+              if (!isWhiteSentinel && canStoreNewlyRendered()) {
+                storedCacheKeysRef.current.add(storeDedupeKey);
+                pageRenderCache.putL1Bitmap(
+                  docKey,
+                  docRevision,
+                  pageNum,
+                  bmp,
+                  targetBackingScale,
+                  undefined,
+                  { cappedAtMaxDim, targetActiveScale: effectiveCssScale }
+                );
+              } else {
+                try {
+                  bmp.close();
+                } catch {
+                  // ignore
+                }
+              }
+              if (!isCancelled()) onLoadingChangeRef.current(pageNum, false);
+              return;
+            }
+          } catch {
+            if (isCancelled()) return;
+          }
+        }
+
+        try {
+          const doc =
+            pdfDocRef.current ?? (await ensurePdfJsDoc(docKey, 'rev-date-stack-render'));
+          if (!doc || isCancelled() || pageNum < 1 || pageNum > doc.numPages) {
+            if (!isCancelled()) onLoadingChangeRef.current(pageNum, false);
+            return;
+          }
+          const page = await doc.getPage(pageNum);
+          if (isCancelled()) return;
+
+          const baseVp = page.getViewport({ scale: 1 });
+          const actualW = Math.max(1, baseVp.width);
+          const actualH = Math.max(1, baseVp.height);
+          const vp = page.getViewport({ scale: targetBackingScale });
+          const offscreen = document.createElement('canvas');
+          offscreen.width = Math.max(1, Math.round(vp.width));
+          offscreen.height = Math.max(1, Math.round(vp.height));
+          const ctx = offscreen.getContext('2d', { alpha: false });
+          if (!ctx) return;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+          const renderTask = page.render({ canvasContext: ctx, canvas: offscreen, viewport: vp });
+          activePdfRenderTaskRef.current = renderTask;
+          try {
+            await renderTask.promise;
+          } catch {
+            if (isCancelled()) return;
+          } finally {
+            if (activePdfRenderTaskRef.current === renderTask) {
+              activePdfRenderTaskRef.current = null;
+            }
+          }
+          if (isCancelled()) return;
+
+          if (Math.abs(actualW - pageW) > 1.5 || Math.abs(actualH - pageH) > 1.5) {
+            onResolvedDimRef.current(pageNum, actualW, actualH);
+          }
+
+          backingCanvasRef.current = offscreen;
+          renderedBackingScaleRef.current = targetBackingScale;
+          renderedPageKeyRef.current = pageKey;
+          setIsRendered(true);
+          paintDisplayCanvasFromBacking();
+
+          if (canStoreNewlyRendered()) {
+            storedCacheKeysRef.current.add(storeDedupeKey);
+            void pageRenderCache.putL1FromCanvas(
+              docKey,
+              docRevision,
+              pageNum,
+              offscreen,
+              targetBackingScale,
+              undefined,
+              { cappedAtMaxDim, targetActiveScale: effectiveCssScale }
+            );
+          }
+        } finally {
+          if (!isCancelled()) onLoadingChangeRef.current(pageNum, false);
+        }
+      };
+
+      void run();
+
+      return () => {
+        if (activePdfRenderTaskRef.current) {
+          try {
+            activePdfRenderTaskRef.current.cancel();
+          } catch {
+            // ignore
+          }
+          activePdfRenderTaskRef.current = null;
+        }
+      };
+    }, [
+      open,
+      isMinimized,
+      docKey,
+      docRevision,
+      pageNum,
+      pageW,
+      pageH,
+      zoom,
+      computeBackingTargets,
+      paintDisplayCanvasFromBacking,
+      storedCacheKeysRef,
+    ]);
+
+    // Clipped hi-res region tile with hiResCoversVisible overscan check
+    useEffect(() => {
+      if (!open || isMinimized || isResizing || isPanning) return;
+      const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+      const neededScale = zoom * dpr;
+      const pageKey = `${docKey}:${docRevision}:${pageNum}`;
+
+      if (
+        renderedPageKeyRef.current !== pageKey ||
+        neededScale <= renderedBackingScaleRef.current * 1.18
+      ) {
+        if (hiResRegionRef.current) {
+          hiResReqIdRef.current += 1;
+          hiResRegionRef.current = null;
+          setHiResRegion(null);
+          hiResBackingCanvasRef.current = null;
+        }
+        return;
+      }
+
+      const curRenderedW = Math.max(1, renderedW);
+      const curRenderedH = Math.max(1, renderedH);
+      const visNX0 = clamp(-pageLeftPx / curRenderedW, 0, 1);
+      const visNY0 = clamp(-pageTopPx / curRenderedH, 0, 1);
+      const visNX1 = clamp((hostW - pageLeftPx) / curRenderedW, 0, 1);
+      const visNY1 = clamp((hostH - pageTopPx) / curRenderedH, 0, 1);
+      if (visNX1 - visNX0 < 0.0005 || visNY1 - visNY0 < 0.0005) {
+        return;
+      }
+
+      const curHiRes = hiResRegionRef.current;
+      const eps = 0.001;
+      const hiResCoversVisible =
+        curHiRes !== null &&
+        curHiRes.pageKey === pageKey &&
+        curHiRes.scale >= neededScale * 0.88 &&
+        curHiRes.scale <= neededScale * 1.65 &&
+        curHiRes.normX <= visNX0 + eps &&
+        curHiRes.normY <= visNY0 + eps &&
+        curHiRes.normX + curHiRes.normW >= visNX1 - eps &&
+        curHiRes.normY + curHiRes.normH >= visNY1 - eps;
+
+      if (hiResCoversVisible) {
+        return;
+      }
+
+      const liveParams = {
+        pageLeftPx,
+        pageTopPx,
+        renderedW: curRenderedW,
+        renderedH: curRenderedH,
+        hostW,
+        hostH,
+        zoom,
+      };
+
+      const timer = window.setTimeout(() => {
+        if (hiResAbortRef.current) {
+          hiResAbortRef.current.abort();
+        }
+        const ac = new AbortController();
+        hiResAbortRef.current = ac;
+        const reqId = requestIdRef.current;
+        const hiResId = ++hiResReqIdRef.current;
+
+        const isCancelled = () =>
+          requestIdRef.current !== reqId || hiResReqIdRef.current !== hiResId || ac.signal.aborted;
+
+        const overscanCss = Math.min(
+          120,
+          Math.max(48, Math.round(Math.max(liveParams.hostW, liveParams.hostH) * 0.14))
+        );
+        const nX0 = clamp((-liveParams.pageLeftPx - overscanCss) / liveParams.renderedW, 0, 1);
+        const nY0 = clamp((-liveParams.pageTopPx - overscanCss) / liveParams.renderedH, 0, 1);
+        const nX1 = clamp(
+          (liveParams.hostW - liveParams.pageLeftPx + overscanCss) / liveParams.renderedW,
+          0,
+          1
+        );
+        const nY1 = clamp(
+          (liveParams.hostH - liveParams.pageTopPx + overscanCss) / liveParams.renderedH,
+          0,
+          1
+        );
+        if (nX1 - nX0 < 0.0005 || nY1 - nY0 < 0.0005) return;
+
+        let targetScale = liveParams.zoom * dpr;
+        const estClipW = (nX1 - nX0) * pageW * targetScale;
+        const estClipH = (nY1 - nY0) * pageH * targetScale;
+        const maxEdge = Math.max(1, estClipW, estClipH);
+        if (maxEdge > 4096) {
+          targetScale *= 4096 / maxEdge;
+        }
+        const estArea =
+          (nX1 - nX0) * pageW * targetScale * ((nY1 - nY0) * pageH * targetScale);
+        if (estArea > 16_777_216) {
+          targetScale *= Math.sqrt(16_777_216 / estArea);
+        }
+
+        const fullW = Math.max(1, Math.round(pageW * targetScale));
+        const fullH = Math.max(1, Math.round(pageH * targetScale));
+        const clipX = Math.max(0, Math.floor(nX0 * fullW));
+        const clipY = Math.max(0, Math.floor(nY0 * fullH));
+        const clipRight = Math.min(fullW, Math.ceil(nX1 * fullW));
+        const clipBottom = Math.min(fullH, Math.ceil(nY1 * fullH));
+        const clipW = Math.max(1, clipRight - clipX);
+        const clipH = Math.max(1, clipBottom - clipY);
+
+        const commitHiResCanvas = (offscreen: HTMLCanvasElement) => {
+          if (isCancelled()) return;
+          hiResBackingCanvasRef.current = offscreen;
+          const nextMeta: HiResRegionMeta = {
+            pageKey,
+            scale: targetScale,
+            normX: clipX / fullW,
+            normY: clipY / fullH,
+            normW: clipW / fullW,
+            normH: clipH / fullH,
+          };
+          hiResRegionRef.current = nextMeta;
+          setHiResRegion(nextMeta);
+          paintHiResCanvasFromBacking();
+        };
+
+        const runHiRes = async () => {
+          if (
+            (isDesktopPdfiumActiveRef.current ||
+              isDesktopPdfiumActiveForDoc(docKey) ||
+              pageRenderCache.isPdfiumDocRegistered(docKey, docRevision)) &&
+            pageRenderCache.isPdfiumAvailable() &&
+            Boolean(getDesktopBridge()?.renderPageRgba)
+          ) {
+            try {
+              let activeRev = pageRenderCache.getPdfiumDocRevision(docKey, docRevision);
+              const registered =
+                pageRenderCache.isPdfiumDocRegistered(docKey, activeRev) ||
+                (await pageRenderCache.waitForPdfiumDocRegistered(docKey, activeRev));
+              if (registered && !isCancelled()) {
+                activeRev = pageRenderCache.getPdfiumDocRevision(docKey, docRevision);
+                const bmp = await pageRenderCache.renderPageToImageBitmapViaPdfium({
+                  docKey,
+                  revision: activeRev,
+                  pageIndex: pageNum - 1,
+                  widthPx: fullW,
+                  heightPx: fullH,
+                  clipX,
+                  clipY,
+                  clipW,
+                  clipH,
+                  tier: 'fg',
+                });
+                pageRenderCache.recordPdfiumRender();
+                try {
+                  if (isCancelled()) return;
+                  const offscreen = document.createElement('canvas');
+                  offscreen.width = clipW;
+                  offscreen.height = clipH;
+                  const ctx = offscreen.getContext('2d', { alpha: false });
+                  if (ctx) {
+                    ctx.fillStyle = '#FFFFFF';
+                    ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+                    const isWhiteSentinel =
+                      bmp.width <= 1 && bmp.height <= 1 && (clipW > 2 || clipH > 2);
+                    if (!isWhiteSentinel) {
+                      const isFullPageBitmap =
+                        bmp.width >= fullW - 2 &&
+                        bmp.height >= fullH - 2 &&
+                        (clipW < fullW - 2 || clipH < fullH - 2);
+                      if (isFullPageBitmap) {
+                        const sx = Math.max(0, Math.min(bmp.width - 1, clipX));
+                        const sy = Math.max(0, Math.min(bmp.height - 1, clipY));
+                        const sw = Math.max(1, Math.min(bmp.width - sx, clipW));
+                        const sh = Math.max(1, Math.min(bmp.height - sy, clipH));
+                        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+                      } else {
+                        ctx.drawImage(bmp, 0, 0, bmp.width, bmp.height, 0, 0, clipW, clipH);
+                      }
+                    }
+                    commitHiResCanvas(offscreen);
+                  }
+                } finally {
+                  try {
+                    bmp.close();
+                  } catch {
+                    // ignore
+                  }
+                }
+                return;
+              }
+            } catch {
+              if (isCancelled()) return;
+            }
+          }
+
+          try {
+            const doc =
+              pdfDocRef.current ?? (await ensurePdfJsDoc(docKey, 'rev-date-stack-hires'));
+            if (!doc || isCancelled() || pageNum < 1 || pageNum > doc.numPages) return;
+            const page = await doc.getPage(pageNum);
+            if (isCancelled()) return;
+            try {
+              activeHiResPdfTaskRef.current?.cancel();
+            } catch {
+              // ignore
+            }
+            const vp = page.getViewport({ scale: targetScale });
+            const offscreen = document.createElement('canvas');
+            offscreen.width = clipW;
+            offscreen.height = clipH;
+            const ctx = offscreen.getContext('2d', { alpha: false });
+            if (!ctx) return;
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, clipW, clipH);
+            const task = page.render({
+              canvasContext: ctx,
+              canvas: offscreen,
+              viewport: vp,
+              transform: [1, 0, 0, 1, -clipX, -clipY],
+            });
+            activeHiResPdfTaskRef.current = task;
+            try {
+              await task.promise;
+            } finally {
+              if (activeHiResPdfTaskRef.current === task) {
+                activeHiResPdfTaskRef.current = null;
+              }
+            }
+            commitHiResCanvas(offscreen);
+          } catch {
+            // ignore
+          }
+        };
+
+        void runHiRes();
+      }, 150);
+
+      return () => {
+        window.clearTimeout(timer);
+        if (hiResAbortRef.current) {
+          hiResAbortRef.current.abort();
+          hiResAbortRef.current = null;
+        }
+      };
+    }, [
+      open,
+      isMinimized,
+      isResizing,
+      isPanning,
+      zoom,
+      pageLeftPx,
+      pageTopPx,
+      renderedW,
+      renderedH,
+      hostW,
+      hostH,
+      docKey,
+      docRevision,
+      pageNum,
+      pageW,
+      pageH,
+      paintHiResCanvasFromBacking,
+    ]);
+
+    // Resolve highlight keyword rect for visible pages when Show highlight is active
+    useEffect(() => {
+      if (!open || isMinimized || !showHighlightMatch) return;
+      if (highlightMatch !== undefined) return;
+      const pageKey = `${docKey}:${docRevision}:${pageNum}`;
+      const cachedBlocks = pageOcrBlocks ?? [];
+      let pageData: PageUniversalData | null =
+        getPageUniversalData(docKey, docRevision, pageNum) ?? null;
+
+      if (pageData && !pageData.isTitleBlockOnly) {
+        const match = findKeywordMatchFromDataOnly({
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber: pageNum,
+          pageW,
+          pageH,
+          cachedOcrBlocks: cachedBlocks,
+          pageData,
+        });
+        onResolveHighlightMatchRef.current(pageKey, match);
+        return;
+      }
+
+      let cancelled = false;
+      void (async () => {
+        if (!pageData || pageData.isTitleBlockOnly) {
+          try {
+            const desktopData = await fetchPageUniversalDataViaDesktop(docKey, docRevision, pageNum);
+            if (desktopData && !desktopData.isTitleBlockOnly) {
+              pageData = desktopData;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (
+          (!pageData || pageData.isTitleBlockOnly) &&
+          !cancelled &&
+          !isDesktopPdfiumActiveRef.current &&
+          !isDesktopPdfiumActiveForDoc(docKey)
+        ) {
+          try {
+            const doc =
+              pdfDocRef.current ?? (await ensurePdfJsDoc(docKey, 'rev-date-stack-highlight'));
+            if (doc && !cancelled && pageNum >= 1 && pageNum <= doc.numPages) {
+              const p = await doc.getPage(pageNum);
+              if (!cancelled) {
+                pageData = await buildPageUniversalData(p, pageNum, docKey, docRevision);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (cancelled) return;
+        const match = findKeywordMatchFromDataOnly({
+          tabId: docKey,
+          revision: docRevision,
+          pageNumber: pageNum,
+          pageW,
+          pageH,
+          cachedOcrBlocks: cachedBlocks,
+          pageData,
+        });
+        onResolveHighlightMatchRef.current(pageKey, match);
+      })();
+
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      open,
+      isMinimized,
+      showHighlightMatch,
+      highlightMatch,
+      docKey,
+      docRevision,
+      pageNum,
+      pageW,
+      pageH,
+      pageOcrBlocks,
+    ]);
+
+    useEffect(() => {
+      return () => {
+        requestIdRef.current += 1;
+        hiResReqIdRef.current += 1;
+        hiResAbortRef.current?.abort();
+        hiResAbortRef.current = null;
+        try {
+          activePdfRenderTaskRef.current?.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          activeHiResPdfTaskRef.current?.cancel();
+        } catch {
+          // ignore
+        }
+        onLoadingChangeRef.current(pageNum, false);
+      };
+    }, [pageNum]);
+
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          left: pageLeftPx,
+          top: pageTopPx,
+          width: renderedW,
+          height: renderedH,
+        }}
+        className="bg-white shadow-md pointer-events-none"
+      >
+        <canvas
+          ref={displayCanvasRef}
+          style={{
+            width: '100%',
+            height: '100%',
+            display: isRendered ? 'block' : 'none',
+          }}
+        />
+        {!isRendered && (
+          <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 bg-slate-50 text-slate-500">
+            <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+            <span className="text-[11px] font-medium">Rendering Page {pageNum}...</span>
+          </div>
+        )}
+        {isRendered && hiResRegion && (
+          <canvas
+            ref={hiResCanvasRef}
+            style={{
+              position: 'absolute',
+              left: `${hiResRegion.normX * 100}%`,
+              top: `${hiResRegion.normY * 100}%`,
+              width: `${hiResRegion.normW * 100}%`,
+              height: `${hiResRegion.normH * 100}%`,
+              display: 'block',
+              pointerEvents: 'none',
+            }}
+          />
+        )}
+        {isRendered && showHighlightMatch && highlightMatch && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              left: `${highlightMatch.x * 100}%`,
+              top: `${highlightMatch.y * 100}%`,
+              width: `${Math.max(0.01, highlightMatch.width) * 100}%`,
+              height: `${Math.max(0.008, highlightMatch.height) * 100}%`,
+            }}
+            className="rounded-xs bg-amber-300/25 ring-2 ring-amber-500/80 pointer-events-none"
+          />
+        )}
+      </div>
+    );
+  }
+);
+RevisionDateStackPageItem.displayName = 'RevisionDateStackPageItem';
+
+function minAcceptableScaleOrFallback(
+  minAcceptableBackingScale: number,
+  neededBacking: number,
+  singlePassMaxScale: number
+): number {
+  const cappedNeeded = Math.min(neededBacking, singlePassMaxScale) * 0.85;
+  return Math.max(0.25, Math.min(minAcceptableBackingScale, cappedNeeded));
+}
+
 export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   state,
   onUpdateState,
@@ -666,6 +1763,8 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   isDesktopPdfiumActive,
   pageDimensions,
   ocrBlocksByPage,
+  mainCurrentPage,
+  numPages,
   mainZoomScale,
   inspectZoomSettings,
   onUpdateInspectZoomSettings,
@@ -688,10 +1787,14 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   });
   const activeZInspectRef = useRef<{
     prevView: RevDateRememberedView;
+    prevStackView: RevDateStackView | null;
     downEventTimeStamp: number;
     startedAt: number;
   } | null>(null);
-  const lockedZInspectReturnRef = useRef<RevDateRememberedView | null>(null);
+  const lockedZInspectReturnRef = useRef<{
+    view: RevDateRememberedView;
+    stackView: RevDateStackView | null;
+  } | null>(null);
 
   const [showHighlightMatch, setShowHighlightMatch] = useState<boolean>(() => {
     try {
@@ -701,6 +1804,26 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       return false;
     }
   });
+  const [followMainPage, setFollowMainPage] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(FOLLOW_MAIN_PAGE_STORAGE_KEY);
+      if (saved === null) return true;
+      return saved !== '0' && saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [multiPageScroll, setMultiPageScroll] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(MULTI_PAGE_SCROLL_STORAGE_KEY);
+      return saved === '1' || saved === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const multiPageScrollRef = useRef(multiPageScroll);
+  multiPageScrollRef.current = multiPageScroll;
+
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const [zoomMenuPos, setZoomMenuPos] = useState<{ top: number; left: number }>({
@@ -777,7 +1900,43 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   }, [zoomMenuOpen]);
 
   const targetPage = state.targetPage ?? 1;
+  const targetPageRef = useRef(targetPage);
+  targetPageRef.current = targetPage;
   const cacheTabId = activeDocTabId || 'default';
+
+  const safeNumPages = useMemo(() => {
+    let maxKey = Math.max(1, numPages || 1);
+    for (const k of Object.keys(pageDimensions)) {
+      const n = Number(k);
+      if (Number.isFinite(n) && n > maxKey) maxKey = n;
+    }
+    return maxKey;
+  }, [numPages, pageDimensions]);
+  const clampedMainPage = clamp(Math.round(mainCurrentPage || 1), 1, safeNumPages);
+
+  const [stackResolvedDims, setStackResolvedDims] = useState<
+    Record<number, { width: number; height: number }>
+  >({});
+  useEffect(() => {
+    setStackResolvedDims({});
+  }, [cacheTabId, pdfDocRevision]);
+
+  const handleStackResolvedDim = useCallback((pNum: number, width: number, height: number) => {
+    setStackResolvedDims((prev) => {
+      const cur = prev[pNum];
+      if (cur && Math.abs(cur.width - width) < 0.5 && Math.abs(cur.height - height) < 0.5) {
+        return prev;
+      }
+      return { ...prev, [pNum]: { width, height } };
+    });
+  }, []);
+
+  const stackMetrics = useMemo(
+    () => buildStackMetrics(safeNumPages, pageDimensions, stackResolvedDims),
+    [safeNumPages, pageDimensions, stackResolvedDims]
+  );
+  const stackMetricsRef = useRef(stackMetrics);
+  stackMetricsRef.current = stackMetrics;
 
   const blueprintInspectScale = useMemo(
     () => computeInspectZoomScale(inspectZoomSettings.blueprint12ptPx),
@@ -808,11 +1967,11 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   });
 
   useEffect(() => {
-    const dim = pageDimensions[targetPage] || pageDimensions[1];
+    const dim = stackResolvedDims[targetPage] || pageDimensions[targetPage] || pageDimensions[1];
     if (dim && dim.width > 0 && dim.height > 0) {
       setResolvedPageDim({ width: dim.width, height: dim.height });
     }
-  }, [pageDimensions, targetPage]);
+  }, [pageDimensions, stackResolvedDims, targetPage]);
 
   // Keep stable ref for parent state updater so no local effect/callback depends on it
   const onUpdateStateRef = useRef(onUpdateState);
@@ -820,6 +1979,11 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
 
   // Keep latest viewport/zoom/data props in a ref for async pipeline and event handlers
   const pendingRememberedViewRef = useRef<RevDateRememberedView | null>(null);
+  const pendingSelfPageUpdateRef = useRef<number | null>(null);
+  const followPreservedViewRef = useRef<{
+    pageNum: number;
+    view: RevDateRememberedView;
+  } | null>(null);
   const latestPropsRef = useRef({
     pdfDoc,
     pdfDocRevision,
@@ -1017,6 +2181,8 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     origHostH: number;
     origPageScreenX: number;
     origPageScreenY: number;
+    origStackCenterScreenX: number;
+    origStackTopScreenY: number;
     renderedPageW: number;
     renderedPageH: number;
     zoom: number;
@@ -1160,6 +2326,37 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     ) => {
       const nextHostW = Math.max(1, d.origHostW + (nextBounds.width - d.orig.width));
       const nextHostH = Math.max(1, d.origHostH + (nextBounds.height - d.orig.height));
+
+      hostSizeRef.current = { w: nextHostW, h: nextHostH };
+      setHostSize({ w: nextHostW, h: nextHostH });
+
+      if (multiPageScrollRef.current) {
+        const rawCenterPtX = (nextBounds.x + nextHostW * 0.5 - d.origStackCenterScreenX) / d.zoom;
+        const rawScrollTop = nextBounds.y + HEADER_HEIGHT_PX - d.origStackTopScreenY;
+        const nextStack = clampStackView(
+          { zoom: d.zoom, centerPtX: rawCenterPtX, scrollTop: rawScrollTop },
+          stackMetricsRef.current,
+          nextHostW,
+          nextHostH
+        );
+        stackViewRef.current = nextStack;
+        setStackView(nextStack);
+        const derived = stackViewToSingleView({
+          metrics: stackMetricsRef.current,
+          stack: nextStack,
+          hostH: nextHostH,
+        });
+        viewStateRef.current = derived.view;
+        setViewState(derived.view);
+        if (derived.pageNum !== targetPageRef.current) {
+          pendingSelfPageUpdateRef.current = derived.pageNum;
+          onUpdateStateRef.current((prev) =>
+            prev.targetPage === derived.pageNum ? prev : { ...prev, targetPage: derived.pageNum }
+          );
+        }
+        return derived.view;
+      }
+
       const renderedW = Math.max(1, d.renderedPageW);
       const renderedH = Math.max(1, d.renderedPageH);
 
@@ -1181,8 +2378,6 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         normCenterY: clamp(rawNormY, minNormY, maxNormY),
       };
 
-      hostSizeRef.current = { w: nextHostW, h: nextHostH };
-      setHostSize({ w: nextHostW, h: nextHostH });
       viewStateRef.current = nextView;
       setViewState(nextView);
       return nextView;
@@ -1285,13 +2480,17 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     stopPanAnimation();
     const orig = { ...activeBounds };
     const curView = viewStateRef.current;
+    const curStack = stackViewRef.current;
+    const activeZoom = multiPageScrollRef.current ? curStack.zoom : curView.zoom;
     const origHostW = Math.max(1, hostSizeRef.current.w);
     const origHostH = Math.max(1, hostSizeRef.current.h);
-    const renderedPageW = Math.max(1, resolvedPageDim.width * curView.zoom);
-    const renderedPageH = Math.max(1, resolvedPageDim.height * curView.zoom);
+    const renderedPageW = Math.max(1, resolvedPageDim.width * activeZoom);
+    const renderedPageH = Math.max(1, resolvedPageDim.height * activeZoom);
     const origPageScreenX = orig.x + (origHostW * 0.5 - curView.normCenterX * renderedPageW);
     const origPageScreenY =
       orig.y + HEADER_HEIGHT_PX + (origHostH * 0.5 - curView.normCenterY * renderedPageH);
+    const origStackCenterScreenX = orig.x + origHostW * 0.5 - curStack.centerPtX * activeZoom;
+    const origStackTopScreenY = orig.y + HEADER_HEIGHT_PX - curStack.scrollTop;
 
     resizeDragRef.current = {
       dir,
@@ -1303,9 +2502,11 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       origHostH,
       origPageScreenX,
       origPageScreenY,
+      origStackCenterScreenX,
+      origStackTopScreenY,
       renderedPageW,
       renderedPageH,
-      zoom: curView.zoom,
+      zoom: activeZoom,
     };
     latestResizeRef.current = orig;
     setIsResizing(true);
@@ -1328,6 +2529,18 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   });
   const hostSizeRef = useRef(hostSize);
   hostSizeRef.current = hostSize;
+
+  const [stackView, setStackView] = useState<RevDateStackView>(() =>
+    singleViewToStackView({
+      metrics: stackMetrics,
+      pageNum: targetPage,
+      view: viewState,
+      hostW: Math.max(120, activeBounds.width),
+      hostH: Math.max(120, activeBounds.height - HEADER_HEIGHT_PX),
+    })
+  );
+  const stackViewRef = useRef<RevDateStackView>(stackView);
+  stackViewRef.current = stackView;
 
   useEffect(() => {
     const el = canvasHostRef.current;
@@ -1352,6 +2565,22 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   const [activeHighlightMatch, setActiveHighlightMatch] = useState<RevDateKeywordMatch | null>(
     null
   );
+  const [highlightMatchesByPage, setHighlightMatchesByPage] = useState<
+    Record<string, RevDateKeywordMatch | null>
+  >({});
+  const handleResolveHighlightMatch = useCallback(
+    (pageKey: string, match: RevDateKeywordMatch | null) => {
+      setHighlightMatchesByPage((prev) => {
+        if (prev[pageKey] === match) return prev;
+        return { ...prev, [pageKey]: match };
+      });
+    },
+    []
+  );
+  useEffect(() => {
+    setHighlightMatchesByPage({});
+  }, [cacheTabId, pdfDocRevision]);
+
   const [pendingOcrJump, setPendingOcrJump] = useState<{
     match: RevDateKeywordMatch;
     targetCenter: { normCenterX: number; normCenterY: number };
@@ -1375,6 +2604,20 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   const [hiResRegion, setHiResRegion] = useState<HiResRegionMeta | null>(null);
   const hiResRegionRef = useRef<HiResRegionMeta | null>(null);
   hiResRegionRef.current = hiResRegion;
+
+  const loadingStackPagesRef = useRef<Set<number>>(new Set());
+  const handleStackPageLoadingChange = useCallback((pageNum: number, loading: boolean) => {
+    if (!multiPageScrollRef.current) return;
+    if (loading) {
+      loadingStackPagesRef.current.add(pageNum);
+    } else {
+      loadingStackPagesRef.current.delete(pageNum);
+    }
+    const nextLoading = loadingStackPagesRef.current.has(targetPageRef.current)
+      ? targetPageRef.current
+      : loadingStackPagesRef.current.values().next().value ?? null;
+    latestPropsRef.current.onLoadingPageChange(nextLoading);
+  }, []);
 
   const stopPanAnimation = useCallback(() => {
     if (panAnimRafRef.current !== null) {
@@ -1437,6 +2680,107 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     [clearWheelPersistTimer, persistRememberedView]
   );
 
+  const [singlePageSyncNonce, setSinglePageSyncNonce] = useState(0);
+
+  const jumpToFollowMainPage = useCallback((nextPage: number) => {
+    stopPanAnimation();
+    clearWheelPersistTimer();
+    activeZInspectRef.current = null;
+    lockedZInspectReturnRef.current = null;
+    setPendingOcrJump(null);
+
+    const metrics = stackMetricsRef.current;
+    const clampedPage = clamp(Math.round(nextPage || 1), 1, metrics.numPages);
+    const hostW = Math.max(120, hostSizeRef.current.w);
+    const hostH = Math.max(120, hostSizeRef.current.h);
+
+    const liveView: RevDateRememberedView = multiPageScrollRef.current
+      ? stackViewToSingleView({
+          metrics,
+          stack: stackViewRef.current,
+          hostH,
+        }).view
+      : { ...viewStateRef.current };
+
+    const preservedView: RevDateRememberedView = {
+      zoom: clamp(liveView.zoom, MIN_ZOOM, MAX_ZOOM),
+      normCenterX: clamp(liveView.normCenterX, 0, 1),
+      normCenterY: clamp(liveView.normCenterY, 0, 1),
+    };
+
+    const rounded: RevDateRememberedView = {
+      zoom: Math.round(preservedView.zoom * 10000) / 10000,
+      normCenterX: Math.round(preservedView.normCenterX * 100000) / 100000,
+      normCenterY: Math.round(preservedView.normCenterY * 100000) / 100000,
+    };
+
+    viewStateRef.current = preservedView;
+    setViewState(preservedView);
+
+    if (multiPageScrollRef.current) {
+      const nextStack = singleViewToStackView({
+        metrics,
+        pageNum: clampedPage,
+        view: preservedView,
+        hostW,
+        hostH,
+      });
+      stackViewRef.current = nextStack;
+      setStackView(nextStack);
+    }
+
+    followPreservedViewRef.current = { pageNum: clampedPage, view: preservedView };
+    pendingRememberedViewRef.current = rounded;
+    latestPropsRef.current.rememberedView = rounded;
+
+    onUpdateStateRef.current((prev) => ({
+      ...prev,
+      targetPage: clampedPage,
+      rememberedView: rounded,
+    }));
+  }, [clearWheelPersistTimer, stopPanAnimation]);
+
+  // One-way sync from mainCurrentPage -> RevisionDateModal (never reacts to manual scrolls inside modal)
+  const prevMainPageRef = useRef<{ tabId: string | null; page: number }>({
+    tabId: activeDocTabId,
+    page: clampedMainPage,
+  });
+
+  useEffect(() => {
+    if (prevMainPageRef.current.tabId !== activeDocTabId || !state.open) {
+      prevMainPageRef.current = { tabId: activeDocTabId, page: clampedMainPage };
+      return;
+    }
+    if (prevMainPageRef.current.page === clampedMainPage) {
+      return;
+    }
+    prevMainPageRef.current.page = clampedMainPage;
+    if (!followMainPage) {
+      return;
+    }
+    jumpToFollowMainPage(clampedMainPage);
+  }, [state.open, activeDocTabId, clampedMainPage, followMainPage, jumpToFollowMainPage]);
+
+  const toggleFollowMainPage = useCallback(() => {
+    setFollowMainPage((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(FOLLOW_MAIN_PAGE_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      if (next && state.open) {
+        prevMainPageRef.current = { tabId: activeDocTabId, page: clampedMainPage };
+        if (targetPageRef.current !== clampedMainPage) {
+          window.queueMicrotask(() => {
+            jumpToFollowMainPage(clampedMainPage);
+          });
+        }
+      }
+      return next;
+    });
+  }, [state.open, activeDocTabId, clampedMainPage, jumpToFollowMainPage]);
+
   const smoothPanTo = useCallback(
     (target: { normCenterX: number; normCenterY: number }, saveToMemory = false) => {
       stopPanAnimation();
@@ -1453,11 +2797,26 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         const eased = 1 - Math.pow(1 - t, 3);
         const curX = startX + (endX - startX) * eased;
         const curY = startY + (endY - startY) * eased;
-        setViewState((prev) => ({
-          ...prev,
+        const curView: RevDateRememberedView = {
+          zoom: viewStateRef.current.zoom,
           normCenterX: curX,
           normCenterY: curY,
-        }));
+        };
+        viewStateRef.current = curView;
+        setViewState(curView);
+
+        if (multiPageScrollRef.current) {
+          const nextStack = singleViewToStackView({
+            metrics: stackMetricsRef.current,
+            pageNum: targetPageRef.current,
+            view: curView,
+            hostW: Math.max(120, hostSizeRef.current.w),
+            hostH: Math.max(120, hostSizeRef.current.h),
+          });
+          stackViewRef.current = nextStack;
+          setStackView(nextStack);
+        }
+
         if (t < 1) {
           panAnimRafRef.current = window.requestAnimationFrame(step);
         } else {
@@ -1506,18 +2865,18 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     ctx.drawImage(src, 0, 0);
   }, []);
 
-  // Re-paint when restoring from minimized state or when hi-res overlay mounts
+  // Re-paint when restoring from minimized state or when switching back to single-page mode
   useEffect(() => {
-    if (state.open && !state.isMinimized && isPageRendered) {
+    if (state.open && !state.isMinimized && !multiPageScroll && isPageRendered) {
       paintDisplayCanvasFromBacking();
     }
-  }, [state.open, state.isMinimized, isPageRendered, paintDisplayCanvasFromBacking]);
+  }, [state.open, state.isMinimized, multiPageScroll, isPageRendered, paintDisplayCanvasFromBacking]);
 
   useLayoutEffect(() => {
-    if (state.open && !state.isMinimized && isPageRendered && hiResRegion) {
+    if (state.open && !state.isMinimized && !multiPageScroll && isPageRendered && hiResRegion) {
       paintHiResCanvasFromBacking();
     }
-  }, [state.open, state.isMinimized, isPageRendered, hiResRegion, paintHiResCanvasFromBacking]);
+  }, [state.open, state.isMinimized, multiPageScroll, isPageRendered, hiResRegion, paintHiResCanvasFromBacking]);
 
   // Helper: compute backing scale targets matching PdfPageCanvas L1 units
   const computeBackingScaleTargets = useCallback(
@@ -2010,11 +3369,13 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   );
 
   // =========================================================================
-  // Progressive 4-Step Loading Pipeline — Runs ONLY when (open, activeDocTabId, targetPage) changes
+  // Progressive 4-Step Loading Pipeline — Runs ONLY when (open, activeDocTabId, targetPage, singlePageSyncNonce) changes
   // =========================================================================
   useEffect(() => {
     if (!state.open || state.targetPage === null || !activeDocTabId) {
       lastLoadedKeyRef.current = null;
+      pendingSelfPageUpdateRef.current = null;
+      followPreservedViewRef.current = null;
       requestIdRef.current += 1;
       activeAbortRef.current?.abort();
       activeAbortRef.current = null;
@@ -2032,7 +3393,13 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       return;
     }
 
-    const loadKey = `${activeDocTabId}:${state.targetPage}`;
+    const loadKey = `${activeDocTabId}:${state.targetPage}:${singlePageSyncNonce}`;
+    if (pendingSelfPageUpdateRef.current === state.targetPage) {
+      pendingSelfPageUpdateRef.current = null;
+      lastLoadedKeyRef.current = loadKey;
+      return;
+    }
+
     if (lastLoadedKeyRef.current === loadKey) {
       // Already loaded/loading this exact (tabId, targetPage) — never re-run on unrelated re-renders
       return;
@@ -2058,12 +3425,18 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     const revisionAtStart = latestPropsRef.current.pdfDocRevision;
     const isCancelled = () => requestIdRef.current !== myReqId || abortCtrl.signal.aborted;
 
+    const followOverride =
+      followPreservedViewRef.current && followPreservedViewRef.current.pageNum === pageNum
+        ? followPreservedViewRef.current
+        : null;
+    followPreservedViewRef.current = null;
+
     const knownDimAtStart =
       latestPropsRef.current.pageDimensions[pageNum] ||
       latestPropsRef.current.pageDimensions[1];
     const initialPageW = Math.max(1, knownDimAtStart?.width || 2592);
     const initialPageH = Math.max(1, knownDimAtStart?.height || 1728);
-    const rememberedAtStart = latestPropsRef.current.rememberedView;
+    const rememberedAtStart = followOverride?.view ?? latestPropsRef.current.rememberedView;
     const initialTargetZoom =
       rememberedAtStart?.zoom ?? computeInitialZoom(initialPageW);
 
@@ -2083,18 +3456,23 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     setActiveHighlightMatch(null);
     setIsScanningTitleBlock(false);
 
-    const immediateCacheHit = tryPaintFromSharedL1CacheSync(
-      tabId,
-      revisionAtStart,
-      pageNum,
-      initialPageW,
-      initialPageH,
-      initialTargetZoom
-    );
+    const isMultiStackActive = multiPageScrollRef.current;
+    const immediateCacheHit = isMultiStackActive
+      ? true
+      : tryPaintFromSharedL1CacheSync(
+          tabId,
+          revisionAtStart,
+          pageNum,
+          initialPageW,
+          initialPageH,
+          initialTargetZoom
+        );
 
     if (immediateCacheHit) {
       setIsPageRendered(true);
-      latestPropsRef.current.onLoadingPageChange(null);
+      if (!isMultiStackActive) {
+        latestPropsRef.current.onLoadingPageChange(null);
+      }
     } else {
       setIsPageRendered(false);
       latestPropsRef.current.onLoadingPageChange(pageNum);
@@ -2114,6 +3492,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               pageW = vp1.width;
               pageH = vp1.height;
               setResolvedPageDim({ width: pageW, height: pageH });
+              handleStackResolvedDim(pageNum, pageW, pageH);
             }
           } catch {
             // keep fallback dimensions
@@ -2132,11 +3511,11 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         const vpW = Math.max(120, hostSizeRef.current.w);
         const vpH = Math.max(120, hostSizeRef.current.h);
 
-        // Step 2 (~5-15ms Fast Search, ONLY when no remembered pan/zoom exists yet)
+        // Step 2 (~5-15ms Fast Search, ONLY when no remembered pan/zoom or follow-override exists yet)
         let fastMatch: RevDateKeywordMatch | null = null;
         const pageOcrAtStart = latestPropsRef.current.ocrBlocksByPage[pageNum] || [];
 
-        if (!remembered) {
+        if (!remembered && !followOverride) {
           fastMatch = await runFastRevDateBackgroundSearchWordLevel({
             tabId,
             revision: revisionAtStart,
@@ -2149,6 +3528,27 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
             isCancelled,
           });
           if (isCancelled()) return;
+        } else if (followOverride) {
+          // Resolve highlight synchronously from already-cached text/OCR only (never run OCR or change framing)
+          const cachedNative = getPageUniversalData(tabId, revisionAtStart, pageNum) ?? null;
+          if (pageOcrAtStart.length > 0 || (cachedNative && !cachedNative.isTitleBlockOnly)) {
+            const cachedMatch = findKeywordMatchFromDataOnly({
+              tabId,
+              revision: revisionAtStart,
+              pageNumber: pageNum,
+              pageW,
+              pageH,
+              cachedOcrBlocks: pageOcrAtStart,
+              pageData: cachedNative,
+            });
+            if (cachedMatch) {
+              setActiveHighlightMatch(cachedMatch);
+              const pageKey = `${tabId}:${revisionAtStart}:${pageNum}`;
+              setHighlightMatchesByPage((prev) =>
+                prev[pageKey] === cachedMatch ? prev : { ...prev, [pageKey]: cachedMatch }
+              );
+            }
+          }
         }
 
         // Compute initial framing
@@ -2168,6 +3568,10 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
             zoom: targetZoom,
           });
           setActiveHighlightMatch(fastMatch);
+          const pageKey = `${tabId}:${revisionAtStart}:${pageNum}`;
+          setHighlightMatchesByPage((prev) =>
+            prev[pageKey] === fastMatch ? prev : { ...prev, [pageKey]: fastMatch }
+          );
         } else {
           initialCenter = computeFallbackFramingCenter({
             region,
@@ -2185,36 +3589,49 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
           };
           viewStateRef.current = nextInitView;
           setViewState(nextInitView);
-        }
-
-        // Step 3: Render Page (skip if immediate L1 cache hit already painted!) & Clear Button Spinner
-        if (!immediateCacheHit) {
-          const ok = await renderPageIntoBackingCanvas({
-            reqId: myReqId,
-            tabId,
-            revision: revisionAtStart,
-            pageNum,
-            pageW,
-            pageH,
-            desiredCssScale: targetZoom,
-            signal: abortCtrl.signal,
-          });
-
-          if (isCancelled()) return;
-
-          if (ok) {
-            setIsPageRendered(true);
-          } else {
-            setRenderError('Unable to render page preview.');
+          if (multiPageScrollRef.current) {
+            const nextStack = singleViewToStackView({
+              metrics: stackMetricsRef.current,
+              pageNum,
+              view: nextInitView,
+              hostW: vpW,
+              hostH: vpH,
+            });
+            stackViewRef.current = nextStack;
+            setStackView(nextStack);
           }
-          latestPropsRef.current.onLoadingPageChange(null);
-        } else {
-          // Ensure display canvas has the backing bitmap painted after React renders
-          paintDisplayCanvasFromBacking();
         }
 
-        // Step 4: Cropped Accurate OCR (ONLY if no remembered view, no fast-search match, AND page has no cached ocrBlocks)
-        if (!remembered && !fastMatch && pageOcrAtStart.length === 0) {
+        // Step 3: Render Page in single-page mode (multi-page stack pages render per-item)
+        if (!isMultiStackActive) {
+          if (!immediateCacheHit) {
+            const ok = await renderPageIntoBackingCanvas({
+              reqId: myReqId,
+              tabId,
+              revision: revisionAtStart,
+              pageNum,
+              pageW,
+              pageH,
+              desiredCssScale: targetZoom,
+              signal: abortCtrl.signal,
+            });
+
+            if (isCancelled()) return;
+
+            if (ok) {
+              setIsPageRendered(true);
+            } else {
+              setRenderError('Unable to render page preview.');
+            }
+            latestPropsRef.current.onLoadingPageChange(null);
+          } else {
+            // Ensure display canvas has the backing bitmap painted after React renders
+            paintDisplayCanvasFromBacking();
+          }
+        }
+
+        // Step 4: Cropped Accurate OCR (ONLY if no remembered view, no follow-override, no fast-search match, AND page has no cached ocrBlocks)
+        if (!remembered && !followOverride && !fastMatch && pageOcrAtStart.length === 0) {
           setIsScanningTitleBlock(true);
           try {
             const rectPt = {
@@ -2270,7 +3687,9 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                 pageH
               );
               if (ocrMatch && !isCancelled()) {
-                const curZoom = viewStateRef.current.zoom;
+                const curZoom = multiPageScrollRef.current
+                  ? stackViewRef.current.zoom
+                  : viewStateRef.current.zoom;
                 const targetCenter = computeModalMatchFramingCenter({
                   match: ocrMatch,
                   region,
@@ -2280,6 +3699,10 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                   zoom: curZoom,
                 });
                 setActiveHighlightMatch(ocrMatch);
+                const pageKey = `${tabId}:${revisionAtStart}:${pageNum}`;
+                setHighlightMatchesByPage((prev) =>
+                  prev[pageKey] === ocrMatch ? prev : { ...prev, [pageKey]: ocrMatch }
+                );
 
                 if (!userInteractedForRequestRef.current) {
                   // Smoothly pan to frame the match since user hasn't manually moved the view yet
@@ -2314,7 +3737,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
 
     void runPipeline();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.open, activeDocTabId, state.targetPage]);
+  }, [state.open, activeDocTabId, state.targetPage, singlePageSyncNonce]);
 
   // Clean up timers, abort controllers, animations & card spinner ONLY on unmount
   useEffect(() => {
@@ -2346,10 +3769,24 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     };
   }, [stopPanAnimation, persistRememberedView]);
 
-  // Debounced sharp re-render across ALL zoom levels (up to 3200%) & panning at high zoom.
+  // Keep stackView clamped when host container resizes in Multi-page scroll mode
+  useEffect(() => {
+    if (!multiPageScroll || !state.open || state.isMinimized || isResizing) return;
+    const clamped = clampStackView(stackViewRef.current, stackMetrics, hostSize.w, hostSize.h);
+    if (
+      Math.abs(clamped.scrollTop - stackViewRef.current.scrollTop) > 0.5 ||
+      Math.abs(clamped.centerPtX - stackViewRef.current.centerPtX) > 0.01
+    ) {
+      stackViewRef.current = clamped;
+      setStackView(clamped);
+    }
+  }, [multiPageScroll, state.open, state.isMinimized, isResizing, stackMetrics, hostSize.w, hostSize.h]);
+
+  // Debounced sharp re-render across ALL zoom levels (up to 3200%) & panning at high zoom (single-page mode).
   // Full-page base stays visible underneath for zero-flash transitions; crisp clipped region swaps atomically.
   useEffect(() => {
     if (
+      multiPageScroll ||
       !state.open ||
       state.isMinimized ||
       !isPageRendered ||
@@ -2466,6 +3903,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     }, 150);
     return () => window.clearTimeout(timer);
   }, [
+    multiPageScroll,
     state.open,
     state.isMinimized,
     state.targetPage,
@@ -2483,7 +3921,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   ]);
 
   // =========================================================================
-  // Independent Drag-to-Pan & Wheel/Button Zoom Handlers (100% Local During Interaction)
+  // Independent Drag-to-Pan & Wheel/Button Zoom Handlers (Single-Page & Multi-Page Stack)
   // =========================================================================
   const panDragRef = useRef<{
     pointerId: number;
@@ -2491,9 +3929,99 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     startY: number;
     origCenterX: number;
     origCenterY: number;
+    origCenterPtX: number;
+    origScrollTop: number;
     didMove: boolean;
   } | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+
+  const commitStackViewChange = useCallback(
+    (nextStack: RevDateStackView, schedulePersist = true, delayMs = 240) => {
+      stackViewRef.current = nextStack;
+      setStackView(nextStack);
+      const derived = stackViewToSingleView({
+        metrics: stackMetricsRef.current,
+        stack: nextStack,
+        hostH: Math.max(120, hostSizeRef.current.h),
+      });
+      viewStateRef.current = derived.view;
+      setViewState(derived.view);
+      if (derived.pageNum !== targetPageRef.current) {
+        pendingSelfPageUpdateRef.current = derived.pageNum;
+        onUpdateStateRef.current((prev) =>
+          prev.targetPage === derived.pageNum ? prev : { ...prev, targetPage: derived.pageNum }
+        );
+      }
+      if (schedulePersist) {
+        scheduleDebouncedPersistView(derived.view, delayMs);
+      }
+    },
+    [scheduleDebouncedPersistView]
+  );
+
+  const toggleMultiPageScroll = useCallback(() => {
+    stopPanAnimation();
+    clearWheelPersistTimer();
+    activeZInspectRef.current = null;
+    lockedZInspectReturnRef.current = null;
+    loadingStackPagesRef.current.clear();
+
+    const next = !multiPageScrollRef.current;
+    multiPageScrollRef.current = next;
+    try {
+      window.localStorage.setItem(MULTI_PAGE_SCROLL_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+
+    const hostW = Math.max(120, hostSizeRef.current.w);
+    const hostH = Math.max(120, hostSizeRef.current.h);
+    const metrics = stackMetricsRef.current;
+
+    if (next) {
+      const curPage = targetPageRef.current;
+      const curView = viewStateRef.current;
+      const nextStack = singleViewToStackView({
+        metrics,
+        pageNum: curPage,
+        view: curView,
+        hostW,
+        hostH,
+      });
+      stackViewRef.current = nextStack;
+      setStackView(nextStack);
+      if (activeHighlightMatch) {
+        const pKey = `${cacheTabId}:${latestPropsRef.current.pdfDocRevision}:${curPage}`;
+        setHighlightMatchesByPage((prev) =>
+          prev[pKey] !== undefined ? prev : { ...prev, [pKey]: activeHighlightMatch }
+        );
+      }
+      setIsPageRendered(true);
+      latestPropsRef.current.onLoadingPageChange(null);
+    } else {
+      const { pageNum, view } = stackViewToSingleView({
+        metrics,
+        stack: stackViewRef.current,
+        hostH,
+      });
+      viewStateRef.current = view;
+      setViewState(view);
+      const pageW = metrics.pageWidths[pageNum - 1];
+      const pageH = metrics.pageHeights[pageNum - 1];
+      setResolvedPageDim({ width: pageW, height: pageH });
+      followPreservedViewRef.current = { pageNum, view };
+      lastLoadedKeyRef.current = null;
+      setSinglePageSyncNonce((n) => n + 1);
+      if (pageNum !== targetPageRef.current) {
+        onUpdateStateRef.current((prev) => ({
+          ...prev,
+          targetPage: pageNum,
+        }));
+      }
+    }
+
+    setMultiPageScroll(next);
+  }, [activeHighlightMatch, cacheTabId, clearWheelPersistTimer, stopPanAnimation]);
 
   const handleCanvasPointerEnter = (e: React.PointerEvent<HTMLDivElement>) => {
     canvasCursorRef.current = {
@@ -2530,6 +4058,8 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       startY: e.clientY,
       origCenterX: viewStateRef.current.normCenterX,
       origCenterY: viewStateRef.current.normCenterY,
+      origCenterPtX: stackViewRef.current.centerPtX,
+      origScrollTop: stackViewRef.current.scrollTop,
       didMove: false,
     };
     setIsPanning(true);
@@ -2551,6 +4081,23 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       activeZInspectRef.current = null;
       lockedZInspectReturnRef.current = null;
     }
+
+    if (multiPageScrollRef.current) {
+      const curStack = stackViewRef.current;
+      const nextStack = clampStackView(
+        {
+          zoom: curStack.zoom,
+          centerPtX: drag.origCenterPtX - dx / Math.max(MIN_ZOOM, curStack.zoom),
+          scrollTop: drag.origScrollTop - dy,
+        },
+        stackMetricsRef.current,
+        Math.max(120, hostSizeRef.current.w),
+        Math.max(120, hostSizeRef.current.h)
+      );
+      commitStackViewChange(nextStack, false);
+      return;
+    }
+
     const renderedW = Math.max(1, resolvedPageDim.width * viewStateRef.current.zoom);
     const renderedH = Math.max(1, resolvedPageDim.height * viewStateRef.current.zoom);
     const nextX = clamp(drag.origCenterX - dx / renderedW, 0, 1);
@@ -2599,6 +4146,69 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       userInteractedForRequestRef.current = true;
       activeZInspectRef.current = null;
       lockedZInspectReturnRef.current = null;
+
+      if (multiPageScrollRef.current) {
+        const curStack = stackViewRef.current;
+        const metrics = stackMetricsRef.current;
+        const hostW = Math.max(120, hostSizeRef.current.w);
+        const hostH = Math.max(120, hostSizeRef.current.h);
+
+        if (e.ctrlKey || e.metaKey) {
+          const nextZoom = computeWheelZoomScale(curStack.zoom, e.deltaY, MIN_ZOOM, MAX_ZOOM);
+          if (Math.abs(nextZoom - curStack.zoom) < 0.0005) return;
+
+          const rect = host.getBoundingClientRect();
+          const cursorOffX = e.clientX - (rect.left + rect.width * 0.5);
+          const cursorOffY = e.clientY - rect.top;
+          const ptX = curStack.centerPtX + cursorOffX / curStack.zoom;
+          const nextCenterPtX = ptX - cursorOffX / nextZoom;
+
+          const stackY = curStack.scrollTop + cursorOffY;
+          const anchorP = findPageAtStackY(metrics, stackY, curStack.zoom);
+          const anchorTop = getPageTopCss(metrics, anchorP, curStack.zoom);
+          const anchorH = Math.max(1, metrics.pageHeights[anchorP - 1] * curStack.zoom);
+          const normY = (stackY - anchorTop) / anchorH;
+          const nextAnchorTop = getPageTopCss(metrics, anchorP, nextZoom);
+          const nextAnchorH = metrics.pageHeights[anchorP - 1] * nextZoom;
+          const nextScrollTop = nextAnchorTop + normY * nextAnchorH - cursorOffY;
+
+          const nextStack = clampStackView(
+            { zoom: nextZoom, centerPtX: nextCenterPtX, scrollTop: nextScrollTop },
+            metrics,
+            hostW,
+            hostH
+          );
+          setModalZoomMode('custom');
+          commitStackViewChange(nextStack, true, 240);
+          return;
+        }
+
+        const unitScale =
+          e.deltaMode === 1 ? 28 : e.deltaMode === 2 ? Math.max(200, hostH) : 1;
+        const rawDx = e.deltaX * unitScale;
+        const rawDy = e.deltaY * unitScale;
+        const panDx = e.shiftKey && e.deltaX === 0 ? rawDy : rawDx;
+        const panDy = e.shiftKey && e.deltaX === 0 ? 0 : rawDy;
+
+        const nextStack = clampStackView(
+          {
+            zoom: curStack.zoom,
+            centerPtX: curStack.centerPtX + panDx / curStack.zoom,
+            scrollTop: curStack.scrollTop + panDy,
+          },
+          metrics,
+          hostW,
+          hostH
+        );
+        if (
+          Math.abs(nextStack.centerPtX - curStack.centerPtX) < 0.001 &&
+          Math.abs(nextStack.scrollTop - curStack.scrollTop) < 0.05
+        ) {
+          return;
+        }
+        commitStackViewChange(nextStack, true, 240);
+        return;
+      }
 
       const cur = viewStateRef.current;
 
@@ -2665,6 +4275,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     resolvedPageDim.height,
     stopPanAnimation,
     scheduleDebouncedPersistView,
+    commitStackViewChange,
   ]);
 
   const applyButtonZoom = useCallback(
@@ -2674,16 +4285,41 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       activeZInspectRef.current = null;
       lockedZInspectReturnRef.current = null;
       const nextZoom = clamp(nextZoomRaw, MIN_ZOOM, MAX_ZOOM);
+      setModalZoomMode(mode);
+
+      if (multiPageScrollRef.current) {
+        const hostW = Math.max(120, hostSizeRef.current.w);
+        const hostH = Math.max(120, hostSizeRef.current.h);
+        const metrics = stackMetricsRef.current;
+        const { pageNum, view } = stackViewToSingleView({
+          metrics,
+          stack: stackViewRef.current,
+          hostH,
+        });
+        const nextView: RevDateRememberedView = {
+          ...view,
+          zoom: nextZoom,
+        };
+        const nextStack = singleViewToStackView({
+          metrics,
+          pageNum,
+          view: nextView,
+          hostW,
+          hostH,
+        });
+        commitStackViewChange(nextStack, true, 180);
+        return;
+      }
+
       const nextView: RevDateRememberedView = {
         ...viewStateRef.current,
         zoom: nextZoom,
       };
-      setModalZoomMode(mode);
       viewStateRef.current = nextView;
       setViewState(nextView);
       scheduleDebouncedPersistView(nextView, 180);
     },
-    [stopPanAnimation, scheduleDebouncedPersistView]
+    [stopPanAnimation, scheduleDebouncedPersistView, commitStackViewChange]
   );
 
   const applyModalZoomAction = useCallback(
@@ -2695,10 +4331,20 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
 
       const hostW = Math.max(60, hostSizeRef.current.w);
       const hostH = Math.max(60, hostSizeRef.current.h);
-      const pageW = Math.max(1, resolvedPageDim.width);
-      const pageH = Math.max(1, resolvedPageDim.height);
+      const metrics = stackMetricsRef.current;
+      const curPage = targetPageRef.current;
+      const pageW = Math.max(
+        1,
+        multiPageScrollRef.current ? metrics.pageWidths[curPage - 1] : resolvedPageDim.width
+      );
+      const pageH = Math.max(
+        1,
+        multiPageScrollRef.current ? metrics.pageHeights[curPage - 1] : resolvedPageDim.height
+      );
       const pad = 16;
-      const cur = viewStateRef.current;
+      const cur = multiPageScrollRef.current
+        ? stackViewToSingleView({ metrics, stack: stackViewRef.current, hostH }).view
+        : viewStateRef.current;
 
       let nextZoom = cur.zoom;
       let nextCenterX = cur.normCenterX;
@@ -2718,7 +4364,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         const region = resolveTitleBlockSearchRegion(
           cacheTabId,
           latestPropsRef.current.pdfDocRevision,
-          targetPage,
+          curPage,
           pageW,
           pageH
         );
@@ -2734,17 +4380,30 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         normCenterY: nextCenterY,
       };
       setModalZoomMode(action);
+
+      if (multiPageScrollRef.current) {
+        const nextStack = singleViewToStackView({
+          metrics,
+          pageNum: curPage,
+          view: nextView,
+          hostW,
+          hostH,
+        });
+        commitStackViewChange(nextStack, true, 180);
+        return;
+      }
+
       viewStateRef.current = nextView;
       setViewState(nextView);
       scheduleDebouncedPersistView(nextView, 180);
     },
     [
       cacheTabId,
-      targetPage,
       resolvedPageDim.width,
       resolvedPageDim.height,
       stopPanAnimation,
       scheduleDebouncedPersistView,
+      commitStackViewChange,
     ]
   );
 
@@ -2768,34 +4427,54 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       const nextHostW = Math.max(1, origHostW + (targetBounds.width - origBounds.width));
       const nextHostH = Math.max(1, origHostH + (targetBounds.height - origBounds.height));
 
-      const renderedW = Math.max(1, resolvedPageDim.width * curView.zoom);
-      const renderedH = Math.max(1, resolvedPageDim.height * curView.zoom);
-      const origPageScreenX = origBounds.x + (origHostW * 0.5 - curView.normCenterX * renderedW);
-      const origPageScreenY =
-        origBounds.y + HEADER_HEIGHT_PX + (origHostH * 0.5 - curView.normCenterY * renderedH);
-
-      const rawNormX = (targetBounds.x + nextHostW * 0.5 - origPageScreenX) / renderedW;
-      const rawNormY =
-        (targetBounds.y + HEADER_HEIGHT_PX + nextHostH * 0.5 - origPageScreenY) / renderedH;
-
-      const minVisX = Math.min(48, renderedW, nextHostW);
-      const minVisY = Math.min(48, renderedH, nextHostH);
-      const minNormX = (minVisX - nextHostW * 0.5) / renderedW;
-      const maxNormX = (nextHostW * 0.5 + renderedW - minVisX) / renderedW;
-      const minNormY = (minVisY - nextHostH * 0.5) / renderedH;
-      const maxNormY = (nextHostH * 0.5 + renderedH - minVisY) / renderedH;
-
-      const nextView: RevDateRememberedView = {
-        zoom: curView.zoom,
-        normCenterX: clamp(rawNormX, minNormX, maxNormX),
-        normCenterY: clamp(rawNormY, minNormY, maxNormY),
-      };
       hostSizeRef.current = { w: nextHostW, h: nextHostH };
       setHostSize({ w: nextHostW, h: nextHostH });
-      viewStateRef.current = nextView;
-      setViewState(nextView);
-      if (latestPropsRef.current.rememberedView) {
-        scheduleDebouncedPersistView(nextView, 180);
+
+      if (multiPageScrollRef.current) {
+        const curStack = stackViewRef.current;
+        const origStackCenterScreenX = origBounds.x + origHostW * 0.5 - curStack.centerPtX * curStack.zoom;
+        const origStackTopScreenY = origBounds.y + HEADER_HEIGHT_PX - curStack.scrollTop;
+        const rawCenterPtX = (targetBounds.x + nextHostW * 0.5 - origStackCenterScreenX) / curStack.zoom;
+        const rawScrollTop = targetBounds.y + HEADER_HEIGHT_PX - origStackTopScreenY;
+        const nextStack = clampStackView(
+          { zoom: curStack.zoom, centerPtX: rawCenterPtX, scrollTop: rawScrollTop },
+          stackMetricsRef.current,
+          nextHostW,
+          nextHostH
+        );
+        commitStackViewChange(
+          nextStack,
+          Boolean(latestPropsRef.current.rememberedView),
+          180
+        );
+      } else {
+        const renderedW = Math.max(1, resolvedPageDim.width * curView.zoom);
+        const renderedH = Math.max(1, resolvedPageDim.height * curView.zoom);
+        const origPageScreenX = origBounds.x + (origHostW * 0.5 - curView.normCenterX * renderedW);
+        const origPageScreenY =
+          origBounds.y + HEADER_HEIGHT_PX + (origHostH * 0.5 - curView.normCenterY * renderedH);
+
+        const rawNormX = (targetBounds.x + nextHostW * 0.5 - origPageScreenX) / renderedW;
+        const rawNormY =
+          (targetBounds.y + HEADER_HEIGHT_PX + nextHostH * 0.5 - origPageScreenY) / renderedH;
+
+        const minVisX = Math.min(48, renderedW, nextHostW);
+        const minVisY = Math.min(48, renderedH, nextHostH);
+        const minNormX = (minVisX - nextHostW * 0.5) / renderedW;
+        const maxNormX = (nextHostW * 0.5 + renderedW - minVisX) / renderedW;
+        const minNormY = (minVisY - nextHostH * 0.5) / renderedH;
+        const maxNormY = (nextHostH * 0.5 + renderedH - minVisY) / renderedH;
+
+        const nextView: RevDateRememberedView = {
+          zoom: curView.zoom,
+          normCenterX: clamp(rawNormX, minNormX, maxNormX),
+          normCenterY: clamp(rawNormY, minNormY, maxNormY),
+        };
+        viewStateRef.current = nextView;
+        setViewState(nextView);
+        if (latestPropsRef.current.rememberedView) {
+          scheduleDebouncedPersistView(nextView, 180);
+        }
       }
     }
 
@@ -2816,16 +4495,17 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     resolvedPageDim.height,
     stopPanAnimation,
     scheduleDebouncedPersistView,
+    commitStackViewChange,
   ]);
 
-  // Clear Z inspect return & hover state when switching document/page or closing/minimizing
+  // Clear Z inspect return & hover state when switching document or closing/minimizing
   useEffect(() => {
     activeZInspectRef.current = null;
     lockedZInspectReturnRef.current = null;
     if (!state.open || state.isMinimized) {
       canvasCursorRef.current.inside = false;
     }
-  }, [state.open, state.isMinimized, activeDocTabId, targetPage]);
+  }, [state.open, state.isMinimized, activeDocTabId]);
 
   // Spring-Loaded `Z` Inspect Zoom (Tap <250ms to lock/toggle; Hold >=250ms to peek & restore exact view)
   // Mirrors useViewportZoomAndPan.ts and anchors at live cursor coordinates over canvasHostRef (or center if off-canvas).
@@ -2864,8 +4544,18 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         // Hold-to-peek release (or blur/visibilitychange): restore saved view cleanly
         lockedZInspectReturnRef.current = null;
         clearWheelPersistTimer();
-        viewStateRef.current = saved.prevView;
-        setViewState(saved.prevView);
+        if (multiPageScrollRef.current && saved.prevStackView) {
+          const clamped = clampStackView(
+            saved.prevStackView,
+            stackMetricsRef.current,
+            Math.max(120, hostSizeRef.current.w),
+            Math.max(120, hostSizeRef.current.h)
+          );
+          commitStackViewChange(clamped, false);
+        } else {
+          viewStateRef.current = saved.prevView;
+          setViewState(saved.prevView);
+        }
       } else {
         // Quick tap (<250ms): stay locked at Inspect Zoom and persist view
         scheduleDebouncedPersistView(viewStateRef.current, 180);
@@ -2897,18 +4587,31 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       userInteractedForRequestRef.current = true;
 
       const targetInspectZoom = clamp(blueprintInspectScale, MIN_ZOOM, MAX_ZOOM);
+      const currentZoom = multiPageScrollRef.current
+        ? stackViewRef.current.zoom
+        : viewStateRef.current.zoom;
 
       // If already locked in a toggled Z Inspect state, tapping Z again restores the saved view
       if (
         lockedZInspectReturnRef.current !== null &&
-        Math.abs(viewStateRef.current.zoom - targetInspectZoom) <= 0.01
+        Math.abs(currentZoom - targetInspectZoom) <= 0.01
       ) {
-        const restoreView = lockedZInspectReturnRef.current;
+        const restore = lockedZInspectReturnRef.current;
         lockedZInspectReturnRef.current = null;
         activeZInspectRef.current = null;
-        viewStateRef.current = restoreView;
-        setViewState(restoreView);
-        scheduleDebouncedPersistView(restoreView, 180);
+        if (multiPageScrollRef.current && restore.stackView) {
+          const clamped = clampStackView(
+            restore.stackView,
+            stackMetricsRef.current,
+            Math.max(120, hostSizeRef.current.w),
+            Math.max(120, hostSizeRef.current.h)
+          );
+          commitStackViewChange(clamped, true, 180);
+        } else {
+          viewStateRef.current = restore.view;
+          setViewState(restore.view);
+          scheduleDebouncedPersistView(restore.view, 180);
+        }
         return;
       }
 
@@ -2932,13 +4635,51 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
         }
       }
 
+      if (multiPageScrollRef.current) {
+        const prevStack: RevDateStackView = { ...stackViewRef.current };
+        const prevView: RevDateRememberedView = { ...viewStateRef.current };
+        activeZInspectRef.current = {
+          prevView,
+          prevStackView: prevStack,
+          downEventTimeStamp: e.timeStamp,
+          startedAt: performance.now(),
+        };
+        lockedZInspectReturnRef.current = { view: prevView, stackView: prevStack };
+
+        const metrics = stackMetricsRef.current;
+        const hostW = Math.max(120, hostSizeRef.current.w);
+        const hostH = Math.max(120, hostSizeRef.current.h);
+        const cursorTopY = hostH * 0.5 + cursorOffsetY;
+        const ptX = prevStack.centerPtX + cursorOffsetX / prevStack.zoom;
+        const nextCenterPtX = ptX - cursorOffsetX / targetInspectZoom;
+
+        const stackY = prevStack.scrollTop + cursorTopY;
+        const anchorP = findPageAtStackY(metrics, stackY, prevStack.zoom);
+        const anchorTop = getPageTopCss(metrics, anchorP, prevStack.zoom);
+        const anchorH = Math.max(1, metrics.pageHeights[anchorP - 1] * prevStack.zoom);
+        const normY = (stackY - anchorTop) / anchorH;
+        const nextAnchorTop = getPageTopCss(metrics, anchorP, targetInspectZoom);
+        const nextAnchorH = metrics.pageHeights[anchorP - 1] * targetInspectZoom;
+        const nextScrollTop = nextAnchorTop + normY * nextAnchorH - cursorTopY;
+
+        const nextStack = clampStackView(
+          { zoom: targetInspectZoom, centerPtX: nextCenterPtX, scrollTop: nextScrollTop },
+          metrics,
+          hostW,
+          hostH
+        );
+        commitStackViewChange(nextStack, false);
+        return;
+      }
+
       const prevView: RevDateRememberedView = { ...viewStateRef.current };
       activeZInspectRef.current = {
         prevView,
+        prevStackView: null,
         downEventTimeStamp: e.timeStamp,
         startedAt: performance.now(),
       };
-      lockedZInspectReturnRef.current = prevView;
+      lockedZInspectReturnRef.current = { view: prevView, stackView: null };
 
       const nextView = computeCursorAnchoredNormalizedView({
         curZoom: prevView.zoom,
@@ -3000,6 +4741,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     stopPanAnimation,
     clearWheelPersistTimer,
     scheduleDebouncedPersistView,
+    commitStackViewChange,
   ]);
 
   const handleResetView = useCallback(() => {
@@ -3020,20 +4762,26 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     latestDragPosRef.current = null;
     setDragPreviewPos(null);
 
+    const curPage = targetPageRef.current;
+    const metrics = stackMetricsRef.current;
+    const pageW = Math.max(
+      1,
+      multiPageScrollRef.current ? metrics.pageWidths[curPage - 1] : resolvedPageDim.width
+    );
+    const pageH = Math.max(
+      1,
+      multiPageScrollRef.current ? metrics.pageHeights[curPage - 1] : resolvedPageDim.height
+    );
+
     const region = resolveTitleBlockSearchRegion(
       cacheTabId,
       latestPropsRef.current.pdfDocRevision,
-      targetPage,
-      resolvedPageDim.width,
-      resolvedPageDim.height
+      curPage,
+      pageW,
+      pageH
     );
-    const initZ = computeInitialZoom(resolvedPageDim.width);
-    const defBounds = computeDefaultBounds(
-      resolvedPageDim.width,
-      resolvedPageDim.height,
-      initZ,
-      targetPage
-    );
+    const initZ = computeInitialZoom(pageW);
+    const defBounds = computeDefaultBounds(pageW, pageH, initZ, curPage);
 
     onUpdateStateRef.current((prev) => ({
       ...prev,
@@ -3060,13 +4808,13 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
           region,
           viewportW: vpW,
           viewportH: vpH,
-          pageH: resolvedPageDim.height,
+          pageH,
           zoom: initZ,
         })
       : computeFallbackFramingCenter({
           region,
           viewportH: vpH,
-          pageH: resolvedPageDim.height,
+          pageH,
           zoom: initZ,
         });
 
@@ -3078,17 +4826,29 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     viewStateRef.current = resetView;
     setViewState(resetView);
 
+    if (multiPageScrollRef.current) {
+      const nextStack = singleViewToStackView({
+        metrics,
+        pageNum: curPage,
+        view: resetView,
+        hostW: vpW,
+        hostH: vpH,
+      });
+      stackViewRef.current = nextStack;
+      setStackView(nextStack);
+    }
+
     // If no match was cached yet (e.g. page originally opened with a rememberedView), run fast search so Reset frames any match
     if (!activeHighlightMatch) {
       const resetReqId = requestIdRef.current;
       const revisionAtReset = latestPropsRef.current.pdfDocRevision;
-      const pageOcr = latestPropsRef.current.ocrBlocksByPage[targetPage] || [];
+      const pageOcr = latestPropsRef.current.ocrBlocksByPage[curPage] || [];
       void runFastRevDateBackgroundSearchWordLevel({
         tabId: cacheTabId,
         revision: revisionAtReset,
-        pageNumber: targetPage,
-        pageW: resolvedPageDim.width,
-        pageH: resolvedPageDim.height,
+        pageNumber: curPage,
+        pageW,
+        pageH,
         region,
         cachedOcrBlocks: pageOcr,
         pdfDoc: latestPropsRef.current.pdfDoc,
@@ -3096,27 +4856,44 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
       }).then((foundMatch) => {
         if (!foundMatch || requestIdRef.current !== resetReqId) return;
         setActiveHighlightMatch(foundMatch);
+        const pageKey = `${cacheTabId}:${revisionAtReset}:${curPage}`;
+        setHighlightMatchesByPage((prev) =>
+          prev[pageKey] === foundMatch ? prev : { ...prev, [pageKey]: foundMatch }
+        );
         if (userInteractedForRequestRef.current) return;
+        const curZ = multiPageScrollRef.current
+          ? stackViewRef.current.zoom
+          : viewStateRef.current.zoom;
         const matchCenter = computeModalMatchFramingCenter({
           match: foundMatch,
           region,
           viewportW: vpW,
           viewportH: vpH,
-          pageH: resolvedPageDim.height,
-          zoom: viewStateRef.current.zoom,
+          pageH,
+          zoom: curZ,
         });
         const framedView: RevDateRememberedView = {
-          zoom: viewStateRef.current.zoom,
+          zoom: curZ,
           normCenterX: matchCenter.normCenterX,
           normCenterY: matchCenter.normCenterY,
         };
         viewStateRef.current = framedView;
         setViewState(framedView);
+        if (multiPageScrollRef.current) {
+          const nextStack = singleViewToStackView({
+            metrics: stackMetricsRef.current,
+            pageNum: curPage,
+            view: framedView,
+            hostW: vpW,
+            hostH: vpH,
+          });
+          stackViewRef.current = nextStack;
+          setStackView(nextStack);
+        }
       });
     }
   }, [
     cacheTabId,
-    targetPage,
     resolvedPageDim.width,
     resolvedPageDim.height,
     activeHighlightMatch,
@@ -3127,13 +4904,54 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
     commitCurrentAnchor,
   ]);
 
-  // Rendered page geometry inside the modal canvas host
+  const visibleStackPages = useMemo(() => {
+    if (!multiPageScroll || !state.open || state.isMinimized) return [];
+    const hostW = Math.max(120, hostSize.w);
+    const hostH = Math.max(120, hostSize.h);
+    const { startPage, endPage } = getVisiblePageRange(
+      stackMetrics,
+      stackView.scrollTop,
+      hostH,
+      stackView.zoom,
+      80
+    );
+    const items: Array<{
+      pageNum: number;
+      pageW: number;
+      pageH: number;
+      renderedW: number;
+      renderedH: number;
+      pageLeftPx: number;
+      pageTopPx: number;
+    }> = [];
+    for (let p = startPage; p <= endPage; p++) {
+      const pageW = stackMetrics.pageWidths[p - 1];
+      const pageH = stackMetrics.pageHeights[p - 1];
+      const renderedW = pageW * stackView.zoom;
+      const renderedH = pageH * stackView.zoom;
+      const pageLeftPx = hostW * 0.5 - renderedW * 0.5 - stackView.centerPtX * stackView.zoom;
+      const pageTopPx = getPageTopCss(stackMetrics, p, stackView.zoom) - stackView.scrollTop;
+      items.push({
+        pageNum: p,
+        pageW,
+        pageH,
+        renderedW,
+        renderedH,
+        pageLeftPx,
+        pageTopPx,
+      });
+    }
+    return items;
+  }, [multiPageScroll, state.open, state.isMinimized, hostSize.w, hostSize.h, stackMetrics, stackView]);
+
+  // Rendered page geometry inside the modal canvas host (single-page mode)
   const renderedPageW = resolvedPageDim.width * viewState.zoom;
   const renderedPageH = resolvedPageDim.height * viewState.zoom;
   const pageLeftPx = hostSize.w * 0.5 - viewState.normCenterX * renderedPageW;
   const pageTopPx = hostSize.h * 0.5 - viewState.normCenterY * renderedPageH;
 
-  const zoomPercent = Math.round(viewState.zoom * 100);
+  const activeDisplayZoom = multiPageScroll ? stackView.zoom : viewState.zoom;
+  const zoomPercent = Math.round(activeDisplayZoom * 100);
   const titleLabel = sheetMeta?.sheetNumber
     ? `Rev. Date — ${sheetMeta.sheetNumber}`
     : `Rev. Date — Page ${targetPage}`;
@@ -3205,7 +5023,13 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                   >
                     <button
                       type="button"
-                      onClick={() => applyButtonZoom(viewStateRef.current.zoom / 1.2)}
+                      onClick={() =>
+                        applyButtonZoom(
+                          (multiPageScrollRef.current
+                            ? stackViewRef.current.zoom
+                            : viewStateRef.current.zoom) / 1.2
+                        )
+                      }
                       title="Zoom out"
                       aria-label="Zoom out Revision Date viewport"
                       className="p-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
@@ -3256,7 +5080,13 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                     </button>
                     <button
                       type="button"
-                      onClick={() => applyButtonZoom(viewStateRef.current.zoom * 1.2)}
+                      onClick={() =>
+                        applyButtonZoom(
+                          (multiPageScrollRef.current
+                            ? stackViewRef.current.zoom
+                            : viewStateRef.current.zoom) * 1.2
+                        )
+                      }
                       title="Zoom in"
                       aria-label="Zoom in Revision Date viewport"
                       className="p-1 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
@@ -3689,9 +5519,9 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                     role="dialog"
                     aria-label="Revision Date viewer settings"
                     onPointerDown={(e) => e.stopPropagation()}
-                    className="absolute right-0 top-full mt-1.5 w-56 rounded-lg bg-white border border-slate-300 shadow-xl p-2.5 z-50 text-slate-700 cursor-default"
+                    className="absolute right-0 top-full mt-1.5 w-64 rounded-lg bg-white border border-slate-300 shadow-xl p-2.5 z-50 text-slate-700 cursor-default space-y-1"
                   >
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
                       Viewer Settings
                     </div>
                     <button
@@ -3712,6 +5542,50 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                         <span
                           className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
                             showHighlightMatch ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={followMainPage}
+                      onClick={toggleFollowMainPage}
+                      className="w-full flex items-center justify-between gap-2.5 py-1 px-1 rounded hover:bg-slate-50 transition-colors text-left"
+                    >
+                      <span className="text-xs font-medium text-slate-700">
+                        Follow current page on main view
+                      </span>
+                      <span
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          followMainPage ? 'bg-blue-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                            followMainPage ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={multiPageScroll}
+                      onClick={toggleMultiPageScroll}
+                      className="w-full flex items-center justify-between gap-2.5 py-1 px-1 rounded hover:bg-slate-50 transition-colors text-left"
+                    >
+                      <span className="text-xs font-medium text-slate-700">
+                        Multi-page scroll
+                      </span>
+                      <span
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                          multiPageScroll ? 'bg-blue-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                            multiPageScroll ? 'translate-x-3.5' : 'translate-x-0.5'
                           }`}
                         />
                       </span>
@@ -3834,61 +5708,106 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               }`}
             >
               {/* Rendered PDF Page Canvas Layer */}
-              <div
-                style={{
-                  position: 'absolute',
-                  left: pageLeftPx,
-                  top: pageTopPx,
-                  width: renderedPageW,
-                  height: renderedPageH,
-                }}
-                className="bg-white shadow-md pointer-events-none"
-              >
-                <canvas
-                  ref={displayCanvasRef}
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    display: isPageRendered ? 'block' : 'none',
-                  }}
-                />
-                {/* High-zoom crisp visible-viewport region overlay (zero-flash atomic swap) */}
-                {isPageRendered && hiResRegion && (
-                  <canvas
-                    ref={hiResCanvasRef}
-                    style={{
-                      position: 'absolute',
-                      left: `${hiResRegion.normX * 100}%`,
-                      top: `${hiResRegion.normY * 100}%`,
-                      width: `${hiResRegion.normW * 100}%`,
-                      height: `${hiResRegion.normH * 100}%`,
-                      display: 'block',
-                      pointerEvents: 'none',
-                    }}
-                  />
-                )}
-                {/* Subtle match indicator overlay inside the modal only (never touches main viewport) */}
-                {isPageRendered && showHighlightMatch && activeHighlightMatch && (
+              {multiPageScroll ? (
+                visibleStackPages.map((item) => {
+                  const pKey = `${cacheTabId}:${pdfDocRevision}:${item.pageNum}`;
+                  const resolvedHighlight =
+                    highlightMatchesByPage[pKey] !== undefined
+                      ? highlightMatchesByPage[pKey]
+                      : item.pageNum === targetPage && activeHighlightMatch
+                        ? activeHighlightMatch
+                        : undefined;
+                  return (
+                    <RevisionDateStackPageItem
+                      key={item.pageNum}
+                      open={state.open}
+                      isMinimized={state.isMinimized}
+                      docKey={cacheTabId}
+                      docRevision={pdfDocRevision}
+                      pdfDoc={pdfDoc}
+                      isDesktopPdfiumActive={isDesktopPdfiumActive}
+                      pageNum={item.pageNum}
+                      pageW={item.pageW}
+                      pageH={item.pageH}
+                      pageLeftPx={item.pageLeftPx}
+                      pageTopPx={item.pageTopPx}
+                      renderedW={item.renderedW}
+                      renderedH={item.renderedH}
+                      zoom={stackView.zoom}
+                      hostW={hostSize.w}
+                      hostH={hostSize.h}
+                      isPanning={isPanning}
+                      isResizing={isResizing}
+                      blueprintInspectScale={blueprintInspectScale}
+                      showHighlightMatch={showHighlightMatch}
+                      highlightMatch={resolvedHighlight}
+                      pageOcrBlocks={ocrBlocksByPage[item.pageNum]}
+                      storedCacheKeysRef={storedCacheKeysRef}
+                      onLoadingChange={handleStackPageLoadingChange}
+                      onResolvedDim={handleStackResolvedDim}
+                      onResolveHighlightMatch={handleResolveHighlightMatch}
+                    />
+                  );
+                })
+              ) : (
+                <>
                   <div
-                    aria-hidden="true"
                     style={{
                       position: 'absolute',
-                      left: `${activeHighlightMatch.x * 100}%`,
-                      top: `${activeHighlightMatch.y * 100}%`,
-                      width: `${Math.max(0.01, activeHighlightMatch.width) * 100}%`,
-                      height: `${Math.max(0.008, activeHighlightMatch.height) * 100}%`,
+                      left: pageLeftPx,
+                      top: pageTopPx,
+                      width: renderedPageW,
+                      height: renderedPageH,
                     }}
-                    className="rounded-xs bg-amber-300/25 ring-2 ring-amber-500/80 pointer-events-none"
-                  />
-                )}
-              </div>
+                    className="bg-white shadow-md pointer-events-none"
+                  >
+                    <canvas
+                      ref={displayCanvasRef}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        display: isPageRendered ? 'block' : 'none',
+                      }}
+                    />
+                    {/* High-zoom crisp visible-viewport region overlay (zero-flash atomic swap) */}
+                    {isPageRendered && hiResRegion && (
+                      <canvas
+                        ref={hiResCanvasRef}
+                        style={{
+                          position: 'absolute',
+                          left: `${hiResRegion.normX * 100}%`,
+                          top: `${hiResRegion.normY * 100}%`,
+                          width: `${hiResRegion.normW * 100}%`,
+                          height: `${hiResRegion.normH * 100}%`,
+                          display: 'block',
+                          pointerEvents: 'none',
+                        }}
+                      />
+                    )}
+                    {/* Subtle match indicator overlay inside the modal only (never touches main viewport) */}
+                    {isPageRendered && showHighlightMatch && activeHighlightMatch && (
+                      <div
+                        aria-hidden="true"
+                        style={{
+                          position: 'absolute',
+                          left: `${activeHighlightMatch.x * 100}%`,
+                          top: `${activeHighlightMatch.y * 100}%`,
+                          width: `${Math.max(0.01, activeHighlightMatch.width) * 100}%`,
+                          height: `${Math.max(0.008, activeHighlightMatch.height) * 100}%`,
+                        }}
+                        className="rounded-xs bg-amber-300/25 ring-2 ring-amber-500/80 pointer-events-none"
+                      />
+                    )}
+                  </div>
 
-              {/* Loading Placeholder while initial render is in flight */}
-              {!isPageRendered && !renderError && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100/85 text-slate-600 pointer-events-none">
-                  <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
-                  <span className="text-xs font-medium">Rendering Page {targetPage}...</span>
-                </div>
+                  {/* Loading Placeholder while initial render is in flight */}
+                  {!isPageRendered && !renderError && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100/85 text-slate-600 pointer-events-none">
+                      <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+                      <span className="text-xs font-medium">Rendering Page {targetPage}...</span>
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Error Fallback */}
