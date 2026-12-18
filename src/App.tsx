@@ -2590,13 +2590,7 @@ export default function App() {
       const el = document.querySelector<HTMLElement>('[data-previous-view-button="true"]');
       const r = el?.getBoundingClientRect();
       if (!el || !r || r.width <= 0 || r.height <= 0) {
-        const pageSuffix = resolvedPrevPage ? ` to p. ${resolvedPrevPage}` : '';
-        showToast(
-          mode === 'manual'
-            ? `Return${pageSuffix} with Alt+← or mouse Back.`
-            : `Back${pageSuffix} · Alt+← or mouse Back`,
-          { durationMs: 3600 }
-        );
+        showToast('Use Previous View in the toolbar to go back.', { durationMs: 3600 });
         return;
       }
 
@@ -2616,14 +2610,186 @@ export default function App() {
     [showToast]
   );
 
+  // Non-destructive blank-page notice after a Link Jump in Default mode (desktop PDFium only)
+  const [blankPageNotice, setBlankPageNotice] = useState<{
+    tabId: string;
+    revision: number;
+    pageNumber: number;
+    nextPageNumber: number;
+  } | null>(null);
+  const blankPageCheckTokenRef = useRef<number>(0);
+  const blankPageCheckTimerRef = useRef<number | null>(null);
+
+  const dismissBlankPageNotice = useCallback(() => {
+    blankPageCheckTokenRef.current += 1;
+    if (blankPageCheckTimerRef.current !== null) {
+      window.clearTimeout(blankPageCheckTimerRef.current);
+      blankPageCheckTimerRef.current = null;
+    }
+    setBlankPageNotice(null);
+  }, []);
+
+  const scheduleBlankPageCheckAfterLinkJump = useCallback(
+    (targetPage: number, effectiveTotalPages: number) => {
+      dismissBlankPageNotice();
+      if (viewModeRef.current !== 'default') return;
+      if (targetPage < 1 || targetPage >= effectiveTotalPages) return;
+
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return;
+      const revision = pdfDocRevisionRef.current;
+      const desktop = getDesktopBridge();
+      if (!desktop?.renderPageRgba || !pageRenderCache.isPdfiumAvailable()) return;
+
+      const token = ++blankPageCheckTokenRef.current;
+      const isStale = () =>
+        blankPageCheckTokenRef.current !== token ||
+        activeDocTabIdRef.current !== tabId ||
+        pdfDocRevisionRef.current !== revision ||
+        viewModeRef.current !== 'default' ||
+        currentPageRef.current !== targetPage;
+
+      blankPageCheckTimerRef.current = window.setTimeout(() => {
+        blankPageCheckTimerRef.current = null;
+        if (isStale()) return;
+
+        void (async () => {
+          try {
+            let activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+            const registered =
+              pageRenderCache.isPdfiumDocRegistered(tabId, activeRev) ||
+              (await pageRenderCache.waitForPdfiumDocRegistered(tabId, activeRev));
+            if (!registered || isStale()) return;
+            activeRev = pageRenderCache.getPdfiumDocRevision(tabId, revision);
+
+            const dim =
+              pageDimensionsRef.current[targetPage] ||
+              pageDimensionsRef.current[1] || { width: 612, height: 792 };
+            const maxPt = Math.max(1, dim.width, dim.height);
+            const scale160 = 160 / maxPt;
+            const widthPx = Math.max(8, Math.round(dim.width * scale160));
+            const heightPx = Math.max(8, Math.round(dim.height * scale160));
+
+            const [rawBuf, textData] = await Promise.all([
+              desktop.renderPageRgba!({
+                docKey: tabId,
+                revision: activeRev,
+                pageIndex: targetPage - 1,
+                widthPx,
+                heightPx,
+                tier: 'prefetch-low',
+              }),
+              desktop.extractPageText
+                ? fetchPageUniversalDataViaDesktop(tabId, revision, targetPage)
+                : Promise.resolve(null),
+            ]);
+            if (isStale()) return;
+
+            let buf: ArrayBuffer;
+            let byteOffset = 0;
+            let byteLength = 0;
+            if (rawBuf instanceof ArrayBuffer) {
+              buf = rawBuf;
+              byteLength = rawBuf.byteLength;
+            } else if (ArrayBuffer.isView(rawBuf)) {
+              const viewBuf = rawBuf as ArrayBufferView;
+              buf = viewBuf.buffer as ArrayBuffer;
+              byteOffset = viewBuf.byteOffset;
+              byteLength = viewBuf.byteLength;
+            } else {
+              return;
+            }
+            if (byteLength < 8) return;
+
+            let nearWhiteRatio = 0;
+            if (
+              byteLength === 12 &&
+              new DataView(buf, byteOffset, 12).getUint32(8, true) === 0x54494857
+            ) {
+              nearWhiteRatio = 1;
+            } else {
+              const header = new DataView(buf, byteOffset, 8);
+              const w = header.getUint32(0, true);
+              const h = header.getUint32(4, true);
+              const totalPixels = w * h;
+              if (w <= 0 || h <= 0 || byteLength < 8 + totalPixels * 4) return;
+              const pixels = new Uint8ClampedArray(buf, byteOffset + 8, totalPixels * 4);
+              let nearWhiteCount = 0;
+              for (let i = 0; i < pixels.length; i += 4) {
+                const a = pixels[i + 3];
+                if (a < 10 || (pixels[i] >= 245 && pixels[i + 1] >= 245 && pixels[i + 2] >= 245)) {
+                  nearWhiteCount += 1;
+                }
+              }
+              nearWhiteRatio = nearWhiteCount / totalPixels;
+            }
+
+            if (nearWhiteRatio < 0.985) return;
+
+            const combinedText = (textData?.textItems ?? [])
+              .map((item) => item.str)
+              .join(' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+
+            const isExplicitIntentionallyBlank =
+              /^(this\s+)?page\s+(is\s+)?intentionally\s+(left\s+)?blank\.?$/i.test(combinedText);
+            const isBarePageNumber =
+              /^\d{1,4}$/.test(combinedText) ||
+              (combinedText.length > 0 &&
+                combinedText.length <= 7 &&
+                /^(?:m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))$/i.test(
+                  combinedText
+                ));
+
+            const isBlankText =
+              combinedText.length === 0 || isBarePageNumber || isExplicitIntentionallyBlank;
+            const meetsPixelThreshold = isExplicitIntentionallyBlank
+              ? nearWhiteRatio >= 0.985
+              : nearWhiteRatio >= 0.998;
+
+            if (!isBlankText || !meetsPixelThreshold || isStale()) return;
+
+            setBlankPageNotice({
+              tabId,
+              revision,
+              pageNumber: targetPage,
+              nextPageNumber: targetPage + 1,
+            });
+          } catch {
+            // ignore transient PDFium errors
+          }
+        })();
+      }, 140);
+    },
+    [dismissBlankPageNotice]
+  );
+
   useEffect(() => {
     return () => {
       if (previousViewHintRafRef.current !== null) {
         window.cancelAnimationFrame(previousViewHintRafRef.current);
         previousViewHintRafRef.current = null;
       }
+      if (blankPageCheckTimerRef.current !== null) {
+        window.clearTimeout(blankPageCheckTimerRef.current);
+        blankPageCheckTimerRef.current = null;
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!blankPageNotice) return;
+    if (
+      !hasActiveDoc ||
+      viewMode !== 'default' ||
+      activeDocTabId !== blankPageNotice.tabId ||
+      pdfDocRevision !== blankPageNotice.revision ||
+      currentPage !== blankPageNotice.pageNumber
+    ) {
+      setBlankPageNotice(null);
+    }
+  }, [blankPageNotice, hasActiveDoc, viewMode, activeDocTabId, pdfDocRevision, currentPage]);
 
   useEffect(() => {
     if (!previousViewSpotlight) return;
@@ -5751,12 +5917,24 @@ export default function App() {
       if (!options?.skipHistory && !isRestoringViewRef.current) {
         scheduleDiscreteDestinationCapture(clamped, options?.historyLabel || 'Page Jump', 90);
       }
+
+      if (
+        options?.historyLabel === 'Link Jump' &&
+        !options?.skipHistory &&
+        !isRestoringViewRef.current
+      ) {
+        scheduleBlankPageCheckAfterLinkJump(clamped, effectiveTotalPages);
+      } else {
+        dismissBlankPageNotice();
+      }
     },
     [
       clearJumpExpandTimers,
+      dismissBlankPageNotice,
       numPages,
       recordViewHistorySnapshot,
       runJumpExpandStep1,
+      scheduleBlankPageCheckAfterLinkJump,
       scheduleDiscreteDestinationCapture,
     ]
   );
@@ -16647,6 +16825,40 @@ export default function App() {
                   </div>
                 );
               })()}
+              {blankPageNotice &&
+                viewMode === 'default' &&
+                activeDocTabId === blankPageNotice.tabId &&
+                currentPage === blankPageNotice.pageNumber && (
+                  <div className="pointer-events-none absolute top-3 left-0 right-0 z-30 flex justify-center px-3">
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="pointer-events-auto inline-flex items-center gap-2 pl-3 pr-1.5 py-1 rounded-full bg-slate-900/92 text-white text-xs shadow-lg border border-slate-700/80 select-none"
+                    >
+                      <span className="text-slate-200 font-medium">Blank page ·</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextPage = blankPageNotice.nextPageNumber;
+                          dismissBlankPageNotice();
+                          jumpToPage(nextPage, { historyLabel: 'Link Jump' });
+                        }}
+                        className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors cursor-pointer"
+                      >
+                        Next page (p. {blankPageNotice.nextPageNumber}) →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissBlankPageNotice}
+                        title="Dismiss blank page notice"
+                        aria-label="Dismiss blank page notice"
+                        className="p-0.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-700/80 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               <div
                 ref={viewportRef}
                 data-pdf-viewport="true"
@@ -17535,18 +17747,13 @@ export default function App() {
                       setPageContextMenu(null);
                       handlePreviousView();
                     }}
-                    className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
                   >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">
-                        {previousViewPage
-                          ? `Previous View (p. ${previousViewPage})`
-                          : 'Previous View'}
-                      </span>
-                    </span>
-                    <span className="text-[10px] font-normal text-slate-400 shrink-0">
-                      Alt+←
+                    <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {previousViewPage
+                        ? `Previous View (p. ${previousViewPage})`
+                        : 'Previous View'}
                     </span>
                   </button>
                   <button
@@ -17697,15 +17904,15 @@ export default function App() {
                   {previousViewSpotlight.mode === 'manual' ? (
                     <span className="relative z-10">
                       {previousViewSpotlight.prevPage
-                        ? `Click Previous View to return to p. ${previousViewSpotlight.prevPage} (or press Alt+← / mouse Back).`
-                        : 'Click Previous View to return (or press Alt+← / mouse Back).'}
+                        ? `Click Previous View to return to p. ${previousViewSpotlight.prevPage}.`
+                        : 'Click Previous View to go back.'}
                     </span>
                   ) : (
                     <span className="relative z-10 flex flex-col items-center gap-1">
                       <span>
                         {previousViewSpotlight.prevPage
-                          ? `Back to p. ${previousViewSpotlight.prevPage} · Alt+← or mouse Back`
-                          : 'Previous View · Alt+← or mouse Back'}
+                          ? `Back to p. ${previousViewSpotlight.prevPage}`
+                          : 'Previous View'}
                       </span>
                       <button
                         type="button"
