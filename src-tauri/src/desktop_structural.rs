@@ -297,12 +297,1032 @@ fn apply_rotate_pages(
     Ok(rotated_count)
 }
 
+fn dest_targets_deleted_inner(
+    obj: &Object,
+    doc: &Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+    depth: u8,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(resolved) = resolve_object(doc, obj) else {
+        return false;
+    };
+    match resolved {
+        Object::Array(arr) => matches!(
+            arr.first(),
+            Some(Object::Reference(page_id)) if deleted_page_ids.contains(page_id)
+        ),
+        Object::Name(name) => deleted_dest_names.contains(name),
+        Object::String(bytes, _) => deleted_dest_names.contains(bytes),
+        Object::Dictionary(dict) => dict
+            .get(b"D")
+            .ok()
+            .map(|d| {
+                dest_targets_deleted_inner(d, doc, deleted_page_ids, deleted_dest_names, depth + 1)
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn dest_targets_deleted(
+    obj: &Object,
+    doc: &Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) -> bool {
+    dest_targets_deleted_inner(obj, doc, deleted_page_ids, deleted_dest_names, 0)
+}
+
+fn action_targets_deleted(
+    action_obj: &Object,
+    doc: &Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) -> bool {
+    let Some(Object::Dictionary(action_dict)) = resolve_object(doc, action_obj) else {
+        return false;
+    };
+    let is_goto = action_dict
+        .get(b"S")
+        .ok()
+        .and_then(|s| resolve_object(doc, s))
+        .map(|s| matches!(s, Object::Name(name) if name.as_slice() == b"GoTo"))
+        .unwrap_or(false);
+    if !is_goto {
+        return false;
+    }
+    action_dict
+        .get(b"D")
+        .ok()
+        .map(|d| dest_targets_deleted(d, doc, deleted_page_ids, deleted_dest_names))
+        .unwrap_or(false)
+}
+
+fn name_tree_key_bytes(obj: &Object) -> Option<Vec<u8>> {
+    match obj {
+        Object::String(bytes, _) => Some(bytes.clone()),
+        Object::Name(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Recursively prunes a PDF `/Names /Dests` name tree node (indirect or inline).
+/// Returns `Some((first_key, last_key))` if the node retains at least one surviving entry,
+/// or `None` if the node became completely empty.
+fn prune_dest_name_tree_node_dict(
+    doc: &mut Document,
+    node_id: Option<ObjectId>,
+    inline_dict: Option<&mut Dictionary>,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &mut HashSet<Vec<u8>>,
+    visited: &mut HashSet<ObjectId>,
+) -> Option<(Object, Object)> {
+    let empty_names = HashSet::new();
+
+    // Snapshot the node's /Names, /Kids, and /Limits presence before mutating.
+    let (names_val, kids_val, had_limits) = if let Some(id) = node_id {
+        if !visited.insert(id) {
+            eprintln!("[HezPDF][DeleteCleanup] Cycle detected in /Names /Dests node {:?}", id);
+            return None;
+        }
+        let Ok(dict) = doc.get_dictionary(id) else {
+            eprintln!("[HezPDF][DeleteCleanup] Malformed /Names /Dests node {:?}", id);
+            return None;
+        };
+        (
+            dict.get(b"Names").ok().cloned(),
+            dict.get(b"Kids").ok().cloned(),
+            dict.has(b"Limits"),
+        )
+    } else if let Some(dict) = inline_dict.as_deref() {
+        (
+            dict.get(b"Names").ok().cloned(),
+            dict.get(b"Kids").ok().cloned(),
+            dict.has(b"Limits"),
+        )
+    } else {
+        return None;
+    };
+
+    let mut first_key: Option<Object> = None;
+    let mut last_key: Option<Object> = None;
+
+    // 1. Prune /Names leaf array ([k0, v0, k1, v1, ...])
+    let mut new_names_arr: Option<(Option<ObjectId>, Vec<Object>)> = None;
+    let mut remove_names_key = false;
+    if let Some(names_obj) = names_val {
+        let (arr_ref_id, resolved_arr) = match &names_obj {
+            Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+                Ok(Object::Array(a)) => (Some(*arr_id), Some(a.clone())),
+                _ => {
+                    eprintln!(
+                        "[HezPDF][DeleteCleanup] Malformed indirect /Names array {:?}",
+                        arr_id
+                    );
+                    (None, None)
+                }
+            },
+            Object::Array(a) => (None, Some(a.clone())),
+            _ => {
+                eprintln!("[HezPDF][DeleteCleanup] Malformed /Names entry in /Dests tree");
+                (None, None)
+            }
+        };
+
+        if let Some(arr) = resolved_arr {
+            if arr.len() % 2 != 0 {
+                eprintln!(
+                    "[HezPDF][DeleteCleanup] Odd-length /Names array ({}) in /Dests tree; skipping",
+                    arr.len()
+                );
+                if let (Some(f), Some(l)) = (arr.first(), arr.get(arr.len().saturating_sub(2))) {
+                    first_key = Some(f.clone());
+                    last_key = Some(l.clone());
+                }
+            } else {
+                let mut kept = Vec::with_capacity(arr.len());
+                let mut changed = false;
+                for pair in arr.chunks_exact(2) {
+                    let k = &pair[0];
+                    let v = &pair[1];
+                    if dest_targets_deleted(v, doc, deleted_page_ids, &empty_names) {
+                        if let Some(key_bytes) = name_tree_key_bytes(k) {
+                            deleted_dest_names.insert(key_bytes);
+                        }
+                        changed = true;
+                    } else {
+                        if first_key.is_none() {
+                            first_key = Some(k.clone());
+                        }
+                        last_key = Some(k.clone());
+                        kept.push(k.clone());
+                        kept.push(v.clone());
+                    }
+                }
+                if changed {
+                    if kept.is_empty() {
+                        remove_names_key = true;
+                    } else {
+                        new_names_arr = Some((arr_ref_id, kept));
+                    }
+                } else if kept.is_empty() {
+                    remove_names_key = true;
+                }
+            }
+        }
+    }
+
+    // 2. Prune /Kids array recursively
+    let mut new_kids_arr: Option<(Option<ObjectId>, Vec<Object>)> = None;
+    let mut remove_kids_key = false;
+    if let Some(kids_obj) = kids_val {
+        let (arr_ref_id, resolved_arr) = match &kids_obj {
+            Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+                Ok(Object::Array(a)) => (Some(*arr_id), Some(a.clone())),
+                _ => {
+                    eprintln!(
+                        "[HezPDF][DeleteCleanup] Malformed indirect /Kids array {:?}",
+                        arr_id
+                    );
+                    (None, None)
+                }
+            },
+            Object::Array(a) => (None, Some(a.clone())),
+            _ => {
+                eprintln!("[HezPDF][DeleteCleanup] Malformed /Kids entry in /Dests tree");
+                (None, None)
+            }
+        };
+
+        if let Some(arr) = resolved_arr {
+            let mut kept_kids = Vec::with_capacity(arr.len());
+            let mut changed = false;
+            for kid in arr {
+                if let Object::Reference(kid_id) = kid {
+                    if let Some((kid_first, kid_last)) = prune_dest_name_tree_node_dict(
+                        doc,
+                        Some(kid_id),
+                        None,
+                        deleted_page_ids,
+                        deleted_dest_names,
+                        visited,
+                    ) {
+                        if first_key.is_none() {
+                            first_key = Some(kid_first);
+                        }
+                        last_key = Some(kid_last);
+                        kept_kids.push(Object::Reference(kid_id));
+                    } else {
+                        changed = true;
+                    }
+                } else {
+                    changed = true;
+                }
+            }
+            if changed {
+                if kept_kids.is_empty() {
+                    remove_kids_key = true;
+                } else {
+                    new_kids_arr = Some((arr_ref_id, kept_kids));
+                }
+            } else if kept_kids.is_empty() {
+                remove_kids_key = true;
+            }
+        }
+    }
+
+    let limits = match (first_key, last_key) {
+        (Some(f), Some(l)) => Some((f, l)),
+        _ => None,
+    };
+
+    // Apply mutations to indirect /Names or /Kids arrays first.
+    if let Some((Some(arr_id), kept)) = new_names_arr.take() {
+        doc.objects.insert(arr_id, Object::Array(kept));
+    } else if let Some((None, kept)) = new_names_arr.take() {
+        new_names_arr = Some((None, kept));
+    }
+    if let Some((Some(arr_id), kept)) = new_kids_arr.take() {
+        doc.objects.insert(arr_id, Object::Array(kept));
+    } else if let Some((None, kept)) = new_kids_arr.take() {
+        new_kids_arr = Some((None, kept));
+    }
+
+    let apply_to_dict = |dict: &mut Dictionary| {
+        if remove_names_key {
+            dict.remove(b"Names");
+        } else if let Some((None, kept)) = new_names_arr {
+            dict.set("Names", Object::Array(kept));
+        }
+        if remove_kids_key {
+            dict.remove(b"Kids");
+        } else if let Some((None, kept)) = new_kids_arr {
+            dict.set("Kids", Object::Array(kept));
+        }
+        if had_limits {
+            if let Some((ref f, ref l)) = limits {
+                dict.set("Limits", Object::Array(vec![f.clone(), l.clone()]));
+            } else {
+                dict.remove(b"Limits");
+            }
+        }
+    };
+
+    if let Some(id) = node_id {
+        if let Ok(dict) = doc.get_dictionary_mut(id) {
+            apply_to_dict(dict);
+        }
+    } else if let Some(dict) = inline_dict {
+        apply_to_dict(dict);
+    }
+
+    limits
+}
+
+/// Prunes named destinations targeting deleted pages from `/Catalog /Dests` and `/Catalog /Names /Dests`.
+/// Returns the set of removed destination names so `/Link`, `/Widget`, and `/Outlines` referencing them
+/// can also be cleaned up.
+fn prune_named_destinations(
+    doc: &mut Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+) -> HashSet<Vec<u8>> {
+    let mut deleted_dest_names = HashSet::new();
+    let empty_names = HashSet::new();
+
+    // 1. Top-level /Catalog /Dests (PDF 1.1 dictionary)
+    let top_dests_obj = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Dests").ok().cloned());
+    if let Some(dests_obj) = top_dests_obj {
+        match dests_obj {
+            Object::Reference(dests_id) => {
+                let keys_to_remove: Option<Vec<Vec<u8>>> = match doc.get_dictionary(dests_id) {
+                    Ok(dict) => Some(
+                        dict.iter()
+                            .filter(|(_, val)| {
+                                dest_targets_deleted(val, doc, deleted_page_ids, &empty_names)
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect(),
+                    ),
+                    Err(_) => {
+                        eprintln!(
+                            "[HezPDF][DeleteCleanup] Malformed indirect /Catalog /Dests {:?}",
+                            dests_id
+                        );
+                        None
+                    }
+                };
+                if let Some(keys) = keys_to_remove {
+                    if !keys.is_empty() {
+                        let mut became_empty = false;
+                        if let Ok(dict) = doc.get_dictionary_mut(dests_id) {
+                            for k in &keys {
+                                dict.remove(k);
+                                deleted_dest_names.insert(k.clone());
+                            }
+                            became_empty = dict.is_empty();
+                        }
+                        if became_empty {
+                            if let Ok(cat) = doc.catalog_mut() {
+                                cat.remove(b"Dests");
+                            }
+                        }
+                    }
+                }
+            }
+            Object::Dictionary(dict) => {
+                let keys: Vec<Vec<u8>> = dict
+                    .iter()
+                    .filter(|(_, val)| {
+                        dest_targets_deleted(val, doc, deleted_page_ids, &empty_names)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !keys.is_empty() {
+                    let mut updated = dict;
+                    for k in &keys {
+                        updated.remove(k);
+                        deleted_dest_names.insert(k.clone());
+                    }
+                    if let Ok(cat) = doc.catalog_mut() {
+                        if updated.is_empty() {
+                            cat.remove(b"Dests");
+                        } else {
+                            cat.set("Dests", Object::Dictionary(updated));
+                        }
+                    }
+                }
+            }
+            _ => {
+                eprintln!("[HezPDF][DeleteCleanup] Malformed /Catalog /Dests entry; skipping");
+            }
+        }
+    }
+
+    // 2. /Catalog /Names /Dests (PDF 1.2+ name tree)
+    let names_obj = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Names").ok().cloned());
+    if let Some(names_obj) = names_obj {
+        match names_obj {
+            Object::Reference(names_id) => {
+                let dests_entry = match doc.get_dictionary(names_id) {
+                    Ok(dict) => dict.get(b"Dests").ok().cloned(),
+                    Err(_) => {
+                        eprintln!(
+                            "[HezPDF][DeleteCleanup] Malformed indirect /Catalog /Names {:?}",
+                            names_id
+                        );
+                        None
+                    }
+                };
+                if let Some(dests_entry) = dests_entry {
+                    let mut visited = HashSet::new();
+                    let dests_empty = match dests_entry {
+                        Object::Reference(dests_id) => prune_dest_name_tree_node_dict(
+                            doc,
+                            Some(dests_id),
+                            None,
+                            deleted_page_ids,
+                            &mut deleted_dest_names,
+                            &mut visited,
+                        )
+                        .is_none(),
+                        Object::Dictionary(mut dests_dict) => {
+                            let is_empty = prune_dest_name_tree_node_dict(
+                                doc,
+                                None,
+                                Some(&mut dests_dict),
+                                deleted_page_ids,
+                                &mut deleted_dest_names,
+                                &mut visited,
+                            )
+                            .is_none();
+                            if !is_empty {
+                                if let Ok(names_dict) = doc.get_dictionary_mut(names_id) {
+                                    names_dict.set("Dests", Object::Dictionary(dests_dict));
+                                }
+                            }
+                            is_empty
+                        }
+                        _ => {
+                            eprintln!(
+                                "[HezPDF][DeleteCleanup] Malformed /Names /Dests entry; skipping"
+                            );
+                            false
+                        }
+                    };
+                    if dests_empty {
+                        let mut names_became_empty = false;
+                        if let Ok(names_dict) = doc.get_dictionary_mut(names_id) {
+                            names_dict.remove(b"Dests");
+                            names_became_empty = names_dict.is_empty();
+                        }
+                        if names_became_empty {
+                            if let Ok(cat) = doc.catalog_mut() {
+                                cat.remove(b"Names");
+                            }
+                        }
+                    }
+                }
+            }
+            Object::Dictionary(mut names_dict) => {
+                if let Some(dests_entry) = names_dict.get(b"Dests").ok().cloned() {
+                    let mut visited = HashSet::new();
+                    let dests_empty = match dests_entry {
+                        Object::Reference(dests_id) => prune_dest_name_tree_node_dict(
+                            doc,
+                            Some(dests_id),
+                            None,
+                            deleted_page_ids,
+                            &mut deleted_dest_names,
+                            &mut visited,
+                        )
+                        .is_none(),
+                        Object::Dictionary(mut dests_dict) => {
+                            let is_empty = prune_dest_name_tree_node_dict(
+                                doc,
+                                None,
+                                Some(&mut dests_dict),
+                                deleted_page_ids,
+                                &mut deleted_dest_names,
+                                &mut visited,
+                            )
+                            .is_none();
+                            if !is_empty {
+                                names_dict.set("Dests", Object::Dictionary(dests_dict));
+                            }
+                            is_empty
+                        }
+                        _ => {
+                            eprintln!(
+                                "[HezPDF][DeleteCleanup] Malformed inline /Names /Dests; skipping"
+                            );
+                            false
+                        }
+                    };
+                    if dests_empty {
+                        names_dict.remove(b"Dests");
+                    }
+                    if let Ok(cat) = doc.catalog_mut() {
+                        if names_dict.is_empty() {
+                            cat.remove(b"Names");
+                        } else {
+                            cat.set("Names", Object::Dictionary(names_dict));
+                        }
+                    }
+                }
+            }
+            _ => {
+                eprintln!("[HezPDF][DeleteCleanup] Malformed /Catalog /Names entry; skipping");
+            }
+        }
+    }
+
+    deleted_dest_names
+}
+
+/// Removes `/Link` annotations (and `/Widget` push-button `/GoTo` annotations) on surviving pages
+/// that target a deleted page or a pruned named destination.
+fn prune_surviving_page_annots(
+    doc: &mut Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) {
+    let surviving_page_ids: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for page_id in surviving_page_ids {
+        let annots_obj = match doc.get_dictionary(page_id) {
+            Ok(dict) => match dict.get(b"Annots") {
+                Ok(obj) => obj.clone(),
+                Err(_) => continue,
+            },
+            Err(_) => continue,
+        };
+
+        let (annots_arr_ref_id, annots_arr) = match &annots_obj {
+            Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+                Ok(Object::Array(a)) => (Some(*arr_id), a.clone()),
+                _ => {
+                    eprintln!(
+                        "[HezPDF][DeleteCleanup] Malformed indirect /Annots {:?} on page {:?}; skipping",
+                        arr_id, page_id
+                    );
+                    continue;
+                }
+            },
+            Object::Array(a) => (None, a.clone()),
+            _ => {
+                eprintln!(
+                    "[HezPDF][DeleteCleanup] Malformed /Annots on page {:?}; skipping",
+                    page_id
+                );
+                continue;
+            }
+        };
+
+        let mut kept = Vec::with_capacity(annots_arr.len());
+        let mut changed = false;
+
+        for entry in annots_arr {
+            let should_remove = match resolve_object(doc, &entry) {
+                Some(Object::Dictionary(annot_dict)) => {
+                    let subtype = annot_dict
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|s| resolve_object(doc, s))
+                        .and_then(|s| match s {
+                            Object::Name(n) => Some(n.as_slice()),
+                            _ => None,
+                        });
+                    match subtype {
+                        Some(b"Link") => {
+                            let dead_dest = annot_dict
+                                .get(b"Dest")
+                                .ok()
+                                .map(|d| {
+                                    dest_targets_deleted(
+                                        d,
+                                        doc,
+                                        deleted_page_ids,
+                                        deleted_dest_names,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            let dead_action = annot_dict
+                                .get(b"A")
+                                .ok()
+                                .map(|a| {
+                                    action_targets_deleted(
+                                        a,
+                                        doc,
+                                        deleted_page_ids,
+                                        deleted_dest_names,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            dead_dest || dead_action
+                        }
+                        Some(b"Widget") => annot_dict
+                            .get(b"A")
+                            .ok()
+                            .map(|a| {
+                                action_targets_deleted(
+                                    a,
+                                    doc,
+                                    deleted_page_ids,
+                                    deleted_dest_names,
+                                )
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+
+            if should_remove {
+                changed = true;
+            } else {
+                kept.push(entry);
+            }
+        }
+
+        if changed {
+            if kept.is_empty() {
+                if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+                    page_dict.remove(b"Annots");
+                }
+            } else if let Some(arr_id) = annots_arr_ref_id {
+                doc.objects.insert(arr_id, Object::Array(kept));
+            } else if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+                page_dict.set("Annots", Object::Array(kept));
+            }
+        }
+    }
+}
+
+/// Recursively prunes an outline sibling list under `parent_id`, preserving subtrees whose
+/// parent targeted a deleted page (stripping `/Dest` and `/A` from such parents).
+/// Returns `(surviving_children_ids, visible_descendants_sum)`.
+fn prune_outline_children(
+    doc: &mut Document,
+    parent_id: ObjectId,
+    first_child_id: ObjectId,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+    visited: &mut HashSet<ObjectId>,
+) -> (Vec<ObjectId>, i64) {
+    // 1. Collect sibling chain defensively with cycle detection
+    let mut siblings = Vec::new();
+    let mut cur = Some(first_child_id);
+    while let Some(item_id) = cur {
+        if !visited.insert(item_id) {
+            eprintln!(
+                "[HezPDF][DeleteCleanup] Cycle detected in /Outlines at {:?}; stopping sibling walk",
+                item_id
+            );
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(item_id) else {
+            eprintln!(
+                "[HezPDF][DeleteCleanup] Malformed outline item {:?}; stopping sibling walk",
+                item_id
+            );
+            break;
+        };
+        siblings.push(item_id);
+        cur = dict
+            .get(b"Next")
+            .ok()
+            .and_then(|n| n.as_reference().ok());
+    }
+
+    let mut kept_siblings: Vec<ObjectId> = Vec::with_capacity(siblings.len());
+    let mut total_visible: i64 = 0;
+
+    for item_id in siblings {
+        let (child_first, orig_count, targets_deleted) = {
+            let Ok(dict) = doc.get_dictionary(item_id) else {
+                continue;
+            };
+            let child_first = dict
+                .get(b"First")
+                .ok()
+                .and_then(|f| f.as_reference().ok());
+            let orig_count = dict
+                .get(b"Count")
+                .ok()
+                .and_then(|c| resolve_object(doc, c))
+                .and_then(|c| c.as_i64().ok())
+                .unwrap_or(0);
+            let dead_dest = dict
+                .get(b"Dest")
+                .ok()
+                .map(|d| dest_targets_deleted(d, doc, deleted_page_ids, deleted_dest_names))
+                .unwrap_or(false);
+            let dead_action = dict
+                .get(b"A")
+                .ok()
+                .map(|a| action_targets_deleted(a, doc, deleted_page_ids, deleted_dest_names))
+                .unwrap_or(false);
+            (child_first, orig_count, dead_dest || dead_action)
+        };
+
+        let (kept_children, child_visible_sum) = if let Some(cf) = child_first {
+            prune_outline_children(
+                doc,
+                item_id,
+                cf,
+                deleted_page_ids,
+                deleted_dest_names,
+                visited,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+
+        if targets_deleted && kept_children.is_empty() {
+            // Leaf (or all-pruned subtree) targeting deleted page: unlink from sibling list.
+            continue;
+        }
+
+        if let Ok(dict) = doc.get_dictionary_mut(item_id) {
+            if targets_deleted {
+                // Parent has surviving descendants: strip /Dest & /A to keep it as a folder node.
+                dict.remove(b"Dest");
+                dict.remove(b"A");
+            }
+            if kept_children.is_empty() {
+                dict.remove(b"First");
+                dict.remove(b"Last");
+                dict.remove(b"Count");
+            } else {
+                dict.set("First", Object::Reference(kept_children[0]));
+                dict.set(
+                    "Last",
+                    Object::Reference(*kept_children.last().unwrap()),
+                );
+                let signed_count = if orig_count < 0 {
+                    -child_visible_sum
+                } else {
+                    child_visible_sum
+                };
+                dict.set("Count", Object::Integer(signed_count));
+            }
+        }
+
+        kept_siblings.push(item_id);
+        total_visible += 1;
+        if !kept_children.is_empty() && orig_count >= 0 {
+            total_visible += child_visible_sum;
+        }
+    }
+
+    // Relink /Parent, /Prev, /Next for surviving siblings
+    for (idx, &item_id) in kept_siblings.iter().enumerate() {
+        if let Ok(dict) = doc.get_dictionary_mut(item_id) {
+            dict.set("Parent", Object::Reference(parent_id));
+            if idx > 0 {
+                dict.set("Prev", Object::Reference(kept_siblings[idx - 1]));
+            } else {
+                dict.remove(b"Prev");
+            }
+            if idx + 1 < kept_siblings.len() {
+                dict.set("Next", Object::Reference(kept_siblings[idx + 1]));
+            } else {
+                dict.remove(b"Next");
+            }
+        }
+    }
+
+    (kept_siblings, total_visible)
+}
+
+fn prune_outlines(
+    doc: &mut Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) {
+    let outlines_ref = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Outlines").ok().cloned());
+    let Some(outlines_obj) = outlines_ref else {
+        return;
+    };
+    let Ok(outlines_id) = outlines_obj.as_reference() else {
+        eprintln!("[HezPDF][DeleteCleanup] Non-indirect /Catalog /Outlines; skipping");
+        return;
+    };
+    let first_id = match doc.get_dictionary(outlines_id) {
+        Ok(dict) => match dict.get(b"First").ok().and_then(|f| f.as_reference().ok()) {
+            Some(id) => id,
+            None => return,
+        },
+        Err(_) => {
+            eprintln!(
+                "[HezPDF][DeleteCleanup] Malformed /Outlines dictionary {:?}; skipping",
+                outlines_id
+            );
+            return;
+        }
+    };
+
+    let mut visited = HashSet::new();
+    visited.insert(outlines_id);
+    let (kept_top, total_visible) = prune_outline_children(
+        doc,
+        outlines_id,
+        first_id,
+        deleted_page_ids,
+        deleted_dest_names,
+        &mut visited,
+    );
+
+    if kept_top.is_empty() {
+        if let Ok(cat) = doc.catalog_mut() {
+            cat.remove(b"Outlines");
+        }
+    } else if let Ok(outlines_dict) = doc.get_dictionary_mut(outlines_id) {
+        outlines_dict.set("First", Object::Reference(kept_top[0]));
+        outlines_dict.set("Last", Object::Reference(*kept_top.last().unwrap()));
+        outlines_dict.set("Count", Object::Integer(total_visible));
+    }
+}
+
+fn field_dict_targets_deleted(
+    dict: &Dictionary,
+    doc: &Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) -> bool {
+    let on_deleted_page = matches!(
+        dict.get(b"P"),
+        Ok(Object::Reference(pid)) if deleted_page_ids.contains(pid)
+    );
+    if on_deleted_page {
+        return true;
+    }
+    dict.get(b"A")
+        .ok()
+        .map(|a| action_targets_deleted(a, doc, deleted_page_ids, deleted_dest_names))
+        .unwrap_or(false)
+}
+
+fn prune_acroform_field_entry(
+    doc: &mut Document,
+    entry: &Object,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+    visited: &mut HashSet<ObjectId>,
+) -> bool {
+    match entry {
+        Object::Reference(field_id) => {
+            if !visited.insert(*field_id) {
+                return true;
+            }
+            let (kids_val, self_dead, is_widget) = match doc.get_dictionary(*field_id) {
+                Ok(dict) => {
+                    let kids_val = dict.get(b"Kids").ok().cloned();
+                    let self_dead = field_dict_targets_deleted(
+                        dict,
+                        doc,
+                        deleted_page_ids,
+                        deleted_dest_names,
+                    );
+                    let is_widget = dict
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|s| resolve_object(doc, s))
+                        .map(|s| matches!(s, Object::Name(n) if n.as_slice() == b"Widget"))
+                        .unwrap_or(false);
+                    (kids_val, self_dead, is_widget)
+                }
+                Err(_) => {
+                    // Missing/corrupt field object — drop dangling reference.
+                    return false;
+                }
+            };
+
+            if let Some(kids_obj) = kids_val {
+                let (arr_ref_id, resolved_kids) = match &kids_obj {
+                    Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+                        Ok(Object::Array(a)) => (Some(*arr_id), Some(a.clone())),
+                        _ => {
+                            eprintln!(
+                                "[HezPDF][DeleteCleanup] Malformed indirect /Kids {:?} in AcroForm field {:?}; skipping",
+                                arr_id, field_id
+                            );
+                            (None, None)
+                        }
+                    },
+                    Object::Array(a) => (None, Some(a.clone())),
+                    _ => {
+                        eprintln!(
+                            "[HezPDF][DeleteCleanup] Malformed /Kids in AcroForm field {:?}; skipping",
+                            field_id
+                        );
+                        (None, None)
+                    }
+                };
+
+                if let Some(kids_arr) = resolved_kids {
+                    let orig_len = kids_arr.len();
+                    let mut kept_kids = Vec::with_capacity(orig_len);
+                    for kid in kids_arr {
+                        if prune_acroform_field_entry(
+                            doc,
+                            &kid,
+                            deleted_page_ids,
+                            deleted_dest_names,
+                            visited,
+                        ) {
+                            kept_kids.push(kid);
+                        }
+                    }
+
+                    if kept_kids.len() != orig_len {
+                        if kept_kids.is_empty() {
+                            if let Ok(dict) = doc.get_dictionary_mut(*field_id) {
+                                dict.remove(b"Kids");
+                            }
+                            // Remove parent unless it is itself a surviving Widget on a surviving page.
+                            return is_widget && !self_dead;
+                        } else if let Some(arr_id) = arr_ref_id {
+                            doc.objects.insert(arr_id, Object::Array(kept_kids));
+                            return true;
+                        } else if let Ok(dict) = doc.get_dictionary_mut(*field_id) {
+                            dict.set("Kids", Object::Array(kept_kids));
+                            return true;
+                        }
+                    }
+                    return true;
+                }
+            }
+
+            !self_dead
+        }
+        Object::Dictionary(dict) => {
+            !field_dict_targets_deleted(dict, doc, deleted_page_ids, deleted_dest_names)
+        }
+        _ => true,
+    }
+}
+
+fn prune_acroform_fields(
+    doc: &mut Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+    deleted_dest_names: &HashSet<Vec<u8>>,
+) {
+    let acro_obj = match doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok().cloned())
+    {
+        Some(obj) => obj,
+        None => return,
+    };
+
+    let (acro_ref_id, fields_obj) = match &acro_obj {
+        Object::Reference(acro_id) => match doc.get_dictionary(*acro_id) {
+            Ok(dict) => match dict.get(b"Fields").ok().cloned() {
+                Some(f) => (Some(*acro_id), f),
+                None => return,
+            },
+            Err(_) => {
+                eprintln!(
+                    "[HezPDF][DeleteCleanup] Malformed indirect /AcroForm {:?}; skipping",
+                    acro_id
+                );
+                return;
+            }
+        },
+        Object::Dictionary(dict) => match dict.get(b"Fields").ok().cloned() {
+            Some(f) => (None, f),
+            None => return,
+        },
+        _ => {
+            eprintln!("[HezPDF][DeleteCleanup] Malformed /Catalog /AcroForm; skipping");
+            return;
+        }
+    };
+
+    let (fields_arr_ref_id, fields_arr) = match &fields_obj {
+        Object::Reference(arr_id) => match doc.get_object(*arr_id) {
+            Ok(Object::Array(a)) => (Some(*arr_id), a.clone()),
+            _ => {
+                eprintln!(
+                    "[HezPDF][DeleteCleanup] Malformed indirect /AcroForm /Fields {:?}; skipping",
+                    arr_id
+                );
+                return;
+            }
+        },
+        Object::Array(a) => (None, a.clone()),
+        _ => {
+            eprintln!("[HezPDF][DeleteCleanup] Malformed /AcroForm /Fields; skipping");
+            return;
+        }
+    };
+
+    let mut visited = HashSet::new();
+    let orig_len = fields_arr.len();
+    let mut kept_fields = Vec::with_capacity(orig_len);
+    for entry in fields_arr {
+        if prune_acroform_field_entry(
+            doc,
+            &entry,
+            deleted_page_ids,
+            deleted_dest_names,
+            &mut visited,
+        ) {
+            kept_fields.push(entry);
+        }
+    }
+
+    if kept_fields.len() != orig_len {
+        if let Some(arr_id) = fields_arr_ref_id {
+            doc.objects.insert(arr_id, Object::Array(kept_fields));
+        } else if let Some(acro_id) = acro_ref_id {
+            if let Ok(acro_dict) = doc.get_dictionary_mut(acro_id) {
+                acro_dict.set("Fields", Object::Array(kept_fields));
+            }
+        } else if let Object::Dictionary(mut acro_dict) = acro_obj {
+            acro_dict.set("Fields", Object::Array(kept_fields));
+            if let Ok(cat) = doc.catalog_mut() {
+                cat.set("AcroForm", Object::Dictionary(acro_dict));
+            }
+        }
+    }
+}
+
+fn cleanup_dangling_refs_after_page_delete(
+    doc: &mut Document,
+    deleted_page_ids: &HashSet<ObjectId>,
+) {
+    if deleted_page_ids.is_empty() {
+        return;
+    }
+    let deleted_dest_names = prune_named_destinations(doc, deleted_page_ids);
+    prune_surviving_page_annots(doc, deleted_page_ids, &deleted_dest_names);
+    prune_outlines(doc, deleted_page_ids, &deleted_dest_names);
+    prune_acroform_fields(doc, deleted_page_ids, &deleted_dest_names);
+}
+
 fn apply_delete_pages(doc: &mut Document, page_numbers: Vec<u32>) -> Result<usize, String> {
     if doc.is_encrypted() {
         return Err("encrypted-pdf".to_string());
     }
 
-    let total = doc.get_pages().len();
+    let pages_before = doc.get_pages();
+    let total = pages_before.len();
     if total == 0 {
         return Err("PDF document has no pages".to_string());
     }
@@ -321,8 +1341,14 @@ fn apply_delete_pages(doc: &mut Document, page_numbers: Vec<u32>) -> Result<usiz
         return Err("Cannot delete all pages from PDF document".to_string());
     }
 
+    let deleted_page_ids: HashSet<ObjectId> = targets
+        .iter()
+        .filter_map(|p| pages_before.get(p).copied())
+        .collect();
+
     let deleted_count = targets.len();
     doc.delete_pages(&targets);
+    cleanup_dangling_refs_after_page_delete(doc, &deleted_page_ids);
     doc.prune_objects();
     Ok(deleted_count)
 }
