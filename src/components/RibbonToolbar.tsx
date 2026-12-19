@@ -3072,75 +3072,57 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     <div
       ref={stampWrapRef}
       className={`relative shrink-0 ${
-        compact ? 'h-[20px] flex items-center gap-0.5' : stacked ? 'flex-1 min-h-0 flex items-center gap-0.5' : ''
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
       }`}
     >
       {stacked ? (
-        <>
-          <button
-            type="button"
-            disabled={isReadOnly}
-            title={
-              isReadOnly
-                ? 'Disabled in Read-Only mode'
-                : activeStamp
-                ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
-                : `Stamps — ${stampLockTooltip}`
-            }
-            onClick={(e) => {
-              if (isReadOnly) return;
-              if (e.detail >= 2) return;
-              openOrToggleStampDropdown(e.currentTarget);
-            }}
-            onDoubleClick={() => {
-              if (isReadOnly) return;
-              handleDoubleClickStampButton();
-            }}
-            className={`relative ${
-              compact ? 'h-[20px]' : 'h-full'
-            } flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
-                : isStampLocked
-                ? 'bg-blue-50 text-blue-700 border-amber-400'
-                : activeTool === 'stamp' || stampDropOpen
-                ? 'bg-blue-50 text-blue-700 border-blue-300'
-                : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-            }`}
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <Stamp className="w-3.5 h-3.5 shrink-0" />
-              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
-            </span>
-            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-          </button>
-          <button
-            type="button"
-            disabled={isReadOnly}
-            title={isReadOnly ? 'Disabled in Read-Only mode' : stampLockTooltip}
-            aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
-            aria-pressed={isStampLocked}
-            onClick={(e) => {
-              if (isReadOnly) return;
-              handleToggleLockClick(e);
-            }}
-            className={`${
-              compact ? 'h-[20px] w-[20px]' : 'h-full w-[22px]'
-            } flex items-center justify-center rounded border transition-colors shrink-0 ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
-                : isStampLocked
-                ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
-                : 'bg-white text-slate-500 border-slate-200 hover:text-amber-700 hover:border-amber-300 hover:bg-amber-50/60'
-            }`}
-          >
-            {isStampLocked ? (
-              <Lock className="w-2.5 h-2.5" />
-            ) : (
-              <Unlock className="w-2.5 h-2.5" />
+        <button
+          type="button"
+          disabled={isReadOnly}
+          title={
+            isReadOnly
+              ? 'Disabled in Read-Only mode'
+              : activeStamp
+              ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+              : `Stamps — ${stampLockTooltip}`
+          }
+          onClick={(e) => {
+            if (isReadOnly) return;
+            if (e.detail >= 2) return;
+            openOrToggleStampDropdown(e.currentTarget);
+          }}
+          onDoubleClick={() => {
+            if (isReadOnly) return;
+            handleDoubleClickStampButton();
+          }}
+          className={`relative ${
+            compact ? 'h-[20px]' : 'h-full'
+          } w-full flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+            isReadOnly
+              ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+              : isStampLocked
+              ? 'bg-blue-50 text-blue-700 border-amber-400'
+              : activeTool === 'stamp' || stampDropOpen
+              ? 'bg-blue-50 text-blue-700 border-blue-300'
+              : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <Stamp className="w-3.5 h-3.5 shrink-0" />
+            <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+          </span>
+          <span className="flex items-center gap-0.5 shrink-0">
+            {!isReadOnly && isStampLocked && (
+              <span
+                className="text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
             )}
-          </button>
-        </>
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+          </span>
+        </button>
       ) : (
         <div
           className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
@@ -3195,31 +3177,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               type="button"
               title="Choose or manage stamps"
               onClick={(e) => openOrToggleStampDropdown(e.currentTarget)}
-              className={`flex-1 min-w-0 h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
+              className={`flex-1 min-w-0 w-full h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
                 stampDropOpen
                   ? 'bg-blue-600 text-white'
                   : 'bg-white/75 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </button>
-            <button
-              type="button"
-              title={stampLockTooltip}
-              aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
-              aria-pressed={isStampLocked}
-              onClick={handleToggleLockClick}
-              className={`w-[24px] h-full flex items-center justify-center border-l border-slate-200/80 transition-colors shrink-0 ${
-                isStampLocked
-                  ? 'bg-amber-100 text-amber-700 hover:bg-amber-200/80'
-                  : 'bg-white/75 text-slate-500 hover:bg-amber-50 hover:text-amber-700'
-              }`}
-            >
-              {isStampLocked ? (
-                <Lock className="w-2.5 h-2.5" />
-              ) : (
-                <Unlock className="w-2.5 h-2.5" />
-              )}
             </button>
           </div>
         </div>
