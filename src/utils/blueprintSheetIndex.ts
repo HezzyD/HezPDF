@@ -1014,6 +1014,8 @@ function selectSidebarDividerFromCandidates(
   return candidates[0];
 }
 
+type SidebarBoundarySource = 'divider' | 'boilerplate' | 'fallback';
+
 function resolveCachedSidebarLeftBoundaryInfo(
   tabId: string,
   revision: number,
@@ -1021,7 +1023,7 @@ function resolveCachedSidebarLeftBoundaryInfo(
   pageW: number,
   pageH: number,
   entry: DocSheetIndexEntry
-): { leftPt: number; fromVectorDivider: boolean } {
+): { leftPt: number; fromVectorDivider: boolean; source: SidebarBoundarySource } {
   const sizeKey = makeSizeKey(pageW, pageH);
 
   // 1. Per-page-size cached vector sidebar divider candidates (detected once from 1-2 sample pages)
@@ -1046,6 +1048,7 @@ function resolveCachedSidebarLeftBoundaryInfo(
     return {
       leftPt: selectSidebarDividerFromCandidates(candidates, pageW, entry.boilerplateRightOffsetPt),
       fromVectorDivider: true,
+      source: 'divider',
     };
   }
 
@@ -1055,6 +1058,7 @@ function resolveCachedSidebarLeftBoundaryInfo(
     return {
       leftPt: Math.max(pageW - 324, Math.min(pageW - 108, candidateX)),
       fromVectorDivider: false,
+      source: 'boilerplate',
     };
   }
 
@@ -1062,6 +1066,7 @@ function resolveCachedSidebarLeftBoundaryInfo(
   return {
     leftPt: pageW - Math.min(252, pageW * 0.14),
     fromVectorDivider: false,
+    source: 'fallback',
   };
 }
 
@@ -4256,3 +4261,431 @@ export async function runNeighborGuidedTitleBlockOcr(
 
   return anyUpdated;
 }
+
+export interface DebugBlueprintSheetLineInspection {
+  text: string;
+  minX: number;
+  maxX: number;
+  centerY: number;
+  maxFontSizePt: number;
+  isBoilerplate: boolean;
+  belowBottomThreshold: boolean;
+  regexMatch: 'strict' | 'labeled' | 'cadCompacted' | 'subToken' | null;
+  matchedCode: string | null;
+  isValidSheetNumber: boolean;
+  score: number | null;
+  accepted: boolean;
+  rejectReason: 'accepted' | 'belowBottomThreshold' | 'boilerplate' | 'noValidSheetCode' | 'outranked';
+}
+
+export interface DebugBlueprintSheetPageReport {
+  tabId: string;
+  revision: number;
+  cacheRevision: number | null;
+  pageNumber: number;
+  cachedMeta: {
+    pageNumber: number;
+    sheetNumber: string | null;
+    description: string | null;
+    source: 'outline' | 'titleblock' | 'ocr' | 'pageLabel' | 'none';
+    rawSource: BlueprintSheetMeta['source'];
+    inFallbackResolvedPages: boolean;
+    inFallbackOcrCompletedPages: boolean;
+    inHydratedPages: boolean;
+  } | null;
+  hasOutlineEntry: boolean;
+  outlineValue: {
+    sheetNumber: string | null;
+    description: string | null;
+    suspiciousDescription: boolean;
+  } | null;
+  pageLabelValue: {
+    sheetNumber: string | null;
+    description: string | null;
+  } | null;
+  pageSize: { width: number; height: number } | null;
+  hubDataPresent: boolean;
+  hubIsTitleBlockOnly: boolean;
+  sidebarLeftPt: number | null;
+  sidebarBoundarySource: SidebarBoundarySource | null;
+  leftSlackPt: number | null;
+  sheetConsensus: {
+    centerX: number;
+    centerY: number;
+    fontSizePt: number;
+    sampleCount: number;
+  } | null;
+  cachedTitleBlockRegion: PageTitleBlockRegions | null;
+  rawTitleBlockItems: Array<{
+    str: string;
+    x: number;
+    y: number;
+    widthPt: number;
+    fontSizePt: number;
+    angleDeg: number;
+  }>;
+  groupedLines: {
+    primary: DebugBlueprintSheetLineInspection[];
+    widenedRetry: DebugBlueprintSheetLineInspection[] | null;
+  };
+}
+
+/**
+ * Pure read-only DevTools diagnostic inspector for a single blueprint page.
+ * Performs zero logging during normal execution and never mutates caches.
+ */
+export function debugInspectBlueprintSheetPage(
+  tabId: string,
+  revision: number,
+  pageNumber: number
+): DebugBlueprintSheetPageReport {
+  const safePageNum = Math.floor(Number(pageNumber));
+  const entry = docCache.get(tabId);
+  const rawCached = entry?.metaByPage.get(safePageNum) ?? null;
+  const pageLabelEntry = entry?.pageLabelFallbacks.get(safePageNum) ?? null;
+  const inFallbackResolved = Boolean(entry?.fallbackResolvedPages.has(safePageNum));
+  const inFallbackOcrCompleted = Boolean(entry?.fallbackOcrCompletedPages.has(safePageNum));
+  const inHydrated = Boolean(entry?.hydratedPages.has(safePageNum));
+  const hasOutlineEntry = Boolean(rawCached && rawCached.source === 'outline');
+
+  let inferredSource: 'outline' | 'titleblock' | 'ocr' | 'pageLabel' | 'none' = 'none';
+  if (rawCached) {
+    if (rawCached.source === 'outline') {
+      inferredSource = 'outline';
+    } else if (inFallbackResolved) {
+      inferredSource = 'ocr';
+    } else if (
+      pageLabelEntry &&
+      rawCached.sheetNumber &&
+      pageLabelEntry.sheetNumber === rawCached.sheetNumber &&
+      !entry?.titleBlockRegionsByPage.get(safePageNum)?.sheetNumberBox
+    ) {
+      inferredSource = 'pageLabel';
+    } else {
+      inferredSource = rawCached.source;
+    }
+  }
+
+  const cachedMeta = rawCached
+    ? {
+        pageNumber: rawCached.pageNumber,
+        sheetNumber: rawCached.sheetNumber,
+        description: rawCached.description,
+        source: inferredSource,
+        rawSource: rawCached.source,
+        inFallbackResolvedPages: inFallbackResolved,
+        inFallbackOcrCompletedPages: inFallbackOcrCompleted,
+        inHydratedPages: inHydrated,
+      }
+    : null;
+
+  const outlineValue = hasOutlineEntry && rawCached
+    ? {
+        sheetNumber: rawCached.sheetNumber,
+        description: rawCached.description,
+        suspiciousDescription: Boolean(entry?.outlineSuspiciousDescPages.has(safePageNum)),
+      }
+    : null;
+
+  const pageLabelValue = pageLabelEntry
+    ? {
+        sheetNumber: pageLabelEntry.sheetNumber,
+        description: pageLabelEntry.description,
+      }
+    : null;
+
+  const pageData = getPageUniversalData(tabId, revision, safePageNum);
+  const cachedRegion = entry?.titleBlockRegionsByPage.get(safePageNum) ?? null;
+  const knownDim = pageRenderCache.getKnownPageDimensions(tabId, safePageNum);
+
+  let pageSize: { width: number; height: number } | null = null;
+  if (pageData && pageData.width > 0 && pageData.height > 0) {
+    pageSize = { width: pageData.width, height: pageData.height };
+  } else if (cachedRegion && cachedRegion.pageWidthPt > 0 && cachedRegion.pageHeightPt > 0) {
+    pageSize = { width: cachedRegion.pageWidthPt, height: cachedRegion.pageHeightPt };
+  } else if (knownDim && knownDim.width > 0 && knownDim.height > 0) {
+    pageSize = { width: knownDim.width, height: knownDim.height };
+  }
+
+  let sidebarLeftPt: number | null = null;
+  let sidebarBoundarySource: SidebarBoundarySource | null = null;
+  let leftSlackPt: number | null = null;
+  let sheetConsensus: DebugBlueprintSheetPageReport['sheetConsensus'] = null;
+
+  if (pageSize) {
+    const { width: pageW, height: pageH } = pageSize;
+    const sizeKey = makeSizeKey(pageW, pageH);
+    const consensus = entry?.sheetConsensusBySize.get(sizeKey);
+    if (consensus) {
+      sheetConsensus = {
+        centerX: consensus.centerX,
+        centerY: consensus.centerY,
+        fontSizePt: consensus.fontSizePt,
+        sampleCount: consensus.sampleCount,
+      };
+    }
+
+    // Pure read-only mirror of resolveCachedSidebarLeftBoundaryInfo (never mutates entry)
+    let candidates = entry?.sidebarDividerCandidatesBySize.get(sizeKey);
+    if ((!candidates || candidates.length === 0) && safePageNum > 0) {
+      const cachedSnap = getCachedSnapTargets(tabId, revision, safePageNum);
+      if (cachedSnap) {
+        const vSegs = cachedSnap.vectorLines
+          .filter((vl) => vl.orientation === 'v')
+          .map((vl) => ({ posPt: vl.posPt, startPt: vl.startPt, endPt: vl.endPt }));
+        const found = findTallVerticalDividersFromSegments(vSegs, pageW, pageH);
+        if (found.length > 0) {
+          candidates = found;
+        }
+      }
+    }
+
+    if (candidates && candidates.length > 0) {
+      sidebarLeftPt = selectSidebarDividerFromCandidates(
+        candidates,
+        pageW,
+        entry?.boilerplateRightOffsetPt ?? null
+      );
+      sidebarBoundarySource = 'divider';
+      leftSlackPt = 4;
+    } else if (entry && entry.boilerplateRightOffsetPt !== null) {
+      const candidateX = pageW - entry.boilerplateRightOffsetPt;
+      sidebarLeftPt = Math.max(pageW - 324, Math.min(pageW - 108, candidateX));
+      sidebarBoundarySource = 'boilerplate';
+      leftSlackPt = 20;
+    } else {
+      sidebarLeftPt = pageW - Math.min(252, pageW * 0.14);
+      sidebarBoundarySource = 'fallback';
+      leftSlackPt = 20;
+    }
+  }
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const boilerplateStrings = entry?.boilerplateStrings ?? new Set<string>();
+
+  const inspectGroupedLines = (
+    lines: GroupedTextLine[],
+    pageW: number,
+    pageH: number,
+    bottomThresholdY: number,
+    consensus: SheetConsensusAnchor | undefined
+  ): {
+    inspected: DebugBlueprintSheetLineInspection[];
+    winnerCode: string | null;
+  } => {
+    let bestScore = -Infinity;
+    let bestIdx = -1;
+    let winnerCode: string | null = null;
+
+    const inspected: DebugBlueprintSheetLineInspection[] = lines.map((line, idx) => {
+      const trimmed = line.text.trim().replace(/\s+/g, ' ');
+      const norm = normalizeUpper(trimmed);
+      const isBoilerplate = boilerplateStrings.has(norm);
+      const belowBottomThreshold =
+        line.maxY < bottomThresholdY && line.centerY < bottomThresholdY;
+
+      let regexMatch: DebugBlueprintSheetLineInspection['regexMatch'] = null;
+      let matchedCode: string | null = null;
+      let penalty = 0;
+
+      if (!isBoilerplate && trimmed) {
+        if (isValidSheetNumber(trimmed)) {
+          const code = normalizeSheetNumber(trimmed);
+          if (!boilerplateStrings.has(code)) {
+            regexMatch = 'strict';
+            matchedCode = code;
+          }
+        } else {
+          const labeled = trimmed.match(SHEET_NUMBER_LABELED_RE);
+          if (labeled && isValidSheetNumber(labeled[1])) {
+            const code = normalizeSheetNumber(labeled[1]);
+            if (!boilerplateStrings.has(code)) {
+              regexMatch = 'labeled';
+              matchedCode = code;
+            }
+          }
+        }
+
+        if (!matchedCode) {
+          const resolved = resolveSheetNumberCandidateFromLine(line.text, boilerplateStrings);
+          if (resolved) {
+            matchedCode = resolved.code;
+            penalty = resolved.penalty;
+            regexMatch = resolved.penalty === 5 ? 'cadCompacted' : 'subToken';
+          }
+        }
+      }
+
+      const validWholeOrMatched = isValidSheetNumber(trimmed) || Boolean(matchedCode);
+      let score: number | null = null;
+      let rejectReason: DebugBlueprintSheetLineInspection['rejectReason'] = 'noValidSheetCode';
+
+      if (belowBottomThreshold) {
+        rejectReason = 'belowBottomThreshold';
+      } else if (isBoilerplate) {
+        rejectReason = 'boilerplate';
+      } else if (matchedCode) {
+        const cornerBonus =
+          (line.centerY / Math.max(1, pageH)) * 1.5 +
+          (line.centerX / Math.max(1, pageW)) * 0.5;
+        let s = line.fontSizePt * 10 + cornerBonus - penalty;
+        if (consensus) {
+          const inConsensusBox =
+            Math.abs(line.centerX - consensus.centerX) <= 48 &&
+            Math.abs(line.centerY - consensus.centerY) <= 48;
+          if (inConsensusBox) {
+            s += 120;
+          }
+          if (line.centerX < consensus.centerX - 54) {
+            s -= 90;
+          }
+          if (!inConsensusBox && ISO_PAPER_OR_DETAIL_TAG_RE.test(matchedCode)) {
+            s -= 60;
+          }
+        }
+        score = round2(s);
+        rejectReason = 'outranked';
+        if (s > bestScore) {
+          bestScore = s;
+          bestIdx = idx;
+          winnerCode = matchedCode;
+        }
+      }
+
+      return {
+        text: line.text,
+        minX: round2(line.minX),
+        maxX: round2(line.maxX),
+        centerY: round2(line.centerY),
+        maxFontSizePt: round2(line.fontSizePt),
+        isBoilerplate,
+        belowBottomThreshold,
+        regexMatch,
+        matchedCode,
+        isValidSheetNumber: validWholeOrMatched,
+        score,
+        accepted: false,
+        rejectReason,
+      };
+    });
+
+    if (bestIdx >= 0) {
+      inspected[bestIdx].accepted = true;
+      inspected[bestIdx].rejectReason = 'accepted';
+    }
+
+    return { inspected, winnerCode };
+  };
+
+  let rawTitleBlockItems: DebugBlueprintSheetPageReport['rawTitleBlockItems'] = [];
+  let primaryLines: DebugBlueprintSheetLineInspection[] = [];
+  let widenedRetryLines: DebugBlueprintSheetLineInspection[] | null = null;
+
+  if (pageData && pageSize && sidebarLeftPt !== null && leftSlackPt !== null) {
+    const { width: pageW, height: pageH } = pageSize;
+    const allItems = convertHubItemsToRawTextItems(pageData);
+
+    // Filter raw items to rightmost 40% OR bottom 35% to keep DevTools output readable
+    rawTitleBlockItems = allItems
+      .filter((it) => {
+        const itemRight = it.x + Math.max(0, it.widthPt || 0);
+        return itemRight >= pageW * 0.6 || it.y >= pageH * 0.65;
+      })
+      .map((it) => ({
+        str: it.str,
+        x: round2(it.x),
+        y: round2(it.y),
+        widthPt: round2(it.widthPt),
+        fontSizePt: round2(it.fontSizePt),
+        angleDeg: round2(it.angleDeg),
+      }));
+
+    let sidebarItems: RawTransformedTextItem[] = [];
+    const bottomRightItems: RawTransformedTextItem[] = [];
+    const sheetPoolItems: RawTransformedTextItem[] = [];
+
+    for (let i = 0; i < allItems.length; i++) {
+      const it = allItems[i];
+      const itemWidth = Math.max(0, it.widthPt || 0);
+      const itemRight = it.x + itemWidth;
+      const itemCenterX = it.x + itemWidth * 0.5;
+
+      const inSidebar =
+        it.x >= sidebarLeftPt - leftSlackPt || itemCenterX >= sidebarLeftPt - 4;
+      const inBottomRight = it.y >= pageH - 252 && itemRight >= pageW - 360;
+
+      if (inSidebar) sidebarItems.push(it);
+      if (inBottomRight) bottomRightItems.push(it);
+      if (inSidebar || inBottomRight) sheetPoolItems.push(it);
+    }
+    if (sidebarItems.length === 0) {
+      sidebarItems = bottomRightItems;
+    }
+
+    const groupedPrimary = groupSidebarTextLines(
+      sheetPoolItems.length === sidebarItems.length ? sidebarItems : sheetPoolItems
+    );
+    const primaryRes = inspectGroupedLines(
+      groupedPrimary,
+      pageW,
+      pageH,
+      pageH - 252,
+      sheetConsensus ?? undefined
+    );
+    primaryLines = primaryRes.inspected;
+
+    // Mirror Plan B widened retry whenever primary pass yields no sheetNumber
+    if (!primaryRes.winnerCode && allItems.length > 0) {
+      const widenedLeftX = Math.min(pageW * 0.65, pageW - 360);
+      const widenedItems = allItems.filter((it) => {
+        const itemRight = it.x + Math.max(0, it.widthPt || 0);
+        return it.y >= pageH - 320 && itemRight >= widenedLeftX;
+      });
+      if (widenedItems.length > 0) {
+        const groupedWidened = groupSidebarTextLines(widenedItems);
+        widenedRetryLines = inspectGroupedLines(
+          groupedWidened,
+          pageW,
+          pageH,
+          pageH - 320,
+          undefined
+        ).inspected;
+      }
+    }
+  }
+
+  return {
+    tabId,
+    revision,
+    cacheRevision: entry?.revision ?? null,
+    pageNumber: safePageNum,
+    cachedMeta,
+    hasOutlineEntry,
+    outlineValue,
+    pageLabelValue,
+    pageSize,
+    hubDataPresent: Boolean(pageData),
+    hubIsTitleBlockOnly: Boolean(pageData?.isTitleBlockOnly),
+    sidebarLeftPt: sidebarLeftPt !== null ? round2(sidebarLeftPt) : null,
+    sidebarBoundarySource,
+    leftSlackPt,
+    sheetConsensus,
+    cachedTitleBlockRegion: cachedRegion
+      ? {
+          pageWidthPt: cachedRegion.pageWidthPt,
+          pageHeightPt: cachedRegion.pageHeightPt,
+          sheetNumberBox: cachedRegion.sheetNumberBox
+            ? { ...cachedRegion.sheetNumberBox }
+            : undefined,
+          titleBox: cachedRegion.titleBox ? { ...cachedRegion.titleBox } : undefined,
+          titleText: cachedRegion.titleText,
+        }
+      : null,
+    rawTitleBlockItems,
+    groupedLines: {
+      primary: primaryLines,
+      widenedRetry: widenedRetryLines,
+    },
+  };
+}
+
