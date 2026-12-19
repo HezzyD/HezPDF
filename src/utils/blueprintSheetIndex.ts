@@ -1187,40 +1187,88 @@ function groupSidebarTextLines(items: RawTransformedTextItem[]): GroupedTextLine
 
   const lines: GroupedTextLine[] = [];
 
+  const MAX_CLUSTER_FONT_RATIO = 2.2;
+  const STACKED_BASELINE_MIN_FONT_FACTOR = 0.75;
+  const STACKED_INLINE_OVERLAP_PT = 2;
+  const NEGATIVE_GAP_SPLIT_FONT_FACTOR = 0.35;
+
   // 1. Horizontal lines: cluster by y within fontSizePt * 0.55, sort L->R by x
   if (horizItems.length > 0) {
     horizItems.sort((a, b) => a.y - b.y || a.x - b.x);
-    const clusters: Array<{ anchorY: number; maxFont: number; members: RawTransformedTextItem[] }> = [];
+    const clusters: Array<{
+      anchorY: number;
+      minFont: number;
+      maxFont: number;
+      members: RawTransformedTextItem[];
+    }> = [];
 
     for (const it of horizItems) {
       let matched = false;
+      const itMinX = it.x;
+      const itMaxX = it.x + Math.max(0, it.widthPt);
+
       for (let k = clusters.length - 1; k >= 0; k--) {
         const c = clusters[k];
+        if (it.y - c.anchorY > Math.max(20, c.maxFont * 2, it.fontSizePt * 2)) break;
+
         const tol = Math.max(c.maxFont, it.fontSizePt) * 0.55;
-        if (Math.abs(it.y - c.anchorY) <= tol) {
-          c.members.push(it);
-          if (it.fontSizePt > c.maxFont) c.maxFont = it.fontSizePt;
-          matched = true;
-          break;
+        if (Math.abs(it.y - c.anchorY) > tol) continue;
+
+        // Guard 1: Reject large font-size mismatches (e.g. 50pt sheet number + 9.6pt "SHEET" caption)
+        const nextMinFont = Math.min(c.minFont, it.fontSizePt);
+        const nextMaxFont = Math.max(c.maxFont, it.fontSizePt);
+        if (nextMaxFont / Math.max(1, nextMinFont) > MAX_CLUSTER_FONT_RATIO) {
+          continue;
         }
-        if (it.y - c.anchorY > Math.max(20, c.maxFont * 2)) break;
+
+        // Guard 2: Reject vertically stacked items that overlap horizontally on different baselines
+        let hasStackedOverlap = false;
+        for (let mIdx = 0; mIdx < c.members.length; mIdx++) {
+          const m = c.members[mIdx];
+          const pairMinFont = Math.min(m.fontSizePt, it.fontSizePt);
+          const mMinX = m.x;
+          const mMaxX = m.x + Math.max(0, m.widthPt);
+          const horizOverlap =
+            Math.min(mMaxX, itMaxX) > Math.max(mMinX, itMinX) + STACKED_INLINE_OVERLAP_PT;
+          if (
+            Math.abs(it.y - m.y) > pairMinFont * STACKED_BASELINE_MIN_FONT_FACTOR &&
+            horizOverlap
+          ) {
+            hasStackedOverlap = true;
+            break;
+          }
+        }
+        if (hasStackedOverlap) continue;
+
+        c.members.push(it);
+        c.minFont = nextMinFont;
+        c.maxFont = nextMaxFont;
+        matched = true;
+        break;
       }
       if (!matched) {
-        clusters.push({ anchorY: it.y, maxFont: it.fontSizePt, members: [it] });
+        clusters.push({
+          anchorY: it.y,
+          minFont: it.fontSizePt,
+          maxFont: it.fontSizePt,
+          members: [it],
+        });
       }
     }
 
     for (const c of clusters) {
       c.members.sort((a, b) => a.x - b.x);
-      // Split into sub-lines if a wide horizontal gap separates distinct title-block cells on the same Y
+      // Split into sub-lines if a wide horizontal gap separates distinct cells OR if items overlap/stack negatively
       const subRuns: RawTransformedTextItem[][] = [[c.members[0]]];
       for (let i = 1; i < c.members.length; i++) {
         const prev = c.members[i - 1];
         const cur = c.members[i];
-        const prevRight = prev.x + prev.widthPt;
+        const prevRight = prev.x + Math.max(0, prev.widthPt);
         const gap = cur.x - prevRight;
         const splitTol = Math.max(20, Math.max(prev.fontSizePt, cur.fontSizePt) * 2.5);
-        if (gap > splitTol) {
+        const isNegativeOverlap =
+          cur.x < prevRight - prev.fontSizePt * NEGATIVE_GAP_SPLIT_FONT_FACTOR;
+        if (gap > splitTol || isNegativeOverlap) {
           subRuns.push([cur]);
         } else {
           subRuns[subRuns.length - 1].push(cur);
@@ -1277,23 +1325,66 @@ function groupSidebarTextLines(items: RawTransformedTextItem[]): GroupedTextLine
   const processVertical = (vItems: RawTransformedTextItem[], readingDir: -1 | 1) => {
     if (vItems.length === 0) return;
     vItems.sort((a, b) => a.x - b.x || (readingDir < 0 ? b.y - a.y : a.y - b.y));
-    const clusters: Array<{ anchorX: number; maxFont: number; members: RawTransformedTextItem[] }> = [];
+    const clusters: Array<{
+      anchorX: number;
+      minFont: number;
+      maxFont: number;
+      members: RawTransformedTextItem[];
+    }> = [];
 
     for (const it of vItems) {
       let matched = false;
+      const itSpan = Math.max(0, it.widthPt);
+      const itMinY = readingDir < 0 ? it.y - itSpan : it.y;
+      const itMaxY = readingDir < 0 ? it.y : it.y + itSpan;
+
       for (let k = clusters.length - 1; k >= 0; k--) {
         const c = clusters[k];
+        if (it.x - c.anchorX > Math.max(20, c.maxFont * 2, it.fontSizePt * 2)) break;
+
         const tol = Math.max(c.maxFont, it.fontSizePt) * 0.55;
-        if (Math.abs(it.x - c.anchorX) <= tol) {
-          c.members.push(it);
-          if (it.fontSizePt > c.maxFont) c.maxFont = it.fontSizePt;
-          matched = true;
-          break;
+        if (Math.abs(it.x - c.anchorX) > tol) continue;
+
+        // Guard 1: Reject large font-size mismatches for rotated title blocks
+        const nextMinFont = Math.min(c.minFont, it.fontSizePt);
+        const nextMaxFont = Math.max(c.maxFont, it.fontSizePt);
+        if (nextMaxFont / Math.max(1, nextMinFont) > MAX_CLUSTER_FONT_RATIO) {
+          continue;
         }
-        if (it.x - c.anchorX > Math.max(20, c.maxFont * 2)) break;
+
+        // Guard 2: Reject perpendicularly stacked rotated items whose Y spans overlap on different X baselines
+        let hasStackedOverlap = false;
+        for (let mIdx = 0; mIdx < c.members.length; mIdx++) {
+          const m = c.members[mIdx];
+          const pairMinFont = Math.min(m.fontSizePt, it.fontSizePt);
+          const mSpan = Math.max(0, m.widthPt);
+          const mMinY = readingDir < 0 ? m.y - mSpan : m.y;
+          const mMaxY = readingDir < 0 ? m.y : m.y + mSpan;
+          const vertOverlap =
+            Math.min(mMaxY, itMaxY) > Math.max(mMinY, itMinY) + STACKED_INLINE_OVERLAP_PT;
+          if (
+            Math.abs(it.x - m.x) > pairMinFont * STACKED_BASELINE_MIN_FONT_FACTOR &&
+            vertOverlap
+          ) {
+            hasStackedOverlap = true;
+            break;
+          }
+        }
+        if (hasStackedOverlap) continue;
+
+        c.members.push(it);
+        c.minFont = nextMinFont;
+        c.maxFont = nextMaxFont;
+        matched = true;
+        break;
       }
       if (!matched) {
-        clusters.push({ anchorX: it.x, maxFont: it.fontSizePt, members: [it] });
+        clusters.push({
+          anchorX: it.x,
+          minFont: it.fontSizePt,
+          maxFont: it.fontSizePt,
+          members: [it],
+        });
       }
     }
 
@@ -1306,12 +1397,14 @@ function groupSidebarTextLines(items: RawTransformedTextItem[]): GroupedTextLine
       for (let i = 1; i < c.members.length; i++) {
         const prev = c.members[i - 1];
         const cur = c.members[i];
+        const prevSpan = Math.max(0, prev.widthPt);
         const gap =
           readingDir < 0
-            ? prev.y - prev.widthPt - cur.y
-            : cur.y - (prev.y + prev.widthPt);
+            ? prev.y - prevSpan - cur.y
+            : cur.y - (prev.y + prevSpan);
         const splitTol = Math.max(22, Math.max(prev.fontSizePt, cur.fontSizePt) * 2.8);
-        if (gap > splitTol) {
+        const isNegativeOverlap = gap < -prev.fontSizePt * NEGATIVE_GAP_SPLIT_FONT_FACTOR;
+        if (gap > splitTol || isNegativeOverlap) {
           subRuns.push([cur]);
         } else {
           subRuns[subRuns.length - 1].push(cur);
