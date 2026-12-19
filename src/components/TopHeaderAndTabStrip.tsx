@@ -503,6 +503,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         <div ref={quickAccessRef} className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
+            data-search-target="topbar-save"
             disabled={
               isBusy ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
@@ -538,6 +539,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           </button>
           <button
             type="button"
+            data-search-target="topbar-save-as"
             disabled={
               isBusy ||
               Boolean(activeDocTabId && deskewJobsByTab[activeDocTabId]) ||
@@ -583,6 +585,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           />
           <button
             type="button"
+            data-search-target="topbar-print"
             disabled={
               isBusy ||
               isRenderingExactPrint ||
@@ -691,6 +694,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   role="tab"
                   aria-selected={isActive}
                   data-active-tab-mode-trigger={isActive ? 'true' : undefined}
+                  data-search-target={isActive ? 'topbar-active-tab' : undefined}
                   style={{
                     width: `${tabWidthPx}px`,
                     transform: isDraggingThis ? `translateX(${dragOffsetX}px)` : undefined,

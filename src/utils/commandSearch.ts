@@ -17,6 +17,12 @@ export interface CommandItem {
   shortcut?: string;
   settingsTabId?: SettingsTabId;
   popular?: boolean;
+  /** Switches to the right ribbon tab or modal and spotlights where this control lives. */
+  locate?: () => void;
+  /** When set, Run is disabled (e.g., 'Read-Only' or 'Open a PDF') while Show me remains active. */
+  disabledReason?: string;
+  /** True for destructive actions so Enter opens a confirmation/modal or locates rather than executing silently. */
+  destructive?: boolean;
   run: () => void;
 }
 
@@ -25,20 +31,23 @@ export interface SettingCatalogEntry {
   title: string;
   location: string;
   settingsTabId: SettingsTabId;
+  spotlightTargetId?: string;
   keywords: string[];
   popular?: boolean;
 }
 
 /**
- * Shared metadata catalog for every Settings tab & section in SnapSettingsModal.
+ * Shared metadata catalog for every Settings tab, section, and high-value toggle in SnapSettingsModal.
  * Used by both the global Command Palette (Ctrl+K) and the Settings modal header search.
  */
 export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
+  // ---- General Tab ----
   {
     id: 'setting-general',
     title: 'General Settings',
     location: 'Settings → General',
     settingsTabId: 'general',
+    spotlightTargetId: 'settings-general-panel',
     popular: true,
     keywords: [
       'preferences',
@@ -51,63 +60,147 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
     ],
   },
   {
-    id: 'setting-startup-closing',
-    title: 'Startup & Closing',
-    location: 'Settings → General',
+    id: 'setting-restore-tabs',
+    title: 'Restore Open Tabs on Startup',
+    location: 'Settings → General → Startup & Closing',
     settingsTabId: 'general',
+    spotlightTargetId: 'settings-restore-tabs',
     keywords: [
       'restore tabs',
-      'reopen',
+      'reopen previous session',
       'session',
       'startup',
       'launch',
-      'close confirmation',
-      'unsaved changes',
-      'exit',
-      'quit',
       'blank startup',
+      'remember open files',
     ],
   },
   {
-    id: 'setting-windows-drag-drop',
-    title: 'Windows & Drag-and-Drop',
-    location: 'Settings → General',
+    id: 'setting-confirm-close',
+    title: 'Confirm Before Closing Unsaved Tabs',
+    location: 'Settings → General → Startup & Closing',
     settingsTabId: 'general',
+    spotlightTargetId: 'settings-confirm-close',
+    keywords: [
+      'close confirmation',
+      'unsaved changes',
+      'prompt before closing',
+      'exit',
+      'quit',
+      'warn unsaved',
+    ],
+  },
+  {
+    id: 'setting-open-new-window',
+    title: 'Open PDFs in New Windows',
+    location: 'Settings → General → Windows & Drag-and-Drop',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-open-new-window',
     keywords: [
       'new window',
       'new tab',
       'open pdf in new window',
-      'drag and drop',
-      'detach tab',
       'multi window',
+      'separate window',
       'window behavior',
+    ],
+  },
+  {
+    id: 'setting-permanent-insertion',
+    title: 'Permanent Insertion Mode (Drag & Drop)',
+    location: 'Settings → General → Windows & Drag-and-Drop',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-permanent-insertion',
+    keywords: [
+      'drag and drop',
+      'insert pages on drop',
+      'permanent insertion',
+      'combine on drop',
+      'merge drag drop',
       'import',
     ],
   },
   {
-    id: 'setting-saving-exporting',
-    title: 'Saving & Exporting Filename Templates',
-    location: 'Settings → General',
+    id: 'setting-tab-width-filename',
+    title: 'Size Tabs to Filename',
+    location: 'Settings → General → Tab Strip & Ribbon',
     settingsTabId: 'general',
+    spotlightTargetId: 'settings-tab-width-filename',
     keywords: [
-      'filename template',
+      'tab width',
+      'tab size',
+      'compact tabs',
+      'filename width',
+      'tab strip',
+      'tabs',
+    ],
+  },
+  {
+    id: 'setting-show-tag-input',
+    title: 'Show Quick Tag Input in Ribbon',
+    location: 'Settings → General → Tab Strip & Ribbon',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-show-tag-input',
+    keywords: [
+      'quick tag',
+      'tag input',
+      'header tag',
+      'page tag',
+      'ribbon tag box',
+    ],
+  },
+  {
+    id: 'setting-show-export-btn',
+    title: 'Show Export PDF Button in Ribbon',
+    location: 'Settings → General → Tab Strip & Ribbon',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-show-export-btn',
+    keywords: [
+      'export button',
+      'show export pdf',
+      'ribbon export',
+      'toolbar export',
+    ],
+  },
+  {
+    id: 'setting-save-as-template',
+    title: 'Save As Filename Template',
+    location: 'Settings → General → Saving & Exporting',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-save-as-template',
+    keywords: [
       'save as name',
-      'export naming',
+      'filename template',
+      'save naming',
       'suffix',
       'edited',
-      'output filename',
       'default filename',
       'auto naming',
+    ],
+  },
+  {
+    id: 'setting-export-template',
+    title: 'Export Filename Template',
+    location: 'Settings → General → Saving & Exporting',
+    settingsTabId: 'general',
+    spotlightTargetId: 'settings-export-template',
+    keywords: [
+      'export naming',
+      'export filename template',
+      'output filename',
+      'suffix',
       'save settings',
     ],
   },
   {
     id: 'setting-updates',
-    title: 'App Updates & Version',
-    location: 'Settings → General',
+    title: 'App Updates & Auto-Install',
+    location: 'Settings → General → Updates',
     settingsTabId: 'general',
+    spotlightTargetId: 'settings-updates',
     keywords: [
       'check for updates',
+      'auto install updates',
       'update',
       'upgrade',
       'version',
@@ -116,11 +209,14 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
       'about',
     ],
   },
+
+  // ---- Snapping Tab ----
   {
     id: 'setting-snapping-proximity',
     title: 'Snapping Settings & Proximity',
     location: 'Settings → Snapping',
     settingsTabId: 'proximity',
+    spotlightTargetId: 'settings-proximity-panel',
     popular: true,
     keywords: [
       'snap',
@@ -133,22 +229,83 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
       'threshold',
       'baseline',
       'writing line',
-      'crosshairs',
-      'unsnapped crosshairs',
       'guides',
       'grid',
       'padding',
       'gap',
       'border',
-      'margin',
-      'print margins',
     ],
   },
+  {
+    id: 'setting-unsnapped-crosshairs',
+    title: 'Alignment Crosshairs When Unsnapped',
+    location: 'Settings → Snapping',
+    settingsTabId: 'proximity',
+    spotlightTargetId: 'settings-unsnapped-crosshairs',
+    keywords: [
+      'crosshairs',
+      'unsnapped crosshairs',
+      'alignment guides',
+      'cursor lines',
+      'reticle',
+      'crosshair',
+    ],
+  },
+  {
+    id: 'setting-snap-print-margins',
+    title: 'Snap to Print Margins',
+    location: 'Settings → Snapping',
+    settingsTabId: 'proximity',
+    spotlightTargetId: 'settings-snap-print-margins',
+    keywords: [
+      'print margins',
+      'snap margins',
+      'printable area',
+      'page margin guides',
+      'margin snap',
+    ],
+  },
+  {
+    id: 'setting-snap-distances',
+    title: 'Snap Proximity & Tolerance Distances',
+    location: 'Settings → Snapping',
+    settingsTabId: 'proximity',
+    spotlightTargetId: 'settings-snap-distances',
+    keywords: [
+      'snap distance',
+      'snap radius',
+      'snap tolerance',
+      'writing line gap',
+      'border padding',
+      'magnetic radius',
+      'pt',
+    ],
+  },
+  {
+    id: 'setting-ui-panel-snapping',
+    title: 'Floating Panels & Modals UI Snapping',
+    location: 'Settings → Snapping',
+    settingsTabId: 'proximity',
+    spotlightTargetId: 'settings-ui-panel-snapping',
+    keywords: [
+      'ui snapping',
+      'panel snapping',
+      'window snapping',
+      'floating panels',
+      'modal snap',
+      'dock panels',
+      'magnetic panels',
+      'snap distance px',
+    ],
+  },
+
+  // ---- Pages Tab ----
   {
     id: 'setting-pages-groups',
     title: 'Pages & Imported Page Groups',
     location: 'Settings → Pages',
     settingsTabId: 'groups',
+    spotlightTargetId: 'settings-page-groups',
     keywords: [
       'page groups',
       'imported groups',
@@ -162,10 +319,28 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
     ],
   },
   {
+    id: 'setting-blueprint-sort-cache',
+    title: 'Blueprint Cache & Sheet Sort Order',
+    location: 'Settings → Pages',
+    settingsTabId: 'groups',
+    spotlightTargetId: 'settings-blueprint-sort-cache',
+    keywords: [
+      'sort cache order',
+      'blueprint sort',
+      'sheet order',
+      'discipline order',
+      'cache priority',
+      'pages widget order',
+    ],
+  },
+
+  // ---- Inspector Tab ----
+  {
     id: 'setting-inspector',
     title: 'Debug Inspector & Snap Overlays',
     location: 'Settings → Inspector',
     settingsTabId: 'inspector',
+    spotlightTargetId: 'settings-inspector-panel',
     keywords: [
       'inspector',
       'debug',
@@ -180,18 +355,19 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
       'troubleshoot',
     ],
   },
+
+  // ---- OCR Tab ----
   {
     id: 'setting-ocr-diagnostics',
     title: 'OCR Settings & Scan Diagnostics',
     location: 'Settings → OCR',
     settingsTabId: 'ocr',
+    spotlightTargetId: 'settings-ocr-diagnostics',
     keywords: [
       'ocr',
       'optical character recognition',
       'scanned pdf',
       'searchable text',
-      'word spacing',
-      'space gap multiplier',
       'deskew log',
       'straighten diagnostics',
       'fast ocr',
@@ -200,29 +376,108 @@ export const SETTINGS_SEARCH_CATALOG: SettingCatalogEntry[] = [
     ],
   },
   {
+    id: 'setting-ocr-word-spacing',
+    title: 'OCR Word-Spacing Gap Multiplier',
+    location: 'Settings → OCR',
+    settingsTabId: 'ocr',
+    spotlightTargetId: 'settings-ocr-word-spacing',
+    keywords: [
+      'word spacing',
+      'space gap multiplier',
+      'ocr spacing',
+      'merged words',
+      'split words',
+      'text spacing threshold',
+    ],
+  },
+  {
+    id: 'setting-ocr-engine-models',
+    title: 'OCR Engine, Backend & Model Assets',
+    location: 'Settings → OCR',
+    settingsTabId: 'ocr',
+    spotlightTargetId: 'settings-ocr-engine-models',
+    keywords: [
+      'ocr engine',
+      'paddleocr',
+      'winrt',
+      'onnx',
+      'wasm',
+      'model cache',
+      'ocr models',
+      'backend status',
+    ],
+  },
+
+  // ---- Performance Tab ----
+  {
     id: 'setting-performance-memory',
     title: 'Performance, Memory & Render Engine',
     location: 'Settings → Performance',
     settingsTabId: 'performance',
+    spotlightTargetId: 'settings-performance-panel',
     popular: true,
     keywords: [
       'performance',
       'memory',
       'ram',
-      'ram budget',
       'cache',
       'page cache',
-      'gpu',
       'crash cap',
       'speed',
       'slow',
       'lag',
-      'pdfium',
-      'render engine',
       'tiles',
       'hardware',
       'activity monitor',
       'blueprint cache',
+    ],
+  },
+  {
+    id: 'setting-render-engine',
+    title: 'Render Engine & C++ PDFium Status',
+    location: 'Settings → Performance',
+    settingsTabId: 'performance',
+    spotlightTargetId: 'settings-render-engine',
+    keywords: [
+      'pdfium',
+      'render engine',
+      'cpp renderer',
+      'native rendering',
+      'pdfjs',
+      'hardware acceleration',
+    ],
+  },
+  {
+    id: 'setting-ram-budget',
+    title: 'Total Tab RAM Target (Auto / Manual)',
+    location: 'Settings → Performance',
+    settingsTabId: 'performance',
+    spotlightTargetId: 'settings-ram-budget',
+    keywords: [
+      'ram budget',
+      'ram target',
+      'memory limit',
+      'auto ram',
+      'manual ram',
+      'megabytes',
+      'gigabytes',
+      'cache size',
+    ],
+  },
+  {
+    id: 'setting-memory-gpu-breakdown',
+    title: 'Memory & GPU Breakdown',
+    location: 'Settings → Performance',
+    settingsTabId: 'performance',
+    spotlightTargetId: 'settings-memory-gpu-breakdown',
+    keywords: [
+      'gpu',
+      'memory breakdown',
+      'vram',
+      'textures',
+      'canvases',
+      'ram usage',
+      'diagnostics',
     ],
   },
 ];

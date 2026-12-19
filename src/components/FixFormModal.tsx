@@ -79,6 +79,7 @@ export const FixFormModal: React.FC<FixFormModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="fix-form-modal-title"
+        data-search-target="fix-form-modal"
         className="w-full max-w-[460px] rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
         onMouseDown={(e) => e.stopPropagation()}
       >

@@ -62,6 +62,7 @@ interface SignatureStampsModalProps {
   onSelectAndArmStamp: (stamp: PredefinedStamp) => void;
   lockStampsByDefault?: boolean;
   onChangeLockStampsByDefault?: (locked: boolean) => void;
+  initialSubView?: 'list' | 'add-symbol' | 'add-text';
   onClose: () => void;
 }
 
@@ -494,9 +495,14 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   onSelectAndArmStamp,
   lockStampsByDefault = false,
   onChangeLockStampsByDefault,
+  initialSubView = 'list',
   onClose,
 }) => {
-  const [mode, setMode] = useState<ModalMode>('list');
+  const [mode, setMode] = useState<ModalMode>(
+    scope === 'stamp' && (initialSubView === 'add-symbol' || initialSubView === 'add-text')
+      ? 'add-stamp'
+      : 'list'
+  );
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const modeDefaultWidth =
     mode === 'sig-picture' || mode === 'sig-type' || mode === 'list'
@@ -531,7 +537,9 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   const [editingStamp, setEditingStamp] = useState<PredefinedStamp | null>(null);
 
   // Add Stamp State (Tabbed: Symbols default, Text second)
-  const [addStampTab, setAddStampTab] = useState<'symbols' | 'text'>('symbols');
+  const [addStampTab, setAddStampTab] = useState<'symbols' | 'text'>(
+    initialSubView === 'add-text' ? 'text' : 'symbols'
+  );
   const [symSearch, setSymSearch] = useState('');
   const [symCategory, setSymCategory] = useState<'all' | StampSymbolCategory>('all');
   const [selectedSymbolId, setSelectedSymbolId] = useState<string>(STAMP_SYMBOLS[0]?.id || 'sym-check');
@@ -1761,7 +1769,10 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
               </div>
 
               {scope === 'stamp' && onChangeLockStampsByDefault && (
-                <label className="flex items-center gap-2.5 px-3 py-2 rounded-md border border-slate-200 bg-white hover:bg-slate-50 cursor-pointer select-none transition-colors">
+                <label
+                  data-search-target="stamps-lock-default"
+                  className="flex items-center gap-2.5 px-3 py-2 rounded-md border border-slate-200 bg-white hover:bg-slate-50 cursor-pointer select-none transition-colors"
+                >
                   <input
                     type="checkbox"
                     checked={Boolean(lockStampsByDefault)}
@@ -1775,7 +1786,10 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 </label>
               )}
 
-              <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white">
+              <div
+                data-search-target={scope === 'signature' ? 'signatures-list' : 'stamps-list'}
+                className="max-h-80 overflow-y-auto border border-slate-200 rounded-md divide-y divide-slate-200 bg-white"
+              >
                 {scopedItems.length === 0 ? (
                   <div className="py-10 text-center text-xs text-slate-400">
                     {scope === 'signature'
@@ -2772,6 +2786,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-search-target="stamps-text-tab"
                   onClick={() => {
                     setAddStampTab('text');
                     if (!newStampSnapTouched) {
@@ -2794,7 +2809,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 <div className="space-y-3">
                   {/* Search & Category Filter */}
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="relative flex-1 min-w-[180px]">
+                    <div data-search-target="stamps-symbol-search" className="relative flex-1 min-w-[180px]">
                       <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"

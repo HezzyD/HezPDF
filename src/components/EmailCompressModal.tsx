@@ -5186,6 +5186,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
           aria-modal="false"
           aria-labelledby={`hez-email-compress-title-${activeTabId}`}
           data-overlay-floating="true"
+          data-search-target="email-compress-panel"
           onPointerDownCapture={bringToFront}
           onDragEnter={(e) => {
             if (isInternalDragOutActive(e.dataTransfer)) {
@@ -6187,6 +6188,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                   : 0;
                               return (
                                 <div
+                                  data-search-target="email-compress-basic"
                                   onClick={() => {
                                     userPickedCompressionRef.current = true;
                                     setSelectedCompression('basic');
@@ -6310,6 +6312,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                   : 0;
                               return (
                                 <div
+                                  data-search-target="email-compress-strong"
                                   onClick={() => {
                                     userPickedCompressionRef.current = true;
                                     setSelectedCompression('strong');
@@ -6422,6 +6425,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                                   {/* Strong color question when selected */}
                                   {isSelected && (
                                     <div
+                                      data-search-target="email-compress-grayscale"
                                       onClick={(e) => e.stopPropagation()}
                                       className="mt-2.5 pt-2.5 border-t border-slate-200 flex items-center justify-between gap-2 flex-wrap"
                                     >

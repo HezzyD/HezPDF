@@ -799,7 +799,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
             }`}
           >
             {/* Section 1: Output Mode & Pages to Export */}
-            <div className="space-y-2.5">
+            <div data-search-target="export-individual-mode" className="space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="text-xs font-semibold text-slate-800">
                   Output Mode &amp; Pages to Export
@@ -969,6 +969,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
                     </div>
                     <input
                       type="text"
+                      data-search-target="export-individual-range"
                       value={customRangeInput}
                       disabled={isExporting}
                       onFocus={() => setScopeMode('custom')}
@@ -1066,7 +1067,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
             </div>
 
             {/* Section 2: File Naming */}
-            <div className="space-y-2">
+            <div data-search-target="export-individual-naming" className="space-y-2">
               <div className="text-xs font-semibold text-slate-800">File Naming</div>
 
               {!isBlueprintMode ? (

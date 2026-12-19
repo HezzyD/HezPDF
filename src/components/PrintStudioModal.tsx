@@ -6288,6 +6288,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   {/* 1. Presets (Collapsed by default, matching Advanced accordion style) */}
                   <section
                     ref={presetsSectionRef}
+                    data-search-target="print-presets"
                     className="space-y-2 pb-3 border-b border-slate-100"
                   >
                     <button
@@ -6453,7 +6454,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           queuesWithPages.length === 0 ? 'opacity-55' : 'hover:bg-slate-50/70'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
+                        <div data-search-target="print-page-queue" className="flex items-center justify-between gap-2">
                           <label
                             className={`flex items-center gap-2 ${
                               queuesWithPages.length === 0 ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -6703,7 +6704,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </section>
 
                   {/* 3. Paper Size (positioned BELOW Print Range) */}
-                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                  <section data-search-target="print-paper-size" className="space-y-2 pb-3.5 border-b border-slate-100">
                     <div className="text-xs font-semibold text-slate-800">Paper Size</div>
                     <div className="flex flex-wrap gap-1.5">
                       {BUILTIN_PRINT_PAPER_SIZES.map((paper) => {
@@ -6768,6 +6769,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                       <button
                         type="button"
+                        data-search-target="print-custom-paper"
                         onClick={() => {
                           setCustomPaperOpen((v) => !v);
                           setCustomPaperError(null);
@@ -7002,7 +7004,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </section>
 
                   {/* 4. Scale (Original, Per-Page Reduce/Expand + Consistent Scale, Custom + Fit to Content) */}
-                  <section className="space-y-2 pb-3.5 border-b border-slate-100">
+                  <section data-search-target="print-scale" className="space-y-2 pb-3.5 border-b border-slate-100">
                     <div className="text-xs font-semibold text-slate-800">Scale</div>
                     <div className="space-y-1.5 text-xs text-slate-800">
                       <label className="flex items-center justify-between gap-2 px-2 py-1 rounded-md hover:bg-slate-50 cursor-pointer">
@@ -7389,7 +7391,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             </div>
 
                             {/* Print Margin Checkboxes */}
-                            <div className="space-y-1.5 pt-2 border-t border-slate-200/80">
+                            <div data-search-target="print-margins" className="space-y-1.5 pt-2 border-t border-slate-200/80">
                               <label className="flex items-center gap-2 cursor-pointer select-none">
                                 <input
                                   type="checkbox"

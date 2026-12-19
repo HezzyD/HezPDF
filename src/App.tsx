@@ -209,6 +209,7 @@ import {
   saveToolStyles,
   sanitizeToolSnapPatch,
 } from './utils/settingsPersistence';
+import { spotlightUiTarget } from './utils/uiSpotlight';
 import {
   buildAlignedColumnGrid,
   buildStyledSelectionHtml,
@@ -653,6 +654,9 @@ export default function App() {
       ),
     [setTabUiFieldForTab]
   );
+  const [signatureStampsInitialSubView, setSignatureStampsInitialSubView] = useState<
+    'list' | 'add-symbol' | 'add-text'
+  >('list');
 
   const clipboardModalOpen = activeTabUi.clipboardModalOpen;
   const setClipboardModalOpen: React.Dispatch<React.SetStateAction<boolean>> = useCallback(
@@ -15989,9 +15993,29 @@ export default function App() {
   };
 
   const commandPaletteItems = useMemo<CommandItem[]>(() => {
+    const hasDoc = Boolean(pdfBytes || numPages > 0);
+    const docDisabledReason = !hasDoc ? 'Open a PDF' : undefined;
+    const editDisabledReason = !hasDoc
+      ? 'Open a PDF'
+      : activeIsReadOnly
+      ? 'Read-Only'
+      : undefined;
+    const toolEditDisabledReason = activeIsReadOnly ? 'Read-Only' : undefined;
+
     const requireDoc = (fn: () => void) => () => {
       if (!pdfBytes && numPages <= 0) {
         showToast('Open a PDF first to use this command.');
+        return;
+      }
+      fn();
+    };
+    const requireEditableDoc = (fn: () => void) => () => {
+      if (!pdfBytes && numPages <= 0) {
+        showToast('Open a PDF first to use this command.');
+        return;
+      }
+      if (activeIsReadOnlyRef.current) {
+        showToast('Unavailable in Read-Only mode.');
         return;
       }
       fn();
@@ -16001,10 +16025,94 @@ export default function App() {
         showToast('Open a PDF first to add form fields.');
         return;
       }
+      if (activeIsReadOnlyRef.current) {
+        showToast('Unavailable in Read-Only mode.');
+        return;
+      }
       if (viewModeRef.current !== 'form') {
         handleEnterFormMode();
       }
       handleSelectTool(tool);
+    };
+
+    const ensureRibbonVisibleForLocate = () => {
+      if (activeIsReadOnly && !showRibbonInReadOnly) {
+        const tid = activeDocTabIdRef.current;
+        if (tid) {
+          setShowRibbonInReadOnlyByTab((prev) => ({
+            ...prev,
+            [tid]: true,
+          }));
+        }
+        showToast('Showing ribbon temporarily in Read-Only mode.');
+      }
+    };
+
+    const locateRibbonTarget = (
+      targetId: string,
+      options?: { tab?: RibbonTab; label?: string; requireFormMode?: boolean }
+    ) => () => {
+      ensureRibbonVisibleForLocate();
+      if (options?.requireFormMode) {
+        if (hasDoc && !activeIsReadOnlyRef.current && viewModeRef.current !== 'form') {
+          handleEnterFormMode();
+          setActiveTab('forms');
+        } else if (viewModeRef.current === 'form' && !activeIsReadOnlyRef.current) {
+          setActiveTab('forms');
+        } else {
+          // If no doc or Read-Only, spotlight Create Forms on Home so user sees where Form Mode lives
+          setActiveTab('home');
+          spotlightUiTarget('ribbon-create-forms', {
+            label: options?.label || 'Form Fields',
+          });
+          return;
+        }
+      } else {
+        setActiveTab(options?.tab ?? 'home');
+      }
+      spotlightUiTarget(targetId, { label: options?.label });
+    };
+
+    const locateTopbarTarget = (targetId: string, label?: string) => () => {
+      spotlightUiTarget(targetId, { label });
+    };
+
+    const openStampsModal = (
+      scope: 'signature' | 'stamp',
+      subView: 'list' | 'add-symbol' | 'add-text' = 'list',
+      spotlightId?: string,
+      label?: string
+    ) => () => {
+      setSignatureStampsInitialSubView(subView);
+      setSignatureStampsModalScope(scope);
+      if (spotlightId) {
+        spotlightUiTarget(spotlightId, { label });
+      }
+    };
+
+    const openPrintStudioAndSpotlight = (targetId: string, label: string) =>
+      requireDoc(() => {
+        void handlePrintPdf();
+        spotlightUiTarget(targetId, { label });
+      });
+
+    const openEmailCompressAndSpotlight = (targetId: string, label: string) =>
+      requireDoc(() => {
+        handleRequestOpenEmailModal();
+        spotlightUiTarget(targetId, { label });
+      });
+
+    const openExportIndividualAndSpotlight = (targetId: string, label: string) =>
+      requireDoc(() => {
+        setExportIndividualModalState({ open: true });
+        spotlightUiTarget(targetId, { label });
+      });
+
+    const openSettingAndSpotlight = (entry: (typeof SETTINGS_SEARCH_CATALOG)[number]) => () => {
+      openSettingsTab(entry.settingsTabId);
+      if (entry.spotlightTargetId) {
+        spotlightUiTarget(entry.spotlightTargetId, { label: entry.title });
+      }
     };
 
     const items: CommandItem[] = [
@@ -16034,8 +16142,10 @@ export default function App() {
         location: 'Quick Access → Save',
         shortcut: 'Ctrl+S',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: ['save', 'write', 'overwrite', 'keep changes', 'store'],
-        run: requireDoc(() => void handleSavePdf()),
+        locate: locateTopbarTarget('topbar-save', 'Save (Ctrl+S)'),
+        run: requireEditableDoc(() => void handleSavePdf()),
       },
       {
         id: 'action-save-as-pdf',
@@ -16043,7 +16153,9 @@ export default function App() {
         category: 'Action',
         location: 'Quick Access → Save As',
         shortcut: 'Ctrl+Shift+S',
+        disabledReason: docDisabledReason,
         keywords: ['save as', 'save copy', 'rename', 'duplicate file', 'export'],
+        locate: locateTopbarTarget('topbar-save-as', 'Save As'),
         run: requireDoc(() => void handleSaveAsPdf()),
       },
       {
@@ -16051,7 +16163,9 @@ export default function App() {
         title: 'Export PDF',
         category: 'Action',
         location: 'Quick Access → Export',
+        disabledReason: docDisabledReason,
         keywords: ['export', 'download', 'hez project', 'save copy'],
+        locate: locateTopbarTarget('topbar-save-as', 'Export / Save Copy'),
         run: requireDoc(() => void handleExportPdf()),
       },
       {
@@ -16061,15 +16175,18 @@ export default function App() {
         location: 'Quick Access → Print',
         shortcut: 'Ctrl+P',
         popular: true,
+        disabledReason: docDisabledReason,
         keywords: ['print', 'printer', 'print studio', 'paper', 'hard copy', 'margins'],
+        locate: locateTopbarTarget('topbar-print', 'Print (Ctrl+P)'),
         run: requireDoc(() => void handlePrintPdf()),
       },
       {
         id: 'action-email-compress',
         title: 'Email & Compress PDF',
         category: 'Action',
-        location: 'Home → Email & Compress',
+        location: 'Home → Page → Email PDF',
         popular: true,
+        disabledReason: docDisabledReason,
         keywords: [
           'shrink',
           'smaller',
@@ -16086,6 +16203,7 @@ export default function App() {
           'flatten',
           'optimize',
         ],
+        locate: locateRibbonTarget('ribbon-email-compress', { label: 'Email PDF' }),
         run: requireDoc(() => handleRequestOpenEmailModal()),
       },
       {
@@ -16095,7 +16213,9 @@ export default function App() {
         location: 'Home → Comment → Search & Highlight',
         shortcut: 'Ctrl+F',
         popular: true,
+        disabledReason: docDisabledReason,
         keywords: ['find', 'search text', 'search pdf', 'lookup', 'highlight all', 'matches'],
+        locate: locateRibbonTarget('ribbon-search-highlight', { label: 'Search & Highlight' }),
         run: requireDoc(() => {
           setSearchOpen(true);
           setSearchFocusNonce((n) => n + 1);
@@ -16105,8 +16225,9 @@ export default function App() {
         id: 'action-deskew-fix-scan',
         title: 'Deskew Page / Fix Scan',
         category: 'Action',
-        location: 'Home → Scan & OCR → Fix Scan',
+        location: 'Home → Comment → Fix Scan',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: [
           'deskew',
           'straighten',
@@ -16120,7 +16241,8 @@ export default function App() {
           'skew',
           'align page',
         ],
-        run: requireDoc(() => {
+        locate: locateRibbonTarget('ribbon-fix-scan', { label: 'Fix Scan' }),
+        run: requireEditableDoc(() => {
           setFixScanModalInitialMode('run');
           setFixScanModalOpen(true);
         }),
@@ -16129,8 +16251,9 @@ export default function App() {
         id: 'action-run-ocr',
         title: 'Run OCR (Recognize Text)',
         category: 'Action',
-        location: 'Home → Scan & OCR → OCR',
+        location: 'Home → Comment → Fix Scan / OCR',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: [
           'ocr',
           'optical character recognition',
@@ -16140,7 +16263,118 @@ export default function App() {
           'extract text',
           'read scan',
         ],
-        run: requireDoc(() => setOcrOptionsModalOpen(true)),
+        locate: locateRibbonTarget('ribbon-fix-scan', { label: 'Fix Scan / OCR' }),
+        run: requireEditableDoc(() => setOcrOptionsModalOpen(true)),
+      },
+
+      // --- Print Studio, Email/Compress & Split Export Capabilities ---
+      {
+        id: 'print-custom-paper',
+        title: 'Print Studio: Custom Paper Sizes',
+        category: 'Action',
+        location: 'Print Studio → Paper Size → Custom',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'custom paper',
+          'paper size',
+          'arch d',
+          'arch e',
+          '24x36',
+          '11x17',
+          'tabloid',
+          'legal',
+          'print paper',
+          'plotter size',
+        ],
+        locate: openPrintStudioAndSpotlight('print-custom-paper', 'Custom Paper Sizes'),
+        run: openPrintStudioAndSpotlight('print-custom-paper', 'Custom Paper Sizes'),
+      },
+      {
+        id: 'print-presets',
+        title: 'Print Studio: Print Presets',
+        category: 'Action',
+        location: 'Print Studio → Presets',
+        disabledReason: docDisabledReason,
+        keywords: ['print preset', 'saved print settings', 'print profile', 'last used print'],
+        locate: openPrintStudioAndSpotlight('print-presets', 'Print Presets'),
+        run: openPrintStudioAndSpotlight('print-presets', 'Print Presets'),
+      },
+      {
+        id: 'print-scale-fit',
+        title: 'Print Studio: Print Scale & Fit (Original / Reduce / Expand)',
+        category: 'Action',
+        location: 'Print Studio → Scale',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'print scale',
+          'fit to page',
+          'reduce to fit',
+          'expand to fill',
+          'actual size print',
+          '100% print',
+          'consistent scale',
+          'shrink to fit',
+        ],
+        locate: openPrintStudioAndSpotlight('print-scale', 'Print Scale & Fit'),
+        run: openPrintStudioAndSpotlight('print-scale', 'Print Scale & Fit'),
+      },
+      {
+        id: 'print-page-queues',
+        title: 'Print Studio: Print Page Queues',
+        category: 'Action',
+        location: 'Print Studio → Print Range → Page Queue',
+        disabledReason: docDisabledReason,
+        keywords: ['print queue', 'print page queue', 'print selected sheets', 'queued sheets'],
+        locate: openPrintStudioAndSpotlight('print-page-queue', 'Print Page Queue'),
+        run: openPrintStudioAndSpotlight('print-page-queue', 'Print Page Queue'),
+      },
+      {
+        id: 'print-margins',
+        title: 'Print Studio: Print Margins & Printable Area',
+        category: 'Action',
+        location: 'Print Studio → Margins',
+        disabledReason: docDisabledReason,
+        keywords: ['print margin', 'printer margin', 'always show margins', 'printable bounds'],
+        locate: openPrintStudioAndSpotlight('print-margins', 'Print Margins'),
+        run: openPrintStudioAndSpotlight('print-margins', 'Print Margins'),
+      },
+      {
+        id: 'compress-target-size',
+        title: 'Email & Compress: Basic / Strong Compression & Target File Size',
+        category: 'Action',
+        location: 'Email & Compress → Compression',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'basic compression',
+          'strong compression',
+          'target file size',
+          'email limit',
+          '25mb',
+          'dpi',
+          'compression specs',
+          'quality',
+        ],
+        locate: openEmailCompressAndSpotlight('email-compress-panel', 'Email & Compress'),
+        run: openEmailCompressAndSpotlight('email-compress-panel', 'Email & Compress'),
+      },
+      {
+        id: 'compress-grayscale',
+        title: 'Email & Compress: Grayscale Mode & DPI Specs',
+        category: 'Action',
+        location: 'Email & Compress → Strong Compression → Grayscale',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'grayscale',
+          'black and white',
+          'b&w',
+          'monochrome',
+          'remove color',
+          'dpi',
+          'jpeg quality',
+          'compress specs',
+        ],
+        locate: openEmailCompressAndSpotlight('email-compress-panel', 'Grayscale & DPI Specs'),
+        run: openEmailCompressAndSpotlight('email-compress-panel', 'Grayscale & DPI Specs'),
       },
 
       // --- Page Operations ---
@@ -16148,41 +16382,78 @@ export default function App() {
         id: 'action-rotate-pages',
         title: 'Rotate Pages',
         category: 'Action',
-        location: 'Home → Pages → Rotate',
+        location: 'Ribbon → Rotate',
+        disabledReason: editDisabledReason,
         keywords: ['rotate', 'turn', 'orientation', 'clockwise', '90 degrees', 'upside down', 'pages'],
-        run: requireDoc(() => setRotateModalOpen(true)),
+        locate: locateRibbonTarget('ribbon-rotate', { label: 'Rotate Pages' }),
+        run: requireEditableDoc(() => setRotateModalOpen(true)),
       },
       {
         id: 'action-insert-merge-pages',
         title: 'Insert / Merge Pages',
         category: 'Action',
-        location: 'Home → Pages → Insert',
+        location: 'Home → Page → Insert',
+        disabledReason: editDisabledReason,
         keywords: ['pages', 'combine', 'merge', 'insert', 'append', 'add pages', 'join pdf'],
-        run: requireDoc(() => setPageModalMode('insert')),
+        locate: locateRibbonTarget('ribbon-insert-pages', { label: 'Insert Pages' }),
+        run: requireEditableDoc(() => setPageModalMode('insert')),
       },
       {
         id: 'action-delete-pages',
         title: 'Delete Pages',
         category: 'Action',
-        location: 'Home → Pages → Delete',
+        location: 'Home → Page → Delete',
+        disabledReason: editDisabledReason,
+        destructive: true,
         keywords: ['pages', 'remove', 'delete', 'trim', 'drop pages', 'cut pages'],
-        run: requireDoc(() => setPageModalMode('delete')),
+        locate: locateRibbonTarget('ribbon-delete-pages', { label: 'Delete Pages' }),
+        run: requireEditableDoc(() => setPageModalMode('delete')),
       },
       {
         id: 'action-extract-pages',
         title: 'Extract / Split Pages',
         category: 'Action',
-        location: 'Home → Pages → Extract',
+        location: 'Home → Page → Extract',
+        disabledReason: docDisabledReason,
         keywords: ['pages', 'split', 'separate', 'extract', 'subset', 'pull out pages'],
+        locate: locateRibbonTarget('ribbon-extract-pages', { label: 'Extract Pages' }),
         run: requireDoc(() => setPageModalMode('extract')),
       },
       {
         id: 'action-export-individual-pdfs',
-        title: 'Export Individual PDFs',
+        title: 'Export Individual PDFs (Split by Page or Group)',
         category: 'Action',
-        location: 'Home → Pages → Export Individual PDFs',
-        keywords: ['split', 'separate', 'pages', 'batch export', 'folder', 'individual', 'one per page'],
-        run: requireDoc(() => setExportIndividualModalState({ open: true })),
+        location: 'Pages Panel → Export Individual PDFs',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'split',
+          'separate',
+          'pages',
+          'batch export',
+          'folder',
+          'individual',
+          'one per page',
+          'split by group',
+          'custom range export',
+        ],
+        locate: openExportIndividualAndSpotlight('export-individual-mode', 'Export Individual PDFs'),
+        run: openExportIndividualAndSpotlight('export-individual-mode', 'Export Individual PDFs'),
+      },
+      {
+        id: 'action-export-individual-naming',
+        title: 'Export Individual PDFs: Sheet-Number & Smart File Naming',
+        category: 'Action',
+        location: 'Export Individual PDFs → File Naming',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'sheet number naming',
+          'blueprint sheet naming',
+          'split pdf naming',
+          'smart filename',
+          'export sheets',
+        ],
+        locate: openExportIndividualAndSpotlight('export-individual-naming', 'Sheet-Number File Naming'),
+        run: openExportIndividualAndSpotlight('export-individual-naming', 'Sheet-Number File Naming'),
       },
 
       // --- Comment & Markup Tools ---
@@ -16190,24 +16461,27 @@ export default function App() {
         id: 'tool-hand',
         title: 'Hand / Pan Tool',
         category: 'Tool',
-        location: 'Home → Tools → Hand',
+        location: 'Ribbon → Mode → Hand',
         keywords: ['hand', 'pan', 'scroll', 'move view', 'drag page', 'default cursor'],
+        locate: locateRibbonTarget('ribbon-hand', { label: 'Hand Tool' }),
         run: () => handleSelectTool('hand'),
       },
       {
         id: 'tool-text-select',
         title: 'Select Text',
         category: 'Tool',
-        location: 'Home → Tools → Select Text',
-        keywords: ['select text', 'copy text', 'cursor', 'i-beam', 'text selection'],
+        location: 'Ribbon → Mode → Text',
+        keywords: ['select text', 'copy text', 'cursor', 'i-beam', 'text selection', 'area select', 'columns'],
+        locate: locateRibbonTarget('ribbon-text-select', { label: 'Select Text' }),
         run: () => handleSelectTool('text-select'),
       },
       {
         id: 'tool-annot-select',
         title: 'Select Annotations',
         category: 'Tool',
-        location: 'Home → Tools → Select Annotations',
+        location: 'Ribbon → Mode → Annot',
         keywords: ['select', 'pointer', 'move markup', 'edit annotation', 'marquee'],
+        locate: locateRibbonTarget('ribbon-annot-select', { label: 'Select Annotations' }),
         run: () => handleSelectTool('annot-select'),
       },
       {
@@ -16216,24 +16490,39 @@ export default function App() {
         category: 'Tool',
         location: 'Home → Comment → Typewriter',
         popular: true,
+        disabledReason: toolEditDisabledReason,
         keywords: ['type', 'add text', 'write', 'text', 'typewriter', 'fill text'],
-        run: () => handleSelectTool('typewriter'),
+        locate: locateRibbonTarget('ribbon-typewriter', { label: 'Typewriter' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('typewriter');
+        },
       },
       {
         id: 'tool-textbox',
         title: 'Text Box',
         category: 'Tool',
-        location: 'Home → Comment → Text Box',
+        location: 'Home → Comment → Textbox',
+        disabledReason: toolEditDisabledReason,
         keywords: ['textbox', 'text box', 'bordered text', 'note box', 'box'],
-        run: () => handleSelectTool('textbox'),
+        locate: locateRibbonTarget('ribbon-textbox', { label: 'Textbox' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('textbox');
+        },
       },
       {
         id: 'tool-callout',
         title: 'Callout',
         category: 'Tool',
         location: 'Home → Comment → Callout',
+        disabledReason: toolEditDisabledReason,
         keywords: ['callout', 'leader', 'arrow text', 'pointer note', 'label'],
-        run: () => handleSelectTool('callout'),
+        locate: locateRibbonTarget('ribbon-callout', { label: 'Callout' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('callout');
+        },
       },
       {
         id: 'tool-text-highlight',
@@ -16241,119 +16530,213 @@ export default function App() {
         category: 'Tool',
         location: 'Home → Comment → Text Highlight',
         popular: true,
+        disabledReason: toolEditDisabledReason,
         keywords: ['highlight', 'marker', 'yellow', 'highlighter', 'hl', 'mark text', 'text highlight'],
-        run: () => handleSelectTool('highlight'),
+        locate: locateRibbonTarget('ribbon-text-highlight', { label: 'Text Highlight' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('highlight');
+        },
       },
       {
         id: 'tool-area-highlight',
         title: 'Area Highlight',
         category: 'Tool',
         location: 'Home → Comment → Area Highlight',
+        disabledReason: toolEditDisabledReason,
         keywords: ['area highlight', 'box highlight', 'marker', 'yellow', 'highlighter', 'hl', 'shade', 'region'],
-        run: () => handleSelectTool('area-highlight'),
+        locate: locateRibbonTarget('ribbon-area-highlight', { label: 'Area Highlight' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('area-highlight');
+        },
       },
       {
         id: 'tool-rect',
         title: 'Rectangle',
         category: 'Tool',
         location: 'Home → Comment → Rectangle',
+        disabledReason: toolEditDisabledReason,
         keywords: ['rectangle', 'square', 'box', 'shape', 'draw box', 'frame'],
-        run: () => handleSelectTool('rect'),
+        locate: locateRibbonTarget('ribbon-rect', { label: 'Rectangle' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('rect');
+        },
       },
       {
         id: 'tool-oval',
         title: 'Oval / Circle',
         category: 'Tool',
         location: 'Home → Comment → Oval',
+        disabledReason: toolEditDisabledReason,
         keywords: ['circle', 'ellipse', 'oval', 'round', 'shape'],
-        run: () => handleSelectTool('oval'),
+        locate: locateRibbonTarget('ribbon-oval', { label: 'Oval' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('oval');
+        },
       },
       {
         id: 'tool-line',
         title: 'Line',
         category: 'Tool',
         location: 'Home → Comment → Line',
+        disabledReason: toolEditDisabledReason,
         keywords: ['line', 'straight line', 'draw line', 'strike', 'underline', 'rule'],
-        run: () => handleSelectTool('line'),
+        locate: locateRibbonTarget('ribbon-line', { label: 'Line' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('line');
+        },
       },
       {
         id: 'tool-arrow',
         title: 'Arrow',
         category: 'Tool',
         location: 'Home → Comment → Arrow',
+        disabledReason: toolEditDisabledReason,
         keywords: ['arrow', 'pointer', 'direction', 'line arrow'],
-        run: () => handleSelectTool('arrow'),
+        locate: locateRibbonTarget('ribbon-arrow', { label: 'Arrow' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('arrow');
+        },
       },
       {
         id: 'tool-cloud',
         title: 'Cloud (Revision Cloud)',
         category: 'Tool',
         location: 'Home → Comment → Cloud',
+        disabledReason: toolEditDisabledReason,
         keywords: ['cloud', 'revision cloud', 'callout cloud', 'shape', 'bubble'],
-        run: () => handleSelectTool('cloud'),
+        locate: locateRibbonTarget('ribbon-cloud', { label: 'Cloud' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('cloud');
+        },
       },
       {
         id: 'tool-checkmark',
         title: 'Checkmark / Tick Tool',
         category: 'Tool',
-        location: 'Home → Comment → Checkmark',
+        location: 'Home → Comment → Stamps',
+        disabledReason: toolEditDisabledReason,
         keywords: ['checkmark', 'check', 'tick', 'x mark', 'mark', 'symbol'],
-        run: () => handleSelectTool('checkmark'),
+        locate: locateRibbonTarget('ribbon-stamps', { label: 'Stamps & Checkmarks' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('checkmark');
+        },
       },
       {
         id: 'tool-distance',
         title: 'Measure Distance',
         category: 'Tool',
         location: 'Home → Comment → Measure',
+        disabledReason: toolEditDisabledReason,
         keywords: ['measure', 'ruler', 'distance', 'length', 'scale', 'blueprint', 'dimensions', 'feet', 'inches'],
-        run: () => handleSelectTool('distance'),
+        locate: locateRibbonTarget('ribbon-measure', { label: 'Measure' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current) return;
+          handleSelectTool('distance');
+        },
       },
       {
         id: 'tool-snapshot',
         title: 'Snapshot (Copy Region)',
         category: 'Tool',
-        location: 'Home → Tools → Snapshot',
+        location: 'Home → Page → Snapshot',
         keywords: ['snapshot', 'screenshot', 'snip', 'crop copy', 'copy image', 'capture'],
+        locate: locateRibbonTarget('ribbon-snapshot', { label: 'Snapshot' }),
         run: () => handleSelectTool('snapshot'),
       },
       {
         id: 'action-signatures',
-        title: 'Signatures',
+        title: 'Manage Signatures',
         category: 'Action',
         location: 'Home → Comment → Signatures',
         popular: true,
         keywords: ['sign', 'signature', 'initials', 'autograph', 'draw signature', 'esig'],
-        run: () => setSignatureStampsModalScope('signature'),
+        locate: locateRibbonTarget('ribbon-signatures', { label: 'Signatures' }),
+        run: openStampsModal('signature', 'list', 'signatures-list', 'Signatures'),
       },
       {
         id: 'action-stamps',
-        title: 'Stamps & Checkmarks',
+        title: 'Manage Stamps & Checkmarks',
         category: 'Action',
         location: 'Home → Comment → Stamps',
         keywords: ['stamp', 'checkmark', 'check', 'approved', 'x mark', 'symbol', 'custom stamp'],
-        run: () => setSignatureStampsModalScope('stamp'),
+        locate: locateRibbonTarget('ribbon-stamps', { label: 'Stamps' }),
+        run: openStampsModal('stamp', 'list', 'stamps-list', 'Stamps'),
+      },
+      {
+        id: 'setting-lock-stamps-default',
+        title: 'Lock Stamps by Default (Place Multiple Times)',
+        category: 'Setting',
+        location: 'Stamps → Manage Stamps',
+        keywords: [
+          'lock stamps',
+          'sticky stamp',
+          'stamp lock default',
+          'place multiple stamps',
+          'keep stamp active',
+          'stamps setting',
+        ],
+        locate: openStampsModal('stamp', 'list', 'stamps-lock-default', 'Lock stamps by default'),
+        run: openStampsModal('stamp', 'list', 'stamps-lock-default', 'Lock stamps by default'),
+      },
+      {
+        id: 'action-symbol-stamps',
+        title: 'Search Symbol Stamps (Wingdings / Wingdings 2 / Webdings)',
+        category: 'Action',
+        location: 'Stamps → Add Stamp → Symbols',
+        keywords: [
+          'symbol stamp',
+          'wingdings',
+          'wingdings 2',
+          'webdings',
+          'icons',
+          'glyph',
+          'arrow symbol',
+          'star',
+          'check symbol',
+        ],
+        locate: openStampsModal('stamp', 'add-symbol', 'stamps-symbol-search', 'Symbol Search'),
+        run: openStampsModal('stamp', 'add-symbol', 'stamps-symbol-search', 'Symbol Search'),
+      },
+      {
+        id: 'action-custom-text-stamp',
+        title: 'Create Custom Text Stamp',
+        category: 'Action',
+        location: 'Stamps → Add Stamp → Text',
+        keywords: ['custom stamp', 'text stamp', 'approved stamp', 'paid stamp', 'received', 'new stamp'],
+        locate: openStampsModal('stamp', 'add-text', 'stamps-text-tab', 'Custom Text Stamp'),
+        run: openStampsModal('stamp', 'add-text', 'stamps-text-tab', 'Custom Text Stamp'),
       },
       {
         id: 'action-saved-text',
         title: 'Saved Text & Quick Fill',
         category: 'Action',
-        location: 'Home → Comment → Saved Text',
+        location: 'Home → Comment → Typewriter → Saved Text',
         keywords: ['saved text', 'autofill', 'quick fill', 'snippets', 'canned text', 'templates', 'date'],
+        locate: locateRibbonTarget('ribbon-typewriter', { label: 'Typewriter / Saved Text' }),
         run: () => setSavedTextModalOpen(true),
       },
       {
         id: 'action-clipboard',
         title: 'Clipboard & Paste History',
         category: 'Action',
-        location: 'Home → Clipboard',
+        location: 'Home → Page → Clipboard',
         keywords: ['clipboard', 'paste', 'history', 'copied items', 'snapshots'],
+        locate: locateRibbonTarget('ribbon-clipboard', { label: 'Clipboard' }),
         run: () => setClipboardModalOpen(true),
       },
       {
         id: 'action-snap-offsets',
         title: 'Snap Offsets',
         category: 'Setting',
-        location: 'Snapping → Adjust Snap Offsets',
+        location: 'Tool Format → Snapping → Adjust Snap Offsets',
         popular: true,
         keywords: [
           'snap offsets',
@@ -16369,14 +16752,16 @@ export default function App() {
           'signature snap',
           'typewriter offset',
         ],
+        locate: locateRibbonTarget('ribbon-snap', { tab: 'format', label: 'Snapping Options' }),
         run: () => setAdjustSnapModalState({ open: true, initialTool: 'typewriter' }),
       },
       {
         id: 'action-toggle-snap',
         title: globalSnapEnabled ? 'Disable Snapping (Turn Off Magnet)' : 'Enable Snapping (Turn On Magnet)',
         category: 'Setting',
-        location: 'Ribbon → Snapping',
+        location: 'Tool Format → Snapping',
         keywords: ['snap', 'magnet', 'toggle snap', 'align', 'disable snap', 'enable snap'],
+        locate: locateRibbonTarget('ribbon-snap', { tab: 'format', label: 'Snapping' }),
         run: () => handleToggleGlobalSnap(),
       },
 
@@ -16385,8 +16770,9 @@ export default function App() {
         id: 'form-enter-mode',
         title: viewMode === 'form' ? 'Back to Fill Form (Exit Form Mode)' : 'Enter Form Mode (Create / Edit Form)',
         category: 'Form',
-        location: 'Form Fields',
+        location: 'Home → Forms → Create Forms',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: [
           'create form',
           'fillable',
@@ -16397,7 +16783,8 @@ export default function App() {
           'fill form',
           'exit form mode',
         ],
-        run: requireDoc(() => {
+        locate: locateRibbonTarget('ribbon-create-forms', { label: 'Create Forms' }),
+        run: requireEditableDoc(() => {
           if (viewModeRef.current === 'form') {
             exitFormMode();
           } else {
@@ -16409,8 +16796,9 @@ export default function App() {
         id: 'form-auto-recognize',
         title: 'Auto Form Recognition (Detect Fields)',
         category: 'Form',
-        location: 'Form Fields → Auto Recognize',
+        location: 'Form Fields → Form Recog.',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: [
           'create form',
           'fillable',
@@ -16424,7 +16812,11 @@ export default function App() {
           'radio',
           'signature field',
         ],
-        run: requireDoc(() => {
+        locate: locateRibbonTarget('ribbon-form-recog', {
+          requireFormMode: true,
+          label: 'Form Recognition',
+        }),
+        run: requireEditableDoc(() => {
           if (viewModeRef.current !== 'form') {
             handleEnterFormMode();
           }
@@ -16433,11 +16825,25 @@ export default function App() {
       },
       {
         id: 'form-fix-fields',
-        title: 'Fix Form Fields',
+        title: 'Fix Form Fields (Normalize Layout)',
         category: 'Form',
-        location: 'Form Fields → Fix Form',
-        keywords: ['fix form', 'repair form', 'normalize fields', 'clean form', 'acroform', 'fillable'],
-        run: requireDoc(() => setShowFixFormModal(true)),
+        location: 'Home / Form Fields → Fix Form',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'fix form',
+          'repair form',
+          'normalize fields',
+          'clean form',
+          'acroform',
+          'fillable',
+          'alignment',
+          'field height',
+        ],
+        locate: locateRibbonTarget('ribbon-fix-form', { label: 'Fix Form' }),
+        run: requireEditableDoc(() => {
+          setShowFixFormModal(true);
+          spotlightUiTarget('fix-form-modal', { label: 'Fix Form Layout' });
+        }),
       },
       {
         id: 'form-save-for-others',
@@ -16445,6 +16851,7 @@ export default function App() {
         category: 'Form',
         location: 'Form Fields → Save Form for Others',
         popular: true,
+        disabledReason: editDisabledReason,
         keywords: [
           'save form',
           'fillable',
@@ -16454,13 +16861,19 @@ export default function App() {
           'keep fields',
           'send form',
         ],
-        run: requireDoc(() => void handleSaveFormForOthers()),
+        locate: locateRibbonTarget('ribbon-form-save-others', {
+          requireFormMode: true,
+          label: 'Save Form for Others',
+        }),
+        run: requireEditableDoc(() => void handleSaveFormForOthers()),
       },
       {
         id: 'form-flatten-save',
         title: 'Flatten & Save As',
         category: 'Form',
         location: 'Form Fields → Flatten & Save As',
+        disabledReason: editDisabledReason,
+        destructive: true,
         keywords: [
           'flatten',
           'bake',
@@ -16472,22 +16885,45 @@ export default function App() {
           'finalize',
           'flatten form',
         ],
-        run: requireDoc(() => handleExitAndFlattenForm()),
+        locate: locateRibbonTarget('ribbon-form-flatten', {
+          requireFormMode: true,
+          label: 'Flatten & Save As',
+        }),
+        run: requireEditableDoc(() => handleExitAndFlattenForm()),
       },
       {
         id: 'form-reset-clear',
         title: 'Reset / Clear Form Fields',
         category: 'Form',
-        location: 'Form Fields → Form Data',
+        location: 'Form Fields → Form Data → Reset Form',
+        disabledReason: editDisabledReason,
+        destructive: true,
         keywords: ['reset form', 'clear form', 'empty fields', 'wipe form', 'defaults'],
-        run: requireDoc(() => handleClearFormFields()),
+        locate: locateRibbonTarget('ribbon-form-reset', {
+          requireFormMode: true,
+          label: 'Reset Form',
+        }),
+        // Destructive action without confirmation dialog: locate & spotlight the ribbon button instead of clearing silently
+        run: requireEditableDoc(() => {
+          if (viewModeRef.current !== 'form') {
+            handleEnterFormMode();
+          }
+          setActiveTab('forms');
+          spotlightUiTarget('ribbon-form-reset', { label: 'Click Reset Form to clear fields' });
+          showToast('Click "Reset Form" in the ribbon to confirm resetting all fields.');
+        }),
       },
       {
         id: 'form-tool-textfield',
         title: 'Form Text Field',
         category: 'Form',
         location: 'Form Fields → Text Field',
+        disabledReason: editDisabledReason,
         keywords: ['text field', 'form box', 'input box', 'fillable', 'acroform', 'field'],
+        locate: locateRibbonTarget('ribbon-form-textfield', {
+          requireFormMode: true,
+          label: 'Form Text Field',
+        }),
         run: selectFormTool('form-textfield'),
       },
       {
@@ -16495,7 +16931,12 @@ export default function App() {
         title: 'Form Checkbox',
         category: 'Form',
         location: 'Form Fields → Checkbox',
+        disabledReason: editDisabledReason,
         keywords: ['checkbox', 'check box', 'tick box', 'form box', 'acroform', 'fillable'],
+        locate: locateRibbonTarget('ribbon-form-checkbox', {
+          requireFormMode: true,
+          label: 'Form Checkbox',
+        }),
         run: selectFormTool('form-checkbox'),
       },
       {
@@ -16503,7 +16944,12 @@ export default function App() {
         title: 'Form Radio Button',
         category: 'Form',
         location: 'Form Fields → Radio Button',
+        disabledReason: editDisabledReason,
         keywords: ['radio', 'radio button', 'option', 'choice', 'acroform', 'fillable'],
+        locate: locateRibbonTarget('ribbon-form-radio', {
+          requireFormMode: true,
+          label: 'Form Radio Button',
+        }),
         run: selectFormTool('form-radio'),
       },
       {
@@ -16511,7 +16957,12 @@ export default function App() {
         title: 'Form Dropdown',
         category: 'Form',
         location: 'Form Fields → Dropdown',
+        disabledReason: editDisabledReason,
         keywords: ['dropdown', 'select', 'combo box', 'menu', 'list', 'acroform'],
+        locate: locateRibbonTarget('ribbon-form-dropdown', {
+          requireFormMode: true,
+          label: 'Form Dropdown',
+        }),
         run: selectFormTool('form-dropdown'),
       },
       {
@@ -16519,7 +16970,12 @@ export default function App() {
         title: 'Form Listbox',
         category: 'Form',
         location: 'Form Fields → Listbox',
+        disabledReason: editDisabledReason,
         keywords: ['listbox', 'list box', 'multi select', 'acroform'],
+        locate: locateRibbonTarget('ribbon-form-listbox', {
+          requireFormMode: true,
+          label: 'Form Listbox',
+        }),
         run: selectFormTool('form-listbox'),
       },
       {
@@ -16527,7 +16983,12 @@ export default function App() {
         title: 'Form Signature Field',
         category: 'Form',
         location: 'Form Fields → Signature Field',
+        disabledReason: editDisabledReason,
         keywords: ['signature field', 'sign box', 'digital signature', 'acroform', 'fillable'],
+        locate: locateRibbonTarget('ribbon-form-signature', {
+          requireFormMode: true,
+          label: 'Form Signature Field',
+        }),
         run: selectFormTool('form-signature'),
       },
       {
@@ -16535,17 +16996,83 @@ export default function App() {
         title: 'Form Push Button',
         category: 'Form',
         location: 'Form Fields → Button',
+        disabledReason: editDisabledReason,
         keywords: ['form button', 'push button', 'submit', 'reset button', 'acroform'],
+        locate: locateRibbonTarget('ribbon-form-button', {
+          requireFormMode: true,
+          label: 'Form Push Button',
+        }),
         run: selectFormTool('form-button'),
       },
 
-      // --- View & Navigation ---
+      // --- Workspace Modes, Floating Widgets & Navigation ---
+      {
+        id: 'view-toggle-readonly',
+        title: activeIsReadOnly ? 'Disable Read-Only Mode (Unlock Edits)' : 'Enable Read-Only Mode (Lock Edits)',
+        category: 'View',
+        location: 'Tab Menu → Read-Only',
+        popular: true,
+        disabledReason: docDisabledReason,
+        keywords: [
+          'read only',
+          'readonly',
+          'lock edits',
+          'unlock edits',
+          'view only',
+          'hide ribbon',
+          'protect tab',
+        ],
+        locate: locateTopbarTarget('topbar-active-tab', 'Click active tab for Read-Only'),
+        run: requireDoc(() => handleToggleActiveTabReadOnly()),
+      },
+      {
+        id: 'action-duplicate-tab-readonly',
+        title: 'Duplicate Tab (Read-Only Reference Copy)',
+        category: 'Action',
+        location: 'Tab Right-Click → Duplicate Tab (Read-Only)',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'duplicate tab',
+          'clone tab',
+          'read only copy',
+          'second tab',
+          'side by side',
+          'reference tab',
+        ],
+        locate: locateTopbarTarget('topbar-active-tab', 'Right-click tab to Duplicate'),
+        run: requireDoc(() => {
+          if (activeDocTabIdRef.current) {
+            handleDuplicateTabReadOnly(activeDocTabIdRef.current);
+          }
+        }),
+      },
+      {
+        id: 'view-toggle-ribbon-readonly',
+        title: showRibbonInReadOnly ? 'Hide Ribbon (Read-Only Mode)' : 'Show Ribbon (Read-Only Mode)',
+        category: 'View',
+        location: 'Read-Only → Show / Hide Ribbon',
+        disabledReason: !hasDoc
+          ? 'Open a PDF'
+          : !activeIsReadOnly
+          ? 'Read-Only only'
+          : undefined,
+        keywords: ['show ribbon', 'hide ribbon', 'collapse ribbon', 'expand ribbon', 'toolbar', 'read only'],
+        locate: activeIsReadOnly && showRibbonInReadOnly
+          ? locateRibbonTarget('ribbon-hide-readonly', { label: 'Hide Ribbon' })
+          : locateTopbarTarget('topbar-active-tab', 'Active Read-Only Tab'),
+        run: requireDoc(() => {
+          if (!activeIsReadOnlyRef.current) return;
+          handleToggleShowRibbonInReadOnly();
+        }),
+      },
       {
         id: 'view-pages-panel',
-        title: 'Toggle Pages Panel (Thumbnails & Queues)',
+        title: 'Toggle Pages Panel (Thumbnails & Disciplines)',
         category: 'View',
-        location: 'Workspace → Pages Panel',
-        keywords: ['pages', 'thumbnails', 'sidebar', 'reorder pages', 'page queues', 'overview'],
+        location: 'Home → Page → Pages',
+        disabledReason: docDisabledReason,
+        keywords: ['pages', 'thumbnails', 'sidebar', 'reorder pages', 'disciplines', 'sheet index', 'overview'],
+        locate: locateRibbonTarget('ribbon-pages-panel', { label: 'Pages Panel' }),
         run: requireDoc(() => {
           const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
           const rect = btn?.getBoundingClientRect();
@@ -16557,51 +17084,148 @@ export default function App() {
         }),
       },
       {
+        id: 'view-page-queue',
+        title: pageQueueModeActive ? 'Close Page Queue Widget' : 'Open Page Queue Widget',
+        category: 'View',
+        location: 'Home → Page → Queue',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'page queue',
+          'queue widget',
+          'sheet set',
+          'collect pages',
+          'count pages',
+          'batch pages',
+          'queue mode',
+        ],
+        locate: locateRibbonTarget('ribbon-page-queue', { label: 'Page Queue' }),
+        run: requireEditableDoc(() => handleTogglePageQueueMode()),
+      },
+      {
+        id: 'view-revision-date-search',
+        title: 'Revision Date Search (Blueprint Title Block)',
+        category: 'View',
+        location: 'Blueprint Mode → Pages → Revision Date',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'revision date',
+          'rev date',
+          'title block date',
+          'blueprint revision',
+          'sheet date',
+          'compare dates',
+        ],
+        locate: locateRibbonTarget('ribbon-pages-panel', { label: 'Pages → Revision Dates' }),
+        run: requireDoc(() => {
+          if (viewModeRef.current !== 'blueprint') {
+            handleSelectTabViewMode('blueprint');
+          }
+          handleOpenRevDateModal(currentPage);
+        }),
+      },
+      {
+        id: 'view-link-preview',
+        title: 'Link Preview (Floating Page Preview Window)',
+        category: 'View',
+        location: 'Workspace → Link Preview',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'link preview',
+          'floating preview',
+          'callout preview',
+          'detail preview',
+          'peek page',
+          'reference window',
+        ],
+        run: requireDoc(() => {
+          const tid = activeDocTabIdRef.current;
+          if (!tid) return;
+          setLinkPreviewState({
+            tabId: tid,
+            targetPage: currentPage,
+            launchNonce: Date.now(),
+          });
+        }),
+      },
+      {
         id: 'view-fit-width',
         title: 'Zoom: Fit Width',
         category: 'View',
-        location: 'View → Zoom → Fit Width',
+        location: 'Ribbon → Zoom → Fit Width',
+        disabledReason: docDisabledReason,
         keywords: ['zoom', 'fit width', 'fill width', 'scale'],
+        locate: locateRibbonTarget('ribbon-zoom', { label: 'Zoom Controls' }),
         run: requireDoc(() => applyZoomMode('fit-width')),
       },
       {
         id: 'view-fit-page',
         title: 'Zoom: Fit Whole Page',
         category: 'View',
-        location: 'View → Zoom → Fit Page',
+        location: 'Ribbon → Zoom → Fit Page',
+        disabledReason: docDisabledReason,
         keywords: ['zoom', 'fit page', 'whole page', 'full page', 'scale'],
+        locate: locateRibbonTarget('ribbon-zoom', { label: 'Zoom Controls' }),
         run: requireDoc(() => applyZoomMode('fit-page')),
       },
       {
         id: 'view-actual-size',
         title: 'Zoom: Actual Size (100%)',
         category: 'View',
-        location: 'View → Zoom → 100%',
+        location: 'Ribbon → Zoom → 100%',
+        disabledReason: docDisabledReason,
         keywords: ['zoom', '100%', 'actual size', 'reset zoom'],
+        locate: locateRibbonTarget('ribbon-zoom', { label: 'Zoom Controls' }),
         run: requireDoc(() => applyZoomMode('actual')),
       },
       {
         id: 'view-zoom-in',
         title: 'Zoom In',
         category: 'View',
-        location: 'View → Zoom In',
+        location: 'Ribbon → Zoom In',
+        disabledReason: docDisabledReason,
         keywords: ['zoom in', 'magnify', 'enlarge', 'bigger'],
+        locate: locateRibbonTarget('ribbon-zoom', { label: 'Zoom In' }),
         run: requireDoc(() => handleZoomStep(1)),
       },
       {
         id: 'view-zoom-out',
         title: 'Zoom Out',
         category: 'View',
-        location: 'View → Zoom Out',
+        location: 'Ribbon → Zoom Out',
+        disabledReason: docDisabledReason,
         keywords: ['zoom out', 'shrink view', 'smaller view'],
+        locate: locateRibbonTarget('ribbon-zoom', { label: 'Zoom Out' }),
         run: requireDoc(() => handleZoomStep(-1)),
+      },
+      {
+        id: 'view-toggle-blueprint',
+        title: viewMode === 'blueprint' ? 'Toggle Blueprint Mode (Switch to Default)' : 'Toggle Blueprint Mode (Switch to Blueprint)',
+        category: 'View',
+        location: 'Tab Menu → View Mode',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'toggle blueprint',
+          'blueprint mode',
+          'cad',
+          'plans',
+          'drawings',
+          'architectural',
+          'engineering',
+          'view mode',
+        ],
+        locate: locateTopbarTarget('topbar-active-tab', 'Click active tab for View Mode'),
+        run: requireDoc(() =>
+          handleSelectTabViewMode(viewModeRef.current === 'blueprint' ? 'default' : 'blueprint')
+        ),
       },
       {
         id: 'view-mode-blueprint',
         title: 'Switch to Blueprint Mode',
         category: 'View',
         location: 'Tab → View Mode → Blueprint',
+        disabledReason: docDisabledReason,
         keywords: ['blueprint', 'cad', 'plans', 'drawings', 'architectural', 'engineering', 'view mode'],
+        locate: locateTopbarTarget('topbar-active-tab', 'Tab View Mode'),
         run: requireDoc(() => handleSelectTabViewMode('blueprint')),
       },
       {
@@ -16609,11 +17233,13 @@ export default function App() {
         title: 'Switch to Default Document Mode',
         category: 'View',
         location: 'Tab → View Mode → Default',
+        disabledReason: docDisabledReason,
         keywords: ['default mode', 'standard mode', 'normal view', 'document mode'],
+        locate: locateTopbarTarget('topbar-active-tab', 'Tab View Mode'),
         run: requireDoc(() => handleSelectTabViewMode('default')),
       },
 
-      // --- Settings Tabs & Sections ---
+      // --- Settings Tabs, Sections & Individual Controls ---
       ...SETTINGS_SEARCH_CATALOG.map((entry) => ({
         id: entry.id,
         title: entry.title,
@@ -16622,20 +17248,24 @@ export default function App() {
         keywords: entry.keywords,
         settingsTabId: entry.settingsTabId,
         popular: entry.popular,
-        run: () => openSettingsTab(entry.settingsTabId),
+        locate: openSettingAndSpotlight(entry),
+        run: openSettingAndSpotlight(entry),
       })),
     ];
 
     return items;
   }, [
+    activeIsReadOnly,
     applyZoomMode,
+    currentPage,
     exitFormMode,
     globalSnapEnabled,
-    handleClearFormFields,
     handleCreateNewBlankDocument,
+    handleDuplicateTabReadOnly,
     handleEnterFormMode,
     handleExitAndFlattenForm,
     handleExportPdf,
+    handleOpenRevDateModal,
     handlePrintPdf,
     handleRequestOpenEmailModal,
     handleRunFormRecognitionWithPresetRevert,
@@ -16644,22 +17274,30 @@ export default function App() {
     handleSavePdf,
     handleSelectTabViewMode,
     handleSelectTool,
+    handleToggleActiveTabReadOnly,
     handleToggleGlobalSnap,
+    handleTogglePageQueueMode,
     handleTogglePagesPanel,
+    handleToggleShowRibbonInReadOnly,
     handleTriggerOpenFile,
     handleZoomStep,
     numPages,
     openSettingsTab,
+    pageQueueModeActive,
     pdfBytes,
+    setActiveTab,
     setAdjustSnapModalState,
     setClipboardModalOpen,
     setExportIndividualModalState,
     setFixScanModalOpen,
+    setLinkPreviewState,
     setOcrOptionsModalOpen,
     setPageModalMode,
     setRotateModalOpen,
     setSavedTextModalOpen,
+    setShowFixFormModal,
     setSignatureStampsModalScope,
+    showRibbonInReadOnly,
     showToast,
     viewMode,
   ]);
@@ -19117,8 +19755,9 @@ export default function App() {
 
       {signatureStampsModalScope && (
         <SignatureStampsModal
-          key={`signature-stamps-${activeUiTabKey}-${signatureStampsModalScope}`}
+          key={`signature-stamps-${activeUiTabKey}-${signatureStampsModalScope}-${signatureStampsInitialSubView}`}
           scope={signatureStampsModalScope}
+          initialSubView={signatureStampsInitialSubView}
           stamps={stamps}
           activeStampId={
             signatureStampsModalScope === 'signature'
@@ -19144,6 +19783,7 @@ export default function App() {
             }
             setSelectedAnnotationIds([]);
             dismissContextualTab();
+            setSignatureStampsInitialSubView('list');
             setSignatureStampsModalScope(null);
             if (!unlockedForStamp) {
               showToast(
@@ -19155,7 +19795,10 @@ export default function App() {
           }}
           lockStampsByDefault={lockStampsByDefault}
           onChangeLockStampsByDefault={setLockStampsByDefault}
-          onClose={() => setSignatureStampsModalScope(null)}
+          onClose={() => {
+            setSignatureStampsInitialSubView('list');
+            setSignatureStampsModalScope(null);
+          }}
         />
       )}
 
