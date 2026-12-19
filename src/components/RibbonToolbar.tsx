@@ -416,6 +416,7 @@ interface LargeButtonProps {
   locked?: boolean;
   disabled?: boolean;
   title?: string;
+  searchTarget?: string;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
   accent?: boolean;
@@ -428,12 +429,14 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
   locked,
   disabled,
   title,
+  searchTarget,
   onClick,
   onDoubleClick,
   accent,
 }) => (
   <button
     type="button"
+    data-search-target={searchTarget}
     disabled={disabled}
     title={title || label}
     onClick={onClick}
@@ -473,6 +476,7 @@ interface SmallButtonProps {
   indicatorDotTitle?: string;
   disabled?: boolean;
   title?: string;
+  searchTarget?: string;
   onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
@@ -488,12 +492,14 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   indicatorDotTitle,
   disabled,
   title,
+  searchTarget,
   onMouseDown,
   onClick,
   onDoubleClick,
 }) => (
   <button
     type="button"
+    data-search-target={searchTarget}
     disabled={disabled}
     title={title || label}
     onMouseDown={onMouseDown}
@@ -2327,6 +2333,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       <RibbonGroup label="Fix Form" isLast>
         <button
           type="button"
+          data-search-target="ribbon-fix-form"
           disabled={fixFormDisabled}
           title={
             isReadOnly
@@ -2676,6 +2683,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const renderSplitTypewriterButton = (keepCurrentTab = false) => (
     <div
       ref={typewriterSplitRef}
+      data-search-target="ribbon-typewriter"
       className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
         isReadOnly
           ? 'opacity-40 border-transparent text-slate-400'
@@ -2795,6 +2803,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     return (
     <div
       ref={sigWrapRef}
+      data-search-target="ribbon-signatures"
       className={`relative shrink-0 ${
         compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
       }`}
@@ -3071,76 +3080,59 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     return (
     <div
       ref={stampWrapRef}
+      data-search-target="ribbon-stamps"
       className={`relative shrink-0 ${
-        compact ? 'h-[20px] flex items-center gap-0.5' : stacked ? 'flex-1 min-h-0 flex items-center gap-0.5' : ''
+        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
       }`}
     >
       {stacked ? (
-        <>
-          <button
-            type="button"
-            disabled={isReadOnly}
-            title={
-              isReadOnly
-                ? 'Disabled in Read-Only mode'
-                : activeStamp
-                ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
-                : `Stamps — ${stampLockTooltip}`
-            }
-            onClick={(e) => {
-              if (isReadOnly) return;
-              if (e.detail >= 2) return;
-              openOrToggleStampDropdown(e.currentTarget);
-            }}
-            onDoubleClick={() => {
-              if (isReadOnly) return;
-              handleDoubleClickStampButton();
-            }}
-            className={`relative ${
-              compact ? 'h-[20px]' : 'h-full'
-            } flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
-                : isStampLocked
-                ? 'bg-blue-50 text-blue-700 border-amber-400'
-                : activeTool === 'stamp' || stampDropOpen
-                ? 'bg-blue-50 text-blue-700 border-blue-300'
-                : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-            }`}
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <Stamp className="w-3.5 h-3.5 shrink-0" />
-              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
-            </span>
-            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-          </button>
-          <button
-            type="button"
-            disabled={isReadOnly}
-            title={isReadOnly ? 'Disabled in Read-Only mode' : stampLockTooltip}
-            aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
-            aria-pressed={isStampLocked}
-            onClick={(e) => {
-              if (isReadOnly) return;
-              handleToggleLockClick(e);
-            }}
-            className={`${
-              compact ? 'h-[20px] w-[20px]' : 'h-full w-[22px]'
-            } flex items-center justify-center rounded border transition-colors shrink-0 ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
-                : isStampLocked
-                ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
-                : 'bg-white text-slate-500 border-slate-200 hover:text-amber-700 hover:border-amber-300 hover:bg-amber-50/60'
-            }`}
-          >
-            {isStampLocked ? (
-              <Lock className="w-2.5 h-2.5" />
-            ) : (
-              <Unlock className="w-2.5 h-2.5" />
+        <button
+          type="button"
+          disabled={isReadOnly}
+          title={
+            isReadOnly
+              ? 'Disabled in Read-Only mode'
+              : activeStamp
+              ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+              : `Stamps — ${stampLockTooltip}`
+          }
+          onClick={(e) => {
+            if (isReadOnly) return;
+            if (e.detail >= 2) return;
+            openOrToggleStampDropdown(e.currentTarget);
+          }}
+          onDoubleClick={() => {
+            if (isReadOnly) return;
+            handleDoubleClickStampButton();
+          }}
+          className={`relative ${
+            compact ? 'h-[20px]' : 'h-full'
+          } w-full flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+            isReadOnly
+              ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+              : isStampLocked
+              ? 'bg-blue-50 text-blue-700 border-amber-400'
+              : activeTool === 'stamp' || stampDropOpen
+              ? 'bg-blue-50 text-blue-700 border-blue-300'
+              : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <Stamp className="w-3.5 h-3.5 shrink-0" />
+            <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+          </span>
+          <span className="flex items-center gap-0.5 shrink-0">
+            {!isReadOnly && isStampLocked && (
+              <span
+                className="text-amber-600 pointer-events-none"
+                title="Locked in multi-use sticky mode"
+              >
+                <Lock className="w-2.5 h-2.5" />
+              </span>
             )}
-          </button>
-        </>
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+          </span>
+        </button>
       ) : (
         <div
           className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
@@ -3195,31 +3187,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               type="button"
               title="Choose or manage stamps"
               onClick={(e) => openOrToggleStampDropdown(e.currentTarget)}
-              className={`flex-1 min-w-0 h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
+              className={`flex-1 min-w-0 w-full h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
                 stampDropOpen
                   ? 'bg-blue-600 text-white'
                   : 'bg-white/75 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </button>
-            <button
-              type="button"
-              title={stampLockTooltip}
-              aria-label={isStampLocked ? 'Unlock stamps' : 'Lock stamps for repeated placement'}
-              aria-pressed={isStampLocked}
-              onClick={handleToggleLockClick}
-              className={`w-[24px] h-full flex items-center justify-center border-l border-slate-200/80 transition-colors shrink-0 ${
-                isStampLocked
-                  ? 'bg-amber-100 text-amber-700 hover:bg-amber-200/80'
-                  : 'bg-white/75 text-slate-500 hover:bg-amber-50 hover:text-amber-700'
-              }`}
-            >
-              {isStampLocked ? (
-                <Lock className="w-2.5 h-2.5" />
-              ) : (
-                <Unlock className="w-2.5 h-2.5" />
-              )}
             </button>
           </div>
         </div>
@@ -4076,7 +4050,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </button>
 
           {/* Zoom Controls with Dropdown */}
-          <div ref={zoomWrapRef} className="relative">
+          <div ref={zoomWrapRef} data-search-target="ribbon-zoom" className="relative">
             <div className="flex items-center gap-0 font-mono tabular-nums bg-white border border-slate-200 rounded px-0 h-6 overflow-hidden">
               <button
                 type="button"
@@ -4502,7 +4476,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
 
           {/* Rotate Dropdown Button (icon + chevron only) */}
-          <div ref={rotateWrapRef} className="relative">
+          <div ref={rotateWrapRef} data-search-target="ribbon-rotate" className="relative">
             <button
               type="button"
               disabled={isBusy || isReadOnly}
@@ -4597,6 +4571,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {/* Document, Page Groups & Snapping Settings Gear Button */}
           <button
             type="button"
+            data-search-target="ribbon-settings"
             onClick={onOpenSnapSettings}
             title="Document Page Groups, Snapping & Diagnostics Settings"
             aria-label="Document Page Groups, Snapping and Diagnostics Settings"
@@ -4788,6 +4763,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {isReadOnly && onHideRibbon && (
             <button
               type="button"
+              data-search-target="ribbon-hide-readonly"
               onClick={onHideRibbon}
               title="Collapse the toolbar ribbon (hover top-left for Hand / Text / Annot tools)"
               className="ml-1 inline-flex items-center gap-1 px-2 h-6 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0"
@@ -4848,6 +4824,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <LargeRibbonButton
                   icon={<Ruler className="w-[18px] h-[18px]" />}
                   label="Measure"
+                  searchTarget="ribbon-measure"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4866,6 +4843,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Highlighter className="w-3.5 h-3.5" />}
                   label="Text Highlight"
+                  searchTarget="ribbon-text-highlight"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4881,6 +4859,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<SquareDashed className="w-3.5 h-3.5" />}
                   label="Area Highlight"
+                  searchTarget="ribbon-area-highlight"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4896,6 +4875,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<SearchCheck className="w-3.5 h-3.5" />}
                   label="Search & Highlight"
+                  searchTarget="ribbon-search-highlight"
                   title="Search text and highlight matches (Ctrl+F)"
                   active={searchBarOpen}
                   onClick={onToggleSearchBar}
@@ -4906,6 +4886,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Square className="w-3.5 h-3.5" />}
                   label="Rectangle"
+                  searchTarget="ribbon-rect"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4920,6 +4901,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<ArrowUpRight className="w-3.5 h-3.5" />}
                   label="Arrow"
+                  searchTarget="ribbon-arrow"
                   title={
                     isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Arrow (double-click to lock)'
                   }
@@ -4932,6 +4914,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Minus className="w-3.5 h-3.5" />}
                   label="Line"
+                  searchTarget="ribbon-line"
                   title={
                     isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Line (double-click to lock)'
                   }
@@ -4947,6 +4930,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Circle className="w-3.5 h-3.5" />}
                   label="Oval"
+                  searchTarget="ribbon-oval"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4961,6 +4945,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Cloud className="w-3.5 h-3.5" />}
                   label="Cloud"
+                  searchTarget="ribbon-cloud"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4975,6 +4960,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<MessageSquare className="w-3.5 h-3.5" />}
                   label="Callout"
+                  searchTarget="ribbon-callout"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -4992,6 +4978,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<TextCursorInput className="w-3.5 h-3.5" />}
                   label="Textbox"
+                  searchTarget="ribbon-textbox"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -5006,6 +4993,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<ScanText className="w-3.5 h-3.5" />}
                   label={ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan'}
+                  searchTarget="ribbon-fix-scan"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -5018,6 +5006,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Ruler className="w-3.5 h-3.5" />}
                   label="Measure"
+                  searchTarget="ribbon-measure"
                   title={
                     isReadOnly
                       ? 'Disabled in Read-Only mode'
@@ -5037,6 +5026,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<FilePlus2 className="w-3.5 h-3.5" />}
                   label={insertionMode ? 'Inserting' : 'Insert'}
+                  searchTarget="ribbon-insert-pages"
                   dangerGlow={!isReadOnly && insertionMode}
                   title={
                     isReadOnly
@@ -5055,6 +5045,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Trash2 className="w-3.5 h-3.5" />}
                   label="Delete"
+                  searchTarget="ribbon-delete-pages"
                   title={
                     isReadOnly ? 'Disabled in Read-Only mode' : 'Delete Pages from Document'
                   }
@@ -5064,6 +5055,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<FileOutput className="w-3.5 h-3.5" />}
                   label="Extract"
+                  searchTarget="ribbon-extract-pages"
                   title="Extract Pages as New PDF"
                   disabled={isBusy}
                   onClick={onOpenExtractModal}
@@ -5084,6 +5076,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               >
                 <button
                   type="button"
+                  data-search-target="ribbon-pages-panel"
                   disabled={numPages === 0}
                   onClick={() => {
                     const rect = pagesSplitRef.current?.getBoundingClientRect();
@@ -5111,6 +5104,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <button
                   type="button"
                   data-page-queue-trigger="true"
+                  data-search-target="ribbon-page-queue"
                   disabled={numPages === 0 || isReadOnly}
                   aria-pressed={pageQueueModeActive}
                   title={
@@ -5147,6 +5141,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Camera className="w-3.5 h-3.5" />}
                   label="Snapshot"
+                  searchTarget="ribbon-snapshot"
                   title="Snapshot Tool — Drag region to capture 1:1 PNG (double-click to lock)"
                   active={activeTool === 'snapshot'}
                   locked={lockedTool === 'snapshot'}
@@ -5156,6 +5151,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Clipboard className="w-3.5 h-3.5" />}
                   label="Clipboard"
+                  searchTarget="ribbon-clipboard"
                   title={
                     clipboard
                       ? 'Clipboard Controls — Has items (View history, copy, or paste)'
@@ -5169,6 +5165,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Mail className="w-3.5 h-3.5" />}
                   label="Email PDF"
+                  searchTarget="ribbon-email-compress"
                   title="Email & Compress PDF — Save, attach, compress, and copy or drag into email"
                   disabled={isBusy || numPages === 0}
                   onClick={() => onOpenEmailModal?.()}
@@ -5186,6 +5183,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <LargeRibbonButton
                 icon={<FormInput className="w-[18px] h-[18px]" />}
                 label="Create Forms"
+                searchTarget="ribbon-create-forms"
                 title={
                   isReadOnly
                     ? 'Disabled in Read-Only mode'
@@ -5674,6 +5672,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   >
                   <button
                     type="button"
+                    data-search-target="ribbon-snap"
                     disabled={!showSnapSettingsGroup}
                     onClick={(e) => {
                       if (!showSnapSettingsGroup) return;
@@ -10233,6 +10232,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-search-target="ribbon-form-save-others"
                   disabled={isBusy}
                   title="Save PDF with interactive AcroForm fields preserved so others can fill out the form"
                   onClick={() => onSaveFormForOthers?.()}
@@ -10243,6 +10243,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-search-target="ribbon-form-flatten"
                   disabled={isBusy}
                   title="Exit Form Mode and save a flattened PDF (form fields burned into page graphics)"
                   onClick={() => onExitAndFlattenForm?.()}
@@ -10260,6 +10261,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<Eraser className="w-3.5 h-3.5" />}
                   label="Reset Form"
+                  searchTarget="ribbon-form-reset"
                   title="Reset all form fields back to their default values"
                   disabled={isBusy}
                   onClick={() => onClearFormFields?.()}
@@ -10267,6 +10269,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<BookmarkCheck className="w-3.5 h-3.5" />}
                   label="Set Defaults"
+                  searchTarget="ribbon-form-defaults"
                   title="Save current typed values as the default values for all form fields"
                   disabled={isBusy}
                   onClick={() => onSetFormDefaults?.()}
@@ -10276,7 +10279,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 3. Form Fields: Form Recognition split button + two 3-button stacks */}
             <RibbonGroup label="Form Fields">
-              <div ref={formRecogWrapRef} className="relative shrink-0">
+              <div ref={formRecogWrapRef} data-search-target="ribbon-form-recog" className="relative shrink-0">
                 <div
                   className={`flex items-stretch h-[62px] rounded-md border overflow-hidden select-none transition-colors ${
                     formRecogMenuOpen
@@ -10496,6 +10499,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<FormInput className="w-3.5 h-3.5" />}
                   label="Text Field"
+                  searchTarget="ribbon-form-textfield"
                   title="Create Interactive Form Text Field (double-click to lock)"
                   active={activeTool === 'form-textfield'}
                   locked={lockedTool === 'form-textfield'}
@@ -10507,6 +10511,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<CheckSquare className="w-3.5 h-3.5" />}
                   label="Checkbox"
+                  searchTarget="ribbon-form-checkbox"
                   title="Create Interactive Form Checkbox (double-click to lock)"
                   active={activeTool === 'form-checkbox'}
                   locked={lockedTool === 'form-checkbox'}
@@ -10518,6 +10523,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<CircleDot className="w-3.5 h-3.5" />}
                   label="Radio Button"
+                  searchTarget="ribbon-form-radio"
                   title={`Create Interactive Radio Button in group "${activeRadioGroupName}" (double-click to lock; start a new group in Tool Format)`}
                   active={activeTool === 'form-radio'}
                   locked={lockedTool === 'form-radio'}
@@ -10531,6 +10537,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<ListCollapse className="w-3.5 h-3.5" />}
                   label="Dropdown"
+                  searchTarget="ribbon-form-dropdown"
                   title="Create Interactive Form Dropdown / Combo Box (double-click to lock)"
                   active={activeTool === 'form-dropdown'}
                   locked={lockedTool === 'form-dropdown'}
@@ -10542,6 +10549,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<List className="w-3.5 h-3.5" />}
                   label="List Box"
+                  searchTarget="ribbon-form-listbox"
                   title="Create Interactive Form List Box (double-click to lock)"
                   active={activeTool === 'form-listbox'}
                   locked={lockedTool === 'form-listbox'}
@@ -10553,6 +10561,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<MousePointerClick className="w-3.5 h-3.5" />}
                   label="Button"
+                  searchTarget="ribbon-form-button"
                   title="Create Interactive Pushbutton (Reset, Print, Open URL, or Go to Page; double-click to lock)"
                   active={activeTool === 'form-button'}
                   locked={lockedTool === 'form-button'}
@@ -10564,6 +10573,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <SmallRibbonButton
                   icon={<PenTool className="w-3.5 h-3.5" />}
                   label="Signature"
+                  searchTarget="ribbon-form-signature"
                   title="Create Interactive Signature Field (/FT /Sig; double-click to lock)"
                   active={activeTool === 'form-signature'}
                   locked={lockedTool === 'form-signature'}

@@ -36,7 +36,15 @@ import {
   resolveInspectBackingScale,
 } from '../utils/pageRenderCache';
 import { ensurePdfJsDoc, isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
-import { getViewportAndRibbonBounds, loadUiSnapSettings } from '../utils/uiSnapRegistry';
+import {
+  clearUiSnapActiveDragSeams,
+  computeActiveSeamsForRect,
+  getRegisteredUiSnapTargets,
+  getViewportAndRibbonBounds,
+  loadUiSnapSettings,
+  registerUiSnapTarget,
+  setUiSnapActiveDragSeams,
+} from '../utils/uiSnapRegistry';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import {
   computeCursorAnchoredNormalizedView,
@@ -184,11 +192,11 @@ function clampBoundsToViewport(
   bounds: LinkPreviewBounds,
   viewportRef: React.RefObject<HTMLDivElement | null>
 ): LinkPreviewBounds {
-  const vpRect = getPdfViewportRect(viewportRef);
+  void viewportRef;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const maxW = Math.max(MIN_MODAL_WIDTH, vw - 16);
-  const maxH = Math.max(MIN_MODAL_HEIGHT, vh - vpRect.top);
+  const maxW = Math.max(MIN_MODAL_WIDTH, vw);
+  const maxH = Math.max(MIN_MODAL_HEIGHT, vh);
   const width = clamp(Math.round(bounds.width), MIN_MODAL_WIDTH, maxW);
   const height = clamp(Math.round(bounds.height), MIN_MODAL_HEIGHT, maxH);
   const x = clamp(Math.round(bounds.x), 0, Math.max(0, vw - width));
@@ -2162,7 +2170,6 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       const committedPos = latestDragPosRef.current;
       latestDragPosRef.current = null;
       setDragPreviewPos(null);
-      endDrag(committedPos ?? undefined);
       if (committedPos) {
         const cur = boundsRef.current;
         const next = clampBoundsToViewport(
@@ -2172,6 +2179,9 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         boundsRef.current = next;
         setBounds(next);
         savePersistedBounds(next);
+        endDrag({ x: next.x, y: next.y });
+      } else {
+        endDrag();
       }
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -2241,32 +2251,108 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         let right = d.orig.x + d.orig.width;
         let bottom = d.orig.y + d.orig.height;
 
+        const peers = snapRadius > 0 ? getRegisteredUiSnapTargets() : [];
+        const pickClosestSnap = (
+          rawVal: number,
+          minAllowed: number,
+          maxAllowed: number,
+          candidates: number[]
+        ): number => {
+          let best = rawVal;
+          let bestDist = snapRadius + 1;
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (c < minAllowed || c > maxAllowed) continue;
+            const dist = Math.abs(rawVal - c);
+            if (dist <= snapRadius && dist < bestDist) {
+              bestDist = dist;
+              best = c;
+            }
+          }
+          return best;
+        };
+
         if (d.dir.includes('e')) {
           right = clamp(d.orig.x + d.orig.width + dx, left + MIN_MODAL_WIDTH, vw);
           if (snapRadius > 0) {
-            if (Math.abs(right - vpRect.right) <= snapRadius) right = vpRect.right;
-            else if (Math.abs(right - vw) <= snapRadius) right = vw;
+            const xCandidates: number[] = [vpRect.right, vw];
+            for (let i = 0; i < peers.length; i++) {
+              const peer = peers[i];
+              if (peer.id === MODAL_ID) continue;
+              const pTop = peer.rect.y;
+              const pBottom = peer.rect.y + peer.rect.height;
+              const overlapStart = Math.max(top, pTop);
+              const overlapEnd = Math.min(bottom, pBottom);
+              if (overlapEnd >= overlapStart - 16) {
+                xCandidates.push(peer.rect.x);
+              }
+              if (Math.max(0, overlapStart - overlapEnd) <= 24) {
+                xCandidates.push(peer.rect.x + peer.rect.width);
+              }
+            }
+            right = pickClosestSnap(right, left + MIN_MODAL_WIDTH, vw, xCandidates);
           }
         } else if (d.dir.includes('w')) {
           left = clamp(d.orig.x + dx, 0, right - MIN_MODAL_WIDTH);
           if (snapRadius > 0) {
-            if (Math.abs(left - vpRect.left) <= snapRadius) left = vpRect.left;
-            else if (Math.abs(left) <= snapRadius) left = 0;
+            const xCandidates: number[] = [vpRect.left, 0];
+            for (let i = 0; i < peers.length; i++) {
+              const peer = peers[i];
+              if (peer.id === MODAL_ID) continue;
+              const pTop = peer.rect.y;
+              const pBottom = peer.rect.y + peer.rect.height;
+              const overlapStart = Math.max(top, pTop);
+              const overlapEnd = Math.min(bottom, pBottom);
+              if (overlapEnd >= overlapStart - 16) {
+                xCandidates.push(peer.rect.x + peer.rect.width);
+              }
+              if (Math.max(0, overlapStart - overlapEnd) <= 24) {
+                xCandidates.push(peer.rect.x);
+              }
+            }
+            left = pickClosestSnap(left, 0, right - MIN_MODAL_WIDTH, xCandidates);
           }
         }
 
         if (d.dir.includes('s')) {
           bottom = clamp(d.orig.y + d.orig.height + dy, top + MIN_MODAL_HEIGHT, vh);
           if (snapRadius > 0) {
-            if (Math.abs(bottom - vpRect.bottom) <= snapRadius) bottom = vpRect.bottom;
-            else if (Math.abs(bottom - vh) <= snapRadius) bottom = vh;
+            const yCandidates: number[] = [vpRect.bottom, vh];
+            for (let i = 0; i < peers.length; i++) {
+              const peer = peers[i];
+              if (peer.id === MODAL_ID) continue;
+              const pLeft = peer.rect.x;
+              const pRight = peer.rect.x + peer.rect.width;
+              const overlapStart = Math.max(left, pLeft);
+              const overlapEnd = Math.min(right, pRight);
+              if (overlapEnd >= overlapStart - 16) {
+                yCandidates.push(peer.rect.y);
+              }
+              if (Math.max(0, overlapStart - overlapEnd) <= 24) {
+                yCandidates.push(peer.rect.y + peer.rect.height);
+              }
+            }
+            bottom = pickClosestSnap(bottom, top + MIN_MODAL_HEIGHT, vh, yCandidates);
           }
         } else if (d.dir.includes('n')) {
           top = clamp(d.orig.y + dy, 0, bottom - MIN_MODAL_HEIGHT);
           if (snapRadius > 0) {
-            if (Math.abs(top - vpRect.top) <= snapRadius) top = vpRect.top;
-            else if (Math.abs(top - ribbonBottom) <= snapRadius) top = ribbonBottom;
-            else if (Math.abs(top) <= snapRadius) top = 0;
+            const yCandidates: number[] = [vpRect.top, ribbonBottom, 0];
+            for (let i = 0; i < peers.length; i++) {
+              const peer = peers[i];
+              if (peer.id === MODAL_ID) continue;
+              const pLeft = peer.rect.x;
+              const pRight = peer.rect.x + peer.rect.width;
+              const overlapStart = Math.max(left, pLeft);
+              const overlapEnd = Math.min(right, pRight);
+              if (overlapEnd >= overlapStart - 16) {
+                yCandidates.push(peer.rect.y + peer.rect.height);
+              }
+              if (Math.max(0, overlapStart - overlapEnd) <= 24) {
+                yCandidates.push(peer.rect.y);
+              }
+            }
+            top = pickClosestSnap(top, 0, bottom - MIN_MODAL_HEIGHT, yCandidates);
           }
         }
 
@@ -2278,6 +2364,15 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         };
         latestResizeRef.current = next;
         setResizePreview(next);
+        registerUiSnapTarget({
+          id: MODAL_ID,
+          isModalWithBackdrop: false,
+          rect: next,
+        });
+        setUiSnapActiveDragSeams(
+          MODAL_ID,
+          snapRadius > 0 ? computeActiveSeamsForRect(MODAL_ID, next, false) : []
+        );
         applyLockedScreenCoordsForBounds(d, next);
       };
 
@@ -2289,6 +2384,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
         latestResizeRef.current = null;
         setResizePreview(null);
         setIsResizing(false);
+        clearUiSnapActiveDragSeams(MODAL_ID);
         if (committed) {
           const clamped = clampBoundsToViewport(committed, viewportRef);
           applyLockedScreenCoordsForBounds(d, clamped);
@@ -2308,6 +2404,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
       window.addEventListener('pointerup', handleResizeEnd);
       window.addEventListener('pointercancel', handleResizeEnd);
       return () => {
+        clearUiSnapActiveDragSeams(MODAL_ID);
         window.removeEventListener('pointermove', handleResizeMove);
         window.removeEventListener('pointerup', handleResizeEnd);
         window.removeEventListener('pointercancel', handleResizeEnd);

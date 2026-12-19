@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowRight, CornerDownLeft, FileSearch, Search, X } from 'lucide-react';
+import {
+  ArrowRight,
+  CornerDownLeft,
+  Crosshair,
+  FileSearch,
+  Search,
+  X,
+} from 'lucide-react';
 import {
   type CommandCategory,
   type CommandItem,
@@ -40,7 +47,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [query, setQuery] = useState(initialQuery);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const itemRefs = useRef<Array<HTMLElement | null>>([]);
 
   useEffect(() => {
     if (!open) return;
@@ -58,7 +65,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const results = useMemo(
     () =>
       searchCommands(items, query, {
-        limit: trimmedQuery ? 18 : 12,
+        limit: trimmedQuery ? 20 : 12,
         recentIds: recentCommandIds,
       }),
     [items, query, trimmedQuery, recentCommandIds]
@@ -70,6 +77,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (totalSelectableRows === 0) {
+      setActiveIndex(0);
+    } else if (activeIndex >= totalSelectableRows) {
+      setActiveIndex(0);
+    }
+  }, [totalSelectableRows, activeIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -97,9 +112,31 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const triggerRowAt = (idx: number) => {
     if (idx < results.length) {
       const cmd = results[idx];
-      if (!cmd) return;
+      if (!cmd || cmd.disabledReason) return;
       onExecuteCommand(cmd);
       onClose();
+      return;
+    }
+    if (showPdfCrossLink && onSearchInPdf) {
+      onClose();
+      onSearchInPdf(trimmedQuery);
+    }
+  };
+
+  const locateRowAt = (idx: number) => {
+    if (idx < results.length) {
+      const cmd = results[idx];
+      if (!cmd) return;
+      if (cmd.locate) {
+        onClose();
+        cmd.locate();
+        return;
+      }
+      // Fallback for settings/entries whose primary action already opens & spotlights
+      if (!cmd.disabledReason) {
+        onExecuteCommand(cmd);
+        onClose();
+      }
       return;
     }
     if (showPdfCrossLink && onSearchInPdf) {
@@ -123,7 +160,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         aria-modal="true"
         aria-label="Search Tools and Settings"
         onMouseDown={(e) => e.stopPropagation()}
-        className="w-full max-w-lg rounded-xl border border-slate-300/95 bg-white shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-xl rounded-xl border border-slate-300/95 bg-white shadow-2xl overflow-hidden flex flex-col"
       >
         {/* Header Input Bar */}
         <div className="flex items-center gap-2 px-3.5 py-2.5 border-b border-slate-200 bg-white">
@@ -149,7 +186,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               } else if (e.key === 'Enter') {
                 e.preventDefault();
                 if (totalSelectableRows > 0) {
-                  triggerRowAt(activeIndex);
+                  if (e.shiftKey) {
+                    locateRowAt(activeIndex);
+                  } else {
+                    triggerRowAt(activeIndex);
+                  }
                 }
               } else if (e.key === 'Escape') {
                 e.preventDefault();
@@ -179,7 +220,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         </div>
 
         {/* Results List */}
-        <div className="max-h-[52vh] overflow-y-auto py-1.5">
+        <div role="listbox" aria-label="Matching commands" className="max-h-[54vh] overflow-y-auto py-1.5">
           {!trimmedQuery && (
             <div className="px-3.5 pt-1 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               {recentCommandIds.length > 0 ? 'Recent & Popular' : 'Popular Tools & Settings'}
@@ -201,20 +242,33 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
           {results.map((item, idx) => {
             const isSelected = idx === activeIndex;
+            const isDisabled = Boolean(item.disabledReason);
             return (
-              <button
+              <div
                 key={item.id}
                 ref={(el) => {
                   itemRefs.current[idx] = el;
                 }}
-                type="button"
+                role="option"
+                aria-selected={isSelected}
+                aria-disabled={isDisabled || undefined}
                 onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => triggerRowAt(idx)}
-                className={`w-full px-3.5 py-2 flex items-center justify-between gap-2.5 text-left transition-colors cursor-pointer ${
-                  isSelected ? 'bg-blue-50/90 text-slate-950' : 'text-slate-800 hover:bg-slate-50'
-                }`}
+                onClick={() => {
+                  if (!isDisabled) {
+                    triggerRowAt(idx);
+                  }
+                }}
+                className={`group w-full pl-3 pr-3 py-2 flex items-center justify-between gap-2.5 text-left transition-colors border-l-2 ${
+                  isSelected
+                    ? 'border-l-blue-600 bg-blue-50 ring-1 ring-inset ring-blue-200/80 text-slate-950'
+                    : 'border-l-transparent text-slate-800 hover:bg-slate-50'
+                } ${isDisabled ? 'cursor-default' : 'cursor-pointer'}`}
               >
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <div
+                  className={`flex items-center gap-2.5 min-w-0 flex-1 ${
+                    isDisabled ? 'opacity-55' : ''
+                  }`}
+                >
                   <span
                     className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none shrink-0 w-[52px] text-center ${
                       CATEGORY_BADGE_CLASSES[item.category]
@@ -223,23 +277,54 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                     {item.category}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-slate-900 truncate">
-                      {item.title}
+                    <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                      <span className="truncate">{item.title}</span>
                     </div>
                     <div className="text-[10.5px] text-slate-500 truncate">{item.location}</div>
                   </div>
                 </div>
+
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {item.shortcut && (
-                    <kbd className="px-1.5 py-0.5 rounded border border-slate-200 bg-slate-100 font-mono text-[10px] text-slate-600 leading-none">
+                  {isDisabled && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200/90 text-[10px] font-medium text-slate-500 leading-none whitespace-nowrap">
+                      {item.disabledReason}
+                    </span>
+                  )}
+
+                  {item.shortcut && !isDisabled && (
+                    <kbd className="px-1.5 py-0.5 rounded border border-slate-200 bg-white/90 font-mono text-[10px] text-slate-600 leading-none">
                       {item.shortcut}
                     </kbd>
                   )}
-                  {isSelected && (
-                    <CornerDownLeft className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+
+                  {item.locate && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        locateRowAt(idx);
+                      }}
+                      title="Show where this lives (Shift+Enter)"
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium leading-none transition-all cursor-pointer whitespace-nowrap ${
+                        isSelected
+                          ? 'opacity-100 bg-white border-blue-300 text-blue-700 hover:bg-blue-600 hover:text-white hover:border-blue-600 shadow-2xs'
+                          : 'opacity-0 group-hover:opacity-100 bg-white border-slate-300 text-slate-600 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-300'
+                      }`}
+                    >
+                      <Crosshair className="w-2.5 h-2.5 shrink-0" />
+                      <span>Show me</span>
+                    </button>
+                  )}
+
+                  {isSelected && !isDisabled && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600 text-white text-[10px] font-semibold leading-none shadow-2xs whitespace-nowrap">
+                      <span>Enter</span>
+                      <CornerDownLeft className="w-2.5 h-2.5 shrink-0" />
+                    </span>
                   )}
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>
@@ -277,7 +362,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
 
         {/* Footer Keyboard Hints */}
         <div className="flex items-center justify-between px-3.5 py-1.5 border-t border-slate-100 bg-slate-50 text-[10px] text-slate-500">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <span>
               <kbd className="px-1 py-0.5 rounded border border-slate-200 bg-white font-mono text-[9.5px] text-slate-600">
                 ↑↓
@@ -292,12 +377,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             </span>
             <span>
               <kbd className="px-1 py-0.5 rounded border border-slate-200 bg-white font-mono text-[9.5px] text-slate-600">
+                Shift+Enter
+              </kbd>{' '}
+              Show me
+            </span>
+            <span>
+              <kbd className="px-1 py-0.5 rounded border border-slate-200 bg-white font-mono text-[9.5px] text-slate-600">
                 Esc
               </kbd>{' '}
               Close
             </span>
           </div>
-          <span className="font-mono text-[10px] text-slate-400">Ctrl+K</span>
+          <span className="font-mono text-[10px] text-slate-400 shrink-0">Ctrl+K</span>
         </div>
       </div>
     </div>,

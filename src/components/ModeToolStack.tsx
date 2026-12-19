@@ -98,6 +98,7 @@ export const ModeToolStack: React.FC<ModeToolStackProps> = ({
     <div className="flex flex-col justify-center gap-0.5">
       <button
         type="button"
+        data-search-target="ribbon-hand"
         title="Hand Tool — Pan & scroll document"
         onClick={() => {
           setTextColumnMenuOpen(false);
@@ -116,7 +117,7 @@ export const ModeToolStack: React.FC<ModeToolStackProps> = ({
         <span>Hand</span>
       </button>
 
-      <div ref={textColumnWrapRef} className="relative flex items-center h-[21px] shrink-0">
+      <div ref={textColumnWrapRef} data-search-target="ribbon-text-select" className="relative flex items-center h-[21px] shrink-0">
         <button
           type="button"
           title={
@@ -445,6 +446,7 @@ export const ModeToolStack: React.FC<ModeToolStackProps> = ({
 
       <button
         type="button"
+        data-search-target="ribbon-annot-select"
         title={
           isReadOnly
             ? 'Annotation Selection (Read-Only) — Inspect or copy existing markups'

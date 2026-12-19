@@ -167,6 +167,7 @@ import {
   subscribeUiSnapSettings,
   type UiSnapSettings,
 } from '../utils/uiSnapRegistry';
+import { spotlightUiTarget } from '../utils/uiSpotlight';
 import {
   AppUpdateState,
   checkAndStageUpdateSilently,
@@ -228,6 +229,7 @@ import {
   BOTTOM_VIEWPORT_MARGIN_PX,
   computeTopCenterModalPosition,
   getViewportAndRibbonBounds,
+  registerUiSnapTarget,
 } from '../utils/uiSnapRegistry';
 import { useUiPanelSnap } from '../hooks/useUiPanelSnap';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
@@ -2040,6 +2042,8 @@ export const DeskewProgressCard: React.FC<{
 // =========================================================================
 // 5. SEARCH & HIGHLIGHT FLOATING BAR (Top-Right + Optional OCR Banner)
 // =========================================================================
+const SEARCH_HIGHLIGHT_BAR_SNAP_ID = 'search-highlight-bar';
+
 export const SearchHighlightBar: React.FC<{
   query: string;
   onQueryChange: (q: string) => void;
@@ -2097,9 +2101,115 @@ export const SearchHighlightBar: React.FC<{
   ocrRunningForSearch = false,
   onSearchToolsAndSettings,
 }) => {
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dropdownWrapRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const latestDragPosRef = useRef<{ x: number; y: number } | null>(null);
   const [pagesDropdownOpen, setPagesDropdownOpen] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const defaultTop = useMemo(
+    () => Math.max(12, getViewportAndRibbonBounds().ribbonBottom + 12),
+    []
+  );
+
+  const {
+    renderedPos,
+    setRenderedPos,
+    touchingEdges,
+    flatCorners,
+    beginDrag,
+    applyDrag,
+    endDrag,
+  } = useUiPanelSnap({
+    id: SEARCH_HIGHLIGHT_BAR_SNAP_ID,
+    enabled: true,
+    panelRef,
+    isModalWithBackdrop: false,
+    persistAnchor: true,
+    initialPlacement: 'persisted',
+    defaultSize: { width: 520, height: 40 },
+  });
+
+  // Keep registry target synced on window resize while anchored by default CSS right-offset
+  useEffect(() => {
+    if (renderedPos !== null) return;
+    const syncDefaultRect = () => {
+      const el = panelRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        registerUiSnapTarget({
+          id: SEARCH_HIGHLIGHT_BAR_SNAP_ID,
+          isModalWithBackdrop: false,
+          rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+        });
+      }
+    };
+    window.addEventListener('resize', syncDefaultRect);
+    return () => window.removeEventListener('resize', syncDefaultRect);
+  }, [renderedPos]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleDragPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, button, a, [contenteditable="true"], [data-no-drag="true"]'
+        )
+      ) {
+        return;
+      }
+      const el = panelRef.current;
+      if (!el) return;
+
+      e.preventDefault();
+      dragCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = el.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      latestDragPosRef.current = { x: origLeft, y: origTop };
+      setIsDragging(true);
+      beginDrag(origLeft, origTop);
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        const rawX = origLeft + (moveEvent.clientX - startX);
+        const rawY = origTop + (moveEvent.clientY - startY);
+        const snapped = applyDrag(rawX, rawY, moveEvent.ctrlKey);
+        latestDragPosRef.current = snapped;
+        setRenderedPos(snapped);
+      };
+
+      const stopDragging = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', stopDragging);
+        window.removeEventListener('pointercancel', stopDragging);
+        dragCleanupRef.current = null;
+        const committed = latestDragPosRef.current;
+        latestDragPosRef.current = null;
+        endDrag(committed ?? undefined);
+        setIsDragging(false);
+      };
+
+      dragCleanupRef.current = stopDragging;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', stopDragging);
+      window.addEventListener('pointercancel', stopDragging);
+    },
+    [beginDrag, applyDrag, endDrag, setRenderedPos]
+  );
 
   const effectiveActiveIndex = activeIndex ?? activeMatchIndex;
   const effectiveMatchCount = matches.length > 0 ? matches.length : matchCount;
@@ -2194,46 +2304,91 @@ export const SearchHighlightBar: React.FC<{
       ? getCachedBlueprintSheetMeta(activeTabId || 'default', docRevision)
       : null;
 
+  const showNoMatchesToolsBanner = Boolean(
+    onSearchToolsAndSettings &&
+      query.trim().length >= 2 &&
+      effectiveMatchCount === 0 &&
+      !isSearchInFlight
+  );
+  const hasSubBanner = showNoMatchesToolsBanner || Boolean(showScannedOcrPrompt);
+
   return (
-    <div
-      style={{ zIndex: BASE_TIER_Z.SEARCH_BAR }}
-      className="absolute top-3 right-5 flex flex-col items-end gap-1"
-    >
-      <div className="relative flex items-center gap-1 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5">
-        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-        <input
-          ref={inputRef}
-          type="text"
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              if (isSearchInFlight) {
-                if (onQueueEnterJump) {
-                  onQueueEnterJump();
-                } else if (e.shiftKey) {
-                  onPrev();
-                } else {
-                  onNext();
-                }
-              } else if (e.shiftKey) {
-                onPrev();
-              } else {
-                onNext();
-              }
-            } else if (e.key === 'Escape') {
-              if (pagesDropdownOpen) {
-                e.preventDefault();
-                setPagesDropdownOpen(false);
-              } else {
-                onClose();
-              }
-            }
+    <OverlayPortal id={SEARCH_HIGHLIGHT_BAR_SNAP_ID} open={true}>
+      {({ zIndex, bringToFront }) => (
+        <div
+          ref={panelRef}
+          data-search-highlight-bar="true"
+          data-overlay-floating="true"
+          onPointerDownCapture={bringToFront}
+          style={{
+            zIndex,
+            ...(renderedPos
+              ? { left: renderedPos.x, top: renderedPos.y }
+              : { top: defaultTop, right: 20 }),
           }}
-          placeholder="Search document text..."
-          className="w-44 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
-        />
+          className="fixed flex flex-col items-end gap-1 pointer-events-auto"
+        >
+          <div
+            onPointerDown={handleDragPointerDown}
+            style={{
+              ...(flatCorners.tl ? { borderTopLeftRadius: 0 } : {}),
+              ...(flatCorners.tr ? { borderTopRightRadius: 0 } : {}),
+              ...(!hasSubBanner && flatCorners.bl ? { borderBottomLeftRadius: 0 } : {}),
+              ...(!hasSubBanner && flatCorners.br ? { borderBottomRightRadius: 0 } : {}),
+            }}
+            className={`relative flex items-center gap-1 bg-white border border-slate-300 shadow-lg rounded-md px-2.5 py-1.5 ${
+              isDragging ? 'cursor-grabbing select-none' : 'cursor-grab'
+            }`}
+          >
+            <UiSnapTouchSeams
+              touchingEdges={{
+                top: touchingEdges.top,
+                right: touchingEdges.right,
+                left: touchingEdges.left,
+                bottom: touchingEdges.bottom && !hasSubBanner,
+              }}
+            />
+            <span
+              title="Drag to move search bar (hold Ctrl to bypass snapping)"
+              aria-hidden="true"
+              className="flex items-center -ml-1 pr-0.5 text-slate-400 hover:text-slate-600 shrink-0 select-none"
+            >
+              <GripVertical className="w-3.5 h-3.5" />
+            </span>
+            <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <input
+              ref={inputRef}
+              type="text"
+              value={query}
+              onChange={(e) => onQueryChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (isSearchInFlight) {
+                    if (onQueueEnterJump) {
+                      onQueueEnterJump();
+                    } else if (e.shiftKey) {
+                      onPrev();
+                    } else {
+                      onNext();
+                    }
+                  } else if (e.shiftKey) {
+                    onPrev();
+                  } else {
+                    onNext();
+                  }
+                } else if (e.key === 'Escape') {
+                  if (pagesDropdownOpen) {
+                    e.preventDefault();
+                    setPagesDropdownOpen(false);
+                  } else {
+                    onClose();
+                  }
+                }
+              }}
+              placeholder="Search document text..."
+              className="w-44 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none cursor-text"
+            />
 
         {/* « < 3/42 > » match & page-skip controls */}
         <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200">
@@ -2298,7 +2453,10 @@ export const SearchHighlightBar: React.FC<{
             )}
 
             {pagesDropdownOpen && matchingPages.length > 0 && (
-              <div className="absolute right-0 top-full mt-1.5 w-64 max-h-72 overflow-y-auto bg-white border border-slate-300 rounded-lg shadow-xl py-1 z-50">
+              <div
+                data-no-drag="true"
+                className="absolute right-0 top-full mt-1.5 w-64 max-h-72 overflow-y-auto bg-white border border-slate-300 rounded-lg shadow-xl py-1 z-50 cursor-default"
+              >
                 <div className="px-2.5 py-1 border-b border-slate-100 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                   <span>Matching Pages</span>
                   <span className="tabular-nums text-amber-700">
@@ -2451,55 +2609,58 @@ export const SearchHighlightBar: React.FC<{
         )}
       </div>
 
-      {onSearchToolsAndSettings &&
-        query.trim().length >= 2 &&
-        effectiveMatchCount === 0 &&
-        !isSearchInFlight && (
-          <button
-            type="button"
-            onClick={() => onSearchToolsAndSettings(query.trim())}
-            className="flex items-center gap-1.5 bg-white/95 hover:bg-indigo-50 border border-slate-300 hover:border-indigo-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-slate-700 hover:text-indigo-800 transition-colors cursor-pointer"
-          >
-            <Search className="w-3 h-3 text-indigo-600 shrink-0" />
-            <span>
-              No matches in PDF — Search HezPDF tools &amp; settings for{' '}
-              <strong className="font-semibold">&ldquo;{query.trim()}&rdquo;</strong>
-            </span>
-            <ArrowRight className="w-3 h-3 text-indigo-600 shrink-0" />
-          </button>
-        )}
+          {showNoMatchesToolsBanner && onSearchToolsAndSettings && (
+            <button
+              type="button"
+              data-no-drag="true"
+              onClick={() => onSearchToolsAndSettings(query.trim())}
+              className="flex items-center gap-1.5 max-w-full bg-white/95 hover:bg-indigo-50 border border-slate-300 hover:border-indigo-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-slate-700 hover:text-indigo-800 transition-colors cursor-pointer"
+            >
+              <Search className="w-3 h-3 text-indigo-600 shrink-0" />
+              <span className="truncate">
+                No matches in PDF — Search HezPDF tools &amp; settings for{' '}
+                <strong className="font-semibold">&ldquo;{query.trim()}&rdquo;</strong>
+              </span>
+              <ArrowRight className="w-3 h-3 text-indigo-600 shrink-0" />
+            </button>
+          )}
 
-      {showScannedOcrPrompt && (
-        <div className="flex items-center justify-between gap-2 bg-amber-50 border border-amber-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-amber-950">
-          <span>Run OCR to search scanned text</span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onRunOcrModeForSearch && (
-              <button
-                type="button"
-                disabled={ocrRunningForSearch}
-                onClick={() => onRunOcrModeForSearch('fast')}
-                className="px-2 py-0.5 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-medium disabled:opacity-50 whitespace-nowrap"
-              >
-                {ocrRunningForSearch ? 'Running...' : 'Fast OCR'}
-              </button>
-            )}
-            {(onRunOcrModeForSearch || onRunOcrForSearch) && (
-              <button
-                type="button"
-                disabled={ocrRunningForSearch}
-                onClick={() =>
-                  onRunOcrModeForSearch ? onRunOcrModeForSearch('accurate') : onRunOcrForSearch?.()
-                }
-                className="flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-50 whitespace-nowrap"
-              >
-                <ScanText className="w-3 h-3" />
-                <span>{ocrRunningForSearch ? 'Running...' : 'Run OCR'}</span>
-              </button>
-            )}
-          </div>
+          {showScannedOcrPrompt && (
+            <div
+              data-no-drag="true"
+              className="flex items-center justify-between gap-2 max-w-full bg-amber-50 border border-amber-300 shadow-md rounded-md px-2.5 py-1.5 text-[11px] text-amber-950"
+            >
+              <span>Run OCR to search scanned text</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onRunOcrModeForSearch && (
+                  <button
+                    type="button"
+                    disabled={ocrRunningForSearch}
+                    onClick={() => onRunOcrModeForSearch('fast')}
+                    className="px-2 py-0.5 rounded border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-medium disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {ocrRunningForSearch ? 'Running...' : 'Fast OCR'}
+                  </button>
+                )}
+                {(onRunOcrModeForSearch || onRunOcrForSearch) && (
+                  <button
+                    type="button"
+                    disabled={ocrRunningForSearch}
+                    onClick={() =>
+                      onRunOcrModeForSearch ? onRunOcrModeForSearch('accurate') : onRunOcrForSearch?.()
+                    }
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <ScanText className="w-3 h-3" />
+                    <span>{ocrRunningForSearch ? 'Running...' : 'Run OCR'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
-    </div>
+    </OverlayPortal>
   );
 };
 
@@ -3069,7 +3230,17 @@ export const SnapSettingsModal: React.FC<{
         keywords: entry.keywords,
         settingsTabId: entry.settingsTabId,
         popular: entry.popular,
-        run: () => onTabChange(entry.settingsTabId),
+        run: () => {
+          onTabChange(entry.settingsTabId);
+          if (entry.spotlightTargetId === 'settings-page-groups') {
+            setPageGroupsBoxExpanded(true);
+          } else if (entry.spotlightTargetId === 'settings-blueprint-sort-cache') {
+            setSortCacheOrderBoxExpanded(true);
+          }
+          if (entry.spotlightTargetId) {
+            spotlightUiTarget(entry.spotlightTargetId, { label: entry.title });
+          }
+        },
       })),
     [onTabChange]
   );
@@ -3078,7 +3249,7 @@ export const SnapSettingsModal: React.FC<{
     () =>
       searchCommands(settingsSearchItems, settingsSearchQuery, {
         category: 'Setting',
-        limit: 8,
+        limit: 12,
       }),
     [settingsSearchItems, settingsSearchQuery]
   );
@@ -4380,14 +4551,17 @@ export const SnapSettingsModal: React.FC<{
   const tabBodyContent = (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
       {activeTab === 'general' ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-4">
+        <div
+          data-search-target="settings-general-panel"
+          className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-4"
+        >
           {/* Section 1: Startup & Closing */}
           <section className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
               Startup &amp; Closing
             </div>
             <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
-              <div className="pb-3">
+              <div data-search-target="settings-restore-tabs" className="pb-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4412,7 +4586,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div className="pt-3">
+              <div data-search-target="settings-confirm-close" className="pt-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4445,7 +4619,7 @@ export const SnapSettingsModal: React.FC<{
               Windows &amp; Drag-and-Drop
             </div>
             <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
-              <div className="pb-3 space-y-2.5">
+              <div data-search-target="settings-open-new-window" className="pb-3 space-y-2.5">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4497,7 +4671,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div className="py-3">
+              <div data-search-target="settings-permanent-insertion" className="py-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4522,7 +4696,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div className="py-3">
+              <div data-search-target="settings-tab-width-filename" className="py-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4547,7 +4721,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div className="pt-3">
+              <div data-search-target="settings-show-tag-input" className="pt-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4580,7 +4754,7 @@ export const SnapSettingsModal: React.FC<{
               Saving &amp; Exporting
             </div>
             <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
-              <div className="pb-3">
+              <div data-search-target="settings-show-export-btn" className="pb-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4605,7 +4779,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div className="py-3 space-y-1.5">
+              <div data-search-target="settings-save-as-template" className="py-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="hez-general-saveas-template"
@@ -4639,7 +4813,7 @@ export const SnapSettingsModal: React.FC<{
                 />
               </div>
 
-              <div className="pt-3 space-y-2">
+              <div data-search-target="settings-export-template" className="pt-3 space-y-2">
                 <div className="space-y-1.5">
                   <div
                     className={`flex items-center justify-between gap-2 ${
@@ -4718,7 +4892,7 @@ export const SnapSettingsModal: React.FC<{
                 </span>
               )}
             </div>
-            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+            <div data-search-target="settings-updates" className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
               <div className="pb-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
@@ -4855,7 +5029,10 @@ export const SnapSettingsModal: React.FC<{
           </section>
         </div>
       ) : activeTab === 'performance' ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5">
+        <div
+          data-search-target="settings-performance-panel"
+          className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3.5"
+        >
           {(() => {
             const canUseAutoRam = Boolean(hasDesktopHardwareTelemetry || hardwareInfo);
             const ramMode: 'auto' | 'manual' =
@@ -4949,7 +5126,10 @@ export const SnapSettingsModal: React.FC<{
             const isDesktopBridgeActive = Boolean(getDesktopBridge());
             const renderEngineBlock = renderEngineStatus ? (
               renderEngineStatus.pdfiumAvailable ? (
-                <div className="pt-2 border-t border-slate-100 space-y-1 text-[11px] tabular-nums">
+                <div
+                  data-search-target="settings-render-engine"
+                  className="pt-2 border-t border-slate-100 space-y-1 text-[11px] tabular-nums"
+                >
                   <div className="flex items-center justify-between gap-2 min-w-0">
                     <span className="text-slate-500 shrink-0">Render Engine</span>
                     <span className="font-mono font-medium text-emerald-700 truncate">
@@ -4973,6 +5153,7 @@ export const SnapSettingsModal: React.FC<{
               ) : isDesktopBridgeActive ? (
                 <div
                   role="alert"
+                  data-search-target="settings-render-engine"
                   className="pt-2 border-t border-slate-100"
                 >
                   <div className="flex items-start gap-2 px-2.5 py-2 rounded-md border border-amber-300 bg-amber-50 text-amber-950">
@@ -5401,7 +5582,7 @@ export const SnapSettingsModal: React.FC<{
 
                 <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 space-y-3">
                   {/* Single User Control: Total Tab RAM Target + Auto/Manual toggle */}
-                  <div className="space-y-1.5">
+                  <div data-search-target="settings-ram-budget" className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <label
@@ -5548,7 +5729,10 @@ export const SnapSettingsModal: React.FC<{
 
                   {/* Read-Only Memory & GPU Breakdown */}
                   {mb && (
-                  <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2.5">
+                  <div
+                    data-search-target="settings-memory-gpu-breakdown"
+                    className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2.5"
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-slate-800">
                         Memory &amp; GPU Breakdown
@@ -5974,7 +6158,10 @@ export const SnapSettingsModal: React.FC<{
           className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3"
         >
           {/* Collapsible Box 1: Page Groups */}
-          <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+          <div
+            data-search-target="settings-page-groups"
+            className="rounded-md border border-slate-200 bg-white overflow-hidden"
+          >
             <button
               type="button"
               onClick={() => setPageGroupsBoxExpanded((prev) => !prev)}
@@ -6142,7 +6329,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Collapsible Box 2: Sort Cache Order */}
-          <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+          <div
+            data-search-target="settings-blueprint-sort-cache"
+            className="rounded-md border border-slate-200 bg-white overflow-hidden"
+          >
             <button
               type="button"
               onClick={() => setSortCacheOrderBoxExpanded((prev) => !prev)}
@@ -6414,7 +6604,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
         </div>
       ) : activeTab === 'proximity' ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
+        <div
+          data-search-target="settings-proximity-panel"
+          className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3"
+        >
           <div className="flex items-start gap-2.5 p-2.5 rounded-md bg-cyan-50/70 border border-cyan-200/80 text-xs text-cyan-950">
             <SlidersHorizontal className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5" />
             <p className="leading-snug">
@@ -6425,7 +6618,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Unsnapped Crosshair Toggle + Visual Guide Legend */}
-          <div className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2">
+          <div
+            data-search-target="settings-unsnapped-crosshairs"
+            className="p-2.5 rounded-md border border-slate-200 bg-white space-y-2"
+          >
             <label className="flex items-start gap-2.5 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -6486,7 +6682,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Print Margins Snap Toggle */}
-          <div className="p-2.5 rounded-md border border-amber-200/90 bg-amber-50/40">
+          <div
+            data-search-target="settings-snap-print-margins"
+            className="p-2.5 rounded-md border border-amber-200/90 bg-amber-50/40"
+          >
             <label className="flex items-start gap-2.5 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -6512,7 +6711,7 @@ export const SnapSettingsModal: React.FC<{
             </label>
           </div>
 
-          <div className="space-y-2.5">
+          <div data-search-target="settings-snap-distances" className="space-y-2.5">
             {fields.map((f) => {
               const isInch = f.unit === 'in';
               const displayValue = isInch
@@ -6584,7 +6783,7 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Floating Panels & Modals Subsection */}
-          <div className="pt-1 space-y-2">
+          <div data-search-target="settings-ui-panel-snapping" className="pt-1 space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 px-0.5">
               Floating Panels &amp; Modals
             </div>
@@ -6649,7 +6848,10 @@ export const SnapSettingsModal: React.FC<{
 
         </div>
       ) : activeTab === 'inspector' ? (
-        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden">
+        <div
+          data-search-target="settings-inspector-panel"
+          className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden"
+        >
           {/* Interactive Hint / Selected Highlight Banner */}
           <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-cyan-50/80 border border-cyan-200 text-[11px] text-cyan-950">
             <div className="flex items-center gap-2 min-w-0">
@@ -7058,7 +7260,10 @@ export const SnapSettingsModal: React.FC<{
 
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden">
+        <div
+          data-search-target="settings-ocr-diagnostics"
+          className="flex-1 min-h-0 flex flex-col px-4 py-3 gap-2.5 overflow-hidden"
+        >
           {/* Page OCR Status & Quick Mode Test Bar */}
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-slate-50 border border-slate-200 text-[11px]">
             <div className="flex flex-wrap items-center gap-2 text-slate-700">
@@ -7101,7 +7306,10 @@ export const SnapSettingsModal: React.FC<{
 
           <div className="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-0.5">
             {/* Word-Spacing Threshold & Tuning */}
-            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+            <div
+              data-search-target="settings-ocr-word-spacing"
+              className="rounded-md border border-slate-200 bg-white overflow-hidden"
+            >
               <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
                 <span>Word-Spacing Threshold &amp; Tuning</span>
                 <span className="font-mono normal-case text-slate-700">
@@ -7380,7 +7588,10 @@ export const SnapSettingsModal: React.FC<{
             </div>
 
             {/* 2. Engine, Backend & Model Status */}
-            <div className="rounded-md border border-slate-200 bg-white overflow-hidden">
+            <div
+              data-search-target="settings-ocr-engine-models"
+              className="rounded-md border border-slate-200 bg-white overflow-hidden"
+            >
               <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-slate-600">
                 <span>2. Engine, Backend & Model Status</span>
                 <button
