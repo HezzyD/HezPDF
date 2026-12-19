@@ -322,6 +322,7 @@ import { sanitizePageQueues } from './utils/pageQueues';
 import {
   DEFAULT_BLUEPRINT_CACHE_SORT_ORDER,
   clearBlueprintSheetMetaCache,
+  debugInspectBlueprintSheetPage,
   extractBlueprintSheetMetaFromHub,
   getCachedBlueprintSheetMeta,
   hydrateBlueprintSheetMeta,
@@ -745,6 +746,22 @@ export default function App() {
   const [pdfDocRevision, setPdfDocRevision] = useState<number>(0);
   const pdfDocRevisionRef = useRef<number>(pdfDocRevision);
   pdfDocRevisionRef.current = pdfDocRevision;
+  useEffect(() => {
+    const win = window as Window & {
+      __hezDebugSheet?: (pageNumber: number) => unknown;
+    };
+    const debugSheet = (pageNumber: number) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return null;
+      return debugInspectBlueprintSheetPage(tabId, pdfDocRevisionRef.current, pageNumber);
+    };
+    win.__hezDebugSheet = debugSheet;
+    return () => {
+      if (win.__hezDebugSheet === debugSheet) {
+        delete win.__hezDebugSheet;
+      }
+    };
+  }, []);
   const pdfDocForBytesRef = useRef<Uint8Array | null>(null);
   const silentSanitizedBytesRef = useRef<Uint8Array | null>(null);
   const [bgSanitizeProgressByTab, setBgSanitizeProgressByTab] = useState<
