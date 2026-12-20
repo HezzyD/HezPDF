@@ -420,6 +420,7 @@ import {
   OVERLAY_TIER_Z,
   OverlayPortal,
   OverlayStackProvider,
+  TOOLBAR_TIER_Z,
 } from './utils/uiStacking';
 import {
   type BrowserFileSystemFileHandle,
@@ -1387,6 +1388,16 @@ export default function App() {
   const [showRibbonInReadOnlyByTab, setShowRibbonInReadOnlyByTab] = useState<
     Record<string, boolean>
   >({});
+  const [isReadingMode, setIsReadingMode] = useState<boolean>(false);
+  const isReadingModeRef = useRef<boolean>(isReadingMode);
+  isReadingModeRef.current = isReadingMode;
+  const [isReadingHeaderRevealed, setIsReadingHeaderRevealed] = useState<boolean>(false);
+  const isReadingHeaderRevealedRef = useRef<boolean>(isReadingHeaderRevealed);
+  isReadingHeaderRevealedRef.current = isReadingHeaderRevealed;
+  const readingHeaderRef = useRef<HTMLDivElement | null>(null);
+  const readingRibbonOverlayRef = useRef<HTMLDivElement | null>(null);
+  const readingHeaderHideTimerRef = useRef<number | null>(null);
+  const readingLastPointerYRef = useRef<number>(9999);
   const [readOnlyDuplicateModalOpen, setReadOnlyDuplicateModalOpen] = useState<boolean>(false);
   useEffect(() => {
     if (!readOnlyDuplicateModalOpen) return;
@@ -16272,6 +16283,216 @@ export default function App() {
     );
   };
 
+  const isReadingModeActive = isReadingMode && hasActiveDoc;
+  const isReadingSelectionRibbonVisible =
+    isReadingModeActive && !activeIsReadOnly && selectedAnnotations.length > 0;
+  const isReadingRibbonOverlayVisible =
+    isReadingSelectionRibbonVisible ||
+    (isReadingModeActive && activeIsReadOnly && showRibbonInReadOnly);
+  const hasReadingHeaderHoldOpen = Boolean(
+    tabModeMenu || tabContextMenu || commandPaletteOpen || closeConfirmModalOpen || tabDragVisual
+  );
+  const hasReadingHeaderHoldOpenRef = useRef<boolean>(hasReadingHeaderHoldOpen);
+  hasReadingHeaderHoldOpenRef.current = hasReadingHeaderHoldOpen;
+
+  const handleEnterReadingMode = useCallback(() => {
+    if (!hasActiveDocNow()) return;
+    const preservedScrollTop = viewportRef.current?.scrollTop ?? null;
+    setIsReadingMode(true);
+    setIsReadingHeaderRevealed(false);
+    if (preservedScrollTop !== null) {
+      window.requestAnimationFrame(() => {
+        const vp = viewportRef.current;
+        if (vp && Math.abs(vp.scrollTop - preservedScrollTop) > 1) {
+          vp.scrollTop = preservedScrollTop;
+        }
+      });
+    }
+  }, [hasActiveDocNow]);
+
+  const handleExitReadingMode = useCallback(() => {
+    const preservedScrollTop = viewportRef.current?.scrollTop ?? null;
+    setIsReadingMode(false);
+    setIsReadingHeaderRevealed(false);
+    if (preservedScrollTop !== null) {
+      window.requestAnimationFrame(() => {
+        const vp = viewportRef.current;
+        if (vp && Math.abs(vp.scrollTop - preservedScrollTop) > 1) {
+          vp.scrollTop = preservedScrollTop;
+        }
+      });
+    }
+  }, []);
+
+  const handleToggleReadingMode = useCallback(() => {
+    if (isReadingModeRef.current) {
+      handleExitReadingMode();
+    } else {
+      handleEnterReadingMode();
+    }
+  }, [handleEnterReadingMode, handleExitReadingMode]);
+
+  const activeHighlightColor =
+    toolStyles.highlight?.fillColor && toolStyles.highlight.fillColor !== 'transparent'
+      ? toolStyles.highlight.fillColor
+      : INITIAL_TOOL_STYLES.highlight?.fillColor || '#FFF300';
+
+  const handleSelectQuickHighlightColor = useCallback(
+    (color: string) => {
+      setToolStyles((prev) => {
+        const base = prev.highlight || INITIAL_TOOL_STYLES.highlight || DEFAULT_STYLE;
+        const next: ToolStyleMap = {
+          ...prev,
+          highlight: {
+            ...base,
+            fillColor: color,
+          },
+        };
+        persistToolStylesForMode(next);
+        return next;
+      });
+      handleSelectTool('highlight', false, { keepCurrentTab: true });
+    },
+    [handleSelectTool, persistToolStylesForMode]
+  );
+
+  // Full-window auto-hide header overlay controller in Reading Mode
+  useEffect(() => {
+    const clearHideTimer = () => {
+      if (readingHeaderHideTimerRef.current !== null) {
+        window.clearTimeout(readingHeaderHideTimerRef.current);
+        readingHeaderHideTimerRef.current = null;
+      }
+    };
+
+    if (!isReadingModeActive) {
+      clearHideTimer();
+      setIsReadingHeaderRevealed(false);
+      return;
+    }
+
+    const revealHeaderNow = () => {
+      clearHideTimer();
+      setIsReadingHeaderRevealed(true);
+    };
+
+    const scheduleHeaderHide = () => {
+      if (hasReadingHeaderHoldOpenRef.current || !document.hasFocus()) {
+        clearHideTimer();
+        return;
+      }
+      if (readingHeaderHideTimerRef.current !== null) return;
+      readingHeaderHideTimerRef.current = window.setTimeout(() => {
+        readingHeaderHideTimerRef.current = null;
+        if (!hasReadingHeaderHoldOpenRef.current && document.hasFocus()) {
+          setIsReadingHeaderRevealed(false);
+        }
+      }, 300);
+    };
+
+    const getHeaderHeight = () => {
+      const h = readingHeaderRef.current?.getBoundingClientRect().height ?? 36;
+      return h > 0 ? h : 36;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      readingLastPointerYRef.current = e.clientY;
+      const target = e.target as Node | null;
+      const headerHeight = getHeaderHeight();
+
+      // 0ms immediate reveal at top edge
+      if (e.clientY <= 8) {
+        revealHeaderNow();
+        return;
+      }
+
+      if (!isReadingHeaderRevealedRef.current) return;
+
+      const overHeader =
+        e.clientY <= headerHeight + 4 ||
+        Boolean(target && readingHeaderRef.current?.contains(target));
+      const overOverlayRibbon = Boolean(
+        target && readingRibbonOverlayRef.current?.contains(target)
+      );
+
+      if (overHeader || overOverlayRibbon || hasReadingHeaderHoldOpenRef.current) {
+        clearHideTimer();
+        return;
+      }
+
+      if (e.clientY > headerHeight + 4 && document.hasFocus()) {
+        scheduleHeaderHide();
+      }
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      readingLastPointerYRef.current = e.clientY;
+      if (!isReadingHeaderRevealedRef.current) return;
+      const target = e.target as Node | null;
+      const headerHeight = getHeaderHeight();
+      const overHeader =
+        e.clientY <= headerHeight + 4 ||
+        Boolean(target && readingHeaderRef.current?.contains(target));
+      const overOverlayRibbon = Boolean(
+        target && readingRibbonOverlayRef.current?.contains(target)
+      );
+      if (!overHeader && !overOverlayRibbon && !hasReadingHeaderHoldOpenRef.current) {
+        scheduleHeaderHide();
+      }
+    };
+
+    const handleMouseLeaveWindow = () => {
+      revealHeaderNow();
+    };
+
+    const handleWindowBlur = () => {
+      revealHeaderNow();
+    };
+
+    // If window is already unfocused or a header menu is open when entering Reading Mode, reveal immediately
+    if (!document.hasFocus() || hasReadingHeaderHoldOpenRef.current) {
+      revealHeaderNow();
+    }
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    document.documentElement.addEventListener('mouseleave', handleMouseLeaveWindow);
+    window.addEventListener('blur', handleWindowBlur);
+
+    return () => {
+      clearHideTimer();
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      document.documentElement.removeEventListener('mouseleave', handleMouseLeaveWindow);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [isReadingModeActive]);
+
+  // Keep Reading Mode header revealed while any header menu/popover is open, and schedule hide once closed
+  useEffect(() => {
+    if (!isReadingModeActive) return;
+    if (hasReadingHeaderHoldOpen) {
+      if (readingHeaderHideTimerRef.current !== null) {
+        window.clearTimeout(readingHeaderHideTimerRef.current);
+        readingHeaderHideTimerRef.current = null;
+      }
+      setIsReadingHeaderRevealed(true);
+    } else if (isReadingHeaderRevealedRef.current && document.hasFocus()) {
+      const headerHeight = readingHeaderRef.current?.getBoundingClientRect().height || 36;
+      if (readingLastPointerYRef.current > headerHeight + 4) {
+        if (readingHeaderHideTimerRef.current !== null) {
+          window.clearTimeout(readingHeaderHideTimerRef.current);
+        }
+        readingHeaderHideTimerRef.current = window.setTimeout(() => {
+          readingHeaderHideTimerRef.current = null;
+          if (!hasReadingHeaderHoldOpenRef.current && document.hasFocus()) {
+            setIsReadingHeaderRevealed(false);
+          }
+        }, 300);
+      }
+    }
+  }, [isReadingModeActive, hasReadingHeaderHoldOpen]);
+
   const commandPaletteItems = useMemo<CommandItem[]>(() => {
     const hasDoc = Boolean(pdfBytes || numPages > 0);
     const docDisabledReason = !hasDoc ? 'Open a PDF' : undefined;
@@ -16316,6 +16537,10 @@ export default function App() {
     };
 
     const ensureRibbonVisibleForLocate = () => {
+      if (isReadingModeRef.current) {
+        setIsReadingMode(false);
+        setIsReadingHeaderRevealed(false);
+      }
       if (activeIsReadOnly && !showRibbonInReadOnly) {
         const tid = activeDocTabIdRef.current;
         if (tid) {
@@ -18597,6 +18822,31 @@ export default function App() {
         }),
       },
       {
+        id: 'view-toggle-reading-mode',
+        title: isReadingMode ? 'Exit Reading Mode (Pin Ribbon)' : 'Enter Reading Mode',
+        category: 'View',
+        location: 'Ribbon Bottom-Right Seam → Reading Mode',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'toggle reading mode',
+          'enter reading mode',
+          'exit reading mode',
+          'pin ribbon',
+          'reading mode',
+          'collapse ribbon',
+          'hide tabs',
+          'fullscreen',
+          'distraction free',
+          'book',
+        ],
+        locate: !isReadingMode
+          ? locateRibbonTarget('ribbon-reading-mode', { label: 'Enter Reading Mode' })
+          : undefined,
+        run: requireDoc(() => {
+          handleToggleReadingMode();
+        }),
+      },
+      {
         id: 'view-pages-panel',
         title: 'Toggle Pages Panel (Thumbnails & Disciplines)',
         category: 'View',
@@ -19029,11 +19279,13 @@ export default function App() {
     handleToggleGlobalSnap,
     handleTogglePageQueueMode,
     handleTogglePagesPanel,
+    handleToggleReadingMode,
     handleToggleShowRibbonInReadOnly,
     handleToggleShowTabNumbers,
     handleToggleTabOrderTool,
     handleTriggerOpenFile,
     handleZoomStep,
+    isReadingMode,
     numPages,
     openSettingsTab,
     pageQueueModeActive,
@@ -19138,6 +19390,19 @@ export default function App() {
     >
       {/* TOP HEADER + RIBBON WRAPPER (also serves as Top-Ribbon Drop Zone in Insertion Mode) */}
       <div ref={topRibbonDropZoneRef} className="relative shrink-0">
+      <div
+        ref={isReadingModeActive ? readingHeaderRef : undefined}
+        style={isReadingModeActive ? { zIndex: TOOLBAR_TIER_Z.HEADER + 20 } : undefined}
+        className={
+          isReadingModeActive
+            ? `fixed top-0 left-0 right-0 transition-[transform,opacity] duration-100 ease-out ${
+                isReadingHeaderRevealed
+                  ? 'translate-y-0 opacity-100 pointer-events-auto shadow-md'
+                  : '-translate-y-full opacity-0 pointer-events-none'
+              }`
+            : undefined
+        }
+      >
       <TopHeaderAndTabStrip
         docTabs={docTabs}
         activeDocTabId={activeDocTabId}
@@ -19207,12 +19472,33 @@ export default function App() {
         getPreviewAspectRatio={getPreviewAspectRatio}
         onRequestTabHoverPreview={handleRequestTabHoverPreview}
       />
+      </div>
 
-      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode unless explicitly shown) */}
-      {(!activeIsReadOnly || showRibbonInReadOnly) && (
+      {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode unless explicitly shown; floating overlay in Reading Mode on annotation selection) */}
+      {(isReadingModeActive
+        ? isReadingRibbonOverlayVisible
+        : !activeIsReadOnly || showRibbonInReadOnly) && (
+      <div
+        ref={isReadingModeActive ? readingRibbonOverlayRef : undefined}
+        style={
+          isReadingModeActive
+            ? {
+                top: isReadingHeaderRevealed ? 36 : 0,
+                zIndex: TOOLBAR_TIER_Z.RIBBON + 10,
+              }
+            : undefined
+        }
+        className={
+          isReadingModeActive
+            ? 'fixed left-0 right-0 shadow-lg border-b border-slate-300/90 transition-[top] duration-100 ease-out'
+            : undefined
+        }
+      >
       <RibbonToolbar
         isReadOnly={activeIsReadOnly}
         onHideRibbon={activeIsReadOnly ? handleToggleShowRibbonInReadOnly : undefined}
+        canEnterReadingMode={!isReadingModeActive && hasActiveDoc}
+        onEnterReadingMode={handleEnterReadingMode}
         activeTab={activeTab}
         onTabChange={setActiveTab}
         activeTool={activeTool}
@@ -19461,12 +19747,15 @@ export default function App() {
         activePrinterMarginInfo={activePrinterMarginInfo}
         onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
       />
+      </div>
       )}
 
       <ReadOnlyToolPopdown
         isReadOnly={activeIsReadOnly}
+        isReadingMode={isReadingModeActive}
+        isReadingHeaderRevealed={isReadingHeaderRevealed}
         hasActiveDoc={hasActiveDoc}
-        suppressed={showRibbonInReadOnly}
+        suppressed={showRibbonInReadOnly || isReadingSelectionRibbonVisible}
         activeTool={activeTool}
         columnSelectMode={columnSelectMode}
         onSelectTool={handleSelectTool}
@@ -19480,6 +19769,9 @@ export default function App() {
         showRibbonInReadOnly={showRibbonInReadOnly}
         onToggleShowRibbonInReadOnly={handleToggleShowRibbonInReadOnly}
         onRequestTurnOffReadOnly={handleRequestTurnOffReadOnly}
+        activeHighlightColor={activeHighlightColor}
+        onSelectHighlightColor={handleSelectQuickHighlightColor}
+        onExitReadingMode={handleExitReadingMode}
         quickAccessRef={quickAccessRef}
         viewportRef={viewportRef}
       />

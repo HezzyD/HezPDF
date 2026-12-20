@@ -50,6 +50,7 @@ import {
   Lock,
   Unlock,
   ChevronDown,
+  ChevronUp,
   Magnet,
   Search,
   Settings,
@@ -407,6 +408,8 @@ interface RibbonToolbarProps {
   onOpenFixFormModal?: () => void;
   isReadOnly?: boolean;
   onHideRibbon?: () => void;
+  canEnterReadingMode?: boolean;
+  onEnterReadingMode?: () => void;
 }
 
 interface LargeButtonProps {
@@ -1214,6 +1217,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenFixFormModal,
   isReadOnly = false,
   onHideRibbon,
+  canEnterReadingMode = false,
+  onEnterReadingMode,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -4799,7 +4804,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         <div
           ref={ribbonScrollRef}
           onScroll={updateRibbonScrollArrows}
-          className="flex items-stretch px-1.5 py-1 overflow-x-auto overflow-y-hidden bg-white [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+          className="flex items-stretch px-1.5 pr-6 py-1 overflow-x-auto overflow-y-hidden bg-white [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
         >
         {/* Permanently Fixed Vertical 3-Button Navigation Stack (Hand, Text, Annot) */}
         <RibbonGroup label="Mode" compact>
@@ -10867,17 +10872,29 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         )}
         </div>
         {canScrollRibbonRight && (
-          <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pr-1 pl-4 bg-gradient-to-l from-white via-white/95 to-transparent">
+          <div className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-start pt-2 pr-1 pl-4 bg-gradient-to-l from-white via-white/95 to-transparent">
             <button
               type="button"
               aria-label="Scroll ribbon right"
               title="Scroll ribbon right"
               onClick={() => scrollRibbonBy(240)}
-              className="pointer-events-auto flex items-center justify-center w-6 h-10 rounded-md bg-white/95 border border-slate-200/90 shadow-sm text-slate-600 hover:text-blue-700 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
+              className="pointer-events-auto flex items-center justify-center w-6 h-9 rounded-md bg-white/95 border border-slate-200/90 shadow-sm text-slate-600 hover:text-blue-700 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
             >
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
+        )}
+        {canEnterReadingMode && onEnterReadingMode && (
+          <button
+            type="button"
+            data-search-target="ribbon-reading-mode"
+            aria-label="Enter Reading Mode (hide ribbon & tabs)"
+            title="Enter Reading Mode (hide ribbon & tabs)"
+            onClick={onEnterReadingMode}
+            className="absolute right-0 bottom-0 z-20 w-[18px] h-[16px] flex items-center justify-center rounded-tl border-t border-l border-slate-200/90 bg-white/95 text-slate-500 hover:bg-blue-50 hover:text-blue-600 hover:border-blue-300 transition-colors cursor-pointer"
+          >
+            <ChevronUp className="w-[11px] h-[11px]" strokeWidth={2.25} />
+          </button>
         )}
       </div>
 

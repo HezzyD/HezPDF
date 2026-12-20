@@ -3,7 +3,7 @@ import { pageRenderCache, renderPageToImageBitmapViaPdfium } from './pageRenderC
 
 export const TAB_PREVIEW_TARGET_WIDTH_PX = 260;
 export const TAB_PREVIEW_RENDER_WIDTH_PX = 280;
-export const TAB_PREVIEW_WEBP_QUALITY = 0.78;
+export const TAB_PREVIEW_WEBP_QUALITY = 0.84;
 export const TAB_PREVIEW_MIN_ASPECT = 1.15;
 export const TAB_PREVIEW_MAX_ASPECT = 1.85;
 
@@ -169,6 +169,139 @@ export function evictStaleTabPreviewRevision(tabId: string, currentRevision: num
   }
 }
 
+const MAX_RETAINED_SCRATCH_DIM = 512;
+let scratchCanvasA: HTMLCanvasElement | null = null;
+let scratchCtxA: CanvasRenderingContext2D | null = null;
+let scratchCanvasB: HTMLCanvasElement | null = null;
+let scratchCtxB: CanvasRenderingContext2D | null = null;
+
+function getTabPreviewBackingWidthPx(): number {
+  const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const dprScale = Math.min(2, Math.max(1.5, rawDpr));
+  return Math.round(TAB_PREVIEW_TARGET_WIDTH_PX * dprScale);
+}
+
+function getScratchBuffer(
+  index: 0 | 1,
+  minW: number,
+  minH: number
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  let canvas = index === 0 ? scratchCanvasA : scratchCanvasB;
+  let ctx = index === 0 ? scratchCtxA : scratchCtxB;
+  if (!canvas) {
+    canvas = document.createElement('canvas');
+    ctx = canvas.getContext('2d');
+    if (index === 0) {
+      scratchCanvasA = canvas;
+      scratchCtxA = ctx;
+    } else {
+      scratchCanvasB = canvas;
+      scratchCtxB = ctx;
+    }
+  }
+  if (!ctx) return null;
+  if (canvas.width < minW || canvas.height < minH) {
+    canvas.width = Math.max(canvas.width, minW);
+    canvas.height = Math.max(canvas.height, minH);
+  }
+  return { canvas, ctx };
+}
+
+function trimScratchCanvasesIfOversized(): void {
+  if (
+    scratchCanvasA &&
+    (scratchCanvasA.width > MAX_RETAINED_SCRATCH_DIM ||
+      scratchCanvasA.height > MAX_RETAINED_SCRATCH_DIM)
+  ) {
+    scratchCanvasA.width = 0;
+    scratchCanvasA.height = 0;
+  }
+  if (
+    scratchCanvasB &&
+    (scratchCanvasB.width > MAX_RETAINED_SCRATCH_DIM ||
+      scratchCanvasB.height > MAX_RETAINED_SCRATCH_DIM)
+  ) {
+    scratchCanvasB.width = 0;
+    scratchCanvasB.height = 0;
+  }
+}
+
+/**
+ * Multi-step halving downscaler using reusable ping-pong scratch canvases so thin
+ * body text on high-DPI / letter-size pages stays crisp when shrinking > 2x.
+ * Falls back to a zero-overhead single-pass draw when sw <= dw * 2 && sh <= dh * 2.
+ */
+function drawDownscaledHighQuality(
+  src: CanvasImageSource,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  dstCtx: CanvasRenderingContext2D,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+): void {
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+
+  // Zero-overhead fast path when downscale ratio is <= 2x on both axes
+  if (sw <= dw * 2 && sh <= dh * 2) {
+    dstCtx.imageSmoothingEnabled = true;
+    dstCtx.imageSmoothingQuality = 'high';
+    dstCtx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+    return;
+  }
+
+  const targetMinW = Math.max(1, Math.ceil(dw));
+  const targetMinH = Math.max(1, Math.ceil(dh));
+  let curW = Math.max(targetMinW, Math.round(sw / 2));
+  let curH = Math.max(targetMinH, Math.round(sh / 2));
+
+  let readIdx: 0 | 1 = 0;
+  const firstBuf = getScratchBuffer(readIdx, curW, curH);
+  if (!firstBuf) {
+    dstCtx.imageSmoothingEnabled = true;
+    dstCtx.imageSmoothingQuality = 'high';
+    dstCtx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+    return;
+  }
+
+  firstBuf.ctx.clearRect(0, 0, curW, curH);
+  firstBuf.ctx.imageSmoothingEnabled = true;
+  firstBuf.ctx.imageSmoothingQuality = 'high';
+  firstBuf.ctx.drawImage(src, sx, sy, sw, sh, 0, 0, curW, curH);
+
+  while (curW > dw * 2 || curH > dh * 2) {
+    const nextW = Math.max(targetMinW, Math.round(curW / 2));
+    const nextH = Math.max(targetMinH, Math.round(curH / 2));
+    if (nextW === curW && nextH === curH) break;
+
+    const writeIdx: 0 | 1 = readIdx === 0 ? 1 : 0;
+    const nextBuf = getScratchBuffer(writeIdx, nextW, nextH);
+    const prevCanvas = readIdx === 0 ? scratchCanvasA : scratchCanvasB;
+    if (!nextBuf || !prevCanvas) break;
+
+    nextBuf.ctx.clearRect(0, 0, nextW, nextH);
+    nextBuf.ctx.imageSmoothingEnabled = true;
+    nextBuf.ctx.imageSmoothingQuality = 'high';
+    nextBuf.ctx.drawImage(prevCanvas, 0, 0, curW, curH, 0, 0, nextW, nextH);
+
+    curW = nextW;
+    curH = nextH;
+    readIdx = writeIdx;
+  }
+
+  const finalSrc = readIdx === 0 ? scratchCanvasA : scratchCanvasB;
+  dstCtx.imageSmoothingEnabled = true;
+  dstCtx.imageSmoothingQuality = 'high';
+  if (finalSrc) {
+    dstCtx.drawImage(finalSrc, 0, 0, curW, curH, dx, dy, dw, dh);
+  } else {
+    dstCtx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+  }
+}
+
 function encodeCanvasToWebpDataUrl(canvas: HTMLCanvasElement): string | null {
   try {
     const webp = canvas.toDataURL('image/webp', TAB_PREVIEW_WEBP_QUALITY);
@@ -200,20 +333,19 @@ export function cropTopSliceToWebp(
   );
   const pageAspect = srcW / srcH;
 
+  const outW = getTabPreviewBackingWidthPx();
+  const minOutH = Math.round(48 * (outW / TAB_PREVIEW_TARGET_WIDTH_PX));
   let srcCropH: number;
-  let outW: number;
   let outH: number;
 
   if (pageAspect >= clampedR) {
     // Wide/landscape page: fit whole page without distortion
     srcCropH = srcH;
-    outW = TAB_PREVIEW_TARGET_WIDTH_PX;
-    outH = Math.max(48, Math.round(outW / pageAspect));
+    outH = Math.max(minOutH, Math.round(outW / pageAspect));
   } else {
     // Tall/portrait page: full width, top slice matching clamped viewport aspect ratio R
     srcCropH = Math.min(srcH, Math.max(1, Math.round(srcW / clampedR)));
-    outW = TAB_PREVIEW_TARGET_WIDTH_PX;
-    outH = Math.max(48, Math.round(outW / clampedR));
+    outH = Math.max(minOutH, Math.round(outW / clampedR));
   }
 
   const canvas = document.createElement('canvas');
@@ -222,23 +354,25 @@ export function cropTopSliceToWebp(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(source, 0, 0, srcW, srcCropH, 0, 0, outW, outH);
+  try {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, outW, outH);
+    drawDownscaledHighQuality(source, 0, 0, srcW, srcCropH, ctx, 0, 0, outW, outH);
 
-  const url = encodeCanvasToWebpDataUrl(canvas);
-  canvas.width = 0;
-  canvas.height = 0;
-  if (!url) return null;
+    const url = encodeCanvasToWebpDataUrl(canvas);
+    if (!url) return null;
 
-  return {
-    url,
-    width: outW,
-    height: outH,
-    pageNumber,
-  };
+    return {
+      url,
+      width: outW,
+      height: outH,
+      pageNumber,
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    trimScratchCanvasesIfOversized();
+  }
 }
 
 /**
@@ -338,8 +472,12 @@ export function captureLiveViewportSnapshot(params: {
 
   const { metrics, vpRect, intersectingPages } = measured;
   const clampedR = clampPreviewAspect(vpRect.width, vpRect.height);
-  const outW = TAB_PREVIEW_TARGET_WIDTH_PX;
-  const outH = Math.max(80, Math.min(240, Math.round(outW / clampedR)));
+  const outW = getTabPreviewBackingWidthPx();
+  const dprRatio = outW / TAB_PREVIEW_TARGET_WIDTH_PX;
+  const outH = Math.max(
+    Math.round(80 * dprRatio),
+    Math.min(Math.round(240 * dprRatio), Math.round(outW / clampedR))
+  );
 
   // Preserve viewport center if the actual viewport is taller/wider than clampedR
   const actualAspect = vpRect.width / Math.max(1, vpRect.height);
@@ -365,68 +503,73 @@ export function captureLiveViewportSnapshot(params: {
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  ctx.fillStyle = '#E2E8F0';
-  ctx.fillRect(0, 0, outW, outH);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  let url: string | null = null;
+  try {
+    ctx.fillStyle = '#E2E8F0';
+    ctx.fillRect(0, 0, outW, outH);
 
-  const sx = outW / Math.max(1, sampleW);
-  const sy = outH / Math.max(1, sampleH);
-  let drewAnyCanvas = false;
+    const sx = outW / Math.max(1, sampleW);
+    const sy = outH / Math.max(1, sampleH);
+    let drewAnyCanvas = false;
 
-  for (const page of intersectingPages) {
-    const pRect = page.rect;
-    // Draw paper sheet backing
-    const sheetX = (pRect.left - sampleLeft) * sx;
-    const sheetY = (pRect.top - sampleTop) * sy;
-    const sheetW = pRect.width * sx;
-    const sheetH = pRect.height * sy;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
+    for (const page of intersectingPages) {
+      const pRect = page.rect;
+      // Fill paper sheet backing with solid white before drawing base PDF + annotation canvases
+      const sheetX = (pRect.left - sampleLeft) * sx;
+      const sheetY = (pRect.top - sampleTop) * sy;
+      const sheetW = pRect.width * sx;
+      const sheetH = pRect.height * sy;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
 
-    // Draw visible PDF raster + optional high-DPI tile canvases inside the page container
-    const canvases = page.el.querySelectorAll<HTMLCanvasElement>('canvas');
-    for (let cIdx = 0; cIdx < canvases.length; cIdx++) {
-      const srcCanvas = canvases[cIdx];
-      if (srcCanvas.width <= 0 || srcCanvas.height <= 0) continue;
-      if (srcCanvas.style.display === 'none') continue;
-      const cRect = srcCanvas.getBoundingClientRect();
-      if (cRect.width <= 1 || cRect.height <= 1) continue;
+      // Draw visible PDF raster + optional high-DPI tile / annotation canvases inside the page container
+      const canvases = page.el.querySelectorAll<HTMLCanvasElement>('canvas');
+      for (let cIdx = 0; cIdx < canvases.length; cIdx++) {
+        const srcCanvas = canvases[cIdx];
+        if (srcCanvas.width <= 0 || srcCanvas.height <= 0) continue;
+        if (srcCanvas.style.display === 'none') continue;
+        const cRect = srcCanvas.getBoundingClientRect();
+        if (cRect.width <= 1 || cRect.height <= 1) continue;
 
-      const interLeft = Math.max(cRect.left, sampleLeft);
-      const interTop = Math.max(cRect.top, sampleTop);
-      const interRight = Math.min(cRect.right, sampleLeft + sampleW);
-      const interBottom = Math.min(cRect.bottom, sampleTop + sampleH);
-      if (interRight <= interLeft || interBottom <= interTop) continue;
+        const interLeft = Math.max(cRect.left, sampleLeft);
+        const interTop = Math.max(cRect.top, sampleTop);
+        const interRight = Math.min(cRect.right, sampleLeft + sampleW);
+        const interBottom = Math.min(cRect.bottom, sampleTop + sampleH);
+        if (interRight <= interLeft || interBottom <= interTop) continue;
 
-      const srcX = ((interLeft - cRect.left) / cRect.width) * srcCanvas.width;
-      const srcY = ((interTop - cRect.top) / cRect.height) * srcCanvas.height;
-      const srcW = ((interRight - interLeft) / cRect.width) * srcCanvas.width;
-      const srcH = ((interBottom - interTop) / cRect.height) * srcCanvas.height;
+        const scaleX = srcCanvas.width / cRect.width;
+        const scaleY = srcCanvas.height / cRect.height;
+        const srcX = Math.max(0, (interLeft - cRect.left) * scaleX);
+        const srcY = Math.max(0, (interTop - cRect.top) * scaleY);
+        const srcW = Math.min(srcCanvas.width - srcX, (interRight - interLeft) * scaleX);
+        const srcH = Math.min(srcCanvas.height - srcY, (interBottom - interTop) * scaleY);
 
-      const dstX = (interLeft - sampleLeft) * sx;
-      const dstY = (interTop - sampleTop) * sy;
-      const dstW = (interRight - interLeft) * sx;
-      const dstH = (interBottom - interTop) * sy;
+        const dstX = (interLeft - sampleLeft) * sx;
+        const dstY = (interTop - sampleTop) * sy;
+        const dstW = (interRight - interLeft) * sx;
+        const dstH = (interBottom - interTop) * sy;
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) continue;
 
-      try {
-        ctx.drawImage(srcCanvas, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
-        drewAnyCanvas = true;
-      } catch {
-        // Ignore tainted or zero-size canvases
+        try {
+          drawDownscaledHighQuality(srcCanvas, srcX, srcY, srcW, srcH, ctx, dstX, dstY, dstW, dstH);
+          drewAnyCanvas = true;
+        } catch {
+          // Ignore tainted or zero-size canvases
+        }
       }
     }
-  }
 
-  if (!drewAnyCanvas) {
+    if (!drewAnyCanvas) {
+      return null;
+    }
+
+    url = encodeCanvasToWebpDataUrl(canvas);
+  } finally {
     canvas.width = 0;
     canvas.height = 0;
-    return null;
+    trimScratchCanvasesIfOversized();
   }
 
-  const url = encodeCanvasToWebpDataUrl(canvas);
-  canvas.width = 0;
-  canvas.height = 0;
   if (!url) return null;
 
   const snapshot: TabViewportSnapshot = {
@@ -554,8 +697,8 @@ export async function ensureTabPageTopPreview(
           const knownDim = pageSizePt || pageRenderCache.getKnownPageDimensions(tabId, pageNumber);
           const pageW = knownDim && knownDim.width > 0 ? knownDim.width : 612;
           const pageH = knownDim && knownDim.height > 0 ? knownDim.height : 792;
-          const renderW = TAB_PREVIEW_RENDER_WIDTH_PX;
-          const renderH = Math.max(40, Math.min(1200, Math.round(renderW * (pageH / pageW))));
+          const renderW = Math.max(TAB_PREVIEW_RENDER_WIDTH_PX, getTabPreviewBackingWidthPx());
+          const renderH = Math.max(40, Math.min(1800, Math.round(renderW * (pageH / pageW))));
 
           let bmp: ImageBitmap | null = null;
           try {
@@ -615,7 +758,8 @@ export async function ensureTabPageTopPreview(
         return null;
       }
 
-      const scale = TAB_PREVIEW_RENDER_WIDTH_PX / baseVp.width;
+      const renderW = Math.max(TAB_PREVIEW_RENDER_WIDTH_PX, getTabPreviewBackingWidthPx());
+      const scale = renderW / baseVp.width;
       const vp = page.getViewport({ scale });
       const tmpCanvas = document.createElement('canvas');
       tmpCanvas.width = Math.max(1, Math.round(vp.width));
