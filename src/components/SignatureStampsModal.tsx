@@ -62,7 +62,7 @@ interface SignatureStampsModalProps {
   onSelectAndArmStamp: (stamp: PredefinedStamp) => void;
   lockStampsByDefault?: boolean;
   onChangeLockStampsByDefault?: (locked: boolean) => void;
-  initialSubView?: 'list' | 'add-symbol' | 'add-text';
+  initialSubView?: 'list' | 'add-symbol' | 'add-text' | 'add-picture';
   onClose: () => void;
 }
 
@@ -501,6 +501,8 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
   const [mode, setMode] = useState<ModalMode>(
     scope === 'stamp' && (initialSubView === 'add-symbol' || initialSubView === 'add-text')
       ? 'add-stamp'
+      : scope === 'signature' && initialSubView === 'add-picture'
+      ? 'sig-picture'
       : 'list'
   );
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -3018,7 +3020,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  <div className="space-y-1">
+                  <div data-search-target="stamps-quick-templates" className="space-y-1">
                     <span className="text-[11px] font-semibold text-slate-700">Quick Templates</span>
                     <div className="flex flex-wrap gap-1.5">
                       {STAMP_TEMPLATES.map((tpl) => (
@@ -3425,6 +3427,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
 
                 <button
                   type="button"
+                  data-search-target="sig-picture-option"
                   onClick={() => {
                     setPicError(null);
                     setPicPreviewFullscreen(false);
@@ -3641,6 +3644,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
 
               {!picPreviewUrl ? (
                 <div
+                  data-search-target="sig-picture-upload"
                   onDragOver={(e) => {
                     e.preventDefault();
                     setPicDragOver(true);
@@ -3981,7 +3985,10 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                   </div>
 
                   {/* Cleanup Slider & Controls */}
-                  <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2.5 shrink-0">
+                  <div
+                    data-search-target="sig-cleanup-sensitivity"
+                    className="p-2.5 rounded-md bg-slate-50 border border-slate-200 space-y-2.5 shrink-0"
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
                         Cleanup Sensitivity

@@ -3457,7 +3457,7 @@ export interface PrintStudioModalProps {
   onToggleUsePrintMarginsAsDefault?: (enabled: boolean) => void;
   onActivePrinterMarginInfoChange?: (info: ActivePrinterMarginInfo) => void;
   openAdvancedNonce?: number;
-  initialFocusSection?: 'margins' | null;
+  initialFocusSection?: 'margins' | 'advanced' | 'presets' | 'custom-paper' | null;
   isPreparing: boolean;
   isCancelling?: boolean;
   progress: {
@@ -3759,12 +3759,17 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     const metrics = computePrintStudioViewportMetrics();
     setIsNarrowLayout(metrics.initialWidth < PRINT_STUDIO_STACK_BREAKPOINT);
 
-    const shouldFocusMargins =
-      initialFocusSection === 'margins' || openAdvancedNonce > handledAdvancedNonceRef.current;
-    if (openAdvancedNonce > handledAdvancedNonceRef.current) {
+    const triggeredByNonce = openAdvancedNonce > handledAdvancedNonceRef.current;
+    if (triggeredByNonce) {
       handledAdvancedNonceRef.current = openAdvancedNonce;
     }
-    setAdvancedOpen(shouldFocusMargins);
+    const shouldFocusMargins = initialFocusSection === 'margins' || (triggeredByNonce && !initialFocusSection);
+    const shouldOpenAdvanced = shouldFocusMargins || initialFocusSection === 'advanced';
+    const shouldOpenPresets = initialFocusSection === 'presets';
+    const shouldOpenCustomPaper = initialFocusSection === 'custom-paper';
+    setPresetsOpen(shouldOpenPresets);
+    setCustomPaperOpen(shouldOpenCustomPaper);
+    setAdvancedOpen(shouldOpenAdvanced);
     if (shouldFocusMargins) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -3793,21 +3798,33 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     settings.printAsImage,
   ]);
 
-  // If Print Studio is already open and a margin focus request arrives, expand Advanced & scroll to Print Margins
+  // If Print Studio is already open and a focus request arrives, expand the requested section
   useEffect(() => {
     if (!open) return;
     const triggeredByNonce = openAdvancedNonce > handledAdvancedNonceRef.current;
-    if (!triggeredByNonce && initialFocusSection !== 'margins') return;
+    if (!triggeredByNonce && !initialFocusSection) return;
     if (triggeredByNonce) {
       handledAdvancedNonceRef.current = openAdvancedNonce;
     }
     setLeftPaneView('settings');
-    setAdvancedOpen(true);
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        advancedMarginSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      });
-    });
+    if (initialFocusSection === 'presets') {
+      setPresetsOpen(true);
+      return;
+    }
+    if (initialFocusSection === 'custom-paper') {
+      setCustomPaperOpen(true);
+      return;
+    }
+    if (initialFocusSection === 'advanced' || initialFocusSection === 'margins' || triggeredByNonce) {
+      setAdvancedOpen(true);
+      if (initialFocusSection === 'margins' || (!initialFocusSection && triggeredByNonce)) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            advancedMarginSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        });
+      }
+    }
   }, [open, openAdvancedNonce, initialFocusSection]);
 
   // (scaleDraft sync moved below effectiveScalePct declaration so scaleMode === 'fit' tracks dynamic scale)
@@ -6213,7 +6230,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                       {/* Row 2: Copies input + Duplex selector */}
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-slate-700">
-                        <div className="inline-flex items-center gap-1.5">
+                        <div data-search-target="print-copies" className="inline-flex items-center gap-1.5">
                           <label
                             htmlFor="hez-studio-copies"
                             className="text-[11px] font-medium text-slate-600"
@@ -6252,7 +6269,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           />
                         </div>
 
-                        <div className="inline-flex items-center gap-1.5 flex-1 min-w-0">
+                        <div data-search-target="print-duplex" className="inline-flex items-center gap-1.5 flex-1 min-w-0">
                           <label
                             htmlFor="hez-studio-duplex"
                             className="text-[11px] font-medium text-slate-600 shrink-0"
@@ -6933,7 +6950,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                         {/* Compact 3x3 Page Placement Picker (visible ONLY when Match PDF Option 2 is active) */}
                         {!settings.choosePaperSourceByPdfSize && (
-                          <div className="pt-1 pl-6 space-y-1.5">
+                          <div data-search-target="print-page-placement" className="pt-1 pl-6 space-y-1.5">
                             <div className="flex items-start gap-3">
                               <div
                                 role="group"
@@ -7099,7 +7116,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           </div>
                         )}
 
-                      <div className="px-2 py-1 space-y-2">
+                      <div data-search-target="print-custom-scale" className="px-2 py-1 space-y-2">
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
                             type="radio"
@@ -7225,7 +7242,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </section>
 
                   {/* 5. Print What */}
-                  <section className="space-y-1.5 pb-3.5 border-b border-slate-100">
+                  <section data-search-target="print-what" className="space-y-1.5 pb-3.5 border-b border-slate-100">
                     <label
                       htmlFor="hez-studio-print-what"
                       className="block text-xs font-semibold text-slate-800"
@@ -7251,7 +7268,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </section>
 
                   {/* 6. Advanced (Collapsed Single-Column Vertical List in exact required order) */}
-                  <section className="space-y-2.5 pb-2">
+                  <section data-search-target="print-advanced" className="space-y-2.5 pb-2">
                     <button
                       type="button"
                       onClick={() => setAdvancedOpen((v) => !v)}
@@ -7269,7 +7286,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     {advancedOpen && (
                       <div className="space-y-2.5 pt-1 text-xs text-slate-800">
                         {/* 1. Orientation */}
-                        <div className="space-y-1">
+                        <div data-search-target="print-orientation" className="space-y-1">
                           <label className="block text-[11px] font-medium text-slate-600">
                             Orientation
                           </label>
@@ -7447,7 +7464,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                             {selectedDesktopPrinter?.trays &&
                               selectedDesktopPrinter.trays.length > 0 && (
-                                <div className="space-y-1">
+                                <div data-search-target="print-paper-tray" className="space-y-1">
                                   <label
                                     htmlFor="hez-studio-paper-tray"
                                     className="block text-[11px] font-medium text-slate-600"
@@ -7553,7 +7570,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                         </label>
 
                         {/* 9. Tile large pages (Poster) */}
-                        <div className="space-y-1.5">
+                        <div data-search-target="print-tile-poster" className="space-y-1.5">
                           <label className="flex items-center gap-2 cursor-pointer">
                             <input
                               type="checkbox"
@@ -7673,7 +7690,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                         {/* 10. Print as Image (Raster) & Raster DPI */}
                         {hasDesktopNativePrint ? (
-                          <div className="space-y-1.5">
+                          <div data-search-target="print-raster-dpi" className="space-y-1.5">
                             <label className="flex items-center gap-2 cursor-pointer">
                               <input
                                 type="checkbox"
@@ -7769,7 +7786,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             )}
                           </div>
                         ) : (
-                          <div className="space-y-1">
+                          <div data-search-target="print-raster-dpi" className="space-y-1">
                             <label className="block text-[11px] font-medium text-slate-600">
                               Raster DPI (Print as Image)
                             </label>

@@ -516,6 +516,7 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
             <div className="flex items-center gap-1 shrink-0 pt-0.5">
               <button
                 type="button"
+                data-search-target="page-queue-hotkeys-btn"
                 onClick={() => {
                   if (isCollapsed) setIsCollapsed(false);
                   setHotkeysOpen((v) => !v);
@@ -1037,7 +1038,7 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
                       )}
                     </div>
 
-                    <div className="inline-flex items-center rounded border border-slate-300 bg-white overflow-hidden shrink-0">
+                    <div data-search-target="page-queue-rotate" className="inline-flex items-center rounded border border-slate-300 bg-white overflow-hidden shrink-0">
                       <button
                         type="button"
                         disabled={!hasQueuedPages || isBusy}
@@ -1063,6 +1064,7 @@ export const PageQueueWidget: React.FC<PageQueueWidgetProps> = ({
 
                     <button
                       type="button"
+                      data-search-target="page-queue-delete"
                       disabled={!canDeleteQueuedPages}
                       onClick={() => onDeleteQueuedPages(activeQueue.pages, activeQueue.name)}
                       title={

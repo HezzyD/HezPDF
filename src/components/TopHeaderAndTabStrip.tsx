@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   AlertTriangle,
@@ -28,10 +28,68 @@ import { getDesktopBridge } from '../utils/desktopBridge';
 import { isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
 import { type PendingCloseAction, hasBlueprintPageDimensions } from '../utils/appHelpers';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
+import { formatFriendlyParentFolder } from '../utils/pathDisplay';
+import {
+  type TabViewportMetrics,
+  getTabHoverPreviewVersion,
+  getTabPreviewEntry,
+  isTabPagePreviewUnavailable,
+  isViewportRedundantWithTopSlice,
+  subscribeTabHoverPreviews,
+} from '../utils/tabHoverPreviews';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
 import { ModalResizeHandles } from '../hooks/useModalResize';
 import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 import { UndoRedoControls } from './UndoRedoControls';
+
+interface ActiveTabModeTipPillProps {
+  modeLabel: string;
+  hoveredTabCenterX: number;
+  cardLeft: number;
+  cardWidth: number;
+}
+
+const ActiveTabModeTipPill: React.FC<ActiveTabModeTipPillProps> = ({
+  modeLabel,
+  hoveredTabCenterX,
+  cardLeft,
+  cardWidth,
+}) => {
+  const pillRef = useRef<HTMLDivElement | null>(null);
+  const [pillWidth, setPillWidth] = useState<number>(216);
+
+  useLayoutEffect(() => {
+    const el = pillRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0) {
+      setPillWidth((prev) => (Math.abs(prev - rect.width) > 0.5 ? rect.width : prev));
+    }
+  }, [modeLabel, hoveredTabCenterX, cardLeft, cardWidth]);
+
+  const cardRight = cardLeft + cardWidth;
+  const minPillLeft = Math.min(cardLeft + 10, cardLeft + Math.max(0, (cardWidth - pillWidth) / 2));
+  const maxPillLeft = Math.max(minPillLeft, cardRight - pillWidth - 10);
+  const idealPillLeft = hoveredTabCenterX - pillWidth / 2;
+  const pillLeft = Math.max(minPillLeft, Math.min(idealPillLeft, maxPillLeft));
+  const pillOffsetInCard = pillLeft - cardLeft;
+  const arrowLeft = Math.max(12, Math.min(hoveredTabCenterX - pillLeft, pillWidth - 12));
+
+  return (
+    <div
+      ref={pillRef}
+      style={{ marginLeft: `${Math.round(pillOffsetInCard)}px` }}
+      className="relative z-10 -mb-px overflow-visible pointer-events-none inline-flex items-center rounded-t-lg rounded-b-none border border-slate-300 bg-white px-2.5 py-0.5 text-[10.5px] italic leading-tight whitespace-nowrap text-slate-500"
+    >
+      <span
+        aria-hidden="true"
+        style={{ left: `${Math.round(arrowLeft)}px` }}
+        className="pointer-events-none absolute -top-[4px] h-[7px] w-[7px] -translate-x-1/2 rotate-45 border-t border-l bg-white border-slate-300"
+      />
+      <span className="relative z-10">Click tab to change mode ({modeLabel})</span>
+    </div>
+  );
+};
 
 export interface TopHeaderAndTabStripProps {
   docTabs: PdfDocumentTab[];
@@ -138,6 +196,11 @@ export interface TopHeaderAndTabStripProps {
     x: number;
     y: number;
   } | null;
+  activeCurrentPage?: number;
+  getTabPreviewRevision?: (tabId: string) => number;
+  getActiveViewportMetrics?: () => TabViewportMetrics | null;
+  getPreviewAspectRatio?: () => number;
+  onRequestTabHoverPreview?: (tabId: string) => void;
 }
 
 export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
@@ -204,12 +267,110 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
     handleConfirmCloseDontSave,
     handleConfirmCloseSaveAll,
     tabDetachPreview,
+    activeCurrentPage,
+    getTabPreviewRevision,
+    getActiveViewportMetrics,
+    getPreviewAspectRatio,
+    onRequestTabHoverPreview,
   } = props;
 
   const tabModeMenuRef = useRef<HTMLDivElement | null>(null);
   const tabContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [tabStripWidth, setTabStripWidth] = useState<number>(0);
   const tabTextMeasureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+
+  // Tab Hover Preview popover state (250ms quiet-mouse hover intent)
+  const TAB_HOVER_INTENT_DELAY_MS = 250;
+  const [hoveredTabPreview, setHoveredTabPreview] = useState<{
+    tabId: string;
+    anchorLeft: number;
+    anchorWidth: number;
+    anchorBottom: number;
+  } | null>(null);
+  const hoveredTabPreviewRef = useRef(hoveredTabPreview);
+  hoveredTabPreviewRef.current = hoveredTabPreview;
+  const hoverIntentTimerRef = useRef<number | null>(null);
+  const hoverIntentTabIdRef = useRef<string | null>(null);
+  const [previewStoreTick, setPreviewStoreTick] = useState<number>(() =>
+    getTabHoverPreviewVersion()
+  );
+
+  const clearTabHoverPreview = React.useCallback(() => {
+    if (hoverIntentTimerRef.current !== null) {
+      window.clearTimeout(hoverIntentTimerRef.current);
+      hoverIntentTimerRef.current = null;
+    }
+    hoverIntentTabIdRef.current = null;
+    setHoveredTabPreview(null);
+  }, []);
+
+  const scheduleTabHoverIntent = React.useCallback(
+    (tabId: string, el: HTMLElement) => {
+      if (tabDragVisual || tabModeMenu || tabContextMenu) {
+        clearTabHoverPreview();
+        return;
+      }
+      // If popover is already open for this tab, keep it open without resetting
+      if (hoveredTabPreviewRef.current?.tabId === tabId) {
+        return;
+      }
+      // Moving to a different tab hides any previous tab's open popover immediately
+      if (hoveredTabPreviewRef.current && hoveredTabPreviewRef.current.tabId !== tabId) {
+        setHoveredTabPreview(null);
+      }
+      if (hoverIntentTimerRef.current !== null) {
+        window.clearTimeout(hoverIntentTimerRef.current);
+        hoverIntentTimerRef.current = null;
+      }
+      hoverIntentTabIdRef.current = tabId;
+      hoverIntentTimerRef.current = window.setTimeout(() => {
+        hoverIntentTimerRef.current = null;
+        if (hoverIntentTabIdRef.current !== tabId) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        setHoveredTabPreview({
+          tabId,
+          anchorLeft: rect.left,
+          anchorWidth: rect.width,
+          anchorBottom: rect.bottom,
+        });
+        setPreviewStoreTick(getTabHoverPreviewVersion());
+        onRequestTabHoverPreview?.(tabId);
+      }, TAB_HOVER_INTENT_DELAY_MS);
+    },
+    [clearTabHoverPreview, onRequestTabHoverPreview, tabContextMenu, tabDragVisual, tabModeMenu]
+  );
+
+  // Immediately dismiss hover preview when dragging, opening menus, or closing the hovered tab
+  useEffect(() => {
+    if (tabDragVisual || tabModeMenu || tabContextMenu) {
+      clearTabHoverPreview();
+    }
+  }, [clearTabHoverPreview, tabContextMenu, tabDragVisual, tabModeMenu]);
+
+  useEffect(() => {
+    if (!hoveredTabPreview) return;
+    if (!docTabs.some((t) => t.id === hoveredTabPreview.tabId)) {
+      clearTabHoverPreview();
+    }
+  }, [clearTabHoverPreview, docTabs, hoveredTabPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverIntentTimerRef.current !== null) {
+        window.clearTimeout(hoverIntentTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Subscribe to async preview renders only while a tab hover popover is visible
+  useEffect(() => {
+    if (!hoveredTabPreview) return;
+    setPreviewStoreTick(getTabHoverPreviewVersion());
+    return subscribeTabHoverPreviews(() => {
+      setPreviewStoreTick(getTabHoverPreviewVersion());
+    });
+  }, [hoveredTabPreview]);
 
   const {
     panelRef: closeConfirmPanelRef,
@@ -669,17 +830,6 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               const isDraggingThis = tabDragVisual?.tabId === tab.id;
               const isDetachingThis = isDraggingThis && Boolean(tabDragVisual?.isDetaching);
               const dragOffsetX = isDraggingThis ? tabDragVisual.offsetX : 0;
-              const tooltipBase = tab.filePath ? `${tab.fileName}\n${tab.filePath}` : tab.fileName;
-              const modeSuffix = `${
-                isBlueprintTab ? 'Blueprint Mode' : isFormTab ? 'Form Mode' : 'Default Mode'
-              }${isReadOnlyTab ? ' · Read-Only' : ''}`;
-              const tabTooltip = isOpenElsewhere
-                ? openElsewhereTooltip
-                : isActive
-                ? `${tooltipBase}\nClick to switch view mode (${modeSuffix})`
-                : isReadOnlyTab
-                ? `${tooltipBase}\nRead-Only tab`
-                : tooltipBase;
 
               return (
                 <div
@@ -699,8 +849,15 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     width: `${tabWidthPx}px`,
                     transform: isDraggingThis ? `translateX(${dragOffsetX}px)` : undefined,
                   }}
-                  onPointerDown={(e) => handleTabPointerDown(e, tab.id)}
+                  onMouseEnter={(e) => scheduleTabHoverIntent(tab.id, e.currentTarget)}
+                  onMouseMove={(e) => scheduleTabHoverIntent(tab.id, e.currentTarget)}
+                  onMouseLeave={clearTabHoverPreview}
+                  onPointerDown={(e) => {
+                    clearTabHoverPreview();
+                    handleTabPointerDown(e, tab.id);
+                  }}
                   onMouseDown={(e) => {
+                    clearTabHoverPreview();
                     if (e.button === 1) {
                       e.preventDefault();
                     }
@@ -709,12 +866,14 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     if (e.button === 1) {
                       e.preventDefault();
                       e.stopPropagation();
+                      clearTabHoverPreview();
                       setTabModeMenu(null);
                       setTabContextMenu(null);
                       handleCloseDocTab(tab.id);
                     }
                   }}
                   onContextMenu={(e) => {
+                    clearTabHoverPreview();
                     if (suppressNextTabContextMenuRef.current) {
                       e.preventDefault();
                       e.stopPropagation();
@@ -724,6 +883,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                     openTabContextMenuAt(e, tab.id, tab.filePath ?? null);
                   }}
                   onClick={(e) => {
+                    clearTabHoverPreview();
                     if (suppressNextTabClickRef.current) {
                       suppressNextTabClickRef.current = false;
                       return;
@@ -745,7 +905,6 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                       handleSwitchDocTab(tab.id);
                     }
                   }}
-                  title={tabTooltip}
                   className={`relative group h-full pt-1 flex items-end select-none shrink-0 ${
                     isDraggingThis
                       ? isDetachingThis
@@ -1589,6 +1748,262 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                   </span>
                   <span className="text-[9px] text-slate-400 shrink-0">Esc to cancel</span>
                 </div>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Tab Hover Preview Popover (non-blocking, 250ms quiet-mouse hover intent) */}
+      <OverlayPortal
+        id="tab-hover-preview-popover"
+        open={Boolean(hoveredTabPreview) && !tabDragVisual && !tabModeMenu && !tabContextMenu}
+      >
+        {() => {
+          if (!hoveredTabPreview) return null;
+          // Consume tick so popover refreshes immediately when async preview renders complete
+          void previewStoreTick;
+
+          const tab = docTabs.find((t) => t.id === hoveredTabPreview.tabId);
+          if (!tab) return null;
+
+          const isActive = tab.id === activeDocTabId;
+          const tabViewMode = isActive ? viewMode : tab.viewMode || 'default';
+          const isBlueprintTab = tabViewMode === 'blueprint';
+          const isFormTab = tabViewMode === 'form';
+          const isReadOnlyTab = isActive ? activeIsReadOnly : Boolean(tab.isReadOnly);
+          const isDirty = !isReadOnlyTab && Boolean(dirtyTabIds[tab.id]);
+          const isOpenElsewhere = Boolean(
+            tab.filePath && openElsewherePaths.has(tab.filePath.trim().toLowerCase())
+          );
+          const modeLabel = isBlueprintTab
+            ? 'Blueprint Mode'
+            : isFormTab
+            ? 'Form Mode'
+            : 'Default Mode';
+
+          const isDocTab = Boolean(
+            tab.pdfBytes ||
+              tab.filePath ||
+              (tab.numPages ?? 0) > 0 ||
+              (isActive && hasActiveDoc)
+          );
+          const tabCurrentPage = Math.max(
+            1,
+            isActive ? activeCurrentPage ?? tab.currentPage ?? 1 : tab.currentPage || 1
+          );
+          const tabRev = getTabPreviewRevision ? getTabPreviewRevision(tab.id) : 1;
+          const cached = isDocTab ? getTabPreviewEntry(tab.id, tabRev) : null;
+          const liveActiveMetrics =
+            isActive && isDocTab ? getActiveViewportMetrics?.() ?? null : null;
+          const previewAspect = getPreviewAspectRatio ? getPreviewAspectRatio() : 1.5;
+
+          const folderInfo = formatFriendlyParentFolder(tab.filePath);
+
+          type PreviewCardSpec = {
+            key: string;
+            label: string;
+            image: { url: string; width: number; height: number } | null;
+          };
+
+          const previewCards: PreviewCardSpec[] = [];
+
+          if (isDocTab && !tab.isLoading) {
+            const omitPage1OnActive =
+              isActive &&
+              tabCurrentPage === 1 &&
+              isViewportRedundantWithTopSlice(liveActiveMetrics);
+
+            // Card 1: Page 1 top slice
+            if (!omitPage1OnActive) {
+              const page1Img = cached?.page1Top ?? null;
+              const page1Unavailable = isTabPagePreviewUnavailable(tab.id, tabRev, 'page1Top', 1);
+              if (page1Img || !page1Unavailable) {
+                previewCards.push({
+                  key: 'page1',
+                  label: 'Page 1',
+                  image: page1Img,
+                });
+              }
+            }
+
+            // Card 2: Current page top slice (skipped when currentPage === 1)
+            if (tabCurrentPage > 1) {
+              const curImg =
+                cached?.currentPageTop && cached.currentPageTop.pageNumber === tabCurrentPage
+                  ? cached.currentPageTop
+                  : null;
+              const curUnavailable = isTabPagePreviewUnavailable(
+                tab.id,
+                tabRev,
+                'currentPageTop',
+                tabCurrentPage
+              );
+              if (curImg || !curUnavailable) {
+                previewCards.push({
+                  key: `page-${tabCurrentPage}`,
+                  label: `Page ${tabCurrentPage}`,
+                  image: curImg,
+                });
+              }
+            }
+
+            // Card 3: Viewport snapshot (never on active tab; skipped when redundant with top slice)
+            if (
+              !isActive &&
+              cached?.viewportSnapshot &&
+              !isViewportRedundantWithTopSlice(cached.viewportSnapshot.metrics)
+            ) {
+              previewCards.push({
+                key: 'last-view',
+                label: 'Last view',
+                image: cached.viewportSnapshot,
+              });
+            }
+          }
+
+          const cardCount = previewCards.length;
+          const popoverWidth = 264;
+          const popoverTop = isActive
+            ? hoveredTabPreview.anchorBottom + 4
+            : hoveredTabPreview.anchorBottom + 6;
+          const hoveredTabCenterX =
+            hoveredTabPreview.anchorLeft + hoveredTabPreview.anchorWidth / 2;
+          const idealLeft = hoveredTabCenterX - popoverWidth / 2;
+          const left = Math.max(
+            8,
+            Math.min(idealLeft, window.innerWidth - popoverWidth - 8)
+          );
+
+          const hasStatusMetaRow = isReadOnlyTab || isDirty;
+          const estimatedHeaderHeight =
+            (isActive ? 20 : 0) + // docked pill height
+            22 + // padding + outer gaps
+            44 + // filename + folder
+            (hasStatusMetaRow ? 22 : 0) +
+            (isOpenElsewhere ? 48 : 0);
+          const availablePreviewTotalH = Math.max(
+            96,
+            window.innerHeight -
+              popoverTop -
+              12 -
+              estimatedHeaderHeight -
+              Math.max(0, cardCount - 1) * 6
+          );
+          const maxCardHeight =
+            cardCount > 0 ? Math.max(72, Math.floor(availablePreviewTotalH / cardCount)) : 160;
+
+          return (
+            <div
+              role="tooltip"
+              style={{
+                left: `${Math.round(left)}px`,
+                top: `${Math.round(popoverTop)}px`,
+                width: `${popoverWidth}px`,
+                zIndex: OVERLAY_TIER_Z.TOAST + 90,
+              }}
+              className="fixed flex flex-col items-start overflow-visible pointer-events-none select-none"
+            >
+              {/* Docked active-tab pill sharing a single 1px border seam with the card */}
+              {isActive && (
+                <ActiveTabModeTipPill
+                  modeLabel={modeLabel}
+                  hoveredTabCenterX={hoveredTabCenterX}
+                  cardLeft={left}
+                  cardWidth={popoverWidth}
+                />
+              )}
+
+              {/* Clean rounded main preview card (no pointer arrow) */}
+              <div className="relative z-0 w-full rounded-xl border border-slate-300 bg-white shadow-xl ring-1 ring-slate-900/6 p-2.5 space-y-1.5 overflow-hidden">
+                {/* Header: Bold filename + compact friendly parent folder */}
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-[12.5px] font-semibold text-slate-900 leading-snug break-words line-clamp-2">
+                    {tab.fileName}
+                  </div>
+                  <div className="flex items-center gap-1 text-[11px] text-slate-500 min-w-0">
+                    {folderInfo.crumbs.length > 0 ? (
+                      <>
+                        <FolderOpen className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span className="truncate">
+                          {folderInfo.crumbs.map((crumb, idx) => (
+                            <React.Fragment key={`${crumb}-${idx}`}>
+                              {idx > 0 && <span className="mx-1 text-slate-300">&rsaquo;</span>}
+                              <span>{crumb}</span>
+                            </React.Fragment>
+                          ))}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="italic text-slate-400 truncate">{folderInfo.label}</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Non-mode warning / status badges */}
+                {hasStatusMetaRow && (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-600">
+                    {isReadOnlyTab && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200/80 text-[10px] font-medium text-amber-800">
+                        <Lock className="w-2.5 h-2.5 shrink-0" />
+                        Read-Only
+                      </span>
+                    )}
+
+                    {isDirty && (
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-700">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+                        Unsaved
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {isOpenElsewhere && (
+                  <div className="flex items-start gap-1.5 px-2 py-1.5 rounded-md bg-red-50 border border-red-200/80 text-[10.5px] text-red-700 leading-snug">
+                    <AlertTriangle className="w-3.5 h-3.5 text-red-500 shrink-0 mt-0.5" />
+                    <span>
+                      This PDF is also open in another HezPDF window. Saving here may overwrite
+                      changes made there.
+                    </span>
+                  </div>
+                )}
+
+                {/* Vertical Preview Stack (0 to 3 cards, auto-collapsed when empty) */}
+                {cardCount > 0 && (
+                  <div className="pt-0.5 flex flex-col gap-1.5">
+                    {previewCards.map((card) => (
+                      <div
+                        key={card.key}
+                        className="relative w-full rounded-md border border-slate-200/90 bg-slate-100 overflow-hidden shadow-2xs flex items-center justify-center"
+                        style={{
+                          aspectRatio: card.image
+                            ? `${card.image.width} / ${card.image.height}`
+                            : `${previewAspect.toFixed(3)}`,
+                          maxHeight: `${maxCardHeight}px`,
+                        }}
+                      >
+                        <span className="absolute top-1 left-1 z-10 pointer-events-none px-1.5 py-0.5 rounded-full text-[10px] font-medium leading-none tabular-nums bg-slate-900/75 text-white backdrop-blur-[2px] shadow-xs">
+                          {card.label}
+                        </span>
+                        {card.image ? (
+                          <img
+                            src={card.image.url}
+                            alt={`${tab.fileName} — ${card.label}`}
+                            draggable={false}
+                            className="w-full h-full object-contain bg-white block"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-gradient-to-br from-slate-100 via-slate-50 to-slate-100 animate-pulse flex flex-col justify-center gap-1.5 px-3 py-2">
+                            <div className="h-1.5 w-3/4 rounded bg-slate-200/90" />
+                            <div className="h-1.5 w-1/2 rounded bg-slate-200/70" />
+                            <div className="h-1.5 w-2/3 rounded bg-slate-200/60" />
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           );
