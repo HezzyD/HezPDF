@@ -265,11 +265,12 @@ export function measureLiveViewportMetrics(
   const vpRect = viewportEl.getBoundingClientRect();
   if (vpRect.width < 20 || vpRect.height < 20) return null;
 
-  const pageNodes = viewportEl.querySelectorAll<HTMLElement>('[data-page-number]');
+  const pageNodes = viewportEl.querySelectorAll<HTMLElement>('div[data-page-number]');
   const intersectingPages: Array<{ el: HTMLElement; rect: DOMRect; pageNumber: number }> = [];
 
   for (let i = 0; i < pageNodes.length; i++) {
     const el = pageNodes[i];
+    if (el.parentElement?.closest('[data-page-number]')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
     const overlapW = Math.min(rect.right, vpRect.right) - Math.max(rect.left, vpRect.left);
@@ -377,24 +378,6 @@ export function captureLiveViewportSnapshot(params: {
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  type DiagCanvasEntry = {
-    idx: number;
-    w: number;
-    h: number;
-    styleDisplay: string;
-    rectW: number;
-    rectH: number;
-    drawn: boolean;
-    skipReason?: string;
-  };
-  type DiagPageEntry = {
-    pageNumber: number;
-    pRect: { w: number; h: number };
-    l1: { w: number; h: number; scale: number; drewL1: boolean } | null;
-    canvases: DiagCanvasEntry[];
-  };
-  const diagPages: DiagPageEntry[] = [];
-
   let url: string | null = null;
   try {
     ctx.fillStyle = '#E2E8F0';
@@ -414,11 +397,18 @@ export function captureLiveViewportSnapshot(params: {
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(sheetX, sheetY, sheetW, sheetH);
 
-      // Primary source: crisp cached full-page L1 bitmap from pageRenderCache
+      const canvases = page.el.querySelectorAll<HTMLCanvasElement>('canvas');
+      const baseCanvasWidth = canvases[0]?.width ?? 0;
+
+      // Primary base source: use cached full-page L1 bitmap only when it is at least as sharp as the live base canvas
       let drewL1 = false;
-      let pageSkippedNoIntersect = false;
       const l1 = pageRenderCache.getL1EntryAtLeastScale(tabId, revision, page.pageNumber, 0);
-      if (l1?.bitmap && l1.bitmap.width > 0 && l1.bitmap.height > 0) {
+      if (
+        l1?.bitmap &&
+        l1.bitmap.width > 0 &&
+        l1.bitmap.height > 0 &&
+        l1.bitmap.width >= baseCanvasWidth
+      ) {
         const interLeft = Math.max(pRect.left, sampleLeft);
         const interTop = Math.max(pRect.top, sampleTop);
         const interRight = Math.min(pRect.right, sampleLeft + sampleW);
@@ -443,135 +433,61 @@ export function captureLiveViewportSnapshot(params: {
               drewL1 = true;
               drewAnyCanvas = true;
             } catch {
-              // Fall through to DOM canvas fallback if bitmap is detached
+              // Fall through to live DOM base canvas if bitmap is detached
             }
           }
         } else {
-          pageSkippedNoIntersect = true;
+          continue;
         }
       }
 
-      const diagCanvases: DiagCanvasEntry[] = [];
-      const canvases = page.el.querySelectorAll<HTMLCanvasElement>('canvas');
-
-      if (!pageSkippedNoIntersect) {
-        // Composite active overlay <canvas> layers (e.g. high-DPI zoom tile canvas at index >= 1)
-        // on top of the L1 base bitmap, or fall back to all visible DOM canvases (index >= 0) when L1 is unavailable
-        for (let cIdx = 0; cIdx < canvases.length; cIdx++) {
-          const srcCanvas = canvases[cIdx];
-          const cRect = srcCanvas.getBoundingClientRect();
-          const baseDiag = {
-            idx: cIdx,
-            w: srcCanvas.width,
-            h: srcCanvas.height,
-            styleDisplay: srcCanvas.style.display,
-            rectW: Math.round(cRect.width),
-            rectH: Math.round(cRect.height),
-          };
-
-          if (cIdx === 0 && drewL1) {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'idx0-l1-used' });
+      // Draw live base canvas (index 0) when L1 was not used, and always composite active high-DPI overlay
+      // <canvas> layers (e.g. zoom tile canvas at index >= 1) on top
+      for (let cIdx = drewL1 ? 1 : 0; cIdx < canvases.length; cIdx++) {
+        const srcCanvas = canvases[cIdx];
+        if (srcCanvas.width <= 0 || srcCanvas.height <= 0) continue;
+        if (srcCanvas.style.display === 'none') continue;
+        if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+          const computed = window.getComputedStyle(srcCanvas);
+          if (
+            computed.display === 'none' ||
+            computed.visibility === 'hidden' ||
+            computed.opacity === '0'
+          ) {
             continue;
-          }
-          if (srcCanvas.width <= 0 || srcCanvas.height <= 0) {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'zero-size' });
-            continue;
-          }
-          if (srcCanvas.style.display === 'none') {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'display-none' });
-            continue;
-          }
-          if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-            const computed = window.getComputedStyle(srcCanvas);
-            if (
-              computed.display === 'none' ||
-              computed.visibility === 'hidden' ||
-              computed.opacity === '0'
-            ) {
-              diagCanvases.push({
-                ...baseDiag,
-                drawn: false,
-                skipReason:
-                  computed.display === 'none'
-                    ? 'display-none'
-                    : computed.visibility === 'hidden'
-                      ? 'visibility-hidden'
-                      : 'opacity-zero',
-              });
-              continue;
-            }
-          }
-          if (cRect.width <= 1 || cRect.height <= 1) {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'zero-size' });
-            continue;
-          }
-
-          const interLeft = Math.max(cRect.left, sampleLeft);
-          const interTop = Math.max(cRect.top, sampleTop);
-          const interRight = Math.min(cRect.right, sampleLeft + sampleW);
-          const interBottom = Math.min(cRect.bottom, sampleTop + sampleH);
-          if (interRight <= interLeft || interBottom <= interTop) {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'no-intersect' });
-            continue;
-          }
-
-          const scaleX = srcCanvas.width / cRect.width;
-          const scaleY = srcCanvas.height / cRect.height;
-          const srcX = Math.max(0, (interLeft - cRect.left) * scaleX);
-          const srcY = Math.max(0, (interTop - cRect.top) * scaleY);
-          const srcW = Math.min(srcCanvas.width - srcX, (interRight - interLeft) * scaleX);
-          const srcH = Math.min(srcCanvas.height - srcY, (interBottom - interTop) * scaleY);
-
-          const dstX = (interLeft - sampleLeft) * sx;
-          const dstY = (interTop - sampleTop) * sy;
-          const dstW = (interRight - interLeft) * sx;
-          const dstH = (interBottom - interTop) * sy;
-          if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'zero-size' });
-            continue;
-          }
-
-          try {
-            ctx.imageSmoothingEnabled = true;
-            ctx.imageSmoothingQuality = 'high';
-            ctx.drawImage(srcCanvas, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
-            drewAnyCanvas = true;
-            diagCanvases.push({ ...baseDiag, drawn: true });
-          } catch {
-            // Ignore tainted or zero-size canvases
-            diagCanvases.push({ ...baseDiag, drawn: false, skipReason: 'draw-error' });
           }
         }
-      } else {
-        for (let cIdx = 0; cIdx < canvases.length; cIdx++) {
-          const srcCanvas = canvases[cIdx];
-          const cRect = srcCanvas.getBoundingClientRect();
-          diagCanvases.push({
-            idx: cIdx,
-            w: srcCanvas.width,
-            h: srcCanvas.height,
-            styleDisplay: srcCanvas.style.display,
-            rectW: Math.round(cRect.width),
-            rectH: Math.round(cRect.height),
-            drawn: false,
-            skipReason: 'no-intersect',
-          });
+        const cRect = srcCanvas.getBoundingClientRect();
+        if (cRect.width <= 1 || cRect.height <= 1) continue;
+
+        const interLeft = Math.max(cRect.left, sampleLeft);
+        const interTop = Math.max(cRect.top, sampleTop);
+        const interRight = Math.min(cRect.right, sampleLeft + sampleW);
+        const interBottom = Math.min(cRect.bottom, sampleTop + sampleH);
+        if (interRight <= interLeft || interBottom <= interTop) continue;
+
+        const scaleX = srcCanvas.width / cRect.width;
+        const scaleY = srcCanvas.height / cRect.height;
+        const srcX = Math.max(0, (interLeft - cRect.left) * scaleX);
+        const srcY = Math.max(0, (interTop - cRect.top) * scaleY);
+        const srcW = Math.min(srcCanvas.width - srcX, (interRight - interLeft) * scaleX);
+        const srcH = Math.min(srcCanvas.height - srcY, (interBottom - interTop) * scaleY);
+
+        const dstX = (interLeft - sampleLeft) * sx;
+        const dstY = (interTop - sampleTop) * sy;
+        const dstW = (interRight - interLeft) * sx;
+        const dstH = (interBottom - interTop) * sy;
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) continue;
+
+        try {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(srcCanvas, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+          drewAnyCanvas = true;
+        } catch {
+          // Ignore tainted or zero-size canvases
         }
       }
-
-      diagPages.push({
-        pageNumber: page.pageNumber,
-        pRect: { w: Math.round(pRect.width), h: Math.round(pRect.height) },
-        l1: l1?.bitmap
-          ? {
-              w: l1.bitmap.width,
-              h: l1.bitmap.height,
-              scale: Number(l1.scale.toFixed(3)),
-              drewL1,
-            }
-          : null,
-        canvases: diagCanvases,
-      });
     }
 
     if (!drewAnyCanvas) {
@@ -597,15 +513,6 @@ export function captureLiveViewportSnapshot(params: {
   const entry = getOrCreateEntry(tabId, revision);
   entry.viewportSnapshot = snapshot;
   notifySubscribers();
-  console.log('[LastViewDiag]', {
-    tabId,
-    revision,
-    outW,
-    outH,
-    sampleW: Math.round(sampleW),
-    sampleH: Math.round(sampleH),
-    pages: diagPages,
-  });
   return snapshot;
 }
 
