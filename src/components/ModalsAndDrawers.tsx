@@ -175,6 +175,7 @@ import {
   installStagedUpdateNow,
   isTauriRuntime,
   refreshCurrentAppVersion,
+  resetTransientAppUpdateStatus,
   subscribeAppUpdateState,
 } from '../utils/appUpdater';
 import {
@@ -3589,9 +3590,13 @@ export const SnapSettingsModal: React.FC<{
 
   useEffect(() => {
     setAppUpdateState(getAppUpdateState());
-    return subscribeAppUpdateState((nextState) => {
+    const unsubscribe = subscribeAppUpdateState((nextState) => {
       setAppUpdateState(nextState);
     });
+    return () => {
+      unsubscribe();
+      resetTransientAppUpdateStatus();
+    };
   }, []);
 
   useEffect(() => {
@@ -4908,11 +4913,11 @@ export const SnapSettingsModal: React.FC<{
                   />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900">
-                      Install updates silently on exit
+                      Check &amp; install updates silently on exit
                     </div>
                     <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                      Downloads updates quietly with no popups and applies them automatically when
-                      the last HezPDF window closes.
+                      Checks for updates in the background and installs them automatically after the
+                      last HezPDF window closes, with no popups or startup checks.
                     </div>
                   </div>
                 </label>

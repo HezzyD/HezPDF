@@ -245,8 +245,9 @@ import { ingestPdfAnnotations } from './utils/pdfIngestion';
 import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './utils/pdfJsConfig';
 import { PdfPasswordCancelledError, sanitizeAndNormalizePdf } from './utils/pdfSanitizer';
 import {
-  checkAndStageUpdateSilently,
+  checkAndInstallUpdateOnExit,
   getAppUpdateState,
+  hideCurrentTauriWindow,
   installStagedUpdateOnExit,
   isLastTauriWindow,
   isTauriRuntime,
@@ -4555,14 +4556,21 @@ export default function App() {
       // Never block window closing if recording closed window fails
     }
     try {
-      if (isTauriRuntime() && getAppUpdateState().status === 'ready') {
+      if (isTauriRuntime()) {
         const lastWindow = await isLastTauriWindow(hintIsLastWindow);
-        if (lastWindow) {
-          await installStagedUpdateOnExit();
+        const hasStagedUpdate = getAppUpdateState().status === 'ready';
+        const autoUpdateOnExit = generalSettingsRef.current.autoInstallUpdatesSilently !== false;
+        if (lastWindow && (hasStagedUpdate || autoUpdateOnExit)) {
+          await hideCurrentTauriWindow();
+          if (hasStagedUpdate) {
+            await installStagedUpdateOnExit();
+          } else if (autoUpdateOnExit) {
+            await checkAndInstallUpdateOnExit();
+          }
         }
       }
     } catch {
-      // Never block window closing if silent update installation fails
+      // Never block window closing if silent update check/installation fails
     }
     await getDesktopBridge()?.forceCloseWindow?.();
   };
@@ -4628,64 +4636,10 @@ export default function App() {
     };
   }, []);
 
-  // Idle-gated silent background auto-update check in Tauri (60s initial delay + 60s retry while busy, runs once per session)
+  // Populate current Tauri app version badge for Settings (updates check & install silently on last-window exit)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void refreshCurrentAppVersion();
-
-    const IDLE_UPDATE_CHECK_INTERVAL_MS = 60_000;
-    let timerId: number | null = null;
-    let cancelled = false;
-    let hasTriggeredUpdateCheck = false;
-
-    const isHezPdfIdleForUpdateCheck = (): boolean => {
-      if (isBusyRef.current) return false;
-      if (docTabsRef.current.some((t) => Boolean(t.isLoading))) return false;
-      if (
-        Object.values(bgSanitizeProgressByTabRef.current).some(
-          (entry) => entry?.status === 'running'
-        )
-      ) {
-        return false;
-      }
-      if (Object.keys(ocrJobsByTabRef.current).length > 0) return false;
-      if (Object.keys(deskewJobsByTabRef.current).length > 0) return false;
-      const activeTabId = activeDocTabIdRef.current;
-      if (activeTabId) {
-        const cacheProgress = pageRenderCache.getProgress(activeTabId);
-        if (cacheProgress.isRunning || cacheProgress.stage !== 'idle') {
-          return false;
-        }
-      }
-      return true;
-    };
-
-    const scheduleIdleUpdateCheck = (delayMs: number) => {
-      if (cancelled || hasTriggeredUpdateCheck) return;
-      timerId = window.setTimeout(() => {
-        timerId = null;
-        if (cancelled || hasTriggeredUpdateCheck) return;
-        if (generalSettingsRef.current.autoInstallUpdatesSilently === false) {
-          return;
-        }
-        if (!isHezPdfIdleForUpdateCheck()) {
-          scheduleIdleUpdateCheck(IDLE_UPDATE_CHECK_INTERVAL_MS);
-          return;
-        }
-        hasTriggeredUpdateCheck = true;
-        void checkAndStageUpdateSilently({ manual: false });
-      }, delayMs);
-    };
-
-    scheduleIdleUpdateCheck(IDLE_UPDATE_CHECK_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
   }, []);
 
   // Synchronize active document state edits back into docTabs and debounce-persist to IndexedDB
