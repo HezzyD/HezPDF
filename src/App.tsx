@@ -9307,6 +9307,7 @@ export default function App() {
       if (prevActive && isTabDocumentBacked(prevActive)) {
         void savePersistedTabState(extractTabStateForStorage(prevActive));
       }
+      captureOutgoingActiveTabPreview();
 
       const defaultDistScale = loadDistanceScale(DEFAULT_DISTANCE_SCALE);
       const defaultMeasureCfg = loadMeasureSettings(DEFAULT_MEASURE_SETTINGS);
