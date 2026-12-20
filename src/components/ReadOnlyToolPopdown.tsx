@@ -72,7 +72,6 @@ function distancePointToRect(x: number, y: number, r: SimpleRect): number {
 export function ReadOnlyToolPopdown({
   isReadOnly,
   isReadingMode = false,
-  isReadingHeaderRevealed = false,
   hasActiveDoc,
   suppressed = false,
   activeTool,
@@ -100,14 +99,25 @@ export function ReadOnlyToolPopdown({
   const openRef = useRef(open);
   openRef.current = open;
   const submenuOpenRef = useRef(false);
-  const isReadingHeaderRevealedRef = useRef(isReadingHeaderRevealed);
-  isReadingHeaderRevealedRef.current = isReadingHeaderRevealed;
 
   const active = (isReadOnly || isReadingMode) && hasActiveDoc && !suppressed;
 
   const handleSubmenuOpenChange = useCallback((isOpen: boolean) => {
     submenuOpenRef.current = isOpen;
   }, []);
+
+  const getStableHeaderHeight = useCallback((): number => {
+    const qaEl = quickAccessRef.current;
+    const headerEl = qaEl?.closest('header') as HTMLElement | null;
+    if (headerEl && headerEl.offsetHeight > 0) {
+      return headerEl.offsetHeight;
+    }
+    const rawQuickRect = qaEl ? qaEl.getBoundingClientRect() : null;
+    if (rawQuickRect && rawQuickRect.height > 0) {
+      return rawQuickRect.height;
+    }
+    return READING_HEADER_HEIGHT_PX;
+  }, [quickAccessRef]);
 
   const computeAnchorPos = useCallback((): { left: number; top: number } => {
     const qaEl = quickAccessRef.current;
@@ -116,23 +126,16 @@ export function ReadOnlyToolPopdown({
     const vpRect = vpEl ? vpEl.getBoundingClientRect() : null;
 
     if (isReadingMode) {
-      if (isReadingHeaderRevealedRef.current) {
-        const left = Math.max(
-          6,
-          Math.round(
-            rawQuickRect && rawQuickRect.width > 0 ? rawQuickRect.left : (vpRect?.left ?? 0) + 8
-          )
-        );
-        const headerBottom = Math.max(
-          READING_HEADER_HEIGHT_PX,
-          rawQuickRect && rawQuickRect.bottom > 0 ? rawQuickRect.bottom : READING_HEADER_HEIGHT_PX
-        );
-        return { left, top: Math.round(headerBottom + 4) };
-      }
-      return {
-        left: Math.max(8, Math.round((vpRect?.left ?? 0) + 8)),
-        top: Math.max(8, Math.round((vpRect?.top ?? 0) + 8)),
-      };
+      // Lock anchorPos directly below the tab strip height so the popdown never shifts
+      // vertically when the auto-hide tab strip appears or disappears.
+      const headerHeight = getStableHeaderHeight();
+      const left = Math.max(
+        6,
+        Math.round(
+          rawQuickRect && rawQuickRect.width > 0 ? rawQuickRect.left : (vpRect?.left ?? 0) + 8
+        )
+      );
+      return { left, top: Math.round(headerHeight + 4) };
     }
 
     const isQuickOnScreen = Boolean(
@@ -146,9 +149,9 @@ export function ReadOnlyToolPopdown({
     }
     return {
       left: Math.max(8, Math.round((vpRect?.left ?? 0) + 8)),
-      top: Math.max(8, Math.round((vpRect?.top ?? 0) + 8)),
+      top: Math.round(READING_HEADER_HEIGHT_PX + 4),
     };
-  }, [isReadingMode, quickAccessRef, viewportRef]);
+  }, [isReadingMode, getStableHeaderHeight, quickAccessRef, viewportRef]);
 
   // Close immediately if neither Read-Only nor Reading Mode is active, ribbon is shown, or active doc clears
   useEffect(() => {
@@ -157,12 +160,6 @@ export function ReadOnlyToolPopdown({
       setOpen(false);
     }
   }, [active]);
-
-  // Keep pop-down anchored cleanly below the tab strip whenever the Reading Mode header reveals/hides
-  useEffect(() => {
-    if (!open || !active) return;
-    setAnchorPos(computeAnchorPos());
-  }, [open, active, isReadingMode, isReadingHeaderRevealed, computeAnchorPos]);
 
   // Pointer tracking for trigger zone entry and 28px dismiss buffer
   useEffect(() => {
@@ -175,12 +172,29 @@ export function ReadOnlyToolPopdown({
       const qaEl = quickAccessRef.current;
       const vpEl = viewportRef.current;
       const rawQuickRect = qaEl ? qaEl.getBoundingClientRect() : null;
+
+      if (isReadingMode) {
+        const headerHeight = getStableHeaderHeight();
+        const vp = vpEl ? vpEl.getBoundingClientRect() : null;
+        const zoneLeft = Math.min(
+          0,
+          rawQuickRect && rawQuickRect.width > 0 ? rawQuickRect.left : vp?.left ?? 0
+        );
+        const zoneRight = Math.max(
+          zoneLeft + TRIGGER_ZONE_WIDTH_PX,
+          rawQuickRect && rawQuickRect.width > 0 ? rawQuickRect.right : 0
+        );
+        const edgeRect: SimpleRect = {
+          left: zoneLeft,
+          top: 0,
+          right: zoneRight,
+          bottom: Math.round(headerHeight + TRIGGER_ZONE_HEIGHT_PX),
+        };
+        return { quickRect: null, edgeRect };
+      }
+
       const isQuickVisible = Boolean(
-        rawQuickRect &&
-          rawQuickRect.width > 0 &&
-          rawQuickRect.height > 0 &&
-          rawQuickRect.bottom > 4 &&
-          (!isReadingMode || isReadingHeaderRevealedRef.current)
+        rawQuickRect && rawQuickRect.width > 0 && rawQuickRect.height > 0 && rawQuickRect.bottom > 4
       );
       const quickRect = isQuickVisible ? rawQuickRect : null;
 
@@ -188,15 +202,11 @@ export function ReadOnlyToolPopdown({
       if (vpEl) {
         const vp = vpEl.getBoundingClientRect();
         const edgeLeft = quickRect ? Math.min(quickRect.left, vp.left) : vp.left;
-        const edgeTop =
-          isReadingMode && isReadingHeaderRevealedRef.current
-            ? Math.max(vp.top, READING_HEADER_HEIGHT_PX)
-            : vp.top;
         edgeRect = {
           left: edgeLeft,
-          top: edgeTop,
+          top: vp.top,
           right: edgeLeft + TRIGGER_ZONE_WIDTH_PX,
-          bottom: edgeTop + TRIGGER_ZONE_HEIGHT_PX,
+          bottom: vp.top + TRIGGER_ZONE_HEIGHT_PX,
         };
       } else if (quickRect) {
         edgeRect = {
@@ -290,7 +300,7 @@ export function ReadOnlyToolPopdown({
       window.removeEventListener('blur', handleWindowBlur);
       document.documentElement.removeEventListener('mouseleave', handleMouseLeaveDoc);
     };
-  }, [active, isReadingMode, quickAccessRef, viewportRef, computeAnchorPos]);
+  }, [active, isReadingMode, quickAccessRef, viewportRef, getStableHeaderHeight, computeAnchorPos]);
 
   const normalizedActiveHighlightHex = activeHighlightColor.trim().toUpperCase();
   const showReadingEditTools = isReadingMode && !isReadOnly;
@@ -301,7 +311,7 @@ export function ReadOnlyToolPopdown({
         <div
           ref={popdownRef}
           role="toolbar"
-          aria-label={isReadOnly ? 'Read-Only Tool Switcher' : 'Reading Mode Tool Switcher'}
+          aria-label={isReadOnly ? 'Read-Only Tool Switcher' : 'Quick Tool Switcher'}
           style={{
             position: 'fixed',
             left: anchorPos.left,
@@ -445,7 +455,7 @@ export function ReadOnlyToolPopdown({
             {isReadingMode && (
               <button
                 type="button"
-                title="Exit Reading Mode and pin ribbon & tabs"
+                title="Pin ribbon and tab strip"
                 onClick={() => {
                   setOpen(false);
                   onExitReadingMode?.();
@@ -455,7 +465,7 @@ export function ReadOnlyToolPopdown({
                 <span className="flex items-center justify-center w-3.5 h-3.5 shrink-0 text-slate-500">
                   <Pin className="w-3.5 h-3.5" />
                 </span>
-                <span>Pin Ribbon</span>
+                <span>Pin ribbon</span>
               </button>
             )}
           </div>

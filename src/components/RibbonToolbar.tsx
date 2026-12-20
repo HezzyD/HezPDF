@@ -50,7 +50,7 @@ import {
   Lock,
   Unlock,
   ChevronDown,
-  ChevronUp,
+  Pin,
   Magnet,
   Search,
   Settings,
@@ -10888,12 +10888,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <button
             type="button"
             data-search-target="ribbon-reading-mode"
-            aria-label="Enter Reading Mode (hide ribbon & tabs)"
-            title="Enter Reading Mode (hide ribbon & tabs)"
+            aria-label="Unpin ribbon"
+            title="Unpin ribbon"
             onClick={onEnterReadingMode}
             className="absolute right-0 bottom-0 z-20 w-[18px] h-[16px] flex items-center justify-center rounded-tl border-t border-l border-slate-200/90 bg-white/95 text-slate-500 hover:bg-blue-50 hover:text-blue-600 hover:border-blue-300 transition-colors cursor-pointer"
           >
-            <ChevronUp className="w-[11px] h-[11px]" strokeWidth={2.25} />
+            <Pin className="w-3 h-3" />
           </button>
         )}
       </div>
