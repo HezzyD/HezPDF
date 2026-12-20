@@ -1178,36 +1178,4 @@ export function prefetchDesktopPrinters(): void {
   void fetchDesktopPrinters();
 }
 
-/**
- * Extracts the parent directory from a file path, cleanly handling both
- * Windows ("\") and POSIX ("/") path separators.
- */
-export function dirnameFromPath(filePath?: string | null): string | undefined {
-  if (!filePath || typeof filePath !== 'string') return undefined;
-  let trimmed = filePath.trim();
-  if (!trimmed) return undefined;
-
-  // Strip trailing separators unless this is a root path (e.g. "/" or "C:\")
-  while (trimmed.length > 1 && (trimmed.endsWith('/') || trimmed.endsWith('\\'))) {
-    if (/^[a-zA-Z]:[\\/]$/.test(trimmed)) break;
-    trimmed = trimmed.slice(0, -1);
-  }
-
-  const lastFwd = trimmed.lastIndexOf('/');
-  const lastBack = trimmed.lastIndexOf('\\');
-  const lastSep = Math.max(lastFwd, lastBack);
-  if (lastSep < 0) return undefined;
-
-  // POSIX root: "/file.pdf" -> "/"
-  if (lastSep === 0) {
-    return trimmed[0];
-  }
-
-  // Windows drive root: "C:\file.pdf" -> "C:\"
-  if (lastSep === 2 && /^[a-zA-Z]:/.test(trimmed)) {
-    return trimmed.slice(0, 3);
-  }
-
-  const dir = trimmed.slice(0, lastSep);
-  return dir || undefined;
-}
+export { dirnameFromPath } from './pathDisplay';

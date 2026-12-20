@@ -1994,6 +1994,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
         >
           {/* Top Bar: Left = grab handle + "Pages"; Right (right to left) = Close (X), Minimize (-), Dock (when undocked), Pin */}
           <div
+            data-search-target="pages-panel-stack"
             onPointerDown={handleHeaderPointerDown}
             onPointerMove={handleHeaderPointerMove}
             onPointerUp={handleHeaderPointerUp}

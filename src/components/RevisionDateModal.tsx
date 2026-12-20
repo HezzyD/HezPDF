@@ -5496,6 +5496,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               <div ref={settingsMenuRef} className="relative">
                 <button
                   type="button"
+                  data-search-target="revdate-settings-btn"
                   onClick={() => {
                     setZoomMenuOpen(false);
                     setSettingsOpen((prev) => !prev);
@@ -5548,6 +5549,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                     </button>
                     <button
                       type="button"
+                      data-search-target="revdate-follow-page"
                       role="switch"
                       aria-checked={followMainPage}
                       onClick={toggleFollowMainPage}
@@ -5570,6 +5572,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
                     </button>
                     <button
                       type="button"
+                      data-search-target="revdate-multipage-scroll"
                       role="switch"
                       aria-checked={multiPageScroll}
                       onClick={toggleMultiPageScroll}

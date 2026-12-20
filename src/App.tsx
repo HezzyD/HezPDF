@@ -343,6 +343,19 @@ import {
 } from './utils/pageDataHub';
 import { clearBlankPageCacheForTab, detectBlankPageViaPdfium } from './utils/blankPageDetect';
 import {
+  type TabViewportMetrics,
+  captureLiveViewportSnapshot,
+  clampPreviewAspect,
+  ensureTabPageTopPreview,
+  evictStaleTabPreviewRevision,
+  evictTabPreviews,
+  getTabPreviewEntry,
+  isTabPagePreviewUnavailable,
+  measureLiveViewportMetrics,
+  scheduleIdlePreviewCallback,
+  tryPopulateTopSliceFromL1Sync,
+} from './utils/tabHoverPreviews';
+import {
   ensurePdfJsDocForTab,
   hasActiveDocument,
   isDesktopPdfiumActiveForDoc,
@@ -655,7 +668,7 @@ export default function App() {
     [setTabUiFieldForTab]
   );
   const [signatureStampsInitialSubView, setSignatureStampsInitialSubView] = useState<
-    'list' | 'add-symbol' | 'add-text'
+    'list' | 'add-symbol' | 'add-text' | 'add-picture'
   >('list');
 
   const clipboardModalOpen = activeTabUi.clipboardModalOpen;
@@ -960,7 +973,17 @@ export default function App() {
   const [activePrinterMarginInfo, setActivePrinterMarginInfo] =
     useState<ActivePrinterMarginInfo | null>(() => loadCachedPrinterMarginInfo());
   const [printStudioAdvancedNonce, setPrintStudioAdvancedNonce] = useState<number>(0);
-  const [printStudioFocusSection, setPrintStudioFocusSection] = useState<'margins' | null>(null);
+  const [printStudioFocusSection, setPrintStudioFocusSection] = useState<
+    'margins' | 'advanced' | 'presets' | 'custom-paper' | null
+  >(null);
+  const [emailCompressViewRequest, setEmailCompressViewRequest] = useState<{
+    view: 'step2' | 'all-settings';
+    nonce: number;
+  } | null>(null);
+  const [exportIndividualRevealRequest, setExportIndividualRevealRequest] = useState<{
+    section: 'per-group' | 'trade-naming' | 'base-name' | 'filler-words' | 'include-markups';
+    nonce: number;
+  } | null>(null);
 
   const effectivePrintMarginsIn = useMemo(
     () => resolveEffectivePrintMarginsIn(printMarginSettings, activePrinterMarginInfo),
@@ -5391,6 +5414,7 @@ export default function App() {
       return win ? pageNum >= win.start && pageNum <= win.end : pageNum === currentPageRef.current;
     };
 
+    sheetIndexingActiveRef.current = true;
     const stopIndexPass = startUniversalIndexPass({
       tabId,
       revision,
@@ -5403,7 +5427,10 @@ export default function App() {
         }
       },
       onComplete: () => {
-        if (disposed || fallbackAbortController.signal.aborted) return;
+        if (disposed || fallbackAbortController.signal.aborted) {
+          sheetIndexingActiveRef.current = false;
+          return;
+        }
         universalIndexCompletedKeyRef.current = `${tabId}:${revision}`;
         const allPages: number[] = [];
         for (let p = 1; p <= totalPages; p++) {
@@ -5420,13 +5447,20 @@ export default function App() {
             numPages: totalPages,
             signal: fallbackAbortController.signal,
             isPageProtected,
+          }).finally(() => {
+            if (!disposed) {
+              sheetIndexingActiveRef.current = false;
+            }
           });
+        } else {
+          sheetIndexingActiveRef.current = false;
         }
       },
     });
 
     return () => {
       disposed = true;
+      sheetIndexingActiveRef.current = false;
       fallbackAbortController.abort();
       stopIndexPass();
     };
@@ -6477,10 +6511,249 @@ export default function App() {
     [currentPage, jumpToPage]
   );
 
+  const isRenderingExactPrintRef = useRef<boolean>(false);
+  isRenderingExactPrintRef.current = isRenderingExactPrint;
+  const sheetIndexingActiveRef = useRef<boolean>(false);
+
+  const getTabPreviewRevision = useCallback((tabId: string): number => {
+    const cacheRev = pageRenderCache.getTabRevision(tabId);
+    if (tabId === activeDocTabIdRef.current) {
+      return Math.max(pdfDocRevisionRef.current, cacheRev);
+    }
+    return cacheRev;
+  }, []);
+
+  const getPreviewAspectRatio = useCallback((): number => {
+    const rect = viewportRef.current?.getBoundingClientRect();
+    return clampPreviewAspect(rect?.width || 1200, rect?.height || 800);
+  }, []);
+
+  const getActiveViewportMetrics = useCallback((): TabViewportMetrics | null => {
+    if (!hasActiveDocNow()) return null;
+    return (
+      measureLiveViewportMetrics(viewportRef.current, currentPageRef.current || 1)?.metrics ?? null
+    );
+  }, []);
+
+  // Capture outgoing tab's visible viewport snapshot + sync L1 top-slice crops before unmounting canvases
+  const captureOutgoingActiveTabPreview = useCallback(() => {
+    const outgoingTabId = activeDocTabIdRef.current;
+    if (!outgoingTabId || !hasActiveDocNow()) return;
+    const outgoingRev = getTabPreviewRevision(outgoingTabId);
+    const activePage = Math.max(1, currentPageRef.current || 1);
+    const vpEl = viewportRef.current;
+    captureLiveViewportSnapshot({
+      tabId: outgoingTabId,
+      revision: outgoingRev,
+      viewportEl: vpEl,
+      currentPage: activePage,
+    });
+    const vpAspect = getPreviewAspectRatio();
+    tryPopulateTopSliceFromL1Sync({
+      tabId: outgoingTabId,
+      revision: outgoingRev,
+      pageNumber: 1,
+      slot: 'page1Top',
+      viewportAspect: vpAspect,
+    });
+    if (activePage > 1) {
+      tryPopulateTopSliceFromL1Sync({
+        tabId: outgoingTabId,
+        revision: outgoingRev,
+        pageNumber: activePage,
+        slot: 'currentPageTop',
+        viewportAspect: vpAspect,
+      });
+    }
+  }, [getPreviewAspectRatio, getTabPreviewRevision]);
+
+  // Evict stale hover previews whenever active tab's pdfDocRevision changes
+  useEffect(() => {
+    if (!activeDocTabId) return;
+    evictStaleTabPreviewRevision(activeDocTabId, getTabPreviewRevision(activeDocTabId));
+  }, [activeDocTabId, pdfDocRevision, getTabPreviewRevision]);
+
+  // Immediate on-demand preview trigger when a user hovers a tab whose idle pre-render hasn't finished
+  const handleRequestTabHoverPreview = useCallback(
+    (tabId: string) => {
+      const tab = docTabsRef.current.find((t) => t.id === tabId);
+      if (!tab || !isTabDocumentBacked(tab) || tab.isLoading) return;
+      const rev = getTabPreviewRevision(tabId);
+      const isAct = tabId === activeDocTabIdRef.current;
+      const pageNum = Math.max(1, isAct ? currentPageRef.current || 1 : tab.currentPage || 1);
+      const vpAspect = getPreviewAspectRatio();
+      const dimsMap = isAct ? pageDimensionsRef.current : tab.pageDimensions || {};
+      const bytesForTab = isAct ? pdfBytesRef.current : tab.pdfBytes;
+      const docForTab = isAct ? pdfDocRef.current : null;
+
+      const entry = getTabPreviewEntry(tabId, rev);
+      if (!entry?.page1Top && !isTabPagePreviewUnavailable(tabId, rev, 'page1Top', 1)) {
+        void ensureTabPageTopPreview({
+          tabId,
+          revision: rev,
+          pageNumber: 1,
+          slot: 'page1Top',
+          viewportAspect: vpAspect,
+          pdfDoc: docForTab,
+          pdfBytes: bytesForTab,
+          pageSizePt: dimsMap[1] ?? null,
+          priority: 'immediate',
+        });
+      }
+      if (
+        pageNum > 1 &&
+        (!entry?.currentPageTop || entry.currentPageTop.pageNumber !== pageNum) &&
+        !isTabPagePreviewUnavailable(tabId, rev, 'currentPageTop', pageNum)
+      ) {
+        void ensureTabPageTopPreview({
+          tabId,
+          revision: rev,
+          pageNumber: pageNum,
+          slot: 'currentPageTop',
+          viewportAspect: vpAspect,
+          pdfDoc: docForTab,
+          pdfBytes: bytesForTab,
+          pageSizePt: dimsMap[pageNum] ?? null,
+          priority: 'immediate',
+        });
+      }
+    },
+    [getPreviewAspectRatio, getTabPreviewRevision, isTabDocumentBacked]
+  );
+
+  // Ultra-low-priority idle pre-render for page1Top & currentPageTop across open tabs
+  useEffect(() => {
+    let cancelled = false;
+    let cancelIdle: (() => void) | null = null;
+    let backoffTimer: number | null = null;
+
+    const isSystemIdleForTabPreviews = (): boolean => {
+      if (isBusyRef.current) return false;
+      if (isRenderingExactPrintRef.current) return false;
+      if (sheetIndexingActiveRef.current) return false;
+      if (docTabsRef.current.some((t) => Boolean(t.isLoading))) return false;
+      if (Object.keys(ocrJobsByTabRef.current).length > 0) return false;
+      if (Object.keys(deskewJobsByTabRef.current).length > 0) return false;
+      if (
+        Object.values(bgSanitizeProgressByTabRef.current).some(
+          (entry) => entry?.status === 'running'
+        )
+      ) {
+        return false;
+      }
+      if (pageRenderCache.hasQueuedForegroundRender()) return false;
+      const curActiveId = activeDocTabIdRef.current;
+      if (curActiveId) {
+        const cacheProg = pageRenderCache.getProgress(curActiveId);
+        if (cacheProg.isRunning || cacheProg.stage !== 'idle') {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const findNextMissingJob = (): {
+      tab: PdfDocumentTab;
+      rev: number;
+      slot: 'page1Top' | 'currentPageTop';
+      pageNumber: number;
+      isAct: boolean;
+    } | null => {
+      const tabs = docTabsRef.current;
+      // Prioritize inactive tabs first, then active tab
+      const ordered = [
+        ...tabs.filter((t) => t.id !== activeDocTabIdRef.current),
+        ...tabs.filter((t) => t.id === activeDocTabIdRef.current),
+      ];
+      for (const tab of ordered) {
+        if (!isTabDocumentBacked(tab) || tab.isLoading) continue;
+        const isAct = tab.id === activeDocTabIdRef.current;
+        const rev = getTabPreviewRevision(tab.id);
+        const entry = getTabPreviewEntry(tab.id, rev);
+        if (!entry?.page1Top && !isTabPagePreviewUnavailable(tab.id, rev, 'page1Top', 1)) {
+          return { tab, rev, slot: 'page1Top', pageNumber: 1, isAct };
+        }
+        const pageNum = Math.max(1, isAct ? currentPageRef.current || 1 : tab.currentPage || 1);
+        if (
+          pageNum > 1 &&
+          (!entry?.currentPageTop || entry.currentPageTop.pageNumber !== pageNum) &&
+          !isTabPagePreviewUnavailable(tab.id, rev, 'currentPageTop', pageNum)
+        ) {
+          return { tab, rev, slot: 'currentPageTop', pageNumber: pageNum, isAct };
+        }
+      }
+      return null;
+    };
+
+    const scheduleNext = (delayMs = 0) => {
+      if (cancelled) return;
+      if (delayMs > 0) {
+        backoffTimer = window.setTimeout(() => {
+          backoffTimer = null;
+          if (!cancelled) scheduleNext(0);
+        }, delayMs);
+        return;
+      }
+      cancelIdle = scheduleIdlePreviewCallback(() => {
+        cancelIdle = null;
+        if (cancelled) return;
+        const nextJob = findNextMissingJob();
+        if (!nextJob) return;
+        if (!isSystemIdleForTabPreviews()) {
+          scheduleNext(1800);
+          return;
+        }
+        const { tab, rev, slot, pageNumber, isAct } = nextJob;
+        const vpAspect = getPreviewAspectRatio();
+        const dimsMap = isAct ? pageDimensionsRef.current : tab.pageDimensions || {};
+        const bytesForTab = isAct ? pdfBytesRef.current : tab.pdfBytes;
+        const docForTab = isAct ? pdfDocRef.current : null;
+
+        void ensureTabPageTopPreview({
+          tabId: tab.id,
+          revision: rev,
+          pageNumber,
+          slot,
+          viewportAspect: vpAspect,
+          pdfDoc: docForTab,
+          pdfBytes: bytesForTab,
+          pageSizePt: dimsMap[pageNumber] ?? null,
+          priority: 'idle',
+        }).finally(() => {
+          if (!cancelled) {
+            scheduleNext(250);
+          }
+        });
+      });
+    };
+
+    scheduleNext(600);
+
+    return () => {
+      cancelled = true;
+      cancelIdle?.();
+      if (backoffTimer !== null) {
+        window.clearTimeout(backoffTimer);
+      }
+    };
+  }, [
+    docTabs,
+    activeDocTabId,
+    currentPage,
+    pdfDocRevision,
+    isBusy,
+    isRenderingExactPrint,
+    getPreviewAspectRatio,
+    getTabPreviewRevision,
+    isTabDocumentBacked,
+  ]);
+
   // Switch between open PDF document tabs while preserving per-tab state & scroll
   const handleSwitchDocTab = useCallback(
     (targetTabId: string) => {
       if (targetTabId === activeDocTabIdRef.current) return;
+      // Capture outgoing tab's visible viewport snapshot before canvases unmount
+      captureOutgoingActiveTabPreview();
       const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
       const prevActive = updatedTabs.find((t) => t.id === activeDocTabIdRef.current);
       if (prevActive && isTabDocumentBacked(prevActive)) {
@@ -6496,7 +6769,12 @@ export default function App() {
       );
       hydrateTabToWorkspace(nextTab);
     },
-    [buildActiveTabSnapshot, hydrateTabToWorkspace, isTabDocumentBacked]
+    [
+      buildActiveTabSnapshot,
+      captureOutgoingActiveTabPreview,
+      hydrateTabToWorkspace,
+      isTabDocumentBacked,
+    ]
   );
 
   const showRibbonInReadOnly = Boolean(
@@ -6662,6 +6940,7 @@ export default function App() {
 
   // Open a new tab displaying the initial drag-and-drop target view
   const handleCreateEmptyTab = useCallback(() => {
+    captureOutgoingActiveTabPreview();
     const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
     const prevActive = updatedTabs.find((t) => t.id === activeDocTabIdRef.current);
     if (prevActive && isTabDocumentBacked(prevActive)) {
@@ -6700,7 +6979,7 @@ export default function App() {
     const nextTabs = [...updatedTabs, emptyTab];
     setDocTabs(nextTabs);
     hydrateTabToWorkspace(emptyTab);
-  }, [buildActiveTabSnapshot, hydrateTabToWorkspace]);
+  }, [buildActiveTabSnapshot, captureOutgoingActiveTabPreview, hydrateTabToWorkspace]);
 
   // Open a fresh blank window via native desktop bridge (or new browser tab fallback)
   const handleOpenNewBlankWindow = useCallback(async () => {
@@ -7335,6 +7614,7 @@ export default function App() {
         releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
         pageRenderCache.destroyTabPdfDoc(tabId);
         pageRenderCache.invalidateTab(tabId);
+        evictTabPreviews(tabId);
         pageRenderCache.unregisterPdfiumDocument(tabId);
         delete diskSyncedBytesByTabRef.current[tabId];
         delete deferredDiskHydrationByTabRef.current[tabId];
@@ -16079,7 +16359,7 @@ export default function App() {
 
     const openStampsModal = (
       scope: 'signature' | 'stamp',
-      subView: 'list' | 'add-symbol' | 'add-text' = 'list',
+      subView: 'list' | 'add-symbol' | 'add-text' | 'add-picture' = 'list',
       spotlightId?: string,
       label?: string
     ) => () => {
@@ -16090,23 +16370,88 @@ export default function App() {
       }
     };
 
-    const openPrintStudioAndSpotlight = (targetId: string, label: string) =>
+    const openPrintStudioAndSpotlight = (
+      targetId: string,
+      label: string,
+      focusSection?: 'margins' | 'advanced' | 'presets' | 'custom-paper'
+    ) =>
       requireDoc(() => {
+        setPrintStudioFocusSection(focusSection ?? null);
+        if (focusSection === 'advanced') {
+          setPrintStudioAdvancedNonce((n) => n + 1);
+        }
         void handlePrintPdf();
         spotlightUiTarget(targetId, { label });
       });
 
-    const openEmailCompressAndSpotlight = (targetId: string, label: string) =>
+    const openEmailCompressAndSpotlight = (
+      targetId: string,
+      label: string,
+      view?: 'step2' | 'all-settings'
+    ) =>
       requireDoc(() => {
+        if (view) {
+          setEmailCompressViewRequest({ view, nonce: Date.now() });
+        }
         handleRequestOpenEmailModal();
         spotlightUiTarget(targetId, { label });
       });
 
-    const openExportIndividualAndSpotlight = (targetId: string, label: string) =>
+    const openExportIndividualAndSpotlight = (
+      targetId: string,
+      label: string,
+      revealSection?:
+        | 'per-group'
+        | 'trade-naming'
+        | 'base-name'
+        | 'filler-words'
+        | 'include-markups'
+    ) =>
       requireDoc(() => {
         setExportIndividualModalState({ open: true });
+        if (revealSection) {
+          setExportIndividualRevealRequest({ section: revealSection, nonce: Date.now() });
+        }
         spotlightUiTarget(targetId, { label });
       });
+
+    const locateToolFormatTarget = (
+      targetId: string,
+      label: string,
+      toolToActivate: ToolId,
+      options?: { requireFormMode?: boolean }
+    ) => () => {
+      ensureRibbonVisibleForLocate();
+      if (options?.requireFormMode) {
+        if (hasDoc && !activeIsReadOnlyRef.current) {
+          if (viewModeRef.current !== 'form') {
+            handleEnterFormMode();
+          }
+          handleSelectTool(toolToActivate);
+          setActiveTab('format');
+          spotlightUiTarget(targetId, { label });
+          return;
+        }
+        setActiveTab('home');
+        spotlightUiTarget('ribbon-create-forms', { label });
+        return;
+      }
+      if (!activeIsReadOnlyRef.current) {
+        handleSelectTool(toolToActivate);
+      }
+      setActiveTab('format');
+      spotlightUiTarget(targetId, { label });
+    };
+
+    const alignDisabledReason =
+      editDisabledReason ?? (selectedAnnotationIds.length < 2 ? 'Select 2+ items' : undefined);
+    const layerOrderDisabledReason =
+      editDisabledReason ?? (selectedAnnotationIds.length < 1 ? 'Select an item' : undefined);
+    const prevViewDisabledReason =
+      docDisabledReason ?? (viewHistoryIndex <= 0 ? 'No previous view' : undefined);
+    const nextViewDisabledReason =
+      docDisabledReason ??
+      (viewHistoryIndex >= viewHistory.length - 1 ? 'No next view' : undefined);
 
     const openSettingAndSpotlight = (entry: (typeof SETTINGS_SEARCH_CATALOG)[number]) => () => {
       openSettingsTab(entry.settingsTabId);
@@ -16270,24 +16615,105 @@ export default function App() {
       // --- Print Studio, Email/Compress & Split Export Capabilities ---
       {
         id: 'print-custom-paper',
-        title: 'Print Studio: Custom Paper Sizes',
+        title: 'Print Studio: Custom & Driver Paper Sizes',
         category: 'Action',
-        location: 'Print Studio → Paper Size → Custom',
+        location: 'Print Studio → Paper Size → Custom & Driver Sizes',
         disabledReason: docDisabledReason,
         keywords: [
           'custom paper',
+          'driver paper size',
           'paper size',
           'arch d',
           'arch e',
           '24x36',
           '11x17',
           'tabloid',
+          'letter',
           'legal',
+          'ledger',
+          'ansi',
+          'iso',
           'print paper',
           'plotter size',
         ],
-        locate: openPrintStudioAndSpotlight('print-custom-paper', 'Custom Paper Sizes'),
-        run: openPrintStudioAndSpotlight('print-custom-paper', 'Custom Paper Sizes'),
+        locate: openPrintStudioAndSpotlight('print-custom-paper', 'Custom & Driver Paper Sizes', 'custom-paper'),
+        run: openPrintStudioAndSpotlight('print-custom-paper', 'Custom & Driver Paper Sizes', 'custom-paper'),
+      },
+      {
+        id: 'print-duplex',
+        title: 'Print Studio: Duplex / Double-Sided Printing',
+        category: 'Action',
+        location: 'Print Studio → Copies & Duplex',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'duplex',
+          'double sided',
+          'two sided',
+          'both sides',
+          'flip long edge',
+          'flip short edge',
+          'simplex',
+          'single sided',
+          'front and back',
+          'print both sides',
+        ],
+        locate: openPrintStudioAndSpotlight('print-duplex', 'Duplex / Double-Sided Printing'),
+        run: openPrintStudioAndSpotlight('print-duplex', 'Duplex / Double-Sided Printing'),
+      },
+      {
+        id: 'print-copies',
+        title: 'Print Studio: Copies & Collate',
+        category: 'Action',
+        location: 'Print Studio → Copies',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'copies',
+          'number of copies',
+          'multiple copies',
+          'collate',
+          'print count',
+          'quantity',
+        ],
+        locate: openPrintStudioAndSpotlight('print-copies', 'Print Copies'),
+        run: openPrintStudioAndSpotlight('print-copies', 'Print Copies'),
+      },
+      {
+        id: 'print-orientation',
+        title: 'Print Studio: Orientation (Auto / Portrait / Landscape)',
+        category: 'Action',
+        location: 'Print Studio → Advanced → Orientation',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'orientation',
+          'portrait',
+          'landscape',
+          'auto orientation',
+          'vertical',
+          'horizontal',
+          'auto rotate print',
+        ],
+        locate: openPrintStudioAndSpotlight('print-orientation', 'Print Orientation', 'advanced'),
+        run: openPrintStudioAndSpotlight('print-orientation', 'Print Orientation', 'advanced'),
+      },
+      {
+        id: 'print-paper-tray',
+        title: 'Print Studio: Paper Tray / Input Source',
+        category: 'Action',
+        location: 'Print Studio → Advanced → Paper Tray',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'paper tray',
+          'tray',
+          'paper source',
+          'input bin',
+          'manual feed',
+          'bypass tray',
+          'cassette',
+          'drawer',
+          'printer tray',
+        ],
+        locate: openPrintStudioAndSpotlight('print-paper-tray', 'Paper Tray', 'advanced'),
+        run: openPrintStudioAndSpotlight('print-paper-tray', 'Paper Tray', 'advanced'),
       },
       {
         id: 'print-presets',
@@ -16296,8 +16722,8 @@ export default function App() {
         location: 'Print Studio → Presets',
         disabledReason: docDisabledReason,
         keywords: ['print preset', 'saved print settings', 'print profile', 'last used print'],
-        locate: openPrintStudioAndSpotlight('print-presets', 'Print Presets'),
-        run: openPrintStudioAndSpotlight('print-presets', 'Print Presets'),
+        locate: openPrintStudioAndSpotlight('print-presets', 'Print Presets', 'presets'),
+        run: openPrintStudioAndSpotlight('print-presets', 'Print Presets', 'presets'),
       },
       {
         id: 'print-scale-fit',
@@ -16319,6 +16745,107 @@ export default function App() {
         run: openPrintStudioAndSpotlight('print-scale', 'Print Scale & Fit'),
       },
       {
+        id: 'print-custom-scale-placement',
+        title: 'Print Studio: Custom Scale % & Page Placement',
+        category: 'Action',
+        location: 'Print Studio → Scale & Page Placement',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'custom scale',
+          'scale percentage',
+          'page placement',
+          'center on paper',
+          'align print',
+          'top left print',
+          'position on page',
+          'zoom print',
+          'print alignment',
+        ],
+        locate: openPrintStudioAndSpotlight('print-page-placement', 'Custom Scale & Page Placement'),
+        run: openPrintStudioAndSpotlight('print-page-placement', 'Custom Scale & Page Placement'),
+      },
+      {
+        id: 'print-tile-poster',
+        title: 'Print Studio: Tile Overlap (Poster Print)',
+        category: 'Action',
+        location: 'Print Studio → Advanced → Tile / Poster Print',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'tile',
+          'tile overlap',
+          'poster print',
+          'poster',
+          'tile scale',
+          'split across sheets',
+          'multi sheet print',
+          'banner print',
+          'cut marks',
+          'overlap',
+        ],
+        locate: openPrintStudioAndSpotlight('print-tile-poster', 'Tile Overlap (Poster Print)', 'advanced'),
+        run: openPrintStudioAndSpotlight('print-tile-poster', 'Tile Overlap (Poster Print)', 'advanced'),
+      },
+      {
+        id: 'print-raster-dpi',
+        title: 'Print Studio: Raster DPI (Print as Image)',
+        category: 'Action',
+        location: 'Print Studio → Advanced → Raster DPI',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'raster dpi',
+          'print as image',
+          'raster',
+          'bitmap print',
+          'dpi',
+          '300 dpi',
+          '600 dpi',
+          '150 dpi',
+          'print resolution',
+          'image print',
+        ],
+        locate: openPrintStudioAndSpotlight('print-raster-dpi', 'Raster DPI (Print as Image)', 'advanced'),
+        run: openPrintStudioAndSpotlight('print-raster-dpi', 'Raster DPI (Print as Image)', 'advanced'),
+      },
+      {
+        id: 'print-fast-vs-exact',
+        title: 'Print Studio: Print Fast (Vector) vs. Print Exactly As Shown',
+        category: 'Action',
+        location: 'Print Studio → Advanced → Print Mode',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'print fast',
+          'print exactly as shown',
+          'exact print',
+          'vector vs raster',
+          'wysiwyg print',
+          'print quality',
+          'print sanitization',
+          'flattened print',
+        ],
+        locate: openPrintStudioAndSpotlight('print-raster-dpi', 'Print Fast vs. Print Exactly As Shown', 'advanced'),
+        run: openPrintStudioAndSpotlight('print-raster-dpi', 'Print Fast vs. Print Exactly As Shown', 'advanced'),
+      },
+      {
+        id: 'print-include-markups',
+        title: 'Print Studio: Include Annotations & Markups (Print What)',
+        category: 'Action',
+        location: 'Print Studio → Print What',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'include annotations',
+          'include markups',
+          'print annotations',
+          'print markups',
+          'print comments',
+          'document only',
+          'hide markups when printing',
+          'print what',
+          'form fields print',
+        ],
+        locate: openPrintStudioAndSpotlight('print-what', 'Include Annotations & Markups'),
+        run: openPrintStudioAndSpotlight('print-what', 'Include Annotations & Markups'),
+      },
+      {
         id: 'print-page-queues',
         title: 'Print Studio: Print Page Queues',
         category: 'Action',
@@ -16335,16 +16862,17 @@ export default function App() {
         location: 'Print Studio → Margins',
         disabledReason: docDisabledReason,
         keywords: ['print margin', 'printer margin', 'always show margins', 'printable bounds'],
-        locate: openPrintStudioAndSpotlight('print-margins', 'Print Margins'),
-        run: openPrintStudioAndSpotlight('print-margins', 'Print Margins'),
+        locate: openPrintStudioAndSpotlight('print-margins', 'Print Margins', 'margins'),
+        run: openPrintStudioAndSpotlight('print-margins', 'Print Margins', 'margins'),
       },
       {
         id: 'compress-target-size',
-        title: 'Email & Compress: Basic / Strong Compression & Target File Size',
+        title: 'Email & Compress: Compression Level & Target File Size',
         category: 'Action',
-        location: 'Email & Compress → Compression',
+        location: 'Email & Compress → All Settings → Compression',
         disabledReason: docDisabledReason,
         keywords: [
+          'compression level',
           'basic compression',
           'strong compression',
           'target file size',
@@ -16353,18 +16881,30 @@ export default function App() {
           'dpi',
           'compression specs',
           'quality',
+          'shrink pdf',
         ],
-        locate: openEmailCompressAndSpotlight('email-compress-panel', 'Email & Compress'),
-        run: openEmailCompressAndSpotlight('email-compress-panel', 'Email & Compress'),
+        locate: openEmailCompressAndSpotlight(
+          'email-compress-all-compression',
+          'Compression Level & Target File Size',
+          'all-settings'
+        ),
+        run: openEmailCompressAndSpotlight(
+          'email-compress-all-compression',
+          'Compression Level & Target File Size',
+          'all-settings'
+        ),
       },
       {
         id: 'compress-grayscale',
-        title: 'Email & Compress: Grayscale Mode & DPI Specs',
+        title: 'Email & Compress: Convert Images to Grayscale / Keep Color',
         category: 'Action',
-        location: 'Email & Compress → Strong Compression → Grayscale',
+        location: 'Email & Compress → All Settings → Color Mode',
         disabledReason: docDisabledReason,
         keywords: [
           'grayscale',
+          'convert images to grayscale',
+          'keep color',
+          'preserve color',
           'black and white',
           'b&w',
           'monochrome',
@@ -16373,8 +16913,43 @@ export default function App() {
           'jpeg quality',
           'compress specs',
         ],
-        locate: openEmailCompressAndSpotlight('email-compress-panel', 'Grayscale & DPI Specs'),
-        run: openEmailCompressAndSpotlight('email-compress-panel', 'Grayscale & DPI Specs'),
+        locate: openEmailCompressAndSpotlight(
+          'email-compress-all-grayscale',
+          'Convert Images to Grayscale / Keep Color',
+          'all-settings'
+        ),
+        run: openEmailCompressAndSpotlight(
+          'email-compress-all-grayscale',
+          'Convert Images to Grayscale / Keep Color',
+          'all-settings'
+        ),
+      },
+      {
+        id: 'compress-filename-folder',
+        title: 'Email & Compress: Attachment Filename & Save Folder',
+        category: 'Action',
+        location: 'Email & Compress → All Settings → Filename & Folder',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'attachment filename',
+          'email filename',
+          'save folder',
+          'output folder',
+          'destination folder',
+          'compressed filename',
+          'rename attachment',
+          'where to save',
+        ],
+        locate: openEmailCompressAndSpotlight(
+          'email-compress-all-filename',
+          'Attachment Filename & Save Folder',
+          'all-settings'
+        ),
+        run: openEmailCompressAndSpotlight(
+          'email-compress-all-filename',
+          'Attachment Filename & Save Folder',
+          'all-settings'
+        ),
       },
 
       // --- Page Operations ---
@@ -16421,11 +16996,12 @@ export default function App() {
       },
       {
         id: 'action-export-individual-pdfs',
-        title: 'Export Individual PDFs (Split by Page or Group)',
+        title: 'Export Individual PDFs: Split Output Mode (Per Page or Per Group)',
         category: 'Action',
-        location: 'Pages Panel → Export Individual PDFs',
+        location: 'Export Individual PDFs → Split Output Mode',
         disabledReason: docDisabledReason,
         keywords: [
+          'split output mode',
           'split',
           'separate',
           'pages',
@@ -16436,8 +17012,8 @@ export default function App() {
           'split by group',
           'custom range export',
         ],
-        locate: openExportIndividualAndSpotlight('export-individual-mode', 'Export Individual PDFs'),
-        run: openExportIndividualAndSpotlight('export-individual-mode', 'Export Individual PDFs'),
+        locate: openExportIndividualAndSpotlight('export-individual-mode', 'Split Output Mode'),
+        run: openExportIndividualAndSpotlight('export-individual-mode', 'Split Output Mode'),
       },
       {
         id: 'action-export-individual-naming',
@@ -16454,6 +17030,138 @@ export default function App() {
         ],
         locate: openExportIndividualAndSpotlight('export-individual-naming', 'Sheet-Number File Naming'),
         run: openExportIndividualAndSpotlight('export-individual-naming', 'Sheet-Number File Naming'),
+      },
+      {
+        id: 'export-individual-group-trade',
+        title: 'Split & Export: Group by Trade / Sheet Number',
+        category: 'Action',
+        location: 'Export Individual PDFs → File Naming → Trade / Sheet Number',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'group by trade',
+          'trade',
+          'discipline',
+          'sheet number',
+          'architectural',
+          'structural',
+          'mechanical',
+          'electrical',
+          'plumbing',
+          'split by trade',
+          'blueprint naming',
+          'title block naming',
+        ],
+        locate: openExportIndividualAndSpotlight(
+          'export-individual-trade-naming',
+          'Group by Trade / Sheet Number',
+          'trade-naming'
+        ),
+        run: openExportIndividualAndSpotlight(
+          'export-individual-trade-naming',
+          'Group by Trade / Sheet Number',
+          'trade-naming'
+        ),
+      },
+      {
+        id: 'export-individual-grouped-ranges',
+        title: 'Split & Export: Grouped Page Ranges',
+        category: 'Action',
+        location: 'Export Individual PDFs → Split Output Mode → Grouped Page Ranges',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'grouped page ranges',
+          'page ranges',
+          'one pdf per group',
+          'split by range',
+          'custom groups',
+          'combine ranges',
+          'subset groups',
+        ],
+        locate: openExportIndividualAndSpotlight(
+          'export-individual-group-range',
+          'Grouped Page Ranges',
+          'per-group'
+        ),
+        run: openExportIndividualAndSpotlight(
+          'export-individual-group-range',
+          'Grouped Page Ranges',
+          'per-group'
+        ),
+      },
+      {
+        id: 'export-individual-base-name',
+        title: 'Split & Export: Base Filename Override',
+        category: 'Action',
+        location: 'Export Individual PDFs → File Naming → Base Filename',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'base filename',
+          'filename override',
+          'custom prefix',
+          'output filename',
+          'rename split pdfs',
+          'base name',
+        ],
+        locate: openExportIndividualAndSpotlight(
+          'export-individual-base-name',
+          'Base Filename Override',
+          'base-name'
+        ),
+        run: openExportIndividualAndSpotlight(
+          'export-individual-base-name',
+          'Base Filename Override',
+          'base-name'
+        ),
+      },
+      {
+        id: 'export-individual-filler-words',
+        title: 'Split & Export: Filler Words to Strip from Filenames',
+        category: 'Action',
+        location: 'Export Individual PDFs → File Naming → Filler Words',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'filler words',
+          'strip words',
+          'strip filler',
+          'remove words',
+          'ignore words',
+          'clean filename',
+          'sheet title cleanup',
+        ],
+        locate: openExportIndividualAndSpotlight(
+          'export-individual-filler-words',
+          'Filler Words to Strip',
+          'filler-words'
+        ),
+        run: openExportIndividualAndSpotlight(
+          'export-individual-filler-words',
+          'Filler Words to Strip',
+          'filler-words'
+        ),
+      },
+      {
+        id: 'export-individual-include-markups',
+        title: 'Split & Export: Include Annotations & Markups',
+        category: 'Action',
+        location: 'Export Individual PDFs → Options → Include Markups',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'include markups',
+          'include annotations',
+          'export with comments',
+          'split pdf markups',
+          'flatten split',
+        ],
+        locate: openExportIndividualAndSpotlight(
+          'export-individual-include-markups',
+          'Include Markups in Split Export',
+          'include-markups'
+        ),
+        run: openExportIndividualAndSpotlight(
+          'export-individual-include-markups',
+          'Include Markups in Split Export',
+          'include-markups'
+        ),
       },
 
       // --- Comment & Markup Tools ---
@@ -16715,6 +17423,65 @@ export default function App() {
         run: openStampsModal('stamp', 'add-text', 'stamps-text-tab', 'Custom Text Stamp'),
       },
       {
+        id: 'sig-picture-cleanup',
+        title: 'Picture of Signature & Background Cleanup Sensitivity',
+        category: 'Action',
+        location: 'Signatures → Add Signature → Picture of Signature',
+        keywords: [
+          'picture of signature',
+          'photo signature',
+          'scan signature',
+          'import signature',
+          'cleanup sensitivity',
+          'remove paper background',
+          'transparent signature',
+          'clean ink',
+          'handwritten photo',
+        ],
+        locate: openStampsModal(
+          'signature',
+          'add-picture',
+          'sig-picture-upload',
+          'Picture of Signature & Cleanup Sensitivity'
+        ),
+        run: openStampsModal(
+          'signature',
+          'add-picture',
+          'sig-picture-upload',
+          'Picture of Signature & Cleanup Sensitivity'
+        ),
+      },
+      {
+        id: 'stamps-quick-templates',
+        title: 'Stamp Quick Templates (Approved / Paid / Draft / Confidential)',
+        category: 'Action',
+        location: 'Stamps → Add Stamp → Text → Quick Templates',
+        keywords: [
+          'stamp templates',
+          'quick templates',
+          'approved',
+          'paid',
+          'received',
+          'draft',
+          'confidential',
+          'void',
+          'preset stamp',
+          'ready made stamps',
+        ],
+        locate: openStampsModal(
+          'stamp',
+          'add-text',
+          'stamps-quick-templates',
+          'Stamp Quick Templates'
+        ),
+        run: openStampsModal(
+          'stamp',
+          'add-text',
+          'stamps-quick-templates',
+          'Stamp Quick Templates'
+        ),
+      },
+      {
         id: 'action-saved-text',
         title: 'Saved Text & Quick Fill',
         category: 'Action',
@@ -16722,6 +17489,80 @@ export default function App() {
         keywords: ['saved text', 'autofill', 'quick fill', 'snippets', 'canned text', 'templates', 'date'],
         locate: locateRibbonTarget('ribbon-typewriter', { label: 'Typewriter / Saved Text' }),
         run: () => setSavedTextModalOpen(true),
+      },
+      {
+        id: 'saved-text-date-rules',
+        title: 'Saved Text: Date Rules (Days Offset & Date Format)',
+        category: 'Action',
+        location: 'Saved Text → Add Date / Date Rules',
+        keywords: [
+          'date rules',
+          'days offset',
+          'date format',
+          'today date',
+          'auto date',
+          'static date',
+          'saved date',
+          'plus days',
+          'minus days',
+          'expiration date',
+          'due date',
+          'mm/dd/yyyy',
+        ],
+        locate: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-date-rules', { label: 'Saved Text Date Rules' });
+        },
+        run: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-date-rules', { label: 'Saved Text Date Rules' });
+        },
+      },
+      {
+        id: 'saved-text-export-import',
+        title: 'Saved Text: Export / Import Saved Text (JSON)',
+        category: 'Action',
+        location: 'Saved Text → Import / Export (JSON)',
+        keywords: [
+          'export saved text',
+          'import saved text',
+          'json',
+          'backup saved text',
+          'share snippets',
+          'transfer saved text',
+          'backup autofill',
+        ],
+        locate: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-export-import', { label: 'Export / Import Saved Text (JSON)' });
+        },
+        run: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-export-import', { label: 'Export / Import Saved Text (JSON)' });
+        },
+      },
+      {
+        id: 'saved-text-allow-splitting',
+        title: 'Saved Text: Split Units / Allow Splitting',
+        category: 'Setting',
+        location: 'Saved Text → Allow Splitting',
+        keywords: [
+          'split units',
+          'allow splitting',
+          'address units',
+          'split chunks',
+          'paste parts',
+          'hover split',
+          'separate city state zip',
+        ],
+        locate: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-allow-split', { label: 'Allow Splitting / Split Units' });
+        },
+        run: () => {
+          setSavedTextModalOpen(true);
+          spotlightUiTarget('saved-text-allow-split', { label: 'Allow Splitting / Split Units' });
+        },
       },
       {
         id: 'action-clipboard',
@@ -16756,6 +17597,74 @@ export default function App() {
         run: () => setAdjustSnapModalState({ open: true, initialTool: 'typewriter' }),
       },
       {
+        id: 'snap-offset-underscores',
+        title: 'Snap Offsets: Text Underscores Offset %',
+        category: 'Setting',
+        location: 'Adjust Snap Offsets → 1. Text Underscores',
+        keywords: [
+          'text underscores',
+          'underscore offset',
+          'baseline offset',
+          'underline snap',
+          'typewriter underscore',
+          'snap percent',
+        ],
+        locate: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-underscores', { label: 'Text Underscores Offset %' });
+        },
+        run: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-underscores', { label: 'Text Underscores Offset %' });
+        },
+      },
+      {
+        id: 'snap-offset-vectors',
+        title: 'Snap Offsets: Vector Lines Offset %',
+        category: 'Setting',
+        location: 'Adjust Snap Offsets → 2. Vector Lines',
+        keywords: [
+          'vector lines',
+          'vector offset',
+          'drawn line snap',
+          'line offset',
+          'signature line snap',
+          'snap percent',
+        ],
+        locate: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-vectors', { label: 'Vector Lines Offset %' });
+        },
+        run: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-vectors', { label: 'Vector Lines Offset %' });
+        },
+      },
+      {
+        id: 'snap-offset-tab-size',
+        title: 'Snap Offsets: Smart Alignment Tab Size',
+        category: 'Setting',
+        location: 'Adjust Snap Offsets → 3. Smart Alignment Tab Size',
+        keywords: [
+          'tab size',
+          'smart alignment',
+          'tab stop',
+          'indent',
+          'tab indent',
+          'inches',
+          'left edge offset',
+          'typewriter tab',
+        ],
+        locate: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-tab-size', { label: 'Smart Alignment Tab Size' });
+        },
+        run: () => {
+          setAdjustSnapModalState({ open: true, initialTool: 'typewriter' });
+          spotlightUiTarget('snap-offset-tab-size', { label: 'Smart Alignment Tab Size' });
+        },
+      },
+      {
         id: 'action-toggle-snap',
         title: globalSnapEnabled ? 'Disable Snapping (Turn Off Magnet)' : 'Enable Snapping (Turn On Magnet)',
         category: 'Setting',
@@ -16763,6 +17672,314 @@ export default function App() {
         keywords: ['snap', 'magnet', 'toggle snap', 'align', 'disable snap', 'enable snap'],
         locate: locateRibbonTarget('ribbon-snap', { tab: 'format', label: 'Snapping' }),
         run: () => handleToggleGlobalSnap(),
+      },
+
+      // --- Ribbon — Align, Layer Order, View History, Quick Tag, Links & Measure ---
+      {
+        id: 'ribbon-align-left',
+        title: 'Align Left',
+        category: 'Action',
+        location: 'Arrange / Align → Align Left',
+        disabledReason: alignDisabledReason,
+        keywords: ['align left', 'left edge', 'line up left', 'horizontal align', 'arrange'],
+        locate: locateRibbonTarget('ribbon-align-left', { tab: 'align', label: 'Align Left' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 2) {
+            showToast('Select 2 or more items to align.');
+            return;
+          }
+          handleAlignSelected('align-left');
+        }),
+      },
+      {
+        id: 'ribbon-align-right',
+        title: 'Align Right',
+        category: 'Action',
+        location: 'Arrange / Align → Align Right',
+        disabledReason: alignDisabledReason,
+        keywords: ['align right', 'right edge', 'line up right', 'horizontal align', 'arrange'],
+        locate: locateRibbonTarget('ribbon-align-right', { tab: 'align', label: 'Align Right' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 2) {
+            showToast('Select 2 or more items to align.');
+            return;
+          }
+          handleAlignSelected('align-right');
+        }),
+      },
+      {
+        id: 'ribbon-align-top',
+        title: 'Align Top',
+        category: 'Action',
+        location: 'Arrange / Align → Align Top',
+        disabledReason: alignDisabledReason,
+        keywords: ['align top', 'top edge', 'line up top', 'vertical align', 'arrange'],
+        locate: locateRibbonTarget('ribbon-align-top', { tab: 'align', label: 'Align Top' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 2) {
+            showToast('Select 2 or more items to align.');
+            return;
+          }
+          handleAlignSelected('align-top');
+        }),
+      },
+      {
+        id: 'ribbon-align-bottom',
+        title: 'Align Bottom',
+        category: 'Action',
+        location: 'Arrange / Align → Align Bottom',
+        disabledReason: alignDisabledReason,
+        keywords: ['align bottom', 'bottom edge', 'line up bottom', 'vertical align', 'arrange'],
+        locate: locateRibbonTarget('ribbon-align-bottom', { tab: 'align', label: 'Align Bottom' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 2) {
+            showToast('Select 2 or more items to align.');
+            return;
+          }
+          handleAlignSelected('align-bottom');
+        }),
+      },
+      {
+        id: 'ribbon-bring-to-front',
+        title: 'Bring to Front (Layer Order)',
+        category: 'Action',
+        location: 'Arrange / Align → Layer Order → Bring to Front',
+        disabledReason: layerOrderDisabledReason,
+        keywords: [
+          'bring to front',
+          'move to front',
+          'top layer',
+          'z order',
+          'layer order',
+          'above',
+          'foreground',
+          'overlap',
+        ],
+        locate: locateRibbonTarget('ribbon-layer-front', { tab: 'align', label: 'Bring to Front' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 1) {
+            showToast('Select an annotation to change layer order.');
+            return;
+          }
+          handleReorderSelected('front');
+        }),
+      },
+      {
+        id: 'ribbon-send-to-bottom',
+        title: 'Send to Bottom (Layer Order)',
+        category: 'Action',
+        location: 'Arrange / Align → Layer Order → Send to Bottom',
+        disabledReason: layerOrderDisabledReason,
+        keywords: [
+          'send to bottom',
+          'send to back',
+          'move to back',
+          'bottom layer',
+          'z order',
+          'layer order',
+          'behind',
+          'background',
+        ],
+        locate: locateRibbonTarget('ribbon-layer-bottom', { tab: 'align', label: 'Send to Bottom' }),
+        run: requireEditableDoc(() => {
+          if (selectedAnnotationIds.length < 1) {
+            showToast('Select an annotation to change layer order.');
+            return;
+          }
+          handleReorderSelected('back');
+        }),
+      },
+      {
+        id: 'ribbon-layer-order',
+        title: 'Layer Order (Front / Forward / Backward / Bottom)',
+        category: 'Action',
+        location: 'Arrange / Align → Layer Order',
+        disabledReason: layerOrderDisabledReason,
+        keywords: [
+          'layer order',
+          'z index',
+          'z order',
+          'stacking order',
+          'bring forward',
+          'send backward',
+          'arrange layers',
+          'reorder',
+        ],
+        locate: locateRibbonTarget('ribbon-layer-order', { tab: 'align', label: 'Layer Order' }),
+        run: locateRibbonTarget('ribbon-layer-order', { tab: 'align', label: 'Layer Order' }),
+      },
+      {
+        id: 'setting-nudge-step',
+        title: 'Arrow Key Nudge Step (Move Increment)',
+        category: 'Setting',
+        location: 'Arrange / Align → Nudge Step',
+        keywords: [
+          'nudge',
+          'nudge step',
+          'arrow key',
+          'arrow keys',
+          'move increment',
+          'step size',
+          'fine move',
+          'micro adjust',
+          'keyboard move',
+          'pt',
+        ],
+        locate: locateRibbonTarget('ribbon-nudge-step', { tab: 'align', label: 'Arrow Key Nudge Step' }),
+        run: locateRibbonTarget('ribbon-nudge-step', { tab: 'align', label: 'Arrow Key Nudge Step' }),
+      },
+      {
+        id: 'setting-quick-tag-settings',
+        title: 'Quick Tag Settings & Tag Font Size',
+        category: 'Setting',
+        location: 'Home → Quick Tag → Settings',
+        keywords: [
+          'quick tag',
+          'tag settings',
+          'tag font size',
+          'header tag',
+          'page tag',
+          'tag color',
+          'tag placement',
+          'tag style',
+          'stamp tag',
+        ],
+        locate: () => {
+          if (generalSettings.showTagInput) {
+            locateRibbonTarget('ribbon-quick-tag-settings', {
+              tab: 'home',
+              label: 'Quick Tag Settings & Font Size',
+            })();
+          } else {
+            openSettingsTab('general');
+            spotlightUiTarget('settings-show-tag-input', {
+              label: 'Enable Quick Tag Input in Ribbon',
+            });
+          }
+        },
+        run: () => {
+          if (generalSettings.showTagInput) {
+            locateRibbonTarget('ribbon-quick-tag-settings', {
+              tab: 'home',
+              label: 'Quick Tag Settings & Font Size',
+            })();
+          } else {
+            openSettingsTab('general');
+            spotlightUiTarget('settings-show-tag-input', {
+              label: 'Enable Quick Tag Input in Ribbon',
+            });
+          }
+        },
+      },
+      {
+        id: 'setting-ribbon-link-controls',
+        title: 'Ribbon Link Button Action & Independent Link Controls',
+        category: 'Setting',
+        location: 'Tool Format → Line Caps → Link Start / End',
+        disabledReason: toolEditDisabledReason,
+        keywords: [
+          'link button',
+          'link controls',
+          'independent link',
+          'unlink',
+          'chain',
+          'start end cap',
+          'arrow cap link',
+          'sync endpoints',
+          'line cap link',
+          'linked caps',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-line-cap-link',
+          'Link Start / End Cap Controls',
+          'arrow'
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-line-cap-link',
+          'Link Start / End Cap Controls',
+          'arrow'
+        ),
+      },
+      {
+        id: 'setting-measure-scale',
+        title: 'Measurement Scale (Blueprint Scale Ratio)',
+        category: 'Setting',
+        location: 'Tool Format → Measure → Scale',
+        disabledReason: toolEditDisabledReason,
+        keywords: [
+          'measurement scale',
+          'measure scale',
+          'blueprint scale',
+          'drawing scale',
+          'ratio',
+          'calibrate scale',
+          'feet per inch',
+          'architectural scale',
+          'engineering scale',
+          '1/4 inch',
+          '1/8 inch',
+        ],
+        locate: locateToolFormatTarget('ribbon-measure-scale', 'Measurement Scale', 'distance'),
+        run: locateToolFormatTarget('ribbon-measure-scale', 'Measurement Scale', 'distance'),
+      },
+      {
+        id: 'setting-measure-fraction-rounding',
+        title: 'Measurement Fraction Rounding (Precision)',
+        category: 'Setting',
+        location: 'Tool Format → Measure → Rounding',
+        disabledReason: toolEditDisabledReason,
+        keywords: [
+          'fraction rounding',
+          'measure rounding',
+          'rounding',
+          '1/16',
+          '1/8',
+          '1/4',
+          '1/32',
+          'decimal places',
+          'measurement precision',
+          'ruler precision',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-measure-fraction',
+          'Measurement Fraction Rounding',
+          'distance'
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-measure-fraction',
+          'Measurement Fraction Rounding',
+          'distance'
+        ),
+      },
+      {
+        id: 'setting-measure-advanced',
+        title: 'Measure Advanced Settings (Units, Labels & Display)',
+        category: 'Setting',
+        location: 'Tool Format → Measure → Advanced',
+        disabledReason: toolEditDisabledReason,
+        keywords: [
+          'measure advanced',
+          'measurement settings',
+          'units',
+          'feet',
+          'inches',
+          'meters',
+          'mm',
+          'cm',
+          'dimension style',
+          'measure label',
+          'precision',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-measure-advanced',
+          'Measure Advanced Settings',
+          'distance'
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-measure-advanced',
+          'Measure Advanced Settings',
+          'distance'
+        ),
       },
 
       // --- Form Mode & Interactive AcroForm Tools ---
@@ -17004,6 +18221,320 @@ export default function App() {
         }),
         run: selectFormTool('form-button'),
       },
+      {
+        id: 'form-tab-order',
+        title: 'Form Tab Order (Set Field Sequence)',
+        category: 'Form',
+        location: 'Form Fields → Tab Order',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'tab order',
+          'field order',
+          'tabbing',
+          'tab sequence',
+          'focus order',
+          'keyboard order',
+          'row order',
+          'column order',
+        ],
+        locate: locateRibbonTarget('ribbon-form-tab-order', {
+          requireFormMode: true,
+          label: 'Tab Order',
+        }),
+        run: requireEditableDoc(() => {
+          if (viewModeRef.current !== 'form') {
+            handleEnterFormMode();
+          }
+          handleToggleTabOrderTool();
+          setActiveTab('format');
+          spotlightUiTarget('ribbon-tab-numbers', { label: 'Tab Order & Numbers' });
+        }),
+      },
+      {
+        id: 'form-tab-numbers-visibility',
+        title: showTabNumbers ? 'Hide Form Tab Numbers' : 'Show Form Tab Numbers',
+        category: 'Form',
+        location: 'Tool Format → Tab Order → Tab Numbers Visibility',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'tab numbers',
+          'show tab numbers',
+          'hide tab numbers',
+          'tab badges',
+          'tab order numbers',
+          'always show tab numbers',
+          'numbered fields',
+        ],
+        locate: () => {
+          ensureRibbonVisibleForLocate();
+          if (hasDoc && !activeIsReadOnlyRef.current) {
+            if (viewModeRef.current !== 'form') {
+              handleEnterFormMode();
+            }
+            if (!tabOrderToolActive) {
+              handleToggleTabOrderTool();
+            }
+            setActiveTab('format');
+            spotlightUiTarget('ribbon-tab-numbers', { label: 'Tab Numbers Visibility' });
+          } else {
+            setActiveTab('home');
+            spotlightUiTarget('ribbon-create-forms', { label: 'Form Fields → Tab Numbers' });
+          }
+        },
+        run: requireEditableDoc(() => {
+          if (viewModeRef.current !== 'form') {
+            handleEnterFormMode();
+          }
+          handleToggleShowTabNumbers();
+        }),
+      },
+      {
+        id: 'form-auto-calculation',
+        title: 'Form Field Auto-Calculation (Sum / Product / Formula)',
+        category: 'Form',
+        location: 'Tool Format → Text Field → Auto-Calculation',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'auto calculation',
+          'calculate',
+          'formula',
+          'sum',
+          'average',
+          'product',
+          'min',
+          'max',
+          'computed field',
+          'math',
+          'subtotal',
+          'total',
+          'form calc',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-form-auto-calc',
+          'Auto-Calculation',
+          'form-textfield',
+          { requireFormMode: true }
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-form-auto-calc',
+          'Auto-Calculation',
+          'form-textfield',
+          { requireFormMode: true }
+        ),
+      },
+      {
+        id: 'form-character-limit',
+        title: 'Form Field Character Limit (MaxLen / Comb)',
+        category: 'Form',
+        location: 'Tool Format → Text Field → Character Limit',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'character limit',
+          'maxlen',
+          'max length',
+          'max characters',
+          'comb',
+          'comb of characters',
+          'multiline',
+          'scroll long text',
+          'text field limit',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-form-text-options',
+          'Character Limit (MaxLen)',
+          'form-textfield',
+          { requireFormMode: true }
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-form-text-options',
+          'Character Limit (MaxLen)',
+          'form-textfield',
+          { requireFormMode: true }
+        ),
+      },
+      {
+        id: 'form-auto-grow',
+        title: 'Auto Grow Text Box / Field (Expand Sides & Height)',
+        category: 'Setting',
+        location: 'Tool Format → Text → Auto Grow',
+        disabledReason: toolEditDisabledReason,
+        keywords: [
+          'auto grow',
+          'autogrow',
+          'auto expand',
+          'grow height',
+          'grow sides',
+          'expand text',
+          'auto resize',
+          'dynamic height',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-auto-grow',
+          'Auto Grow',
+          viewMode === 'form' ? 'form-textfield' : 'typewriter'
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-auto-grow',
+          'Auto Grow',
+          viewMode === 'form' ? 'form-textfield' : 'typewriter'
+        ),
+      },
+      {
+        id: 'form-mark-style',
+        title: 'Form Checkbox / Radio Mark Style (Check / Cross / Circle)',
+        category: 'Form',
+        location: 'Tool Format → Checkbox / Radio → Mark Style',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'mark style',
+          'check style',
+          'checkbox symbol',
+          'cross',
+          'x mark',
+          'circle',
+          'dot',
+          'square',
+          'diamond',
+          'star',
+          'radio symbol',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-form-mark-style',
+          'Mark Style',
+          'form-checkbox',
+          { requireFormMode: true }
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-form-mark-style',
+          'Mark Style',
+          'form-checkbox',
+          { requireFormMode: true }
+        ),
+      },
+      {
+        id: 'form-radio-group',
+        title: 'Form Radio Group (Group Name & New Group)',
+        category: 'Form',
+        location: 'Tool Format → Radio Button → Radio Group',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'radio group',
+          'new radio group',
+          'mutually exclusive',
+          'option group',
+          'radio name',
+          'group radio buttons',
+        ],
+        locate: locateToolFormatTarget(
+          'ribbon-form-radio-group',
+          'Radio Group',
+          'form-radio',
+          { requireFormMode: true }
+        ),
+        run: locateToolFormatTarget(
+          'ribbon-form-radio-group',
+          'Radio Group',
+          'form-radio',
+          { requireFormMode: true }
+        ),
+      },
+      {
+        id: 'form-field-color',
+        title: 'Form Field Highlight Color (Editor Field Tint)',
+        category: 'Form',
+        location: 'Form Fields → Field Color',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'field color',
+          'form color',
+          'highlight color',
+          'field tint',
+          'blue fields',
+          'field shading',
+          'form shading',
+          'editor color',
+        ],
+        locate: locateRibbonTarget('ribbon-form-field-color', {
+          requireFormMode: true,
+          label: 'Field Color',
+        }),
+        run: locateRibbonTarget('ribbon-form-field-color', {
+          requireFormMode: true,
+          label: 'Field Color',
+        }),
+      },
+      {
+        id: 'form-double-click-behavior',
+        title: 'Double-Click Behavior in Form Mode',
+        category: 'Form',
+        location: 'Form Fields → Double-Click Behavior',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'double click',
+          'form double click',
+          'single click',
+          'edit trigger',
+          'click behavior',
+          'click to edit',
+          'form mode click',
+        ],
+        locate: locateRibbonTarget('ribbon-form-double-click', {
+          requireFormMode: true,
+          label: 'Double-Click Behavior',
+        }),
+        run: locateRibbonTarget('ribbon-form-double-click', {
+          requireFormMode: true,
+          label: 'Double-Click Behavior',
+        }),
+      },
+      {
+        id: 'form-non-form-lock',
+        title: 'Non-Form Annotations Lock (Freeze / Hide / Allow in Form Mode)',
+        category: 'Form',
+        location: 'Form Fields → Non-Form Markups',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'non form',
+          'non-form annotations',
+          'lock markups',
+          'freeze markups',
+          'hide markups',
+          'other annotations',
+          'ignore markups in form mode',
+        ],
+        locate: locateRibbonTarget('ribbon-form-non-form-lock', {
+          requireFormMode: true,
+          label: 'Non-Form Annotations Lock',
+        }),
+        run: locateRibbonTarget('ribbon-form-non-form-lock', {
+          requireFormMode: true,
+          label: 'Non-Form Annotations Lock',
+        }),
+      },
+      {
+        id: 'form-borderless-oversize',
+        title: 'Borderless Checkbox / Radio Oversize Percentage',
+        category: 'Form',
+        location: 'Form Fields → Auto-Fit → Borderless Oversize %',
+        keywords: [
+          'borderless oversize',
+          'oversize percentage',
+          'checkbox oversize',
+          'radio oversize',
+          'auto fit checkbox',
+          'printed box',
+          'mark fill size',
+          '75%',
+        ],
+        locate: () => {
+          setBorderlessOversizeModalTool('form-checkbox');
+          spotlightUiTarget('borderless-oversize-slider', { label: 'Borderless Oversize %' });
+        },
+        run: () => {
+          setBorderlessOversizeModalTool('form-checkbox');
+          spotlightUiTarget('borderless-oversize-slider', { label: 'Borderless Oversize %' });
+        },
+      },
 
       // --- Workspace Modes, Floating Widgets & Navigation ---
       {
@@ -17084,6 +18615,48 @@ export default function App() {
         }),
       },
       {
+        id: 'pages-link-adjacent-stack',
+        title: 'Link Adjacent Pages into a Stack (Page Groups)',
+        category: 'Action',
+        location: 'Pages Panel → Stack / Link Adjacent Pages',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'link adjacent pages',
+          'stack pages',
+          'page stack',
+          'group pages',
+          'link pages',
+          'combine stack',
+          'unlink stack',
+          'pin group',
+          'pages panel',
+        ],
+        locate: requireEditableDoc(() => {
+          if (!pagesPanelOpen) {
+            const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
+            const rect = btn?.getBoundingClientRect();
+            handleTogglePagesPanel(
+              rect && rect.width > 0
+                ? { left: rect.left, top: rect.bottom + 4 }
+                : { left: 16, top: 120 }
+            );
+          }
+          spotlightUiTarget('pages-panel-stack', { label: 'Link Adjacent Pages into a Stack' });
+        }),
+        run: requireEditableDoc(() => {
+          if (!pagesPanelOpen) {
+            const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
+            const rect = btn?.getBoundingClientRect();
+            handleTogglePagesPanel(
+              rect && rect.width > 0
+                ? { left: rect.left, top: rect.bottom + 4 }
+                : { left: 16, top: 120 }
+            );
+          }
+          spotlightUiTarget('pages-panel-stack', { label: 'Link Adjacent Pages into a Stack' });
+        }),
+      },
+      {
         id: 'view-page-queue',
         title: pageQueueModeActive ? 'Close Page Queue Widget' : 'Open Page Queue Widget',
         category: 'View',
@@ -17100,6 +18673,63 @@ export default function App() {
         ],
         locate: locateRibbonTarget('ribbon-page-queue', { label: 'Page Queue' }),
         run: requireEditableDoc(() => handleTogglePageQueueMode()),
+      },
+      {
+        id: 'page-queue-hotkeys',
+        title: 'Page Queue: Keyboard Hotkeys & Shortcuts',
+        category: 'View',
+        location: 'Page Queue Widget → Hotkeys',
+        disabledReason: editDisabledReason,
+        keywords: [
+          'page queue hotkeys',
+          'queue shortcuts',
+          'queue keys',
+          'hotkey',
+          'quick queue',
+          'keyboard queue',
+          'add to queue shortcut',
+        ],
+        locate: requireEditableDoc(() => {
+          if (!pageQueueModeActive) {
+            handleTogglePageQueueMode();
+          }
+          spotlightUiTarget('page-queue-hotkeys-btn', { label: 'Page Queue Hotkeys' });
+        }),
+        run: requireEditableDoc(() => {
+          if (!pageQueueModeActive) {
+            handleTogglePageQueueMode();
+          }
+          spotlightUiTarget('page-queue-hotkeys-btn', { label: 'Page Queue Hotkeys' });
+        }),
+      },
+      {
+        id: 'page-queue-rotate-delete',
+        title: 'Page Queue: Rotate / Delete Queued Pages',
+        category: 'Action',
+        location: 'Page Queue Widget → Rotate / Delete Queued',
+        disabledReason: editDisabledReason,
+        destructive: true,
+        keywords: [
+          'rotate queued',
+          'delete queued',
+          'queued pages',
+          'batch rotate',
+          'batch delete',
+          'remove queued pages',
+          'page queue actions',
+        ],
+        locate: requireEditableDoc(() => {
+          if (!pageQueueModeActive) {
+            handleTogglePageQueueMode();
+          }
+          spotlightUiTarget('page-queue-rotate', { label: 'Rotate / Delete Queued Pages' });
+        }),
+        run: requireEditableDoc(() => {
+          if (!pageQueueModeActive) {
+            handleTogglePageQueueMode();
+          }
+          spotlightUiTarget('page-queue-rotate', { label: 'Rotate / Delete Queued Pages' });
+        }),
       },
       {
         id: 'view-revision-date-search',
@@ -17122,6 +18752,62 @@ export default function App() {
           }
           handleOpenRevDateModal(currentPage);
         }),
+      },
+      {
+        id: 'revdate-follow-and-scroll',
+        title: 'Revision Date: Follow Current Page & Multi-Page Scroll',
+        category: 'View',
+        location: 'Revision Date Search → Settings',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'follow current page',
+          'multi page scroll',
+          'multipage scroll',
+          'sync page',
+          'revision date settings',
+          'rev date scroll',
+          'auto follow page',
+          'continuous revision',
+        ],
+        locate: requireDoc(() => {
+          if (viewModeRef.current !== 'blueprint') {
+            handleSelectTabViewMode('blueprint');
+          }
+          handleOpenRevDateModal(currentPage);
+          spotlightUiTarget('revdate-settings-btn', {
+            label: 'Follow Current Page & Multi-Page Scroll',
+          });
+        }),
+        run: requireDoc(() => {
+          if (viewModeRef.current !== 'blueprint') {
+            handleSelectTabViewMode('blueprint');
+          }
+          handleOpenRevDateModal(currentPage);
+          spotlightUiTarget('revdate-settings-btn', {
+            label: 'Follow Current Page & Multi-Page Scroll',
+          });
+        }),
+      },
+      {
+        id: 'action-pdf-password',
+        title: 'PDF Password (Open Password-Protected / Encrypted PDF)',
+        category: 'Action',
+        location: 'File → Open → Password Prompt',
+        keywords: [
+          'pdf password',
+          'password protected',
+          'encrypted pdf',
+          'unlock pdf',
+          'decrypt',
+          'enter password',
+          'locked pdf',
+          'open encrypted',
+        ],
+        locate: locateTopbarTarget('topbar-active-tab', 'Open an encrypted PDF to enter its password'),
+        run: () => {
+          showToast('Open a password-protected PDF to unlock it with its password.');
+          void handleTriggerOpenFile();
+        },
       },
       {
         id: 'view-link-preview',
@@ -17198,6 +18884,65 @@ export default function App() {
         run: requireDoc(() => handleZoomStep(-1)),
       },
       {
+        id: 'view-inspect-zoom',
+        title: 'Inspect Zoom (Z) & 12pt Size Settings',
+        category: 'View',
+        location: 'Home → Zoom → Inspect Zoom (Z)',
+        shortcut: 'Z',
+        disabledReason: docDisabledReason,
+        keywords: [
+          'inspect zoom',
+          'z zoom',
+          '12pt size',
+          '12pt',
+          'quick zoom',
+          'magnify',
+          'readable size',
+          'zoom preset',
+          'toggle zoom',
+        ],
+        locate: locateRibbonTarget('ribbon-inspect-zoom', { label: 'Inspect Zoom (Z)' }),
+        run: requireDoc(() => handleInspectZoom()),
+      },
+      {
+        id: 'view-previous-view',
+        title: 'Previous View (View History Back)',
+        category: 'View',
+        location: 'Home → View → Previous View',
+        shortcut: 'Alt+←',
+        disabledReason: prevViewDisabledReason,
+        keywords: [
+          'previous view',
+          'back',
+          'view history',
+          'jump back',
+          'last location',
+          'go back',
+          'navigation history',
+        ],
+        locate: locateRibbonTarget('ribbon-view-history', { label: 'Previous / Next View History' }),
+        run: requireDoc(() => handlePreviousView()),
+      },
+      {
+        id: 'view-next-view',
+        title: 'Next View (View History Forward)',
+        category: 'View',
+        location: 'Home → View → Next View',
+        shortcut: 'Alt+→',
+        disabledReason: nextViewDisabledReason,
+        keywords: [
+          'next view',
+          'forward',
+          'view history',
+          'jump forward',
+          'redo view',
+          'go forward',
+          'navigation history',
+        ],
+        locate: locateRibbonTarget('ribbon-view-history', { label: 'Previous / Next View History' }),
+        run: requireDoc(() => handleNextView()),
+      },
+      {
         id: 'view-toggle-blueprint',
         title: viewMode === 'blueprint' ? 'Toggle Blueprint Mode (Switch to Default)' : 'Toggle Blueprint Mode (Switch to Blueprint)',
         category: 'View',
@@ -17259,14 +19004,20 @@ export default function App() {
     applyZoomMode,
     currentPage,
     exitFormMode,
+    generalSettings.showTagInput,
     globalSnapEnabled,
+    handleAlignSelected,
     handleCreateNewBlankDocument,
     handleDuplicateTabReadOnly,
     handleEnterFormMode,
     handleExitAndFlattenForm,
     handleExportPdf,
+    handleInspectZoom,
+    handleNextView,
     handleOpenRevDateModal,
+    handlePreviousView,
     handlePrintPdf,
+    handleReorderSelected,
     handleRequestOpenEmailModal,
     handleRunFormRecognitionWithPresetRevert,
     handleSaveAsPdf,
@@ -17279,14 +19030,19 @@ export default function App() {
     handleTogglePageQueueMode,
     handleTogglePagesPanel,
     handleToggleShowRibbonInReadOnly,
+    handleToggleShowTabNumbers,
+    handleToggleTabOrderTool,
     handleTriggerOpenFile,
     handleZoomStep,
     numPages,
     openSettingsTab,
     pageQueueModeActive,
+    pagesPanelOpen,
     pdfBytes,
+    selectedAnnotationIds.length,
     setActiveTab,
     setAdjustSnapModalState,
+    setBorderlessOversizeModalTool,
     setClipboardModalOpen,
     setExportIndividualModalState,
     setFixScanModalOpen,
@@ -17298,7 +19054,11 @@ export default function App() {
     setShowFixFormModal,
     setSignatureStampsModalScope,
     showRibbonInReadOnly,
+    showTabNumbers,
     showToast,
+    tabOrderToolActive,
+    viewHistory.length,
+    viewHistoryIndex,
     viewMode,
   ]);
 
@@ -17441,6 +19201,11 @@ export default function App() {
         handleConfirmCloseDontSave={handleConfirmCloseDontSave}
         handleConfirmCloseSaveAll={handleConfirmCloseSaveAll}
         tabDetachPreview={tabDetachPreview}
+        activeCurrentPage={currentPage}
+        getTabPreviewRevision={getTabPreviewRevision}
+        getActiveViewportMetrics={getActiveViewportMetrics}
+        getPreviewAspectRatio={getPreviewAspectRatio}
+        onRequestTabHoverPreview={handleRequestTabHoverPreview}
       />
 
       {/* 2. CUSTOM FOXIT RIBBON TOOLBAR (hidden in Read-Only Mode unless explicitly shown) */}
@@ -19608,6 +21373,7 @@ export default function App() {
             onSaveCompressedCopy={handleSaveCompressedCopy}
             onEnsureTabBytesSynced={ensureTabBytesSyncedFromRust}
             pageCacheBudgetMb={effectiveRamBudgetMb}
+            initialViewRequest={isActive ? emailCompressViewRequest : null}
             onClose={() => setEmailModalOpenForTab(tab.id, false)}
             onToast={showToast}
           />
@@ -19663,6 +21429,7 @@ export default function App() {
           pageQueues={pageQueues}
           activePageQueueId={activePageQueueId}
           initialCustomRange={exportIndividualModalState.initialCustomRange}
+          revealSectionRequest={exportIndividualRevealRequest}
           onJumpToPage={jumpToPage}
           onClose={() => setExportIndividualModalState({ open: false })}
           onExport={handleRunExportIndividualPdfs}

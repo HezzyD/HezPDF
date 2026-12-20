@@ -3573,6 +3573,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <button
             ref={quickTagBtnRef}
             type="button"
+            data-search-target="ribbon-quick-tag-settings"
             disabled={isReadOnly}
             onClick={() => {
               if (isReadOnly) return;
@@ -3689,7 +3690,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
         <div className="flex items-center gap-0.5 text-[11px] text-slate-600 whitespace-nowrap shrink-0">
           {/* Previous View / Next View Split Buttons */}
-          <div className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden">
+          <div
+            data-search-target="ribbon-view-history"
+            className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden"
+          >
             <div
               ref={prevViewWrapRef}
               data-previous-view-button="true"
@@ -4098,6 +4102,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     onZoomStep(0.15);
                   }
                 }}
+                data-search-target="ribbon-inspect-zoom"
                 className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 transition-colors"
                 title={
                   scale < inspectScale - 0.01
@@ -4597,6 +4602,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <div ref={nudgeWrapRef} className="relative">
             <button
               type="button"
+              data-search-target="ribbon-nudge-step"
               disabled={isReadOnly}
               onClick={(e) => {
                 if (isReadOnly) return;
@@ -5458,6 +5464,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             <RibbonGroup label="Tab Numbers" isLast>
               <div
+                data-search-target="ribbon-tab-numbers"
                 role="radiogroup"
                 aria-label="Tab Numbers visibility"
                 className="flex flex-col justify-center gap-1 h-[62px]"
@@ -7222,6 +7229,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <button
                       type="button"
                       data-cap-adv-trigger="true"
+                      data-search-target="ribbon-line-cap-link"
                       onClick={(e) => {
                         setCapAdvPos(computeFixedPos(e.currentTarget, 316));
                         setCapAdvOpen((v) => !v);
@@ -8136,6 +8144,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   return (
                     <RibbonGroup label="Auto Grow">
                       <div
+                        data-search-target="ribbon-auto-grow"
                         className={`flex flex-col justify-center gap-1 ${
                           formatDisabled ? 'opacity-40 pointer-events-none' : ''
                         }`}
@@ -8258,7 +8267,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             {ctx.showDistanceScale && (
               <>
                 <RibbonGroup label="Measurement Scale">
-                  <div className="flex flex-col justify-center gap-1 px-1">
+                  <div data-search-target="ribbon-measure-scale" className="flex flex-col justify-center gap-1 px-1">
                     <span className="text-[10px] font-medium text-slate-500">
                       Blueprint Calibration (Page Unit = Real Unit)
                     </span>
@@ -8267,7 +8276,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </RibbonGroup>
 
                 <RibbonGroup label="Measurement Text">
-                  <div className="flex flex-col justify-center gap-1 px-1">
+                  <div data-search-target="ribbon-measure-fraction" className="flex flex-col justify-center gap-1 px-1">
                     <div className="flex items-center gap-1.5">
                       <select
                         aria-label="Measurement Display Format"
@@ -8379,6 +8388,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <button
                         type="button"
                         data-measure-adv-trigger="true"
+                        data-search-target="ribbon-measure-advanced"
                         onClick={(e) => {
                           setMeasureAdvPos(computeFixedPos(e.currentTarget, 340));
                           setMeasureAdvOpen((v) => !v);
@@ -8418,6 +8428,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               return (
                 <RibbonGroup label="Mark Style" isLast={!isFormMode && !showFixFormInFormatTab}>
                   <div
+                    data-search-target="ribbon-form-mark-style"
                     className={`flex flex-col justify-center gap-1 ${
                       formatDisabled ? 'opacity-40 pointer-events-none' : ''
                     }`}
@@ -8470,6 +8481,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 <RibbonGroup label="Radio Group" isLast={false}>
                   <button
                     type="button"
+                    data-search-target="ribbon-form-radio-group"
                     disabled={isBusy}
                     title={`Active Radio Group: "${activeRadioGroupName}". Click to start a new Radio Group for the next question.`}
                     onClick={() => onStartNewRadioGroup?.()}
@@ -8790,6 +8802,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             <div ref={formFormatRef} className="relative">
                               <button
                                 type="button"
+                                data-search-target="ribbon-form-text-options"
                                 onClick={(e) => {
                                   setFormFlagsOpen(false);
                                   setFormCalcOpen(false);
@@ -9012,6 +9025,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             <div ref={formCalcRef} className="relative">
                               <button
                                 type="button"
+                                data-search-target="ribbon-form-auto-calc"
                                 disabled={!isSingleTextField}
                                 onClick={(e) => {
                                   if (!isSingleTextField) return;
@@ -9942,6 +9956,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </span>
                 <button
                   type="button"
+                  data-search-target="ribbon-align-left"
                   disabled={!canMultiAlign}
                   title="Align Leftmost Edges (requires 2+ selected)"
                   aria-label="Align Left"
@@ -9960,6 +9975,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <div className="flex flex-col items-center justify-center gap-[2px] h-full p-0 m-0">
                 <button
                   type="button"
+                  data-search-target="ribbon-align-top"
                   disabled={!canMultiAlign}
                   title="Align Topmost Edges (requires 2+ selected)"
                   aria-label="Align Top"
@@ -9974,6 +9990,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-search-target="ribbon-align-bottom"
                   disabled={!canMultiAlign}
                   title="Align Bottommost Edges (requires 2+ selected)"
                   aria-label="Align Bottom"
@@ -9992,6 +10009,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <div className="flex items-center gap-[2px] p-0 m-0">
                 <button
                   type="button"
+                  data-search-target="ribbon-align-right"
                   disabled={!canMultiAlign}
                   title="Align Rightmost Edges (requires 2+ selected)"
                   aria-label="Align Right"
@@ -10161,37 +10179,41 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             {/* 2. Layer Reordering */}
             <RibbonGroup label="Layer Order">
-              <div className="flex flex-col justify-center gap-1">
-                <SmallRibbonButton
-                  icon={<ArrowUpToLine className="w-3.5 h-3.5" />}
-                  label="Bring to Front"
-                  title="Bring selected to top layer"
-                  disabled={!canSingleArrange}
-                  onClick={() => onReorderSelected('front')}
-                />
-                <SmallRibbonButton
-                  icon={<ArrowUp className="w-3.5 h-3.5" />}
-                  label="Move Up"
-                  title="Move forward one layer"
-                  disabled={!canSingleArrange}
-                  onClick={() => onReorderSelected('forward')}
-                />
-              </div>
-              <div className="flex flex-col justify-center gap-1">
-                <SmallRibbonButton
-                  icon={<ArrowDown className="w-3.5 h-3.5" />}
-                  label="Move Down"
-                  title="Move backward one layer"
-                  disabled={!canSingleArrange}
-                  onClick={() => onReorderSelected('backward')}
-                />
-                <SmallRibbonButton
-                  icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
-                  label="Send to Bottom"
-                  title="Send to bottom layer (above PDF page)"
-                  disabled={!canSingleArrange}
-                  onClick={() => onReorderSelected('back')}
-                />
+              <div data-search-target="ribbon-layer-order" className="flex items-center gap-1">
+                <div className="flex flex-col justify-center gap-1">
+                  <SmallRibbonButton
+                    icon={<ArrowUpToLine className="w-3.5 h-3.5" />}
+                    label="Bring to Front"
+                    title="Bring selected to top layer"
+                    searchTarget="ribbon-layer-front"
+                    disabled={!canSingleArrange}
+                    onClick={() => onReorderSelected('front')}
+                  />
+                  <SmallRibbonButton
+                    icon={<ArrowUp className="w-3.5 h-3.5" />}
+                    label="Move Up"
+                    title="Move forward one layer"
+                    disabled={!canSingleArrange}
+                    onClick={() => onReorderSelected('forward')}
+                  />
+                </div>
+                <div className="flex flex-col justify-center gap-1">
+                  <SmallRibbonButton
+                    icon={<ArrowDown className="w-3.5 h-3.5" />}
+                    label="Move Down"
+                    title="Move backward one layer"
+                    disabled={!canSingleArrange}
+                    onClick={() => onReorderSelected('backward')}
+                  />
+                  <SmallRibbonButton
+                    icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
+                    label="Send to Bottom"
+                    title="Send to bottom layer (above PDF page)"
+                    searchTarget="ribbon-layer-bottom"
+                    disabled={!canSingleArrange}
+                    onClick={() => onReorderSelected('back')}
+                  />
+                </div>
               </div>
             </RibbonGroup>
 
@@ -10591,6 +10613,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 icon={<ListOrdered className="w-[18px] h-[18px]" />}
                 label="Tab Order"
                 title="Open Tab Order tool and controls in Tool Format — click a field or drag a box to number fields"
+                searchTarget="ribbon-form-tab-order"
                 active={tabOrderToolActive}
                 disabled={isBusy}
                 onClick={() => onToggleTabOrderTool?.()}
@@ -10602,6 +10625,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               <div ref={fieldColorRef} className="relative">
                 <button
                   type="button"
+                  data-search-target="ribbon-form-field-color"
                   title="Global temporary color for all form fields (applies to both HezPDF and imported PDF form fields; temporary display only and not printed or saved when flattened)"
                   onClick={(e) => {
                     setFieldColorPos(computeFixedPos(e.currentTarget, 224));
@@ -10718,6 +10742,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               title="Choose what double-clicking a form field does in Create Form mode (Alt+Click always performs the opposite action)"
             >
               <div
+                data-search-target="ribbon-form-double-click"
                 role="radiogroup"
                 aria-label="Double-Click behavior in Create Form mode"
                 className="flex flex-col justify-center gap-[2px] h-[62px] px-0.5"
@@ -10783,6 +10808,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               isLast
             >
               <div
+                data-search-target="ribbon-form-non-form-lock"
                 role="radiogroup"
                 aria-label="Controls how non-form annotations like text, shapes, and highlights behave while editing form fields"
                 className="flex flex-col justify-center gap-[2px] h-[62px] px-0.5"

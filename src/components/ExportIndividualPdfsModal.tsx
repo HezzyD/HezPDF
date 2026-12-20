@@ -56,6 +56,10 @@ export interface ExportIndividualPdfsModalProps {
   pageQueues: PageQueue[];
   activePageQueueId: string | null;
   initialCustomRange?: string;
+  revealSectionRequest?: {
+    section: 'per-group' | 'trade-naming' | 'base-name' | 'filler-words' | 'include-markups';
+    nonce: number;
+  } | null;
   onJumpToPage?: (pageNumber: number) => void;
   onClose: () => void;
   onExport: (params: {
@@ -107,6 +111,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
   pageQueues,
   activePageQueueId,
   initialCustomRange,
+  revealSectionRequest,
   onJumpToPage,
   onClose,
   onExport,
@@ -251,6 +256,25 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
     }
     setViewportSize({ w: window.innerWidth, h: window.innerHeight });
   }, [open, isBlueprintMode, initialCustomRange]);
+
+  const lastHandledRevealNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!open || !revealSectionRequest) return;
+    if (revealSectionRequest.nonce <= lastHandledRevealNonceRef.current) return;
+    lastHandledRevealNonceRef.current = revealSectionRequest.nonce;
+    if (revealSectionRequest.section === 'per-group') {
+      setOutputMode('per-group');
+      setScopeMode('custom');
+    } else if (revealSectionRequest.section === 'trade-naming') {
+      setOutputMode('per-page');
+      if (isBlueprintMode) setNamingMode('sheet-number');
+    } else if (revealSectionRequest.section === 'filler-words') {
+      setNamingMode('smart');
+      setFillerEditorOpen(true);
+    } else if (revealSectionRequest.section === 'base-name') {
+      setNamingMode('smart');
+    }
+  }, [open, revealSectionRequest, isBlueprintMode]);
 
   // Track viewport size on window resize (position anchor memory is managed by useUiPanelSnap)
   useEffect(() => {
@@ -988,6 +1012,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
                 </div>
               ) : (
                 <div
+                  data-search-target="export-individual-group-range"
                   className={`px-3 py-2.5 rounded-lg border space-y-2 ${
                     hasHardValidationErrors
                       ? 'border-red-400 bg-red-50/30'
@@ -1257,6 +1282,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
 
                   <button
                     type="button"
+                    data-search-target="export-individual-trade-naming"
                     disabled={isExporting}
                     onClick={() => setNamingMode('sheet-number')}
                     className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer space-y-1.5 ${
@@ -1368,7 +1394,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
 
                   {/* Compact Inline Base Name Editor */}
                   {!editingBaseName ? (
-                    <div className="flex items-center gap-1.5 pt-1.5 border-t border-slate-200/80 text-[11px] min-w-0">
+                    <div data-search-target="export-individual-base-name" className="flex items-center gap-1.5 pt-1.5 border-t border-slate-200/80 text-[11px] min-w-0">
                       <span className="text-slate-500 shrink-0">Base name:</span>
                       <span
                         title={effectiveDisplayBaseName}
@@ -1444,7 +1470,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
                   )}
 
                   {fillerEditorOpen && (
-                    <div className="pt-2 border-t border-slate-200/90 space-y-1.5">
+                    <div data-search-target="export-individual-filler-words" className="pt-2 border-t border-slate-200/90 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[10px] font-medium text-slate-600">
                           Words stripped from base name (comma-separated):
@@ -1480,7 +1506,7 @@ export const ExportIndividualPdfsModal: React.FC<ExportIndividualPdfsModalProps>
             </div>
 
             {/* Section 3: Markups */}
-            <div className="p-3 rounded-lg border border-slate-200 bg-slate-50/70">
+            <div data-search-target="export-individual-include-markups" className="p-3 rounded-lg border border-slate-200 bg-slate-50/70">
               <label className="flex items-start gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"

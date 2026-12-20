@@ -33,7 +33,13 @@ import {
 } from 'lucide-react';
 import type { MeasureSettings, OcrResultBlock, PageQueue, PdfAnnotation } from '../types/pdf';
 import type { BlueprintSheetMeta } from '../utils/blueprintSheetIndex';
-import { dirnameFromPath, getDesktopBridge } from '../utils/desktopBridge';
+import { getDesktopBridge } from '../utils/desktopBridge';
+import {
+  type FolderCrumb,
+  buildFolderCrumbs,
+  dirnameFromPath,
+  joinFolderAndFile,
+} from '../utils/pathDisplay';
 import {
   type CompressStandaloneImageResult,
   type PdfCompressionLevel,
@@ -165,6 +171,7 @@ export interface EmailCompressModalProps {
   ) => Promise<boolean>;
   onEnsureTabBytesSynced?: (tabId: string | null) => Promise<Uint8Array | null>;
   pageCacheBudgetMb?: number;
+  initialViewRequest?: { view: 'step2' | 'all-settings'; nonce: number } | null;
   onClose: () => void;
   onToast?: (message: string) => void;
 }
@@ -239,11 +246,6 @@ interface StagedEmailFile {
   isLossyCompressed: boolean;
   bytes?: Uint8Array | null;
   browserFile?: File;
-}
-
-interface FolderCrumb {
-  label: string;
-  fullPath: string;
 }
 
 interface AggregatedSpecs {
@@ -341,95 +343,6 @@ function getAttachmentContentSig(att: ConfiguredAttachment): string {
 function normalizePathForCompare(p?: string | null): string {
   if (!p) return '';
   return p.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
-}
-
-function joinFolderAndFile(folder: string, fileName: string): string {
-  const cleanFolder = folder.trim();
-  if (!cleanFolder) return fileName;
-  const usesBackslash = cleanFolder.includes('\\') || /^[a-zA-Z]:/.test(cleanFolder);
-  const sep = usesBackslash ? '\\' : '/';
-  const trimmed = cleanFolder.replace(/[\\/]+$/, '');
-  if (/^[a-zA-Z]:$/.test(trimmed)) {
-    return `${trimmed}\\${fileName}`;
-  }
-  return `${trimmed}${sep}${fileName}`;
-}
-
-/**
- * Parses a directory path into clickable folder crumbs.
- * - If under `Users\<username>\` (case-insensitive), strips everything through `<username>\`
- *   so users see e.g. `Downloads` › `Invoices`.
- * - Otherwise (power-user drive/network paths), shows full path from drive/network root up.
- */
-function buildFolderCrumbs(dirPath?: string | null): FolderCrumb[] {
-  if (!dirPath || !dirPath.trim()) return [];
-  const raw = dirPath.trim();
-  const usesBackslash = raw.includes('\\') || /^[a-zA-Z]:/.test(raw);
-  const sep = usesBackslash ? '\\' : '/';
-
-  // Check Users\<username>\ (case-insensitive)
-  const usersMatch = raw.match(/^((?:[a-zA-Z]:)?[\\/]*users[\\/]+[^\\/]+)(?:[\\/]+(.*))?$/i);
-  if (usersMatch) {
-    const userRoot = usersMatch[1].replace(/[\\/]+$/, '');
-    const rest = (usersMatch[2] || '').replace(/^[\\/]+|[\\/]+$/g, '');
-    if (!rest) {
-      const parts = userRoot.split(/[\\/]+/).filter(Boolean);
-      const userName = parts[parts.length - 1] || userRoot;
-      return [{ label: userName, fullPath: userRoot }];
-    }
-    const segments = rest.split(/[\\/]+/).filter(Boolean);
-    const crumbs: FolderCrumb[] = [];
-    let acc = userRoot;
-    for (const seg of segments) {
-      acc = `${acc}${sep}${seg}`;
-      crumbs.push({ label: seg, fullPath: acc });
-    }
-    return crumbs;
-  }
-
-  // UNC network path: \\Server\Share\Folder
-  if (raw.startsWith('\\\\')) {
-    const segments = raw.slice(2).split(/\\+/).filter(Boolean);
-    if (segments.length === 0) return [];
-    const crumbs: FolderCrumb[] = [];
-    let acc = `\\\\${segments[0]}`;
-    crumbs.push({ label: `\\\\${segments[0]}`, fullPath: acc });
-    for (let i = 1; i < segments.length; i++) {
-      acc = `${acc}\\${segments[i]}`;
-      crumbs.push({ label: segments[i], fullPath: acc });
-    }
-    return crumbs;
-  }
-
-  // Windows drive path: D:\Projects\2026
-  const driveMatch = raw.match(/^([a-zA-Z]:)(?:[\\/]+(.*))?$/);
-  if (driveMatch) {
-    const drive = driveMatch[1];
-    const rest = (driveMatch[2] || '').replace(/^[\\/]+|[\\/]+$/g, '');
-    const crumbs: FolderCrumb[] = [{ label: drive, fullPath: `${drive}\\` }];
-    if (!rest) return crumbs;
-    const segments = rest.split(/[\\/]+/).filter(Boolean);
-    let acc = drive;
-    for (const seg of segments) {
-      acc = `${acc}\\${seg}`;
-      crumbs.push({ label: seg, fullPath: acc });
-    }
-    return crumbs;
-  }
-
-  // POSIX path: /Users/... or /mnt/data/...
-  const isAbsPosix = raw.startsWith('/');
-  const segments = raw.split('/').filter(Boolean);
-  if (segments.length === 0) {
-    return isAbsPosix ? [{ label: '/', fullPath: '/' }] : [];
-  }
-  const crumbs: FolderCrumb[] = [];
-  let acc = isAbsPosix ? '' : '';
-  for (let i = 0; i < segments.length; i++) {
-    acc = isAbsPosix ? `${acc}/${segments[i]}` : i === 0 ? segments[i] : `${acc}/${segments[i]}`;
-    crumbs.push({ label: segments[i], fullPath: acc });
-  }
-  return crumbs;
 }
 
 /**
@@ -771,6 +684,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   onSaveCompressedCopy,
   onEnsureTabBytesSynced,
   pageCacheBudgetMb = 512,
+  initialViewRequest = null,
   onClose,
   onToast,
 }) => {
@@ -874,6 +788,19 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
   // Wizard step + All Settings toggle
   const [step, setStep] = useState<WizardStep>(primaryEntryStep);
   const [showAllSettings, setShowAllSettings] = useState<boolean>(false);
+  const lastHandledViewNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isVisible || !initialViewRequest) return;
+    if (initialViewRequest.nonce <= lastHandledViewNonceRef.current) return;
+    lastHandledViewNonceRef.current = initialViewRequest.nonce;
+    if (initialViewRequest.view === 'all-settings') {
+      setShowAllSettings(true);
+    } else if (initialViewRequest.view === 'step2') {
+      setShowAllSettings(false);
+      setStep(2);
+    }
+  }, [isVisible, initialViewRequest]);
 
   // Active target for Steps 1 & 2: either primary doc or an extra open tab being added/edited from Step 3
   const [pendingTabQueue, setPendingTabQueue] = useState<TargetDocDescriptor[]>([]);
@@ -4998,7 +4925,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         </div>
 
         {/* Step 2 Summary */}
-        <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+        <div data-search-target="email-compress-all-filename" className="rounded-lg border border-slate-200 p-3 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-900">2. Name, Location &amp; Save</span>
             <button
@@ -5093,7 +5020,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
         </div>
 
         {/* Step 4 Summary */}
-        <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+        <div data-search-target="email-compress-all-compression" className="rounded-lg border border-slate-200 p-3 space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-900">4. Compression</span>
             <span className="text-[11px] font-mono tabular-nums text-slate-500">
@@ -5137,6 +5064,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
             </button>
             <button
               type="button"
+              data-search-target="email-compress-all-grayscale"
               disabled={!compressionRelevant || !grayscaleCompatible}
               onClick={() => handleSelectStrongColorAnswer(strongKeepColor === false ? true : false)}
               className={`px-2.5 py-1.5 rounded border text-left ${
@@ -5652,7 +5580,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                       )}
 
                       {/* Inline Editable Filename */}
-                      <div className="space-y-1">
+                      <div data-search-target="email-compress-filename" className="space-y-1">
                         <div>
                           <label
                             htmlFor={`hez-email-filename-${activeTabId}`}
@@ -5723,7 +5651,7 @@ export const EmailCompressModal: React.FC<EmailCompressModalProps> = ({
                       )}
 
                       {/* Folder Crumbs */}
-                      <div className="space-y-2">
+                      <div data-search-target="email-compress-folder" className="space-y-2">
                         <div>
                           <span className="block text-xs font-semibold text-slate-700">
                             Save Folder

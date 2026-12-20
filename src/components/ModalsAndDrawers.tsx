@@ -5856,7 +5856,10 @@ export const SnapSettingsModal: React.FC<{
 
                     {/* GPU / VRAM Pool Sub-Section */}
                     {gpu && (
-                      <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                      <div
+                        data-search-target="settings-gpu-vram-pool"
+                        className="pt-2 border-t border-slate-200 space-y-1.5"
+                      >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="text-[11px] font-semibold text-slate-800">
@@ -5978,7 +5981,10 @@ export const SnapSettingsModal: React.FC<{
           </div>
 
           {/* Live Import & Zoom/Pan Tile Timing Diagnostics */}
-          <div className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5">
+          <div
+            data-search-target="settings-live-diagnostics"
+            className="p-3 rounded-md border border-slate-200 bg-white space-y-2.5"
+          >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
                 <Timer className="w-3.5 h-3.5 text-blue-600 shrink-0" />
@@ -9955,7 +9961,10 @@ export const SavedTextListModal: React.FC<{
       ) : (
         <div className="space-y-3">
           <div className="flex items-start justify-between gap-3">
-            <p className="text-[11px] text-slate-600">
+            <p
+              data-search-target={entries.length === 0 ? 'saved-text-allow-split' : undefined}
+              className="text-[11px] text-slate-600"
+            >
               Sort, show/hide, edit, or delete saved text snippets, Today&rsquo;s Date, auto-updating dates, static dates, and structured addresses. Enable{' '}
               <span className="font-semibold text-slate-800">Allow splitting</span> to hover and paste individual units or chunks.
             </p>
@@ -10135,7 +10144,10 @@ export const SavedTextListModal: React.FC<{
                               <span>Visible in list</span>
                             </label>
 
-                            <label className="flex items-center gap-1.5 cursor-pointer select-none text-slate-700">
+                            <label
+                              data-search-target={idx === 0 ? 'saved-text-allow-split' : undefined}
+                              className="flex items-center gap-1.5 cursor-pointer select-none text-slate-700"
+                            >
                               <input
                                 type="checkbox"
                                 checked={entry.allowSplitting}
@@ -10179,6 +10191,7 @@ export const SavedTextListModal: React.FC<{
               </button>
               <button
                 type="button"
+                data-search-target="saved-text-date-rules"
                 onClick={openAddDateModal}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
               >
@@ -10195,6 +10208,7 @@ export const SavedTextListModal: React.FC<{
               </button>
               <button
                 type="button"
+                data-search-target="saved-text-export-import"
                 onClick={() => setImportExportOpen(true)}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-950 border border-slate-300 rounded-md hover:bg-slate-50"
               >
@@ -12036,7 +12050,10 @@ export const AdjustSnapModal: React.FC<{
         </div>
 
         {/* SECTION 1: TEXT UNDERSCORES */}
-        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+        <div
+          data-search-target="snap-offset-underscores"
+          className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
+        >
           <div className="flex items-start justify-between gap-3">
             <div>
               <h4 className="text-xs font-semibold text-slate-800">1. Text Underscores</h4>
@@ -12208,7 +12225,10 @@ export const AdjustSnapModal: React.FC<{
         </div>
 
         {/* SECTION 2: VECTOR LINES */}
-        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+        <div
+          data-search-target="snap-offset-vectors"
+          className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
+        >
           <div className="flex items-start justify-between gap-3">
             <div>
               <h4 className="text-xs font-semibold text-slate-800">2. Vector Lines</h4>
@@ -12382,7 +12402,10 @@ export const AdjustSnapModal: React.FC<{
 
         {/* SECTION 3: SMART ALIGNMENT TAB SIZE (Typewriter Tab Only) */}
         {selectedTarget === 'typewriter' && (
-          <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+          <div
+            data-search-target="snap-offset-tab-size"
+            className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <h4 className="text-xs font-semibold text-slate-800">
@@ -16122,7 +16145,7 @@ export const BorderlessCheckboxOversizeModal: React.FC<{
         </div>
 
         {/* Slider + Numeric Input */}
-        <div className="space-y-1.5">
+        <div data-search-target="borderless-oversize-slider" className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-slate-700">Oversize Percentage</span>
             <span className="flex items-center gap-1">
