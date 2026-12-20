@@ -18823,15 +18823,14 @@ export default function App() {
       },
       {
         id: 'view-toggle-reading-mode',
-        title: isReadingMode ? 'Exit Reading Mode (Pin Ribbon)' : 'Enter Reading Mode',
+        title: isReadingMode ? 'Pin Ribbon' : 'Unpin Ribbon',
         category: 'View',
-        location: 'Ribbon Bottom-Right Seam → Reading Mode',
+        location: 'Ribbon Bottom-Right Seam → Unpin Ribbon',
         disabledReason: docDisabledReason,
         keywords: [
-          'toggle reading mode',
-          'enter reading mode',
-          'exit reading mode',
+          'unpin ribbon',
           'pin ribbon',
+          'toggle ribbon pin',
           'reading mode',
           'collapse ribbon',
           'hide tabs',
@@ -18840,7 +18839,7 @@ export default function App() {
           'book',
         ],
         locate: !isReadingMode
-          ? locateRibbonTarget('ribbon-reading-mode', { label: 'Enter Reading Mode' })
+          ? locateRibbonTarget('ribbon-reading-mode', { label: 'Unpin ribbon' })
           : undefined,
         run: requireDoc(() => {
           handleToggleReadingMode();
