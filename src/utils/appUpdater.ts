@@ -25,6 +25,7 @@ interface TauriUpdateHandle {
   body?: string;
   download: (onEvent?: (event: unknown) => void) => Promise<void>;
   install: (options?: { restartAfterInstall?: boolean }) => Promise<void>;
+  downloadAndInstall?: (onEvent?: (event: unknown) => void) => Promise<void>;
   close?: () => Promise<void>;
 }
 
@@ -45,6 +46,9 @@ interface TauriGlobalLike {
   };
   process?: {
     relaunch?: () => Promise<void>;
+  };
+  window?: {
+    getCurrentWindow?: () => { hide?: () => Promise<void> };
   };
   webviewWindow?: {
     getAllWebviewWindows?: () => Promise<unknown[]>;
@@ -268,6 +272,43 @@ export async function isLastTauriWindow(fallbackIsLastWindow?: boolean): Promise
   return Boolean(fallbackIsLastWindow);
 }
 
+export async function hideCurrentTauriWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+
+  try {
+    const winPkg = '@tauri-apps/api/window';
+    const winMod = await runtimeDynamicImport<{
+      getCurrentWindow?: () => { hide?: () => Promise<void> };
+    }>(winPkg);
+    const currentWin = winMod?.getCurrentWindow?.();
+    if (typeof currentWin?.hide === 'function') {
+      await currentWin.hide();
+      return;
+    }
+  } catch {
+    // fall through to global / IPC fallback
+  }
+
+  try {
+    const currentWin = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (typeof currentWin?.hide === 'function') {
+      await currentWin.hide();
+      return;
+    }
+  } catch {
+    // fall through to IPC fallback
+  }
+
+  try {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke === 'function') {
+      await invoke('plugin:window|hide');
+    }
+  } catch {
+    // never throw or block exit if unavailable
+  }
+}
+
 // Module-level staged update state
 let updateState: AppUpdateState = {
   isTauri: isTauriRuntime(),
@@ -318,6 +359,20 @@ export function subscribeAppUpdateState(listener: UpdateListener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export function resetTransientAppUpdateStatus(): void {
+  if (updateState.status === 'up-to-date' || updateState.status === 'error') {
+    emitState({
+      status: 'idle',
+      errorMessage: null,
+      recheckMessage: null,
+    });
+  } else if (updateState.recheckMessage) {
+    emitState({
+      recheckMessage: null,
+    });
+  }
 }
 
 export async function refreshCurrentAppVersion(): Promise<string | null> {
@@ -549,6 +604,91 @@ export async function installStagedUpdateOnExit(): Promise<boolean> {
     return true;
   } catch {
     // Never interrupt or block window exit if background install encounters an error
+    isInstalling = false;
+    return false;
+  }
+}
+
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+    timerId = setTimeout(() => {
+      timerId = null;
+      resolve({ timedOut: true });
+    }, Math.max(0, timeoutMs));
+  });
+
+  try {
+    const guarded = promise.then((value) => ({ timedOut: false as const, value }));
+    return await Promise.race([guarded, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
+export async function checkAndInstallUpdateOnExit(options?: {
+  checkTimeoutMs?: number;
+  installTimeoutMs?: number;
+}): Promise<boolean> {
+  if (!isTauriRuntime() || isInstalling) {
+    return false;
+  }
+
+  if (stagedUpdate) {
+    return installStagedUpdateOnExit();
+  }
+
+  const checkTimeoutMs = options?.checkTimeoutMs ?? 6_000;
+  const installTimeoutMs = options?.installTimeoutMs ?? 60_000;
+
+  let update: TauriUpdateHandle | null = null;
+  try {
+    const checkResult = await raceWithTimeout(checkForTauriUpdate(), checkTimeoutMs);
+    if (checkResult.timedOut || !checkResult.value) {
+      return false;
+    }
+    update = checkResult.value;
+  } catch {
+    return false;
+  }
+
+  if (isInstalling) {
+    return false;
+  }
+  isInstalling = true;
+
+  try {
+    const installResult = await raceWithTimeout(
+      (async () => {
+        if (typeof update.download === 'function' && typeof update.install === 'function') {
+          await update.download();
+          try {
+            await update.install({ restartAfterInstall: false });
+          } catch {
+            await update.install();
+          }
+          return true;
+        }
+        if (typeof update.downloadAndInstall === 'function') {
+          await update.downloadAndInstall();
+          return true;
+        }
+        return false;
+      })(),
+      installTimeoutMs
+    );
+
+    if (installResult.timedOut || !installResult.value) {
+      isInstalling = false;
+      return false;
+    }
+    return true;
+  } catch {
     isInstalling = false;
     return false;
   }
