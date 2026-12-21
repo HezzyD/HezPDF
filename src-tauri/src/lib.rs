@@ -1457,7 +1457,7 @@ const TITLEBAR_SCRIPT: &str = r#"
         position: fixed;
         top: 0;
         right: 0;
-        height: 44px;
+        height: 32px;
         display: flex;
         align-items: stretch;
         z-index: 2147483647;
@@ -1466,7 +1466,7 @@ const TITLEBAR_SCRIPT: &str = r#"
       }
       .hezpdf-win-btn {
         width: 46px;
-        height: 44px;
+        height: 32px;
         border: none;
         background: transparent;
         color: #e2e8f0;
