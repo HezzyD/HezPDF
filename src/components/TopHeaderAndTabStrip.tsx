@@ -658,7 +658,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
           openTabContextMenuAt(e, null, null);
         }}
         style={{ zIndex: TOOLBAR_TIER_Z.HEADER }}
-        className="relative h-[36px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 border-b border-slate-800"
+        className="relative h-[32px] px-2 bg-slate-900 text-white flex items-stretch justify-between gap-1.5 shrink-0 after:content-[''] after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-slate-800 after:z-0"
       >
         {/* Far-Left Compact Quick Access Toolbar (Save through Print) */}
         <div ref={quickAccessRef} className="flex items-center gap-0.5 shrink-0">
@@ -800,9 +800,9 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
               onClick={() => void handleOpenNewBlankWindow()}
               title="New Blank Window"
               aria-label="New Blank Window"
-              className="group h-full pt-1 flex items-end w-[26px] shrink-0 cursor-pointer"
+              className="group h-full pt-[3px] flex items-end w-[26px] shrink-0 cursor-pointer"
             >
-              <span className="flex items-center justify-center w-full h-[28px] mb-[2px] p-0.5 bg-slate-900/90 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
+              <span className="flex items-center justify-center w-full h-[26px] mb-[3px] p-0.5 bg-slate-900/90 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
                 <SquarePlus className="w-[17px] h-[17px]" />
               </span>
             </button>
@@ -905,7 +905,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                       handleSwitchDocTab(tab.id);
                     }
                   }}
-                  className={`relative group h-full pt-1 flex items-end select-none shrink-0 ${
+                  className={`relative group h-full pt-[3px] flex items-end select-none shrink-0 ${
                     isDraggingThis
                       ? isDetachingThis
                         ? 'z-30 cursor-grabbing opacity-45'
@@ -938,8 +938,8 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                           ? 'bg-slate-50 text-slate-900 font-semibold border-x border-slate-300/40 border-t-2 border-t-red-500'
                           : 'bg-slate-50 text-slate-900 font-semibold border-t border-x border-slate-300/40'
                         : isOpenElsewhere
-                        ? 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-white border-x border-slate-700/80 border-t-2 border-t-red-500'
-                        : 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-white border-t border-x border-slate-700/80'
+                        ? 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-white border-x border-slate-700/80 border-t-2 border-t-red-500 border-b border-b-slate-800'
+                        : 'bg-slate-800 text-slate-300 group-hover:bg-slate-700 group-hover:text-white border-t border-x border-slate-700/80 border-b border-b-slate-800'
                     }`}
                   >
                   {isMicroTab ? (
@@ -1495,9 +1495,9 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                 onClick={handleCreateEmptyTab}
                 title="New Tab"
                 aria-label="New Tab"
-                className="group h-full pt-1 flex items-end w-[26px] shrink-0 cursor-pointer"
+                className="group h-full pt-[3px] flex items-end w-[26px] shrink-0 cursor-pointer"
               >
-                <span className="flex items-center justify-center w-full h-[28px] mb-[2px] p-0.5 bg-slate-900 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
+                <span className="flex items-center justify-center w-full h-[26px] mb-[3px] p-0.5 bg-slate-900 text-slate-300 group-hover:text-white group-hover:bg-slate-800 rounded transition-colors">
                   <Plus className="w-4 h-4" />
                 </span>
               </button>
@@ -1683,7 +1683,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
         {() => (
           <div
             style={{ zIndex: OVERLAY_TIER_Z.TOAST + 100 }}
-            className="fixed inset-x-0 top-[36px] bottom-0 bg-white/75 backdrop-blur-[2px] flex items-center justify-center pointer-events-none select-none"
+            className="fixed inset-x-0 top-[32px] bottom-0 bg-white/75 backdrop-blur-[2px] flex items-center justify-center pointer-events-none select-none"
           >
             <div className="px-5 py-3.5 rounded-xl bg-white/95 border border-slate-200/90 shadow-lg ring-1 ring-slate-900/5 text-center space-y-1">
               <div className="text-sm font-semibold text-slate-800">

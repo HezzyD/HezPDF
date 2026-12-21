@@ -16346,8 +16346,8 @@ export default function App() {
     };
 
     const getHeaderHeight = () => {
-      const h = readingHeaderRef.current?.getBoundingClientRect().height ?? 36;
-      return h > 0 ? h : 36;
+      const h = readingHeaderRef.current?.getBoundingClientRect().height ?? 32;
+      return h > 0 ? h : 32;
     };
 
     const handlePointerMove = (e: PointerEvent) => {
@@ -16433,7 +16433,7 @@ export default function App() {
       }
       setIsReadingHeaderRevealed(true);
     } else if (isReadingHeaderRevealedRef.current && document.hasFocus()) {
-      const headerHeight = readingHeaderRef.current?.getBoundingClientRect().height || 36;
+      const headerHeight = readingHeaderRef.current?.getBoundingClientRect().height || 32;
       if (readingLastPointerYRef.current > headerHeight + 4) {
         if (readingHeaderHideTimerRef.current !== null) {
           window.clearTimeout(readingHeaderHideTimerRef.current);
@@ -19437,7 +19437,7 @@ export default function App() {
         style={
           isReadingModeActive
             ? {
-                top: isReadingHeaderRevealed ? 36 : 0,
+                top: isReadingHeaderRevealed ? 32 : 0,
                 zIndex: TOOLBAR_TIER_Z.RIBBON + 10,
               }
             : undefined
