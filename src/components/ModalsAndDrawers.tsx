@@ -2228,6 +2228,26 @@ export const SearchHighlightBar: React.FC<{
   const isSearchInFlight =
     hasActiveQuery &&
     (Boolean(isSearching) || Boolean(searchIndexProgress && !searchIndexProgress.done));
+  const inFlightStatusLabel =
+    isIndexingIncomplete && searchIndexProgress
+      ? `Indexing ${searchIndexProgress.indexedPages}/${searchIndexProgress.totalPages}…`
+      : 'Searching…';
+
+  const [showSlowSearchPill, setShowSlowSearchPill] = useState(false);
+
+  useEffect(() => {
+    if (!isSearchInFlight) {
+      setShowSlowSearchPill(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowSlowSearchPill(true);
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      setShowSlowSearchPill(false);
+    };
+  }, [isSearchInFlight]);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -2425,15 +2445,12 @@ export const SearchHighlightBar: React.FC<{
           <div ref={dropdownWrapRef} className="relative">
             {isSearchInFlight ? (
               <div
+                title={inFlightStatusLabel}
+                aria-label={inFlightStatusLabel}
                 aria-live="polite"
-                className="flex items-center justify-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-slate-600 whitespace-nowrap select-none"
+                className="flex items-center justify-center px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums min-w-[46px] text-slate-600 select-none"
               >
                 <Loader2 className="w-3 h-3 animate-spin text-blue-600 shrink-0" />
-                <span>
-                  {isIndexingIncomplete && searchIndexProgress
-                    ? `Indexing ${searchIndexProgress.indexedPages}/${searchIndexProgress.totalPages}…`
-                    : 'Searching…'}
-                </span>
               </div>
             ) : (
               <button
@@ -2613,6 +2630,17 @@ export const SearchHighlightBar: React.FC<{
                 )}%`,
               }}
             />
+          </div>
+        )}
+
+        {/* Delayed out-of-flow status sub-pill underneath the right edge */}
+        {isSearchInFlight && showSlowSearchPill && !pagesDropdownOpen && (
+          <div
+            aria-hidden="true"
+            className="absolute top-full right-0 mt-1 pointer-events-none select-none z-40 flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white border border-slate-200/90 shadow-md text-[11px] font-mono tabular-nums text-slate-600 whitespace-nowrap"
+          >
+            <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 shrink-0" />
+            <span>{inFlightStatusLabel}</span>
           </div>
         )}
       </div>
@@ -4572,52 +4600,79 @@ export const SnapSettingsModal: React.FC<{
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
               Appearance
             </div>
-            <div
-              data-search-target="settings-appearance"
-              className="p-3 rounded-md border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900">Theme</div>
-                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                  Choose light, dark, or match your system appearance across all windows.
+            <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
+              <div
+                data-search-target="settings-appearance"
+                className="pb-3 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">Theme</div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Choose light, dark, or match your system appearance across all windows.
+                  </div>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="Theme"
+                  className="inline-flex items-center p-0.5 rounded-md bg-slate-200/80 border border-slate-300/70 shrink-0"
+                >
+                  {(
+                    [
+                      { id: 'light', label: 'Light' },
+                      { id: 'dark', label: 'Dark' },
+                      { id: 'system', label: 'System' },
+                    ] as const
+                  ).map((opt) => {
+                    const currentMode = generalSettings.themeMode ?? 'system';
+                    const isSelected = currentMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() =>
+                          onChangeGeneralSettings?.({
+                            ...generalSettings,
+                            themeMode: opt.id,
+                          })
+                        }
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-              <div
-                role="radiogroup"
-                aria-label="Theme"
-                className="inline-flex items-center p-0.5 rounded-md bg-slate-200/80 border border-slate-300/70 shrink-0"
-              >
-                {(
-                  [
-                    { id: 'light', label: 'Light' },
-                    { id: 'dark', label: 'Dark' },
-                    { id: 'system', label: 'System' },
-                  ] as const
-                ).map((opt) => {
-                  const currentMode = generalSettings.themeMode ?? 'system';
-                  const isSelected = currentMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={isSelected}
-                      onClick={() =>
-                        onChangeGeneralSettings?.({
-                          ...generalSettings,
-                          themeMode: opt.id,
-                        })
-                      }
-                      className={`px-2.5 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
+
+              <div data-search-target="settings-reveal-text-selection" className="pt-3">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(generalSettings.revealTextLayerOnSelection)}
+                    onChange={(e) =>
+                      onChangeGeneralSettings?.({
+                        ...generalSettings,
+                        revealTextLayerOnSelection: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">
+                      Reveal text layer on selection
+                    </div>
+                    <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                      Show white overlay text while selecting PDF text (useful for verifying text
+                      and OCR alignment).
+                    </div>
+                  </div>
+                </label>
               </div>
             </div>
           </section>

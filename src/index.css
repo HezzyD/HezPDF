@@ -60,11 +60,13 @@
 .pdf-text-layer span::selection {
   background: rgba(37, 99, 235, 0.3);
   color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 .pdf-text-layer.highlight-mode span::selection {
   background: var(--hl-selection-bg, rgba(255, 237, 0, 0.55));
   color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 .pdf-text-layer.hand-mode {
@@ -140,6 +142,24 @@ html.dark body {
 html.dark ::selection {
   background-color: rgba(59, 130, 246, 0.42);
   color: #FFFFFF;
+}
+
+html.dark .pdf-text-layer span::selection {
+  background: rgba(37, 99, 235, 0.3);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+html.dark .pdf-text-layer.highlight-mode span::selection {
+  background: var(--hl-selection-bg, rgba(255, 237, 0, 0.55));
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+html.reveal-pdf-text-selection .pdf-text-layer:not(.highlight-mode) span::selection {
+  color: #FFFFFF;
+  -webkit-text-fill-color: #FFFFFF;
+  background: rgba(37, 99, 235, 0.45);
 }
 
 /* Custom Dark Scrollbars */

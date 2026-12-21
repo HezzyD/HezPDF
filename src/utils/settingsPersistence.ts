@@ -1353,6 +1353,7 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   blueprintCacheSortEnabled: false,
   blueprintCacheSortOrder: [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER],
   themeMode: 'system',
+  revealTextLayerOnSelection: false,
 };
 
 function sanitizeBlueprintCacheSortOrder(raw: unknown): string[] {
@@ -1450,6 +1451,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
       saved.themeMode === 'light' || saved.themeMode === 'dark' || saved.themeMode === 'system'
         ? saved.themeMode
         : 'system',
+    revealTextLayerOnSelection:
+      typeof saved.revealTextLayerOnSelection === 'boolean'
+        ? saved.revealTextLayerOnSelection
+        : DEFAULT_GENERAL_APP_SETTINGS.revealTextLayerOnSelection,
   };
 }
 
