@@ -1352,6 +1352,7 @@ export const DEFAULT_GENERAL_APP_SETTINGS: GeneralAppSettings = {
   autoInstallUpdatesSilently: true,
   blueprintCacheSortEnabled: false,
   blueprintCacheSortOrder: [...DEFAULT_BLUEPRINT_CACHE_SORT_ORDER],
+  themeMode: 'system',
 };
 
 function sanitizeBlueprintCacheSortOrder(raw: unknown): string[] {
@@ -1445,6 +1446,10 @@ export function loadGeneralAppSettings(): GeneralAppSettings {
         ? saved.blueprintCacheSortEnabled
         : DEFAULT_GENERAL_APP_SETTINGS.blueprintCacheSortEnabled,
     blueprintCacheSortOrder: sanitizeBlueprintCacheSortOrder(saved.blueprintCacheSortOrder),
+    themeMode:
+      saved.themeMode === 'light' || saved.themeMode === 'dark' || saved.themeMode === 'system'
+        ? saved.themeMode
+        : 'system',
   };
 }
 

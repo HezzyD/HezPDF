@@ -2335,7 +2335,10 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                           className={`group flex items-center gap-2.5 p-1.5 rounded-lg border cursor-pointer transition-colors ${rowStateClass}`}
                         >
                           {/* Left: Compact 4:3 thumbnail (100x75) with 0ms L2 WebP bottom-right 4" x 3" crop */}
-                          <div className="w-[100px] h-[75px] shrink-0 overflow-hidden relative bg-white rounded border border-slate-200">
+                          <div
+                            data-pdf-paper="true"
+                            className="w-[100px] h-[75px] shrink-0 overflow-hidden relative bg-white rounded border border-slate-200"
+                          >
                             {l2Url && (
                               <img
                                 src={l2Url}
@@ -2865,6 +2868,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
                           {/* Top ~25% Thumbnail Crop */}
                           {hasPages ? (
                             <div
+                              data-pdf-paper="true"
                               style={{ aspectRatio: aspectRatioStr }}
                               className="w-full max-h-24 overflow-hidden rounded border border-slate-200 bg-white relative"
                             >
@@ -3115,6 +3119,7 @@ export const PagesFloatingPanel: React.FC<PagesFloatingPanelProps> = ({
 
                               {/* Top ~25% Thumbnail Crop + page range footer strip */}
                               <div
+                                data-pdf-paper="true"
                                 style={{ aspectRatio: topAspectRatioStr }}
                                 className="w-full max-h-24 overflow-hidden rounded border border-slate-200 bg-white relative"
                               >

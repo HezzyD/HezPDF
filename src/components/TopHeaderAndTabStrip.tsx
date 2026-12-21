@@ -1988,6 +1988,7 @@ export function TopHeaderAndTabStrip(props: TopHeaderAndTabStripProps) {
                         </span>
                         {card.image ? (
                           <img
+                            data-pdf-paper="true"
                             src={card.image.url}
                             alt={`${tab.fileName} — ${card.label}`}
                             draggable={false}

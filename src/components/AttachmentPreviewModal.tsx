@@ -330,6 +330,7 @@ const PreviewPdfPage: React.FC<PreviewPdfPageProps> = React.memo(
       <div
         ref={setRefs}
         data-preview-page={pageNumber}
+        data-pdf-paper="true"
         style={{ width: `${Math.max(1, Math.round(widthPx))}px`, height: `${Math.max(1, Math.round(heightPx))}px` }}
         className="relative bg-white shadow-md border border-slate-300/80 shrink-0 flex items-center justify-center overflow-hidden"
       >

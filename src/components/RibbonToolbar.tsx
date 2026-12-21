@@ -3622,7 +3622,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       className="relative bg-white border-b border-slate-200 select-none shrink-0"
     >
       {/* Ribbon Category Tabs — Home, Tool Format, and Arrange / Align are ALWAYS visible */}
-      <div className="flex items-center justify-between px-1.5 h-8 bg-slate-50 border-b border-slate-200/80">
+      <div
+        data-hezpdf-ribbon-tab-row="true"
+        className="flex items-center justify-between px-1.5 h-8 bg-slate-50 border-b border-slate-200/80"
+      >
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -4787,7 +4790,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       </div>
 
       {/* Ribbon Groups Strip */}
-      <div className="relative bg-white">
+      <div data-hezpdf-ribbon-body="true" className="relative bg-white">
         {canScrollRibbonLeft && (
           <div className="pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-1 pr-4 bg-gradient-to-r from-white via-white/95 to-transparent">
             <button

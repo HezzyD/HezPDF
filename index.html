@@ -15,6 +15,32 @@
       href="https://fonts.googleapis.com/css2?family=Alex+Brush&family=Allura&family=Caveat:wght@500;600;700&family=Dancing+Script:wght@500;600;700&family=Great+Vibes&family=JetBrains+Mono:wght@400;500;600&family=Pacifico&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Sacramento&family=Satisfy&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('hezpdf.generalSettings.v1');
+          var mode = 'system';
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (
+              parsed &&
+              (parsed.themeMode === 'light' ||
+                parsed.themeMode === 'dark' ||
+                parsed.themeMode === 'system')
+            ) {
+              mode = parsed.themeMode;
+            }
+          }
+          var isDark =
+            mode === 'dark' ||
+            (mode === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.toggle('dark', isDark);
+          document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body class="bg-slate-100 text-slate-900 antialiased selection:bg-blue-200 selection:text-slate-900 overflow-hidden">
     <div id="root"></div>

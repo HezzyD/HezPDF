@@ -882,6 +882,7 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
           </div>
         ) : (
           <div
+            data-pdf-paper="true"
             style={{
               width: `${displayPaperW}px`,
               height: `${displayPaperH}px`,
@@ -2923,6 +2924,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                         hasDragged: false,
                       };
                     }}
+                    data-pdf-paper="true"
                     className={`relative bg-white shadow-2xl border border-slate-600 shrink-0 ${
                       panCursorClass || 'cursor-crosshair'
                     }`}

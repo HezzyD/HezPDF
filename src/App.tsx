@@ -1603,6 +1603,30 @@ export default function App() {
   }, [generalSettings.blueprintCacheSortEnabled, generalSettings.blueprintCacheSortOrder]);
 
   useEffect(() => {
+    const mode = generalSettings.themeMode ?? 'system';
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+
+    const applyTheme = () => {
+      const isDark = mode === 'dark' || (mode === 'system' && Boolean(mediaQuery?.matches));
+      document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+    };
+
+    applyTheme();
+
+    if (mode !== 'system' || !mediaQuery) return;
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', applyTheme);
+      return () => mediaQuery.removeEventListener('change', applyTheme);
+    }
+    mediaQuery.addListener(applyTheme);
+    return () => mediaQuery.removeListener(applyTheme);
+  }, [generalSettings.themeMode]);
+
+  useEffect(() => {
     pageRenderCache.registerExternalRamHooks({
       getStats: () => {
         const snapStats = getSnapCacheMemoryStats();

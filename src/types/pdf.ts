@@ -1306,6 +1306,7 @@ export interface GeneralAppSettings {
   autoInstallUpdatesSilently: boolean;
   blueprintCacheSortEnabled?: boolean;
   blueprintCacheSortOrder?: string[];
+  themeMode?: 'light' | 'dark' | 'system';
 }
 
 export interface BackgroundSanitizeProgress {
