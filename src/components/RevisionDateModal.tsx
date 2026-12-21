@@ -1689,6 +1689,7 @@ const RevisionDateStackPageItem: React.FC<RevisionDateStackPageItemProps> = Reac
 
     return (
       <div
+        data-pdf-paper="true"
         style={{
           position: 'absolute',
           left: pageLeftPx,
@@ -5755,6 +5756,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
               ) : (
                 <>
                   <div
+                    data-pdf-paper="true"
                     style={{
                       position: 'absolute',
                       left: pageLeftPx,

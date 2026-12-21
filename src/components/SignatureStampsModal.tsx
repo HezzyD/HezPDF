@@ -1834,7 +1834,10 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         </span>
 
                         {/* Preview Box */}
-                        <div className="w-24 h-11 rounded border border-slate-200 bg-white flex items-center justify-center p-1 shrink-0 overflow-hidden">
+                        <div
+                          data-pdf-paper="true"
+                          className="w-24 h-11 rounded border border-slate-200 bg-white flex items-center justify-center p-1 shrink-0 overflow-hidden"
+                        >
                           {itemSymDef ? (
                             <StampSymbolSvg
                               symbol={itemSymDef}
@@ -3507,6 +3510,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
 
               <canvas
                 ref={drawCanvasRef}
+                data-pdf-paper="true"
                 width={960}
                 height={320}
                 onPointerDown={handleDrawDown}
@@ -4167,6 +4171,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                   <div className="min-w-full min-h-full w-max h-max flex items-center justify-center p-2">
                     <div
                       ref={calStageRef}
+                      data-pdf-paper="true"
                       onPointerDown={handleCalPointerDown}
                       onPointerMove={handleCalPointerMove}
                       onPointerUp={handleCalPointerUp}

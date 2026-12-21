@@ -152,6 +152,7 @@ export const VirtualizedPagePlaceholder = React.memo<VirtualizedPagePlaceholderP
 
     return (
       <div
+        data-pdf-paper="true"
         style={{ width: widthPx, height: heightPx }}
         className="relative bg-white shadow-md border border-slate-300/80 overflow-hidden select-none flex items-center justify-center"
         aria-label={`Page ${pageNumber}`}

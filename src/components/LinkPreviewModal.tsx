@@ -1275,6 +1275,7 @@ const LinkPreviewPageItem: React.FC<LinkPreviewPageItemProps> = React.memo(
 
     return (
       <div
+        data-pdf-paper="true"
         style={{
           left: pageLeftPx,
           top: pageTopPx,

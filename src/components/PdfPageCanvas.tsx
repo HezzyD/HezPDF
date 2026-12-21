@@ -17264,6 +17264,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     <div
       ref={containerRef}
       data-page-number={pageNumber}
+      data-pdf-paper="true"
       className={`relative bg-white shadow-md select-none ${cursorClass}`}
       style={{
         width: `${widthPx}px`,

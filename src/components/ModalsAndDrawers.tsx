@@ -957,6 +957,7 @@ export const FillSignModal: React.FC<{
             </div>
             <canvas
               ref={canvasRef}
+              data-pdf-paper="true"
               width={460}
               height={150}
               onPointerDown={handlePointerDown}
@@ -988,6 +989,7 @@ export const FillSignModal: React.FC<{
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:border-blue-500"
             />
             <div
+              data-pdf-paper="true"
               className="h-24 border border-slate-200 rounded-md bg-slate-50 flex items-center justify-center px-4 italic text-3xl font-serif"
               style={{ color: penColor }}
             >
@@ -1017,7 +1019,12 @@ export const FillSignModal: React.FC<{
               >
                 <div className="text-[11px] text-slate-500 mb-1">{s.label}</div>
                 {s.imageDataUrl ? (
-                  <img src={s.imageDataUrl} alt={s.label} className="h-8 object-contain" />
+                  <img
+                    data-pdf-paper="true"
+                    src={s.imageDataUrl}
+                    alt={s.label}
+                    className="h-8 object-contain"
+                  />
                 ) : (
                   <div
                     className="inline-block px-2 py-0.5 border-2 rounded text-xs font-bold tracking-wider"
@@ -4560,9 +4567,64 @@ export const SnapSettingsModal: React.FC<{
           data-search-target="settings-general-panel"
           className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-4"
         >
-          {/* Section 1: Startup & Closing */}
+          {/* Section 0: Appearance */}
           <section className="space-y-2">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5">
+              Appearance
+            </div>
+            <div
+              data-search-target="settings-appearance-theme"
+              className="p-3 rounded-md border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900">Theme</div>
+                <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                  Choose light, dark, or match your system appearance across all windows.
+                </div>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Theme"
+                className="inline-flex items-center p-0.5 rounded-md bg-slate-200/80 border border-slate-300/70 shrink-0"
+              >
+                {(
+                  [
+                    { id: 'light', label: 'Light' },
+                    { id: 'dark', label: 'Dark' },
+                    { id: 'system', label: 'System' },
+                  ] as const
+                ).map((opt) => {
+                  const currentMode = generalSettings.themeMode ?? 'system';
+                  const isSelected = currentMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      onClick={() =>
+                        onChangeGeneralSettings?.({
+                          ...generalSettings,
+                          themeMode: opt.id,
+                        })
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* Section 1: Startup & Closing */}
+          <section className="space-y-2 pt-1 border-t border-slate-200/70">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-0.5 pt-1">
               Startup &amp; Closing
             </div>
             <div className="p-3 rounded-md border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/80">
