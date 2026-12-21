@@ -74,6 +74,7 @@ import { pageRenderCache } from '../utils/pageRenderCache';
 import { drawAnnotationsOnThumbnailCanvas } from '../utils/thumbnailAnnotations';
 import { isFormFieldType } from '../utils/styleCapabilities';
 import { OverlayPortal } from '../utils/uiStacking';
+import { spotlightUiTarget } from '../utils/uiSpotlight';
 import {
   computeCenteredBelowRibbonPosition,
   useDraggableModalWindow,
@@ -5914,6 +5915,29 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     }
   };
 
+  const handleShowPageQueueSpotlight = useCallback(() => {
+    const queueBtn = document.querySelector<HTMLElement>(
+      '[data-search-target="ribbon-page-queue"]'
+    );
+    const panelEl = modalPanelRef.current;
+    if (queueBtn && panelEl) {
+      const targetRect = queueBtn.getBoundingClientRect();
+      const panelRect = panelEl.getBoundingClientRect();
+      const overlapsSpotlight =
+        panelRect.left < targetRect.right + 16 &&
+        panelRect.right > targetRect.left - 16 &&
+        panelRect.top < targetRect.bottom + 40 &&
+        panelRect.bottom > targetRect.top - 16;
+      if (overlapsSpotlight) {
+        onClose();
+      }
+    }
+    spotlightUiTarget('ribbon-page-queue', {
+      label: 'Page Queue',
+      durationMs: 2800,
+    });
+  }, [onClose]);
+
   if (!open) return null;
 
   const progressCurrent = progress?.current ?? 0;
@@ -6470,13 +6494,15 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
                       <div
                         className={`px-2 py-1 space-y-1.5 rounded-md ${
-                          queuesWithPages.length === 0 ? 'opacity-55' : 'hover:bg-slate-50/70'
+                          queuesWithPages.length === 0 ? '' : 'hover:bg-slate-50/70'
                         }`}
                       >
                         <div data-search-target="print-page-queue" className="flex items-center justify-between gap-2">
                           <label
                             className={`flex items-center gap-2 ${
-                              queuesWithPages.length === 0 ? 'cursor-not-allowed' : 'cursor-pointer'
+                              queuesWithPages.length === 0
+                                ? 'opacity-55 cursor-not-allowed'
+                                : 'cursor-pointer'
                             }`}
                           >
                             <input
@@ -6490,7 +6516,20 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                             <span>Page Queue</span>
                           </label>
                           {queuesWithPages.length === 0 ? (
-                            <span className="text-[11px] text-slate-400">Empty</span>
+                            <span className="inline-flex items-center gap-1.5 text-[11px]">
+                              <span className="text-slate-400">Empty</span>
+                              <span aria-hidden="true" className="text-slate-300">
+                                ·
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleShowPageQueueSpotlight}
+                                title="Highlight the Page Queue button on the toolbar"
+                                className="text-blue-600 hover:text-blue-700 hover:underline font-medium transition-colors cursor-pointer"
+                              >
+                                Show Page Queue
+                              </button>
+                            </span>
                           ) : queuesWithPages.length === 1 ? (
                             <span className="text-[11px] font-mono tabular-nums text-slate-500 truncate max-w-[170px]">
                               {queuesWithPages[0].name} ({queuesWithPages[0].pages.length})

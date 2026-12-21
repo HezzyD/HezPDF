@@ -212,6 +212,12 @@ import {
 } from '../utils/formFieldFit';
 import { ModeToolStack } from './ModeToolStack';
 
+/**
+ * Feature flag: keep the main ribbon's large Pages + Queue split button in code
+ * (handlers, refs, and markup intact) while hiding it in favor of the ribbon tab row controls.
+ */
+const SHOW_MAIN_RIBBON_PAGES_BUTTON = false;
+
 export function isCreationToolId(tool: ToolId): boolean {
   return (
     tool !== 'hand' &&
@@ -3624,7 +3630,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       {/* Ribbon Category Tabs — Home, Tool Format, and Arrange / Align are ALWAYS visible */}
       <div
         data-hezpdf-ribbon-tab-row="true"
-        className="flex items-center justify-between px-1.5 h-8 bg-slate-50 border-b border-slate-200/80"
+        data-hezpdf-ribbon-mode={isBlueprintMode ? 'blueprint' : isFormMode ? 'form' : 'default'}
+        className={`flex items-center justify-between px-1.5 h-8 border-b border-slate-200/80 ${
+          isBlueprintMode
+            ? 'bg-gradient-to-b from-sky-100 via-sky-50/70 to-white'
+            : isFormMode
+            ? 'bg-gradient-to-b from-indigo-100 via-indigo-50/70 to-white'
+            : 'bg-slate-50'
+        }`}
       >
         <div className="flex items-center gap-1">
           <button
@@ -3700,7 +3713,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {/* Previous View / Next View Split Buttons */}
           <div
             data-search-target="ribbon-view-history"
-            className="flex items-center bg-white border border-slate-200 rounded h-6 overflow-hidden"
+            className="flex items-center rounded h-6 overflow-hidden"
           >
             <div
               ref={prevViewWrapRef}
@@ -3709,6 +3722,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             >
               <button
                 type="button"
+                data-ribbon-util-btn="true"
                 disabled={!canGoBack}
                 title="Previous View (Alt+Left)"
                 aria-label="Previous View"
@@ -3717,12 +3731,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   onPreviousView?.();
                 }}
-                className="flex items-center justify-center w-6 h-6 p-0 text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+                className="flex items-center justify-center w-6 h-6 p-0 rounded-l bg-transparent text-slate-700 hover:bg-slate-900/8 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
               >
                 <PreviousViewIcon />
               </button>
               <button
                 type="button"
+                data-ribbon-util-btn="true"
+                data-ribbon-util-active={prevViewMenuOpen ? 'true' : undefined}
                 disabled={!canGoBack}
                 title="Previous Views History"
                 aria-label="Previous Views History"
@@ -3736,10 +3752,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   setPrevViewMenuOpen((v) => !v);
                 }}
-                className={`flex items-center justify-center w-3.5 h-6 p-0 border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                className={`flex items-center justify-center w-3.5 h-6 p-0 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
                   prevViewMenuOpen
                     ? 'bg-blue-50 text-blue-700'
-                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                    : 'bg-transparent text-slate-500 hover:bg-slate-900/8 hover:text-slate-800'
                 }`}
               >
                 <ChevronDown className="w-2.5 h-2.5" />
@@ -3802,11 +3818,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </OverlayPortal>
             </div>
 
-            <div className="w-px h-4 bg-slate-200 shrink-0" />
+            <div data-ribbon-util-divider="true" className="w-px h-3.5 bg-slate-400/35 shrink-0" />
 
             <div ref={nextViewWrapRef} className="flex items-center h-full">
               <button
                 type="button"
+                data-ribbon-util-btn="true"
                 disabled={!canGoForward}
                 title="Next View (Alt+Right)"
                 aria-label="Next View"
@@ -3815,12 +3832,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setNextViewMenuOpen(false);
                   onNextView?.();
                 }}
-                className="flex items-center justify-center w-6 h-6 p-0 text-slate-700 hover:bg-slate-100 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+                className="flex items-center justify-center w-6 h-6 p-0 bg-transparent text-slate-700 hover:bg-slate-900/8 disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
               >
                 <NextViewIcon />
               </button>
               <button
                 type="button"
+                data-ribbon-util-btn="true"
+                data-ribbon-util-active={nextViewMenuOpen ? 'true' : undefined}
                 disabled={!canGoForward}
                 title="Next Views History"
                 aria-label="Next Views History"
@@ -3834,10 +3853,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   setPrevViewMenuOpen(false);
                   setNextViewMenuOpen((v) => !v);
                 }}
-                className={`flex items-center justify-center w-3.5 h-6 p-0 border-l border-slate-100 transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
+                className={`flex items-center justify-center w-3.5 h-6 p-0 rounded-r transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent ${
                   nextViewMenuOpen
                     ? 'bg-blue-50 text-blue-700'
-                    : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                    : 'bg-transparent text-slate-500 hover:bg-slate-900/8 hover:text-slate-800'
                 }`}
               >
                 <ChevronDown className="w-2.5 h-2.5" />
@@ -3905,10 +3924,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
 
           {/* Page Selector with Pages Panel popdown caret */}
+          {(() => {
+            const pageInputChars = Math.max(1, String(pageDraft).length);
+            return (
           <div
             ref={pageCounterRef}
             data-pages-button-target="true"
             data-pages-panel-trigger="true"
+            data-search-target={!SHOW_MAIN_RIBBON_PAGES_BUTTON ? 'ribbon-pages-panel' : undefined}
+            data-ribbon-readout-pill="true"
+            data-ribbon-pill-active={pagesPanelOpen ? 'true' : undefined}
             title="Open Pages panel"
             onClick={(e) => {
               if (numPages === 0) return;
@@ -3920,10 +3945,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             }}
             className={`group/pages-pill flex items-center gap-0 font-mono tabular-nums border rounded px-0.5 h-6 transition-colors ${
               numPages === 0
-                ? 'bg-white border-slate-200 cursor-not-allowed'
+                ? 'bg-white/60 border-slate-300/60 cursor-not-allowed'
                 : pagesPanelOpen
                 ? 'bg-blue-50/90 border-blue-300 cursor-pointer hover:bg-blue-100/80'
-                : 'bg-white border-slate-200 cursor-pointer hover:bg-slate-100 hover:border-slate-300'
+                : 'bg-white/60 border-slate-300/60 cursor-pointer hover:bg-white/85'
             }`}
           >
             <button
@@ -3934,7 +3959,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 e.stopPropagation();
                 onJumpToPage(currentPage - 1);
               }}
-              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-200/70 disabled:opacity-30 text-slate-700"
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-900/8 disabled:opacity-30 text-slate-700"
               title="Previous Page"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
@@ -3947,12 +3972,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   : 'text-slate-600 group-hover/pages-pill:text-slate-900'
               }`}
             >
-              Pages
+              Page
             </span>
             <input
               type="text"
               inputMode="numeric"
               aria-label="Current page number"
+              data-ribbon-pill-input="true"
               value={pageDraft}
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => e.stopPropagation()}
@@ -3976,7 +4002,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   (e.currentTarget as HTMLInputElement).blur();
                 }
               }}
-              className="w-7 text-center text-[11px] font-semibold text-slate-800 bg-transparent focus:outline-none focus:bg-blue-50 rounded"
+              style={{ width: `${pageInputChars === 1 ? 1.7 : pageInputChars + 0.55}ch` }}
+              className="min-w-[18px] px-0.5 text-center font-mono tabular-nums text-[11px] font-semibold text-slate-800 bg-transparent focus:outline-none focus:bg-blue-50 rounded"
             />
             <span
               title="Open Pages panel"
@@ -4007,7 +4034,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               className={`flex items-center justify-center w-4 h-6 p-0 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
                 pagesPanelOpen
                   ? 'bg-blue-100 text-blue-700'
-                  : 'text-slate-500 group-hover/pages-pill:text-slate-800 hover:bg-slate-200/70'
+                  : 'text-slate-500 group-hover/pages-pill:text-slate-800 hover:bg-slate-900/8'
               }`}
             >
               <ChevronDown className="w-3 h-3" />
@@ -4020,17 +4047,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 e.stopPropagation();
                 onJumpToPage(currentPage + 1);
               }}
-              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-200/70 disabled:opacity-30 text-slate-700"
+              className="flex items-center justify-center w-4 h-6 p-0 rounded hover:bg-slate-900/8 disabled:opacity-30 text-slate-700"
               title="Next Page"
             >
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
+            );
+          })()}
 
           {/* Compact Queue Button right next to Page Counter */}
           <button
             type="button"
             data-page-queue-trigger="true"
+            data-search-target={!SHOW_MAIN_RIBBON_PAGES_BUTTON ? 'ribbon-page-queue' : undefined}
+            data-ribbon-readout-pill={pageQueueModeActive ? undefined : 'true'}
             disabled={numPages === 0 || isReadOnly}
             aria-pressed={pageQueueModeActive}
             title={
@@ -4044,10 +4075,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             }}
             className={`flex items-center gap-1 px-1.5 h-6 rounded border text-[11px] font-medium leading-none transition-colors whitespace-nowrap shrink-0 ${
               numPages === 0 || isReadOnly
-                ? 'cursor-not-allowed border-slate-200 bg-white text-slate-400 opacity-40'
+                ? 'cursor-not-allowed border-slate-300/60 bg-white/60 text-slate-400 opacity-40'
                 : pageQueueModeActive
                 ? 'bg-red-600 text-white border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700'
-                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                : 'bg-white/60 border-slate-300/60 text-slate-700 hover:bg-white/85 hover:text-slate-900'
             }`}
           >
             <span>Queue</span>
@@ -4063,12 +4094,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
           {/* Zoom Controls with Dropdown */}
           <div ref={zoomWrapRef} data-search-target="ribbon-zoom" className="relative">
-            <div className="flex items-center gap-0 font-mono tabular-nums bg-white border border-slate-200 rounded px-0 h-6 overflow-hidden">
+            <div
+              data-ribbon-readout-pill="true"
+              className="flex items-center gap-0 font-mono tabular-nums bg-white/60 border border-slate-300/60 hover:bg-white/85 rounded px-0 h-6 overflow-hidden transition-colors"
+            >
               <button
                 type="button"
                 disabled={scale <= minScale + 0.001}
                 onClick={() => onZoomStep(-0.15)}
-                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
+                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-900/8 text-slate-700 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-colors"
                 title="Zoom Out"
                 aria-label="Zoom Out"
               >
@@ -4095,7 +4129,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 className={`flex items-center gap-0.5 px-1 h-full text-[11px] font-semibold justify-center transition-colors ${
                   zoomMenuOpen
                     ? 'bg-blue-50 text-blue-700'
-                    : 'hover:bg-slate-100 text-slate-800'
+                    : 'hover:bg-slate-900/8 text-slate-800'
                 }`}
               >
                 <span className="font-mono tabular-nums">{Math.round(scale * 100)}%</span>
@@ -4111,7 +4145,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   }
                 }}
                 data-search-target="ribbon-inspect-zoom"
-                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-100 text-slate-700 transition-colors"
+                className="flex items-center justify-center w-5 h-6 p-0 hover:bg-slate-900/8 text-slate-700 transition-colors"
                 title={
                   scale < inspectScale - 0.01
                     ? `Inspect Zoom (${Math.round(inspectScale * 100)}%) — Tap Z to lock · Hold Z to peek`
@@ -4492,6 +4526,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <div ref={rotateWrapRef} data-search-target="ribbon-rotate" className="relative">
             <button
               type="button"
+              data-ribbon-util-btn="true"
+              data-ribbon-util-active={rotateMenuOpen ? 'true' : undefined}
               disabled={isBusy || isReadOnly}
               onClick={(e) => {
                 if (isReadOnly) return;
@@ -4505,7 +4541,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                 rotateMenuOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                  : 'bg-transparent border-transparent text-slate-700 hover:bg-slate-900/8'
               }`}
             >
               <RotateCw className="w-3.5 h-3.5" />
@@ -4585,10 +4621,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <button
             type="button"
             data-search-target="ribbon-settings"
+            data-ribbon-util-btn="true"
             onClick={onOpenSnapSettings}
             title="Document Page Groups, Snapping & Diagnostics Settings"
             aria-label="Document Page Groups, Snapping and Diagnostics Settings"
-            className="flex items-center justify-center w-6 h-6 p-0 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+            className="flex items-center justify-center w-6 h-6 p-0 rounded border border-transparent bg-transparent text-slate-600 hover:bg-slate-900/8 hover:text-slate-900 transition-colors shrink-0"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -4597,10 +4634,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           {onOpenCommandPalette && (
             <button
               type="button"
+              data-ribbon-util-btn="true"
               onClick={onOpenCommandPalette}
               title="Search Tools & Settings (Ctrl+K)"
               aria-label="Search Tools & Settings"
-              className="flex items-center justify-center w-6 h-6 p-0 rounded border bg-white border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+              className="flex items-center justify-center w-6 h-6 p-0 rounded border border-transparent bg-transparent text-slate-600 hover:bg-slate-900/8 hover:text-slate-900 transition-colors shrink-0"
             >
               <Search className="w-3.5 h-3.5" />
             </button>
@@ -4611,6 +4649,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <button
               type="button"
               data-search-target="ribbon-nudge-step"
+              data-ribbon-util-btn="true"
+              data-ribbon-util-active={nudgeOpen ? 'true' : undefined}
               disabled={isReadOnly}
               onClick={(e) => {
                 if (isReadOnly) return;
@@ -4627,7 +4667,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               className={`flex items-center gap-0.5 px-1 h-6 rounded border text-[11px] font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                 nudgeOpen
                   ? 'bg-blue-50 border-blue-400 text-blue-700'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                  : 'bg-transparent border-transparent text-slate-700 hover:bg-slate-900/8'
               }`}
             >
               <Move className="w-3.5 h-3.5" />
@@ -4778,9 +4818,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <button
               type="button"
               data-search-target="ribbon-hide-readonly"
+              data-ribbon-util-btn="true"
               onClick={onHideRibbon}
               title="Collapse the toolbar ribbon (hover top-left for Hand / Text / Annot tools)"
-              className="ml-1 inline-flex items-center gap-1 px-2 h-6 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0"
+              className="ml-1 inline-flex items-center gap-1 px-2 h-6 rounded border border-transparent bg-transparent hover:bg-slate-900/8 text-[11px] font-medium text-slate-700 hover:text-slate-950 transition-colors whitespace-nowrap shrink-0"
             >
               <PanelTopClose className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span>Hide ribbon</span>
@@ -5075,82 +5116,84 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   onClick={onOpenExtractModal}
                 />
               </div>
-              <div
-                ref={pagesSplitRef}
-                data-pages-panel-trigger="true"
-                className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
-                  numPages === 0
-                    ? 'border-transparent opacity-40 text-slate-400'
-                    : pagesPanelOpen
-                    ? 'bg-blue-50 text-blue-700 border-blue-300'
-                    : pageQueueModeActive && !isReadOnly
-                    ? 'border-red-300 text-slate-700'
-                    : 'border-transparent text-slate-700 hover:border-slate-200'
-                }`}
-              >
-                <button
-                  type="button"
-                  data-search-target="ribbon-pages-panel"
-                  disabled={numPages === 0}
-                  onClick={() => {
-                    const rect = pagesSplitRef.current?.getBoundingClientRect();
-                    const panelWidth = 312;
-                    const left = rect
-                      ? Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8))
-                      : 24;
-                    const top = rect
-                      ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64))
-                      : 120;
-                    onTogglePagesPanel?.({ left, top });
-                  }}
-                  title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
-                  className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+              {SHOW_MAIN_RIBBON_PAGES_BUTTON && (
+                <div
+                  ref={pagesSplitRef}
+                  data-pages-panel-trigger="true"
+                  className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
                     numPages === 0
-                      ? 'cursor-not-allowed text-slate-400'
+                      ? 'border-transparent opacity-40 text-slate-400'
                       : pagesPanelOpen
-                      ? 'bg-blue-50 text-blue-700'
-                      : 'hover:bg-slate-100 hover:text-slate-950'
+                      ? 'bg-blue-50 text-blue-700 border-blue-300'
+                      : pageQueueModeActive && !isReadOnly
+                      ? 'border-red-300 text-slate-700'
+                      : 'border-transparent text-slate-700 hover:border-slate-200'
                   }`}
                 >
-                  <Layers className="w-[17px] h-[17px]" />
-                  <span className="tracking-[-0.01em]">Pages</span>
-                </button>
-                <button
-                  type="button"
-                  data-page-queue-trigger="true"
-                  data-search-target="ribbon-page-queue"
-                  disabled={numPages === 0 || isReadOnly}
-                  aria-pressed={pageQueueModeActive}
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
-                  }
-                  onClick={() => {
-                    if (isReadOnly) return;
-                    onTogglePageQueueMode?.();
-                  }}
-                  className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                    numPages === 0 || isReadOnly
-                      ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
-                      : pageQueueModeActive
-                      ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
-                      : pagesPanelOpen
-                      ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
-                      : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                  }`}
-                >
-                  <span>Queue</span>
-                  {!pageQueueModeActive && pageQueueCount > 0 && (
-                    <span
-                      title={`${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`}
-                      className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
-                    >
-                      {pageQueueCount}
-                    </span>
-                  )}
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    data-search-target="ribbon-pages-panel"
+                    disabled={numPages === 0}
+                    onClick={() => {
+                      const rect = pagesSplitRef.current?.getBoundingClientRect();
+                      const panelWidth = 312;
+                      const left = rect
+                        ? Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8))
+                        : 24;
+                      const top = rect
+                        ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64))
+                        : 120;
+                      onTogglePagesPanel?.({ left, top });
+                    }}
+                    title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
+                    className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                      numPages === 0
+                        ? 'cursor-not-allowed text-slate-400'
+                        : pagesPanelOpen
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'hover:bg-slate-100 hover:text-slate-950'
+                    }`}
+                  >
+                    <Layers className="w-[17px] h-[17px]" />
+                    <span className="tracking-[-0.01em]">Pages</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-page-queue-trigger="true"
+                    data-search-target="ribbon-page-queue"
+                    disabled={numPages === 0 || isReadOnly}
+                    aria-pressed={pageQueueModeActive}
+                    title={
+                      isReadOnly
+                        ? 'Disabled in Read-Only mode'
+                        : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
+                    }
+                    onClick={() => {
+                      if (isReadOnly) return;
+                      onTogglePageQueueMode?.();
+                    }}
+                    className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                      numPages === 0 || isReadOnly
+                        ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+                        : pageQueueModeActive
+                        ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
+                        : pagesPanelOpen
+                        ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
+                        : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                    }`}
+                  >
+                    <span>Queue</span>
+                    {!pageQueueModeActive && pageQueueCount > 0 && (
+                      <span
+                        title={`${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`}
+                        className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
+                      >
+                        {pageQueueCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
               <div className="flex flex-col justify-center gap-0.5 pl-0.5">
                 <SmallRibbonButton
                   icon={<Camera className="w-3.5 h-3.5" />}

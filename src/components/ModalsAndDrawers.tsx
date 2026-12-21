@@ -4573,7 +4573,7 @@ export const SnapSettingsModal: React.FC<{
               Appearance
             </div>
             <div
-              data-search-target="settings-appearance-theme"
+              data-search-target="settings-appearance"
               className="p-3 rounded-md border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3"
             >
               <div className="min-w-0">
