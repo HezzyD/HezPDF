@@ -943,9 +943,9 @@ html.dark .bg-\[\#E4E8EE\] {
   background-color: #000000;
 }
 
-/* Layer 1: Top PDF Titlebar & Tab Strip (#141414 + #1F1F1F inactive + #262626 hairline) */
+/* Top PDF Titlebar & Tab Strip -> Pure Jet Black (#000000) + #262626 hairline */
 html.dark [data-hezpdf-titlebar="true"] {
-  background-color: #141414;
+  background-color: #000000;
 }
 
 html.dark [data-hezpdf-titlebar="true"]::after {
@@ -954,28 +954,28 @@ html.dark [data-hezpdf-titlebar="true"]::after {
 
 html.dark [data-hezpdf-titlebar="true"] .bg-slate-900,
 html.dark [data-hezpdf-titlebar="true"] .bg-slate-900\/90 {
-  background-color: #141414;
+  background-color: #000000;
 }
 
 html.dark [data-hezpdf-titlebar="true"] .hover\:bg-slate-800:hover,
 html.dark [data-hezpdf-titlebar="true"] .group:hover .group-hover\:bg-slate-800 {
-  background-color: #262626;
+  background-color: #1F1F1F;
 }
 
-/* Inactive PDF tabs inside titlebar */
+/* Inactive PDF tabs: subtly lifted off jet black (#141414, hover #1F1F1F, border #262626) */
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="false"] > div {
-  background-color: #1F1F1F;
-  border-color: #2E2E2E;
+  background-color: #141414;
+  border-color: #262626;
   border-bottom-color: #262626;
 }
 
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="false"]:hover > div {
-  background-color: #2A2A2A;
+  background-color: #1F1F1F;
 }
 
-/* Active Default PDF tab blends seamlessly into #0F0F0F ribbon tab row */
+/* Active Default PDF tab: charcoal (#171717) matching the Default ribbon tab row */
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="true"] > div.bg-slate-50 {
-  background-color: #0F0F0F;
+  background-color: #171717;
   border-color: #262626;
 }
 
@@ -995,20 +995,70 @@ html.dark [data-hezpdf-titlebar="true"] [role="tab"] > div.border-t-red-500 {
   border-top-color: #EF4444;
 }
 
-/* Layer 0 & Layer 1: Ribbon Toolbar Container, Tab Row (#0F0F0F), & Body (#000000) */
+/* Ribbon Toolbar Container (#000000), Tab Row (#171717 / Blueprint & Form vertical fade to #000000), & Body (#000000) */
 html.dark [data-ribbon-toolbar="true"] {
   background-color: #000000;
   border-bottom-color: #262626;
 }
 
 html.dark [data-hezpdf-ribbon-tab-row="true"] {
-  background-color: #0F0F0F;
+  background-color: #171717;
   border-bottom-color: #262626;
 }
 
+html.dark [data-hezpdf-ribbon-tab-row="true"][data-hezpdf-ribbon-mode="blueprint"] {
+  background-color: transparent;
+  background-image: linear-gradient(to bottom, #0C2333 0%, rgba(12, 35, 51, 0.35) 55%, #000000 100%);
+  border-bottom-color: #262626;
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"][data-hezpdf-ribbon-mode="form"] {
+  background-color: transparent;
+  background-image: linear-gradient(to bottom, #1B1B3A 0%, rgba(27, 27, 58, 0.35) 55%, #000000 100%);
+  border-bottom-color: #262626;
+}
+
+/* Active Ribbon tab pops cleanly out of tab row into pure #000000 ribbon body;
+   standard tab text colors & Form Fields purple (#A5B4FC) remain locked across all modes */
 html.dark [data-hezpdf-ribbon-tab-row="true"] > div:first-child > button.bg-white {
   background-color: #000000;
   border-color: #262626;
+}
+
+/* Right-side Ribbon Tab Row Utility Controls: borderless icon buttons + soft translucent readout pills */
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-util-btn="true"]:not([data-ribbon-util-active="true"]):not(.bg-blue-50) {
+  background-color: transparent;
+  border-color: transparent;
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-util-btn="true"]:not([data-ribbon-util-active="true"]):not(.bg-blue-50):not(:disabled):hover {
+  background-color: rgba(255, 255, 255, 0.10);
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-util-divider="true"] {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-readout-pill="true"]:not([data-ribbon-pill-active="true"]) {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-readout-pill="true"]:not([data-ribbon-pill-active="true"]):not(:disabled):hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-readout-pill="true"] button:not(.bg-blue-50):not(.bg-blue-100):not(:disabled):hover {
+  background-color: rgba(255, 255, 255, 0.10);
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-readout-pill="true"] input[data-ribbon-pill-input="true"] {
+  background-color: transparent;
+  border-color: transparent;
+}
+
+html.dark [data-hezpdf-ribbon-tab-row="true"] [data-ribbon-readout-pill="true"] input[data-ribbon-pill-input="true"]:focus {
+  background-color: rgba(59, 130, 246, 0.18);
 }
 
 html.dark [data-hezpdf-ribbon-body="true"],
