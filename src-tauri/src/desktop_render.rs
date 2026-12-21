@@ -3208,9 +3208,26 @@ fn sub_rect_for_run_slice(
     let rw = (rx1 - rx0).max(0.0);
     let rh = (ry1 - ry0).max(0.0);
 
-    let denom = (total_chars.max(1)) as f32;
-    let frac0 = (char_start as f32 / denom).clamp(0.0, 1.0);
-    let frac1 = (char_end as f32 / denom).clamp(frac0, 1.0);
+    let (frac0, frac1) = if run.char_starts_q.len() == total_chars
+        && run.char_ends_q.len() == total_chars
+        && char_start < char_end
+        && char_end <= total_chars
+    {
+        let mut min_q = u16::MAX;
+        let mut max_q = 0u16;
+        for idx in char_start..char_end {
+            min_q = min_q.min(run.char_starts_q[idx]);
+            max_q = max_q.max(run.char_ends_q[idx]);
+        }
+        let f0 = ((min_q as f32) / 65535.0).clamp(0.0, 1.0);
+        let f1 = ((max_q as f32) / 65535.0).clamp(f0, 1.0);
+        (f0, f1)
+    } else {
+        let denom = (total_chars.max(1)) as f32;
+        let f0 = (char_start as f32 / denom).clamp(0.0, 1.0);
+        let f1 = (char_end as f32 / denom).clamp(f0, 1.0);
+        (f0, f1)
+    };
 
     let deg = run.angle_deg;
     if deg == 0 {
@@ -4629,6 +4646,7 @@ mod tests {
             cache: Arc::new(Mutex::new(RustRenderCache::new(MIN_CACHE_BUDGET_BYTES))),
             search_index_cache: Arc::new(Mutex::new(HashMap::new())),
             search_prewarm_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            undo_snapshots: Arc::new(Mutex::new(HashMap::new())),
             clean_hez_temp_files: Arc::new(Mutex::new(HashMap::new())),
             queues: Arc::new((
                 Mutex::new(SharedPoolQueues {
@@ -4949,6 +4967,8 @@ mod tests {
             is_bold: None,
             is_italic: None,
             color: None,
+            char_bounds: Vec::new(),
+            prevent_merge_after: false,
         }
     }
 
@@ -5432,5 +5452,59 @@ mod tests {
             }
             _ => panic!("Expected priority 2 ExtractPageVectorLines third"),
         }
+    }
+
+    #[test]
+    fn proportional_char_bounds_highlight_mapa_and_ligatures_accurately() {
+        // Simulate "MAPA P" with realistic proportional bounds (total width = 38.0pt incl. trailing RSB):
+        // M: [0.0, 8.3], A: [8.3, 15.0], P: [15.0, 21.6], A: [21.6, 28.3], ' ': [28.3, 31.1], P: [31.1, 37.5]
+        // True "MAPA" end fraction = 28.3 / 38.0 = 0.7447 (NOT uniform 4/6 = 0.6667!)
+        let mut mapa_h = mk_text_item("MAPA P", 100.0, 200.0, 38.0, 10.0, 0.0, false);
+        mapa_h.char_bounds = vec![
+            (0.0, 8.3),
+            (8.3, 15.0),
+            (15.0, 21.6),
+            (21.6, 28.3),
+            (28.3, 31.1),
+            (31.1, 37.5),
+        ];
+
+        // Same proportional run rotated -90 deg (vertical bottom-to-top)
+        let mut mapa_v = mk_text_item("MAPA P", 500.0, 400.0, 38.0, 10.0, -90.0, false);
+        mapa_v.char_bounds = mapa_h.char_bounds.clone();
+
+        // Ligature expansion: "ﬁre" (3 raw chars -> 4 normalized chars "fire")
+        let mut lig = mk_text_item("ﬁre", 100.0, 300.0, 20.0, 10.0, 0.0, false);
+        lig.char_bounds = vec![(0.0, 8.0), (8.0, 13.0), (13.0, 20.0)];
+
+        let pages = vec![build_test_page(
+            1,
+            1000.0,
+            1000.0,
+            40,
+            vec![mapa_h, mapa_v, lig],
+        )];
+
+        let mapa_res = search_cached_pages_in_memory(&pages, "mapa");
+        assert_eq!(mapa_res.matches.len(), 2);
+
+        // Horizontal: width = 0.038 * (28.3 / 38.0) = 0.0283 (vs clipped 0.038 * 4/6 = 0.0253)
+        let m_h = &mapa_res.matches[0];
+        assert!((m_h.x - 0.100).abs() < 0.0005);
+        assert!((m_h.width - 0.0283).abs() < 0.0005);
+
+        // Vertical (-90 deg): bottom=0.400, match spans upward by 0.0283
+        let m_v = &mapa_res.matches[1];
+        assert!((m_v.y + m_v.height - 0.400).abs() < 0.0005);
+        assert!((m_v.height - 0.0283).abs() < 0.0005);
+
+        // Expanded ligature search: "fi" covers [0.0, 8.0] of 20.0 -> width 0.008; "fire" covers full 0.020
+        let fi_res = search_cached_pages_in_memory(&pages, "fi");
+        assert_eq!(fi_res.matches.len(), 1);
+        assert!((fi_res.matches[0].width - 0.008).abs() < 0.0005);
+
+        let fire_res = search_cached_pages_in_memory(&pages, "fire");
+        assert_eq!(fire_res.matches.len(), 1);
+        assert!((fire_res.matches[0].width - 0.020).abs() < 0.0005);
     }
 }

@@ -179,6 +179,10 @@ pub struct DesktopTextItem {
     pub is_italic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(skip, default)]
+    pub char_bounds: Vec<(f32, f32)>,
+    #[serde(skip, default)]
+    pub prevent_merge_after: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +365,10 @@ pub struct CompactSearchRun {
     pub font_size_q: u16,
     pub has_eol: bool,
     pub gap_from_prev_is_large: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub char_starts_q: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub char_ends_q: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1324,6 +1332,7 @@ struct GlyphSample {
     vis_x: f64,
     vis_y: f64,
     box_corners_vis: Option<[(f64, f64); 4]>,
+    loose_box_corners_vis: Option<[(f64, f64); 4]>,
     angle_deg: f32,
     dir_x: f64,
     dir_y: f64,
@@ -1341,6 +1350,7 @@ struct ActiveRun {
     explicit_spaces: usize,
     saw_generated_space: bool,
     saw_generated_newline: bool,
+    saw_tab: bool,
     x: f64,
     y: f64,
     dir_x: f64,
@@ -1351,14 +1361,39 @@ struct ActiveRun {
     font_family: Option<String>,
     is_bold: bool,
     is_italic: bool,
+    is_fixed_pitch: bool,
     color: Option<String>,
     min_start_proj: f64,
     max_end_proj: f64,
+    max_advance_end_proj: f64,
     min_perp_proj: f64,
     max_perp_proj: f64,
     has_ink_box: bool,
     last_origin_proj: f64,
     space_width: f32,
+    char_bounds: Vec<(f64, f64)>,
+}
+
+#[inline]
+fn loose_advance_end_proj(
+    g: &GlyphSample,
+    anchor_x: f64,
+    anchor_y: f64,
+    end_proj: f64,
+) -> f64 {
+    if g.angle_deg == 0.0 || g.angle_deg.abs() == 180.0 {
+        if let Some(loose_corners) = g.loose_box_corners_vis {
+            let mut loose_max_c = f64::NEG_INFINITY;
+            for (cx, cy) in loose_corners {
+                let p = (cx - anchor_x) * g.dir_x + (cy - anchor_y) * g.dir_y;
+                loose_max_c = loose_max_c.max(p);
+            }
+            if loose_max_c.is_finite() {
+                return loose_max_c.clamp(end_proj, end_proj + (g.font_size_pt as f64) * 0.35);
+            }
+        }
+    }
+    end_proj
 }
 
 struct TextRunBuilder {
@@ -1375,10 +1410,15 @@ impl TextRunBuilder {
     }
 
     fn flush_active(&mut self, has_eol: bool) {
+        self.flush_active_with_flags(has_eol, false);
+    }
+
+    fn flush_active_with_flags(&mut self, has_eol: bool, prevent_merge_after: bool) {
         if let Some(mut run) = self.active.take() {
             if run.text.is_empty() {
                 return;
             }
+            let mut applied_start_shift = 0.0_f64;
             let has_alnum = run.text.chars().any(|c| c.is_alphanumeric());
             if has_alnum
                 && run.has_ink_box
@@ -1406,11 +1446,22 @@ impl TextRunBuilder {
                 if run.min_start_proj.abs() > 0.25 * fs {
                     run.x += run.min_start_proj * run.dir_x;
                     run.y += run.min_start_proj * run.dir_y;
+                    applied_start_shift = run.min_start_proj;
                 }
             }
-            let advance = (run.max_end_proj - run.min_start_proj) as f32;
+            let final_end_proj = run.max_advance_end_proj.max(run.max_end_proj);
+            let advance = (final_end_proj - applied_start_shift) as f32;
             let width = advance.max(0.5);
             let height = run.font_size_pt.max(4.0);
+            let char_bounds: Vec<(f32, f32)> = run
+                .char_bounds
+                .into_iter()
+                .map(|(s, e)| {
+                    let s_rel = ((s - applied_start_shift) as f32).clamp(0.0, width);
+                    let e_rel = ((e - applied_start_shift) as f32).clamp(s_rel, width);
+                    (s_rel, e_rel)
+                })
+                .collect();
             self.items.push(DesktopTextItem {
                 str: run.text,
                 x: run.x as f32,
@@ -1426,6 +1477,8 @@ impl TextRunBuilder {
                 is_bold: if run.is_bold { Some(true) } else { None },
                 is_italic: if run.is_italic { Some(true) } else { None },
                 color: run.color,
+                char_bounds,
+                prevent_merge_after,
             });
         }
     }
@@ -1443,12 +1496,21 @@ impl TextRunBuilder {
         }
     }
 
-    fn push_space(&mut self, is_generated: bool, measured_space_w: Option<f32>) {
+    fn push_space(&mut self, is_generated: bool, is_tab: bool, measured_space_w: Option<f32>) {
         if let Some(ref mut run) = self.active {
+            if is_tab {
+                run.saw_tab = true;
+                return;
+            }
+            let max_space_w = if run.is_fixed_pitch {
+                0.75 * run.font_size_pt
+            } else {
+                0.65 * run.font_size_pt
+            };
             if let Some(sw) = measured_space_w {
                 if sw.is_finite()
                     && sw >= 0.15 * run.font_size_pt
-                    && sw <= 1.25 * run.font_size_pt
+                    && sw <= max_space_w
                 {
                     run.space_width = sw;
                 }
@@ -1507,16 +1569,20 @@ impl TextRunBuilder {
                                 None,
                             )
                         };
+                    let advance_end_proj = loose_advance_end_proj(&g, run.x, run.y, end_proj);
 
                     let gap = (start_proj - run.max_end_proj) as f32;
-                    let gap_limit = (1.8 * run.space_width).max(0.9 * run.font_size_pt);
+                    let gap_limit = (1.45 * run.space_width).max(0.55 * run.font_size_pt);
                     let is_backward =
                         origin_proj < run.last_origin_proj - (run.font_size_pt as f64) * 0.15;
 
-                    if !is_backward && gap <= gap_limit {
+                    if !run.saw_tab && run.explicit_spaces < 2 && !is_backward && gap <= gap_limit {
                         if run.explicit_spaces > 0 {
+                            let sp0 = run.max_end_proj.min(start_proj);
+                            let sp1 = start_proj.max(run.max_end_proj);
                             for _ in 0..run.explicit_spaces {
                                 run.text.push(' ');
+                                run.char_bounds.push((sp0, sp1));
                             }
                         } else {
                             // Only emit a synthetic word space along the reading axis when
@@ -1528,17 +1594,26 @@ impl TextRunBuilder {
                                 && gap >= min_word_gap
                             {
                                 run.text.push(' ');
+                                let sp0 = run.max_end_proj.min(start_proj);
+                                let sp1 = start_proj.max(run.max_end_proj);
+                                run.char_bounds.push((sp0, sp1));
                             } else if gap >= (0.85 * run.space_width).max(0.32 * run.font_size_pt) {
                                 run.text.push(' ');
+                                let sp0 = run.max_end_proj.min(start_proj);
+                                let sp1 = start_proj.max(run.max_end_proj);
+                                run.char_bounds.push((sp0, sp1));
                             }
                         }
 
                         run.explicit_spaces = 0;
                         run.saw_generated_space = false;
                         run.saw_generated_newline = false;
+                        run.saw_tab = false;
                         run.text.push(g.ch);
+                        run.char_bounds.push((start_proj, end_proj));
                         run.min_start_proj = run.min_start_proj.min(start_proj);
                         run.max_end_proj = run.max_end_proj.max(end_proj);
+                        run.max_advance_end_proj = run.max_advance_end_proj.max(advance_end_proj);
                         if let Some((min_perp, max_perp)) = glyph_perp_bounds {
                             run.min_perp_proj = run.min_perp_proj.min(min_perp);
                             run.max_perp_proj = run.max_perp_proj.max(max_perp);
@@ -1551,7 +1626,8 @@ impl TextRunBuilder {
             }
 
             let had_gen_eol = run.saw_generated_newline;
-            self.flush_active(had_gen_eol);
+            let explicit_break = run.saw_tab || run.explicit_spaces >= 2;
+            self.flush_active_with_flags(had_gen_eol, explicit_break);
         }
 
         let perp_x = -g.dir_y;
@@ -1586,6 +1662,8 @@ impl TextRunBuilder {
                     false,
                 )
             };
+        let initial_advance_end_proj =
+            loose_advance_end_proj(&g, g.vis_x, g.vis_y, initial_max_proj);
 
         let space_width = if g.is_fixed_pitch {
             g.font_size_pt * 0.6
@@ -1601,6 +1679,7 @@ impl TextRunBuilder {
             explicit_spaces: 0,
             saw_generated_space: false,
             saw_generated_newline: false,
+            saw_tab: false,
             x: g.vis_x,
             y: g.vis_y,
             dir_x: g.dir_x,
@@ -1611,14 +1690,17 @@ impl TextRunBuilder {
             font_family: g.font_family,
             is_bold: g.is_bold,
             is_italic: g.is_italic,
+            is_fixed_pitch: g.is_fixed_pitch,
             color: g.color,
             min_start_proj: initial_min_proj,
             max_end_proj: initial_max_proj,
+            max_advance_end_proj: initial_advance_end_proj,
             min_perp_proj: initial_min_perp,
             max_perp_proj: initial_max_perp,
             has_ink_box,
             last_origin_proj: 0.0,
             space_width,
+            char_bounds: vec![(initial_min_proj, initial_max_proj)],
         });
     }
 
@@ -1787,18 +1869,36 @@ fn merge_adjacent_sorted_runs(items: Vec<DesktopTextItem>) -> Vec<DesktopTextIte
                 let proj = (dx * dir_x + dy * dir_y) as f32;
                 let gap = proj - prev.width;
 
-                if perp_dist <= 0.55 * max_fs
+                if !prev.prevent_merge_after
+                    && perp_dist <= 0.55 * max_fs
                     && proj >= -0.25 * max_fs
-                    && gap <= 0.85 * max_fs
+                    && gap <= 0.45 * max_fs
                 {
-                    if gap >= 0.28 * max_fs
+                    let track_bounds = prev.char_bounds.len() == prev.str.chars().count()
+                        && cur.char_bounds.len() == cur.str.chars().count();
+                    let insert_space = gap >= 0.28 * max_fs
                         && !prev.str.ends_with(' ')
-                        && !cur.str.starts_with(' ')
-                    {
+                        && !cur.str.starts_with(' ');
+                    if insert_space {
                         prev.str.push(' ');
                     }
                     prev.str.push_str(&cur.str);
                     let new_width = prev.width.max(proj + cur.width);
+                    if track_bounds {
+                        if insert_space {
+                            let sp0 = prev.width.min(proj);
+                            let sp1 = proj.max(prev.width);
+                            prev.char_bounds.push((sp0, sp1));
+                        }
+                        prev.char_bounds
+                            .extend(cur.char_bounds.iter().map(|&(s, e)| (proj + s, proj + e)));
+                        for (s, e) in &mut prev.char_bounds {
+                            *s = s.clamp(0.0, new_width);
+                            *e = e.clamp(*s, new_width);
+                        }
+                    } else {
+                        prev.char_bounds.clear();
+                    }
                     prev.width = new_width;
                     prev.raw_width = new_width;
                     if cur.font_size_pt > prev.font_size_pt {
@@ -1806,6 +1906,7 @@ fn merge_adjacent_sorted_runs(items: Vec<DesktopTextItem>) -> Vec<DesktopTextIte
                         prev.height = cur.font_size_pt.max(4.0);
                     }
                     prev.has_eol = cur.has_eol;
+                    prev.prevent_merge_after = cur.prevent_merge_after;
                     continue;
                 }
             }
@@ -1926,6 +2027,34 @@ fn read_char_pdf_box(
         let r = tl.max(tr);
         let b = tb.min(tt);
         let t = tb.max(tt);
+        return Some((l, b, r, t));
+    }
+
+    None
+}
+
+fn read_char_loose_pdf_box(
+    bindings: &dyn PdfiumLibraryBindings,
+    text_page: FPDF_TEXTPAGE,
+    char_idx: c_int,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut rect = FS_RECTF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    if bindings.is_true(bindings.FPDFText_GetLooseCharBox(text_page, char_idx, &mut rect))
+        && rect.left.is_finite()
+        && rect.right.is_finite()
+        && rect.bottom.is_finite()
+        && rect.top.is_finite()
+        && ((rect.right - rect.left).abs() > 1e-4 || (rect.top - rect.bottom).abs() > 1e-4)
+    {
+        let l = (rect.left.min(rect.right)) as f64;
+        let r = (rect.left.max(rect.right)) as f64;
+        let b = (rect.bottom.min(rect.top)) as f64;
+        let t = (rect.bottom.max(rect.top)) as f64;
         return Some((l, b, r, t));
     }
 
@@ -2159,7 +2288,8 @@ fn extract_page_text_internal<'a>(
 
         if ch.is_whitespace() {
             let is_gen = bindings.FPDFText_IsGenerated(text_page, cur_idx) != 0;
-            let measured_sw = if !is_gen {
+            let is_tab = ch == '\t';
+            let measured_sw = if !is_gen && !is_tab {
                 if let (Some((l, b, r, t)), Some(ref active_run)) =
                     (read_char_pdf_box(bindings, text_page, cur_idx), &builder.active)
                 {
@@ -2183,7 +2313,7 @@ fn extract_page_text_internal<'a>(
             } else {
                 None
             };
-            builder.push_space(is_gen, measured_sw);
+            builder.push_space(is_gen, is_tab, measured_sw);
             continue;
         }
 
@@ -2217,6 +2347,12 @@ let (ux_pdf, uy_pdf) = if has_mat && mat.a.hypot(mat.b) > 1e-4 {
 
         let pdf_box = read_char_pdf_box(bindings, text_page, cur_idx);
         let box_corners_vis = pdf_box.map(|(l, b, r, t)| display.transform_rect_corners(l, b, r, t));
+        let loose_box_corners_vis = if angle_deg == 0.0 || angle_deg.abs() == 180.0 {
+            read_char_loose_pdf_box(bindings, text_page, cur_idx)
+                .map(|(l, b, r, t)| display.transform_rect_corners(l, b, r, t))
+        } else {
+            None
+        };
 
         let mut ox: c_double = 0.0;
         let mut oy: c_double = 0.0;
@@ -2315,6 +2451,7 @@ let (ux_pdf, uy_pdf) = if has_mat && mat.a.hypot(mat.b) > 1e-4 {
             vis_x,
             vis_y,
             box_corners_vis,
+            loose_box_corners_vis,
             angle_deg,
             dir_x,
             dir_y,
@@ -2354,48 +2491,97 @@ let (ux_pdf, uy_pdf) = if has_mat && mat.a.hypot(mat.b) > 1e-4 {
     })
 }
 
-pub fn normalize_search_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            // Ligatures
-            '\u{FB00}' => out.push_str("ff"),
-            '\u{FB01}' => out.push_str("fi"),
-            '\u{FB02}' => out.push_str("fl"),
-            '\u{FB03}' => out.push_str("ffi"),
-            '\u{FB04}' => out.push_str("ffl"),
-            // Curly single quotes & feet prime
-            '\u{2032}' | '\u{2019}' | '\u{2018}' | '\u{201B}' => out.push('\''),
-            // Curly double quotes & inch double-prime
-            '\u{2033}' | '\u{201D}' | '\u{201C}' | '\u{201F}' => out.push('"'),
-            // Unicode vulgar fractions
-            '\u{00BC}' => out.push_str("1/4"),
-            '\u{00BD}' => out.push_str("1/2"),
-            '\u{00BE}' => out.push_str("3/4"),
-            '\u{215B}' => out.push_str("1/8"),
-            '\u{215C}' => out.push_str("3/8"),
-            '\u{215D}' => out.push_str("5/8"),
-            '\u{215E}' => out.push_str("7/8"),
-            // NBSP -> regular space
-            '\u{00A0}' => out.push(' '),
-            // Zero-width & soft-hyphen markers
-            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\0'
-            | '\u{0002}' | '\u{FFFE}' | '\u{FFFF}' => {}
-            // Dash / minus variants
-            '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{2012}' => {
-                out.push('-')
-            }
-            c if c.is_whitespace() => out.push(' '),
-            c if (c as u32) < 0x20 => {}
-            c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
-            c => {
-                for lc in c.to_lowercase() {
-                    out.push(lc);
-                }
+#[inline]
+fn push_normalized_search_item_char(out: &mut String, ch: char) {
+    match ch {
+        // Ligatures
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        // Curly single quotes & feet prime
+        '\u{2032}' | '\u{2019}' | '\u{2018}' | '\u{201B}' => out.push('\''),
+        // Curly double quotes & inch double-prime
+        '\u{2033}' | '\u{201D}' | '\u{201C}' | '\u{201F}' => out.push('"'),
+        // Unicode vulgar fractions
+        '\u{00BC}' => out.push_str("1/4"),
+        '\u{00BD}' => out.push_str("1/2"),
+        '\u{00BE}' => out.push_str("3/4"),
+        '\u{215B}' => out.push_str("1/8"),
+        '\u{215C}' => out.push_str("3/8"),
+        '\u{215D}' => out.push_str("5/8"),
+        '\u{215E}' => out.push_str("7/8"),
+        // NBSP -> regular space
+        '\u{00A0}' => out.push(' '),
+        // Zero-width & soft-hyphen markers
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\0'
+        | '\u{0002}' | '\u{FFFE}' | '\u{FFFF}' => {}
+        // Dash / minus variants
+        '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{2012}' => {
+            out.push('-')
+        }
+        c if c.is_whitespace() => out.push(' '),
+        c if (c as u32) < 0x20 => {}
+        c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+        c => {
+            for lc in c.to_lowercase() {
+                out.push(lc);
             }
         }
     }
+}
+
+pub fn normalize_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        push_normalized_search_item_char(&mut out, ch);
+    }
     out
+}
+
+fn normalize_search_text_with_bounds(
+    input: &str,
+    raw_bounds: &[(f32, f32)],
+    run_width: f32,
+) -> (String, Vec<u16>, Vec<u16>) {
+    if raw_bounds.len() != input.chars().count() || !run_width.is_finite() || run_width <= 0.0 {
+        return (normalize_search_text(input), Vec::new(), Vec::new());
+    }
+
+    let safe_w = run_width as f64;
+    let mut out = String::with_capacity(input.len());
+    let mut starts_q = Vec::with_capacity(raw_bounds.len());
+    let mut ends_q = Vec::with_capacity(raw_bounds.len());
+
+    for (ch, &(raw_s, raw_e)) in input.chars().zip(raw_bounds.iter()) {
+        let before_bytes = out.len();
+        push_normalized_search_item_char(&mut out, ch);
+        let emitted = out[before_bytes..].chars().count();
+        if emitted == 0 {
+            continue;
+        }
+        let s = (raw_s as f64).clamp(0.0, safe_w);
+        let e = (raw_e as f64).clamp(s, safe_w);
+        if emitted == 1 {
+            let sq = quantize_norm_u16(s, safe_w);
+            let eq = quantize_norm_u16(e, safe_w).max(sq);
+            starts_q.push(sq);
+            ends_q.push(eq);
+        } else {
+            let denom = emitted as f64;
+            for j in 0..emitted {
+                let sub_s = s + (e - s) * (j as f64 / denom);
+                let sub_e = s + (e - s) * ((j + 1) as f64 / denom);
+                let sq = quantize_norm_u16(sub_s, safe_w);
+                let eq = quantize_norm_u16(sub_e, safe_w).max(sq);
+                starts_q.push(sq);
+                ends_q.push(eq);
+            }
+        }
+    }
+
+    (out, starts_q, ends_q)
 }
 
 #[inline]
@@ -2454,7 +2640,11 @@ pub fn build_page_search_index_from_text_result(page_res: &DesktopPageTextResult
     let mut prev_kept: Option<&DesktopTextItem> = None;
 
     for item in &page_res.text_items {
-        let norm_text = normalize_search_text(&item.str);
+        let (norm_text, char_starts_q, char_ends_q) = normalize_search_text_with_bounds(
+            &item.str,
+            &item.char_bounds,
+            item.width.max(0.5),
+        );
         if norm_text.is_empty() {
             if item.has_eol {
                 if let Some(last) = runs.last_mut() {
@@ -2519,6 +2709,8 @@ pub fn build_page_search_index_from_text_result(page_res: &DesktopPageTextResult
             font_size_q,
             has_eol: item.has_eol,
             gap_from_prev_is_large,
+            char_starts_q,
+            char_ends_q,
         });
         prev_kept = Some(item);
     }
@@ -4610,6 +4802,7 @@ mod tests {
             vis_x: x,
             vis_y: y,
             box_corners_vis: Some(corners),
+            loose_box_corners_vis: None,
             angle_deg,
             dir_x: dx,
             dir_y: dy,
@@ -4652,7 +4845,7 @@ mod tests {
         // "A1" + space + "PLAN" on same line
         b.push_glyph(make_glyph('A', 100.0, 50.0, 6.0, 10.0, 0.0, "ABCDEE+ArialMT", None));
         b.push_glyph(make_glyph('1', 106.0, 50.0, 6.0, 10.0, 0.0, "WWWWWW+ArialMT", None));
-        b.push_space(true, None);
+        b.push_space(true, false, None);
         b.push_glyph(make_glyph('P', 115.5, 50.0, 6.0, 10.0, 0.0, "ABCDEE+ArialMT", None));
         b.push_glyph(make_glyph('L', 121.5, 50.0, 5.5, 10.0, 0.0, "ABCDEE+ArialMT", None));
         b.push_newline(false);
@@ -4660,7 +4853,7 @@ mod tests {
 
         // Wide horizontal gap -> two separate runs
         b.push_glyph(make_glyph('C', 100.0, 70.0, 6.0, 10.0, 0.0, "ArialMT", None));
-        b.push_space(false, Some(3.0));
+        b.push_space(false, false, Some(3.0));
         b.push_glyph(make_glyph('D', 150.0, 70.0, 6.0, 10.0, 0.0, "ArialMT", None));
 
         // Color change -> separate run
@@ -4713,6 +4906,8 @@ mod tests {
             is_bold: None,
             is_italic: None,
             color: None,
+            char_bounds: Vec::new(),
+            prevent_merge_after: false,
         };
 
         // Center of drawing -> excluded
@@ -4738,7 +4933,7 @@ mod tests {
         ];
         for (idx, (ch, y)) in letters.iter().enumerate() {
             if idx > 0 {
-                b.push_space(true, None); // spurious generated space (gap = 0.5pt < word threshold)
+                b.push_space(true, false, None); // spurious generated space (gap = 0.5pt < word threshold)
                 b.push_newline(true); // spurious generated \r\n on vertical per-glyph Tm
             }
             b.push_glyph(make_glyph(*ch, 2400.0, *y, 6.0, 10.0, -90.0, "ISOCPEUR", None));
@@ -4778,6 +4973,8 @@ mod tests {
             is_bold: None,
             is_italic: None,
             color: None,
+            char_bounds: Vec::new(),
+            prevent_merge_after: false,
         };
 
         // Feed out-of-order mix of vertical (-90 and +90) and horizontal runs
@@ -4855,6 +5052,8 @@ mod tests {
             is_bold: None,
             is_italic: None,
             color: None,
+            char_bounds: Vec::new(),
+            prevent_merge_after: false,
         };
 
         let page_res = DesktopPageTextResult {
@@ -4913,6 +5112,7 @@ mod tests {
                     vis_x: x,
                     vis_y: y,
                     box_corners_vis: Some(corners),
+                    loose_box_corners_vis: None,
                     angle_deg,
                     dir_x: dx,
                     dir_y: dy,
@@ -4946,7 +5146,7 @@ mod tests {
             };
             b.push_glyph(g('A', 100.0, 50.0, 6.0, 10.0, 0.0));
             b.push_glyph(g('B', 106.0, 50.0, 6.0, 10.0, 0.0));
-            b.push_space(true, None);
+            b.push_space(true, false, None);
             b.push_glyph(g('C', 115.5, 50.0, 6.0, 10.0, 0.0));
             b.push_newline(false);
 
@@ -4998,6 +5198,8 @@ mod tests {
             assert_eq!(lr.font_size_q, sr.font_size_q);
             assert_eq!(lr.has_eol, sr.has_eol);
             assert_eq!(lr.gap_from_prev_is_large, sr.gap_from_prev_is_large);
+            assert_eq!(lr.char_starts_q, sr.char_starts_q);
+            assert_eq!(lr.char_ends_q, sr.char_ends_q);
         }
     }
 
@@ -5338,6 +5540,7 @@ mod tests {
                 vis_x: 2400.0,
                 vis_y: y,
                 box_corners_vis: Some(corners),
+                loose_box_corners_vis: None,
                 angle_deg: -90.0,
                 dir_x,
                 dir_y,
@@ -5377,6 +5580,7 @@ mod tests {
                 vis_x: x,
                 vis_y: 208.0,
                 box_corners_vis: Some(corners),
+                loose_box_corners_vis: None,
                 angle_deg: 0.0,
                 dir_x,
                 dir_y,
@@ -5416,6 +5620,7 @@ mod tests {
                 vis_x: x,
                 vis_y: 300.0,
                 box_corners_vis: Some(corners),
+                loose_box_corners_vis: None,
                 angle_deg: 0.0,
                 dir_x: h_dx,
                 dir_y: h_dy,
@@ -5444,5 +5649,123 @@ mod tests {
         assert_eq!(items[1].str, "A1");
         assert!((items[1].x - 1800.0).abs() < 1e-4);
         assert!((items[1].y - 400.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wide_gaps_tabs_and_inflated_spaces_split_runs_without_remerging() {
+        let fs = 10.0_f32;
+        let mut b = TextRunBuilder::new();
+
+        // 1. Normal single-space words (0.35 * fs gap) stay in one run
+        b.push_glyph(make_glyph('A', 100.0, 50.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_space(false, false, Some(3.5));
+        b.push_glyph(make_glyph('B', 109.5, 50.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_newline(false);
+
+        // 2. Post-colon positioned gap (0.70 * fs) splits and is NOT re-merged by merge_adjacent_sorted_runs
+        b.push_glyph(make_glyph(':', 100.0, 70.0, 3.0, fs, 0.0, "ArialMT", None));
+        b.push_space(true, false, None);
+        b.push_glyph(make_glyph('K', 110.0, 70.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_newline(false);
+
+        // 3. Explicit tab splits even when physical gap is small
+        b.push_glyph(make_glyph('L', 100.0, 90.0, 5.0, fs, 0.0, "ArialMT", None));
+        b.push_space(false, true, Some(12.0));
+        b.push_glyph(make_glyph('M', 109.0, 90.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_newline(false);
+
+        // 4. Two explicit spaces split even on modest gap
+        b.push_glyph(make_glyph('N', 100.0, 110.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_space(false, false, Some(3.0));
+        b.push_space(false, false, Some(3.0));
+        b.push_glyph(make_glyph('P', 111.0, 110.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_newline(false);
+
+        // 5. Wide explicit space box (1.1 * fs = 11.0 > 0.65 * fs cap) must NOT inflate space_width
+        b.push_glyph(make_glyph('Q', 100.0, 130.0, 6.0, fs, 0.0, "ArialMT", None));
+        b.push_space(false, false, Some(11.0));
+        b.push_glyph(make_glyph('R', 117.0, 130.0, 6.0, fs, 0.0, "ArialMT", None));
+
+        let sorted = sort_text_items_reading_order(b.finish());
+        let strs: Vec<&str> = sorted.iter().map(|it| it.str.as_str()).collect();
+        assert_eq!(strs, vec!["A B", ":", "K", "L", "M", "N", "P", "Q", "R"]);
+        assert!((sorted[2].x - 110.0).abs() < 1e-4);
+        assert!((sorted[4].x - 109.0).abs() < 1e-4);
+        assert!((sorted[6].x - 111.0).abs() < 1e-4);
+        assert!((sorted[8].x - 117.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn horizontal_loose_box_adds_clamped_rsb_and_unapplied_min_start_does_not_pad_width() {
+        let fs = 10.0_f32;
+        let (h_dx, h_dy) = reading_axis_from_angle_deg(0.0);
+        let (v_dx, v_dy) = reading_axis_from_angle_deg(-90.0);
+
+        let mut b = TextRunBuilder::new();
+        // Horizontal glyph with small negative left overhang (-1.0pt = -0.10*fs, NOT shifted)
+        // and tight ink right at 106.0, loose advance right at 108.0 (+2.0pt RSB).
+        b.push_glyph(GlyphSample {
+            ch: 'A',
+            vis_x: 100.0,
+            vis_y: 50.0,
+            box_corners_vis: Some([(99.0, 50.0), (106.0, 50.0), (99.0, 42.5), (106.0, 42.5)]),
+            loose_box_corners_vis: Some([(99.0, 50.0), (108.0, 50.0), (99.0, 42.0), (108.0, 42.0)]),
+            angle_deg: 0.0,
+            dir_x: h_dx,
+            dir_y: h_dy,
+            font_size_pt: fs,
+            font_name: "ArialMT".to_string(),
+            font_family: Some("Arial, Helvetica, sans-serif".to_string()),
+            is_bold: false,
+            is_italic: false,
+            is_fixed_pitch: false,
+            color: None,
+        });
+        // Exploding loose box (+20pt) must be clamped to +0.35 * fs (+3.5pt -> 119.5)
+        b.push_glyph(GlyphSample {
+            ch: 'B',
+            vis_x: 108.0,
+            vis_y: 50.0,
+            box_corners_vis: Some([(108.0, 50.0), (114.0, 50.0), (108.0, 42.5), (114.0, 42.5)]),
+            loose_box_corners_vis: Some([(108.0, 50.0), (134.0, 50.0), (108.0, 42.0), (134.0, 42.0)]),
+            angle_deg: 0.0,
+            dir_x: h_dx,
+            dir_y: h_dy,
+            font_size_pt: fs,
+            font_name: "ArialMT".to_string(),
+            font_family: Some("Arial, Helvetica, sans-serif".to_string()),
+            is_bold: false,
+            is_italic: false,
+            is_fixed_pitch: false,
+            color: None,
+        });
+        b.push_newline(false);
+
+        // -90 deg vertical glyph must ignore loose box completely
+        b.push_glyph(GlyphSample {
+            ch: 'V',
+            vis_x: 300.0,
+            vis_y: 200.0,
+            box_corners_vis: Some([(292.5, 200.0), (300.0, 200.0), (292.5, 194.0), (300.0, 194.0)]),
+            loose_box_corners_vis: Some([(292.5, 200.0), (300.0, 200.0), (292.5, 180.0), (300.0, 180.0)]),
+            angle_deg: -90.0,
+            dir_x: v_dx,
+            dir_y: v_dy,
+            font_size_pt: fs,
+            font_name: "ArialMT".to_string(),
+            font_family: Some("Arial, Helvetica, sans-serif".to_string()),
+            is_bold: false,
+            is_italic: false,
+            is_fixed_pitch: false,
+            color: None,
+        });
+
+        let items = b.finish();
+        assert_eq!(items.len(), 2);
+        // run.x stays 100.0 (unapplied -1.0 overhang), width = (114.0 + 3.5) - 100.0 = 17.5 (NOT 18.5!)
+        assert!((items[0].x - 100.0).abs() < 1e-4);
+        assert!((items[0].width - 17.5).abs() < 1e-4);
+        // Vertical glyph uses tight ink span 6.0, ignoring loose box 20.0
+        assert!((items[1].width - 6.0).abs() < 1e-4);
     }
 }
