@@ -547,6 +547,8 @@ interface TextSpanItem {
   topPct: number;
   fontSizePt: number;
   fontFamily?: 'monospace' | 'serif' | 'sans-serif';
+  fontWeight?: '700' | '400';
+  fontStyle?: 'italic' | 'normal';
   scaleX: number;
   angleDeg: number;
   widthPct?: number;
@@ -606,19 +608,22 @@ function buildTextSpansFromHubData(
       isRotated && item.fontSizePt > 0 ? item.fontSizePt : item.height
     );
     const cssFontFamily = resolveSpanCssFontFamily(item, hubData.textStyles);
+    const fontWeight: '700' | '400' = item.isBold ? '700' : '400';
+    const fontStyle: 'italic' | 'normal' = item.isItalic ? 'italic' : 'normal';
     const targetWidthPt =
       item.rawWidth > 0 ? item.rawWidth : item.width > 0 ? item.width : 0;
+    const measurePx = Math.max(16, fontHeight * 2);
 
     let scaleX = 1;
     let measuredWidth = 0;
     if (measureCtx) {
-      const fontSpec = `${fontHeight}px ${cssFontFamily}`;
+      const fontSpec = `${fontStyle} ${fontWeight} ${measurePx}px ${cssFontFamily}`;
       if (fontSpec !== lastMeasureFont) {
         measureCtx.font = fontSpec;
         lastMeasureFont = fontSpec;
       }
       if (targetWidthPt > 0) {
-        measuredWidth = measureCtx.measureText(item.str).width;
+        measuredWidth = measureCtx.measureText(item.str).width * (fontHeight / measurePx);
         if (measuredWidth > 0.5) {
           scaleX = targetWidthPt / measuredWidth;
         }
@@ -630,7 +635,8 @@ function buildTextSpansFromHubData(
       targetWidthPt > 0
         ? targetWidthPt
         : measureCtx
-        ? (measuredWidth || measureCtx.measureText(item.str).width) * clampedScaleX
+        ? (measuredWidth ||
+            measureCtx.measureText(item.str).width * (fontHeight / measurePx)) * clampedScaleX
         : item.str.length * fontHeight * 0.52;
 
     nextSpans.push({
@@ -641,6 +647,8 @@ function buildTextSpansFromHubData(
       topPct: ((item.y - (isRotated ? fontHeight : fontHeight * 0.85)) / pageH) * 100,
       fontSizePt: fontHeight,
       fontFamily: cssFontFamily,
+      fontWeight,
+      fontStyle,
       scaleX: clampedScaleX,
       angleDeg,
       widthPct: (renderedWidthPt / pageW) * 100,
@@ -2175,6 +2183,8 @@ const MemoizedTextSpanList = React.memo<MemoizedTextSpanListProps>(
               top: `${sp.topPct}%`,
               fontSize: `${sp.fontSizePt}px`,
               fontFamily: sp.fontFamily || 'sans-serif',
+              fontWeight: sp.fontWeight || '400',
+              fontStyle: sp.fontStyle || 'normal',
               ...(Math.abs(sp.angleDeg) > 1
                 ? {
                     height: `${sp.fontSizePt}px`,

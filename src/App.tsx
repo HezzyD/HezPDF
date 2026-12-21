@@ -1627,6 +1627,13 @@ export default function App() {
   }, [generalSettings.themeMode]);
 
   useEffect(() => {
+    document.documentElement.classList.toggle(
+      'reveal-pdf-text-selection',
+      Boolean(generalSettings.revealTextLayerOnSelection)
+    );
+  }, [generalSettings.revealTextLayerOnSelection]);
+
+  useEffect(() => {
     pageRenderCache.registerExternalRamHooks({
       getStats: () => {
         const snapStats = getSnapCacheMemoryStats();

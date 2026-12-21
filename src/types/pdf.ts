@@ -1307,6 +1307,7 @@ export interface GeneralAppSettings {
   blueprintCacheSortEnabled?: boolean;
   blueprintCacheSortOrder?: string[];
   themeMode?: 'light' | 'dark' | 'system';
+  revealTextLayerOnSelection?: boolean;
 }
 
 export interface BackgroundSanitizeProgress {
