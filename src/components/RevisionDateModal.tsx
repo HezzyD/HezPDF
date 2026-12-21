@@ -172,7 +172,7 @@ function getTabStripBottom(tabStripContainerRef: React.RefObject<HTMLDivElement 
       return Math.round(r.bottom);
     }
   }
-  return 36;
+  return 32;
 }
 
 interface OcrWordBoxLike {
@@ -2079,7 +2079,7 @@ export const RevisionDateModal: React.FC<RevisionDateModalProps> = React.memo(({
   const [winSize, setWinSize] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
-    tabStripBottom: 36,
+    tabStripBottom: 32,
   }));
 
   useEffect(() => {

@@ -173,7 +173,7 @@ function getTabStripBottom(tabStripContainerRef?: React.RefObject<HTMLDivElement
       return Math.round(r.bottom);
     }
   }
-  return 36;
+  return 32;
 }
 
 function computeDefaultBounds(
@@ -1525,7 +1525,7 @@ export const LinkPreviewModal: React.FC<LinkPreviewModalProps> = React.memo(
     const [winSize, setWinSize] = useState(() => ({
       w: typeof window !== 'undefined' ? window.innerWidth : 1280,
       h: typeof window !== 'undefined' ? window.innerHeight : 800,
-      tabStripBottom: 36,
+      tabStripBottom: 32,
     }));
 
     useEffect(() => {

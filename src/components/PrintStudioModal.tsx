@@ -136,7 +136,7 @@ function computePrintStudioViewportMetrics(): {
   initialHeight: number;
 } {
   const { vw, vh, ribbonBottom } = getViewportAndRibbonBounds();
-  const topBound = ribbonBottom > 0 ? ribbonBottom : 36;
+  const topBound = ribbonBottom > 0 ? ribbonBottom : 32;
   const maxWidth = Math.max(280, vw - 16);
   const maxHeight = Math.max(300, vh - 16);
   const targetW = Math.min(PRINT_STUDIO_DEFAULT_WIDTH, Math.round(vw * 0.94));
@@ -2595,7 +2595,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 20 }}
-            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+            className="fixed inset-x-0 bottom-0 top-[32px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
           >
             <div className="flex-1 min-h-0 max-h-full bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               {/* Header Toolbar */}
@@ -8287,7 +8287,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           <div
             onPointerDownCapture={bringToFront}
             style={{ zIndex: zIndex + 10 }}
-            className="fixed inset-x-0 bottom-0 top-[36px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
+            className="fixed inset-x-0 bottom-0 top-[32px] bg-slate-950/85 backdrop-blur-xs flex flex-col p-3"
           >
             <div className="flex-1 min-h-0 max-h-full bg-slate-900 rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden">
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-700 bg-slate-900 text-slate-100">

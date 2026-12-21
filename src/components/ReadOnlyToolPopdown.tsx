@@ -38,7 +38,7 @@ export interface ReadOnlyToolPopdownProps {
 const TRIGGER_ZONE_WIDTH_PX = 240;
 const TRIGGER_ZONE_HEIGHT_PX = 28;
 const DISMISS_BUFFER_PX = 28;
-const READING_HEADER_HEIGHT_PX = 36;
+const READING_HEADER_HEIGHT_PX = 32;
 
 const QUICK_HIGHLIGHT_SWATCHES = [
   { hex: '#FFF300', label: 'Yellow' },
@@ -94,7 +94,7 @@ export function ReadOnlyToolPopdown({
   viewportRef,
 }: ReadOnlyToolPopdownProps) {
   const [open, setOpen] = useState(false);
-  const [anchorPos, setAnchorPos] = useState<{ left: number; top: number }>({ left: 8, top: 40 });
+  const [anchorPos, setAnchorPos] = useState<{ left: number; top: number }>({ left: 8, top: 36 });
   const popdownRef = useRef<HTMLDivElement | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
