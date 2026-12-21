@@ -982,21 +982,25 @@ html.dark [data-hezpdf-titlebar="true"] .group:hover .group-hover\:bg-slate-800 
   background-color: #1F1F1F;
 }
 
-/* Inactive PDF tabs: subtly lifted off jet black (#141414, hover #1F1F1F, border #262626) */
+/* Inactive PDF tabs: pure black (#000000) with subtle #1F1F1F outline and dimmed #8A8A8A text */
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="false"] > div {
-  background-color: #141414;
-  border-color: #262626;
+  background-color: #000000;
+  border-color: #1F1F1F;
   border-bottom-color: #262626;
+  color: #8A8A8A;
 }
 
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="false"]:hover > div {
-  background-color: #1F1F1F;
+  background-color: #121212;
+  border-color: #2A2A2A;
+  border-bottom-color: #262626;
+  color: #E3E3E3;
 }
 
 /* Active Default PDF tab: charcoal (#171717) matching the Default ribbon tab row */
 html.dark [data-hezpdf-titlebar="true"] [role="tab"][aria-selected="true"] > div.bg-slate-50 {
   background-color: #171717;
-  border-color: #262626;
+  border-color: #333333;
 }
 
 /* Active Blueprint & Form PDF tabs */
