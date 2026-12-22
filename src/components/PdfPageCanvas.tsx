@@ -6066,7 +6066,78 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   docRevisionRef.current = docRevision;
   const [contextRecoveryNonce, setContextRecoveryNonce] = useState<number>(0);
   const [pdfiumFallbackNonce, setPdfiumFallbackNonce] = useState<number>(0);
+  const [pdfiumRevRetryNonce, setPdfiumRevRetryNonce] = useState<number>(0);
   const [visibilityRenderNonce, setVisibilityRenderNonce] = useState<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const pdfiumRevRetryRef = useRef<{
+    key: string;
+    count: number;
+    pending: boolean;
+    unsub: (() => void) | null;
+  }>({ key: '', count: 0, pending: false, unsub: null });
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (pdfiumRevRetryRef.current.unsub) {
+        pdfiumRevRetryRef.current.unsub();
+        pdfiumRevRetryRef.current.unsub = null;
+      }
+      pdfiumRevRetryRef.current.pending = false;
+    };
+  }, []);
+  const schedulePdfiumRevisionRetry = useCallback((failedDocKey: string, failedRev: number) => {
+    if (!isMountedRef.current || !failedDocKey) return;
+    const currentDocKey = docKeyRef.current;
+    const currentRev = docRevisionRef.current;
+    if (currentDocKey !== failedDocKey) return;
+    const latestRegisteredRev = pageRenderCache.getPdfiumDocRevision(currentDocKey, currentRev);
+    if (currentRev !== failedRev && currentRev > latestRegisteredRev) {
+      return;
+    }
+    const retryKey = `${currentDocKey}:${currentRev}`;
+    const state = pdfiumRevRetryRef.current;
+    if (state.key !== retryKey) {
+      if (state.unsub) {
+        state.unsub();
+        state.unsub = null;
+      }
+      state.key = retryKey;
+      state.count = 0;
+      state.pending = false;
+    }
+    const MAX_PDFIUM_REV_RETRIES = 3;
+    if (state.pending || state.count >= MAX_PDFIUM_REV_RETRIES) {
+      return;
+    }
+    state.pending = true;
+
+    const fireRetry = () => {
+      if (!isMountedRef.current) return;
+      if (state.key !== retryKey) return;
+      if (state.unsub) {
+        state.unsub();
+        state.unsub = null;
+      }
+      state.pending = false;
+      if (docKeyRef.current !== currentDocKey || docRevisionRef.current !== currentRev) {
+        return;
+      }
+      state.count += 1;
+      setPdfiumRevRetryNonce((n) => n + 1);
+    };
+
+    if (pageRenderCache.isPdfiumDocRegistered(currentDocKey, currentRev)) {
+      queueMicrotask(fireRetry);
+      return;
+    }
+
+    state.unsub = pageRenderCache.subscribePdfiumDocReady(currentDocKey, (readyRev) => {
+      if (readyRev >= docRevisionRef.current) {
+        fireRetry();
+      }
+    });
+  }, []);
   const renderDeferredRef = useRef<boolean>(false);
   const isCanvasRenderInFlightRef = useRef<boolean>(false);
   const isNeighborDelayWaitingRef = useRef<boolean>(false);
@@ -8531,6 +8602,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               pdfiumBitmap = null;
             }
             if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+              schedulePdfiumRevisionRetry(docKey, docRevision);
               return;
             }
             pdfiumExplicitlyFailed = true;
@@ -8698,6 +8770,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   }, [
     renderDocDep,
     pdfiumFallbackNonce,
+    pdfiumRevRetryNonce,
     visibilityRenderNonce,
     pageNumber,
     effectiveRenderScale,
@@ -8712,6 +8785,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     reportLiveDisplayCanvasGpuBytes,
     prefetchAdjacentPagesAtZoom,
     contextRecoveryNonce,
+    schedulePdfiumRevisionRetry,
   ]);
 
   // Wake up any unrendered, canvas-evicted, or scroll-deferred page as soon as it enters/approaches the viewport
@@ -9302,7 +9376,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         reportZoomTilesGpuBytes();
       } else {
         const docChanged =
-          zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDocRef.current;
+          zoomTileCachePageKeyRef.current !== pageKey ||
+          (zoomTileCacheDocRef.current !== null && zoomTileCacheDocRef.current !== pdfDocRef.current);
         clearZoomTileCache(true, true);
         if (docChanged) {
           hideTileImperatively();
@@ -10322,7 +10397,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     const runTileRender = async () => {
       const livePdfDoc = pdfDocRef.current;
-      const canRenderTilesViaPdfium =
+      const desktopPdfiumAvailable =
+        pageRenderCache.isPdfiumAvailable() || Boolean(getDesktopBridge()?.renderPageRgba);
+      let canRenderTilesViaPdfium =
         pageNumber >= 1 &&
         Boolean(docKey) &&
         pageRenderCache.isPdfiumDocRegistered(docKey, docRevision) &&
@@ -10333,6 +10410,34 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         !isPdfDocDestroyed(livePdfDoc) &&
         pageNumber >= 1 &&
         pageNumber <= (livePdfDoc.numPages || 0);
+      if (
+        !effectDisposed &&
+        !canRenderTilesViaPdfium &&
+        desktopPdfiumAvailable &&
+        pageNumber >= 1 &&
+        Boolean(docKey) &&
+        baseSizeRef.current.width > 0 &&
+        baseSizeRef.current.height > 0
+      ) {
+        const registeredAfterWait = await pageRenderCache.waitForPdfiumDocRegistered(
+          docKey,
+          docRevision
+        );
+        if (
+          effectDisposed ||
+          docKeyRef.current !== docKey ||
+          docRevisionRef.current !== docRevision ||
+          pageNumberRef.current !== pageNumber
+        ) {
+          return;
+        }
+        if (registeredAfterWait) {
+          canRenderTilesViaPdfium =
+            baseSizeRef.current.width > 0 && baseSizeRef.current.height > 0;
+        } else {
+          schedulePdfiumRevisionRetry(docKey, docRevision);
+        }
+      }
       if (effectDisposed || (!hasValidPdfDocForTiles && !canRenderTilesViaPdfium)) {
         return;
       }
@@ -10633,6 +10738,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 if (isCancelled()) return;
                 const wave = chunks.slice(waveStart, waveStart + WAVE_SIZE);
                 let waveStoredAny = false;
+                let waveRevisionMismatch = false;
 
                 await Promise.allSettled(
                   wave.map(async (chunk) => {
@@ -10742,6 +10848,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         chunkPdfiumBitmap = null;
                       }
                       if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+                        waveRevisionMismatch = true;
+                        schedulePdfiumRevisionRetry(docKey, docRevision);
                         return;
                       }
                       if (!isCancelled()) {
@@ -10761,6 +10869,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     }
                   })
                 );
+
+                if (waveRevisionMismatch) {
+                  return;
+                }
 
                 if (
                   waveStoredAny &&
@@ -10877,6 +10989,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     chunkPdfiumBitmap = null;
                   }
                   if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+                    schedulePdfiumRevisionRetry(docKey, docRevision);
                     return;
                   }
                   if (!isCancelled()) {
@@ -11195,6 +11308,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 fallbackPdfiumBitmap = null;
               }
               if (isPdfiumRevisionMismatchError(pdfiumErr)) {
+                schedulePdfiumRevisionRetry(docKey, docRevision);
                 return;
               }
               if (!isCancelled()) {
@@ -11413,6 +11527,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     reportLiveDisplayCanvasGpuBytes,
     prefetchAdjacentPagesAtZoom,
     contextRecoveryNonce,
+    pdfiumRevRetryNonce,
+    schedulePdfiumRevisionRetry,
     backingInspectScale,
     isAtInspectScale,
   ]);

@@ -29,6 +29,7 @@ import {
   decodePdfTextRaw,
   extractFontResourceMap,
   extractStampAppearance,
+  findUnsupportedPdfBlendModeNames,
   mapPdfLineEndingToCap,
   normalizeOrthoDeg,
   parseAppearanceStream,
@@ -117,6 +118,107 @@ function hasAnyRunStyleOverride(runs: RichTextRun[]): boolean {
   return runs.some((r) => Boolean(r.style && Object.keys(r.style).length > 0));
 }
 
+type IngestWarning = {
+  page: number;
+  subtype: string;
+  category: 'preserved-native' | 'fallback' | 'dropped-property';
+  detail: string;
+};
+
+const INGESTABLE_SUBTYPES = new Set([
+  'FreeText',
+  'Text',
+  'Square',
+  'Circle',
+  'Polygon',
+  'Line',
+  'Highlight',
+  'Underline',
+  'StrikeOut',
+  'Squiggly',
+  'Ink',
+  'PolyLine',
+  'Stamp',
+  'Widget',
+]);
+
+function isNonOrthogonalAngle(deg: number | undefined): boolean {
+  if (deg === undefined || !Number.isFinite(deg)) return false;
+  const mod = ((deg % 90) + 90) % 90;
+  return mod > 0.5 && 90 - mod > 0.5;
+}
+
+function emitIngestWarningsSummary(warnings: IngestWarning[]): void {
+  if (warnings.length === 0) return;
+
+  const grouped = new Map<
+    string,
+    {
+      subtype: string;
+      category: IngestWarning['category'];
+      detail: string;
+      count: number;
+      pages: Set<number>;
+    }
+  >();
+
+  for (const w of warnings) {
+    const key = `${w.subtype}\u0000${w.category}\u0000${w.detail}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = {
+        subtype: w.subtype,
+        category: w.category,
+        detail: w.detail,
+        count: 0,
+        pages: new Set<number>(),
+      };
+      grouped.set(key, entry);
+    }
+    entry.count += 1;
+    entry.pages.add(w.page);
+  }
+
+  const formatPages = (pageSet: Set<number>): string => {
+    const sorted = Array.from(pageSet).sort((a, b) => a - b);
+    if (sorted.length <= 5) return sorted.join(', ');
+    return `${sorted.slice(0, 5).join(', ')} (+${sorted.length - 5} more)`;
+  };
+
+  const allRows = Array.from(grouped.values()).map((g) => ({
+    subtype: g.subtype,
+    category: g.category,
+    count: g.count,
+    pages: formatPages(g.pages),
+    detail: g.detail,
+  }));
+
+  let summaryRows = allRows;
+  if (allRows.length > 25) {
+    const sortedByCount = [...allRows].sort((a, b) => b.count - a.count);
+    const kept = sortedByCount.slice(0, 25);
+    const omitted = sortedByCount.slice(25);
+    const omittedTotal = omitted.reduce((sum, r) => sum + r.count, 0);
+    summaryRows = [
+      ...kept,
+      {
+        subtype: '(other)',
+        category: 'preserved-native',
+        count: omittedTotal,
+        pages: 'various',
+        detail: `${omitted.length} additional warning group(s) summarized`,
+      },
+    ];
+  }
+
+  console.warn(
+    `[HezPDF][Ingest] ${warnings.length} unhandled/degraded annotation detail(s) detected (expand for table):`
+  );
+  console.groupCollapsed(`[HezPDF][Ingest] Details (${warnings.length})`);
+  console.table(summaryRows);
+  console.groupEnd();
+}
+
 export interface PdfIngestionResult {
   cleanedBytes: Uint8Array;
   ingestedAnnotations: PdfAnnotation[];
@@ -143,6 +245,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     });
     const pages = pdfDoc.getPages();
     const ingested: PdfAnnotation[] = [];
+    const warnings: IngestWarning[] = [];
     let modifiedPdf = false;
     const baseTime = Date.now();
     let seq = 0;
@@ -344,6 +447,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     }
     let hasCustomFormJs = false;
     let hasRemainingSigWidget = false;
+    const strippedWidgetDicts = new Set<PDFDict>();
+    const strippedWidgetRefs = new Set<PDFRef>();
     const pageTabOrders: Record<number, PageTabOrderMode> = {};
 
     const extractWidgetAaMeta = (widgetDict: PDFDict): Partial<FormFieldConfig> => {
@@ -521,14 +626,32 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         }
 
         const subtype = readNameStr(dict.get(PDFName.of('Subtype')));
-        if (
-          !subtype ||
-          subtype === 'Link' ||
-          subtype === 'Popup' ||
-          subtype === 'PrinterMark' ||
-          subtype === 'TrapNet'
-        ) {
-          if (subtype === 'Link') remainingRefs.push(rawEntry);
+        if (subtype === 'Link') {
+          remainingRefs.push(rawEntry);
+          continue;
+        }
+        if (subtype === 'Popup') {
+          // Keep Popup entries attached to non-ingested parent annotations; skip routine Popups of ingested markups
+          const popupParent = resolve(dict.get(PDFName.of('Parent')));
+          const parentSub =
+            popupParent instanceof PDFDict
+              ? readNameStr(popupParent.get(PDFName.of('Subtype')))
+              : '';
+          if (parentSub && !INGESTABLE_SUBTYPES.has(parentSub)) {
+            remainingRefs.push(rawEntry);
+          }
+          continue;
+        }
+        if (!subtype || !INGESTABLE_SUBTYPES.has(subtype)) {
+          remainingRefs.push(rawEntry);
+          warnings.push({
+            page: pageNumber,
+            subtype: subtype || '(missing)',
+            category: 'preserved-native',
+            detail: subtype
+              ? `Unhandled /Subtype /${subtype} preserved natively in /Annots`
+              : 'Annotation missing /Subtype preserved natively in /Annots',
+          });
           continue;
         }
 
@@ -538,6 +661,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         const annotFlags = rawAnnotF ?? 0;
         if (subtype !== 'Widget' && ((annotFlags & 2) !== 0 || (annotFlags & 32) !== 0)) {
           remainingRefs.push(rawEntry);
+          warnings.push({
+            page: pageNumber,
+            subtype,
+            category: 'preserved-native',
+            detail: 'Hidden/NoView annotation preserved natively in /Annots',
+          });
           continue;
         }
         const isNoRotate = (annotFlags & 16) !== 0;
@@ -566,6 +695,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             pageModified = true;
           } else {
             remainingRefs.push(rawEntry);
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'preserved-native',
+              detail: 'Missing or invalid /Rect; preserved natively in /Annots',
+            });
           }
           continue;
         }
@@ -619,6 +754,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         const nextId = () => `ingested-${baseTime}-${pageNumber}-${seq++}`;
         let created: PdfAnnotation | null = null;
         let preserveRawWidgetEntry = false;
+        let preservedWarningRecorded = false;
+        let widgetMkRotCcw: number | undefined;
 
         if (subtype === 'FreeText' && baseRect) {
           const clNums = readNumArray(dict.get(PDFName.of('CL')));
@@ -1071,6 +1208,16 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           }
 
           if (!created) {
+            if (subtype === 'Polygon' && !isCloudy && intent !== 'PolygonCloud') {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'fallback',
+                detail: hasShapeFill
+                  ? 'Filled /Polygon approximated as bounding-box rect'
+                  : '/Polygon lacked valid /Vertices; fell back to bounding-box rect',
+              });
+            }
             const shapeType =
               subtype === 'Circle'
                 ? 'oval'
@@ -1093,8 +1240,23 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               pageModified = true;
             } else {
               remainingRefs.push(rawEntry);
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'preserved-native',
+                detail: 'Missing /L endpoints and /Rect; preserved natively in /Annots',
+              });
             }
             continue;
+          }
+
+          if (lNums.length < 4 && baseRect) {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'fallback',
+              detail: '/Line missing /L endpoints; fell back to /Rect diagonal',
+            });
           }
 
           const rawP1 =
@@ -1243,6 +1405,22 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           (subtype === 'Underline' || subtype === 'StrikeOut' || subtype === 'Squiggly') &&
           baseRect
         ) {
+          const markupQp = readNumArray(dict.get(PDFName.of('QuadPoints')));
+          if (subtype === 'Squiggly') {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'fallback',
+              detail: '/Squiggly approximated as dotted line',
+            });
+          } else if (markupQp.length > 8) {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'fallback',
+              detail: `Multi-line /${subtype} QuadPoints collapsed to single line`,
+            });
+          }
           const yFrac = subtype === 'StrikeOut' ? 0.5 : 0.92;
           const ly = clamp01(baseRect.y + baseRect.height * yFrac);
           created = {
@@ -1348,6 +1526,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else if (baseRect) {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'fallback',
+              detail: `/${subtype} had no valid path vertices; fell back to plain rect`,
+            });
             created = {
               id: nextId(),
               type: 'rect',
@@ -1369,8 +1553,9 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           );
           const stampModifiedDate = decodePdfTextNormalized(resolve(dict.get(PDFName.of('M'))));
 
-          const extractedStamp = await extractStampAppearance(dict, rectNums, pdfDoc, resolve);
-          if (extractedStamp) {
+          const extractedStampResult = await extractStampAppearance(dict, rectNums, pdfDoc, resolve);
+          if (extractedStampResult.ok) {
+            const extractedStamp = extractedStampResult.appearance;
             const stampMeta: NonNullable<PdfAnnotation['stampMeta']> = {
               ...(stampName ? { name: stampName } : {}),
               ...(subj ? { subject: subj } : {}),
@@ -1406,6 +1591,12 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               createdAt: baseTime + seq,
             };
           } else {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'fallback',
+              detail: `Fell back to synthetic text stamp (${extractedStampResult.reason})`,
+            });
             const label = (contents || subj || stampName || 'APPROVED')
               .replace(/^SB/, '')
               .toUpperCase();
@@ -1462,6 +1653,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
             if (bgParsed.presence === 'color') mkBgHex = bgParsed.hex;
 
             mkRotCcw = readOptionalNumber(mkDict.get(PDFName.of('R')));
+            widgetMkRotCcw = mkRotCcw;
             mkCaStr = decodePdfTextNormalized(mkDict.get(PDFName.of('CA')));
           }
 
@@ -1680,8 +1872,17 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
                   }),
                   createdAt: baseTime + seq,
                 };
-              } else if (widgetHasJavaScriptAction(dict)) {
-                hasCustomFormJs = true;
+              } else {
+                if (widgetHasJavaScriptAction(dict)) {
+                  hasCustomFormJs = true;
+                }
+                warnings.push({
+                  page: pageNumber,
+                  subtype,
+                  category: 'preserved-native',
+                  detail: 'Unmanaged pushbutton /Widget (custom icon or unsupported action) preserved natively in /Annots',
+                });
+                preservedWarningRecorded = true;
               }
             } else {
               const isRadio = Boolean(ffFlags & (1 << 15));
@@ -1963,6 +2164,14 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               hasRemainingSigWidget = true;
               preserveRawWidgetEntry = true;
             }
+          } else {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'preserved-native',
+              detail: `Unsupported /Widget field type ${ft ? `/FT /${ft}` : '(missing /FT)'} preserved natively in /Annots`,
+            });
+            preservedWarningRecorded = true;
           }
         }
 
@@ -2050,20 +2259,132 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
               };
             }
             ingested.push(finalAnnot);
+
+            // Check ingested annotation dictionary for high-value PDF properties HezPDF doesn't model yet
+            const ocVal = resolve(dict.get(PDFName.of('OC')));
+            if (ocVal !== undefined && ocVal !== PDFNull) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: 'Dropped /OC (optional content / layer visibility)',
+              });
+            }
+            const irtVal = resolve(dict.get(PDFName.of('IRT')));
+            if (irtVal !== undefined && irtVal !== PDFNull) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: 'Dropped /IRT (in-reply-to threaded comment link)',
+              });
+            }
+            if (subtype !== 'Widget') {
+              const aVal = resolve(dict.get(PDFName.of('A')));
+              if (aVal !== undefined && aVal !== PDFNull) {
+                warnings.push({
+                  page: pageNumber,
+                  subtype,
+                  category: 'dropped-property',
+                  detail: 'Dropped /A (attached annotation action)',
+                });
+              }
+              const aaVal = resolve(dict.get(PDFName.of('AA')));
+              if (aaVal !== undefined && aaVal !== PDFNull) {
+                warnings.push({
+                  page: pageNumber,
+                  subtype,
+                  category: 'dropped-property',
+                  detail: 'Dropped /AA (attached additional actions)',
+                });
+              }
+            } else if (created.type !== 'form-button') {
+              const aVal = resolve(dict.get(PDFName.of('A')));
+              if (aVal !== undefined && aVal !== PDFNull) {
+                warnings.push({
+                  page: pageNumber,
+                  subtype,
+                  category: 'dropped-property',
+                  detail: 'Dropped /A (attached widget action)',
+                });
+              }
+            }
+            const unsupportedBms = findUnsupportedPdfBlendModeNames(dict, resolve);
+            if (unsupportedBms.length > 0) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: `Unsupported /BM blend mode(s) not in PdfBlendMode: ${unsupportedBms.map((b) => `/${b}`).join(', ')}`,
+              });
+            }
+            if (
+              rdNums.length >= 4 &&
+              rdNums.some((n) => Math.abs(n) > 1e-3) &&
+              subtype !== 'FreeText' &&
+              subtype !== 'Square' &&
+              subtype !== 'Circle'
+            ) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: 'Dropped /RD (rectangle differences/insets)',
+              });
+            }
+            const rawAnnotRot =
+              readOptionalNumber(dict.get(PDFName.of('Rotate'))) ??
+              readOptionalNumber(dict.get(PDFName.of('Rotation')));
+            if (isNonOrthogonalAngle(rawAnnotRot)) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: `Non-orthogonal /Rotate (${Math.round(rawAnnotRot! * 10) / 10}°) snapped to 90° increment`,
+              });
+            } else if (subtype === 'Widget' && isNonOrthogonalAngle(widgetMkRotCcw)) {
+              warnings.push({
+                page: pageNumber,
+                subtype,
+                category: 'dropped-property',
+                detail: `Non-orthogonal /MK /R (${Math.round(widgetMkRotCcw! * 10) / 10}°) snapped to 90° increment`,
+              });
+            }
+
             if (preserveRawWidgetEntry) {
               remainingRefs.push(rawEntry);
             } else {
               pageModified = true;
+              if (subtype === 'Widget') {
+                strippedWidgetDicts.add(dict);
+                if (rawEntry instanceof PDFRef) {
+                  strippedWidgetRefs.add(rawEntry);
+                }
+              }
             }
           } else {
             if (preserveRawWidgetEntry) {
               remainingRefs.push(rawEntry);
             } else {
               pageModified = true;
+              if (subtype === 'Widget') {
+                strippedWidgetDicts.add(dict);
+                if (rawEntry instanceof PDFRef) {
+                  strippedWidgetRefs.add(rawEntry);
+                }
+              }
             }
           }
         } else {
           remainingRefs.push(rawEntry);
+          if (!preservedWarningRecorded) {
+            warnings.push({
+              page: pageNumber,
+              subtype,
+              category: 'preserved-native',
+              detail: `Unconverted /${subtype} annotation preserved natively in /Annots`,
+            });
+          }
         }
       }
 
@@ -2078,6 +2399,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       }
     }
 
+    emitIngestWarningsSummary(warnings);
+
     if (!modifiedPdf) {
       return {
         cleanedBytes: pdfBytes,
@@ -2090,6 +2413,93 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
     }
 
     if (acroForm instanceof PDFDict) {
+      let remainingFieldsCount: number | null = null;
+
+      if (strippedWidgetDicts.size > 0 || strippedWidgetRefs.size > 0) {
+        const isStrippedEntry = (rawItem: unknown, resolvedItem: unknown): boolean =>
+          (rawItem instanceof PDFRef && strippedWidgetRefs.has(rawItem)) ||
+          (resolvedItem instanceof PDFDict && strippedWidgetDicts.has(resolvedItem));
+
+        const isSignedSigField = (node: PDFDict, inheritedFt?: string): boolean => {
+          const ftHere = readNameStr(node.get(PDFName.of('FT'))) || inheritedFt;
+          if (ftHere !== 'Sig') return false;
+          const rawV = node.get(PDFName.of('V'));
+          const resolvedV = rawV !== undefined ? resolve(rawV) : undefined;
+          return resolvedV !== undefined && resolvedV !== PDFNull;
+        };
+
+        const pruneFieldArray = (
+          arr: PDFArray,
+          inheritedFt: string | undefined,
+          ancestors: Set<PDFDict>
+        ): Array<ReturnType<PDFArray['get']>> => {
+          const kept: Array<ReturnType<PDFArray['get']>> = [];
+          for (let i = 0; i < arr.size(); i++) {
+            const rawItem = arr.get(i);
+            const resolvedItem = resolve(rawItem);
+            if (isStrippedEntry(rawItem, resolvedItem)) {
+              continue;
+            }
+            if (resolvedItem instanceof PDFDict) {
+              if (ancestors.has(resolvedItem)) {
+                kept.push(rawItem);
+                continue;
+              }
+              const ftHere = readNameStr(resolvedItem.get(PDFName.of('FT'))) || inheritedFt;
+              const kidsRaw = resolve(resolvedItem.get(PDFName.of('Kids')));
+              if (kidsRaw instanceof PDFArray) {
+                ancestors.add(resolvedItem);
+                const nextKids = pruneFieldArray(kidsRaw, ftHere, ancestors);
+                ancestors.delete(resolvedItem);
+                if (nextKids.length === 0) {
+                  if (isSignedSigField(resolvedItem, ftHere)) {
+                    resolvedItem.delete(PDFName.of('Kids'));
+                    kept.push(rawItem);
+                  }
+                  continue;
+                }
+                if (nextKids.length !== kidsRaw.size()) {
+                  resolvedItem.set(PDFName.of('Kids'), pdfDoc.context.obj(nextKids));
+                }
+              }
+            }
+            kept.push(rawItem);
+          }
+          return kept;
+        };
+
+        const fieldsArrToPrune = resolve(acroForm.get(PDFName.of('Fields')));
+        if (fieldsArrToPrune instanceof PDFArray) {
+          const nextFields = pruneFieldArray(fieldsArrToPrune, undefined, new Set<PDFDict>());
+          remainingFieldsCount = nextFields.length;
+          acroForm.set(PDFName.of('Fields'), pdfDoc.context.obj(nextFields));
+        } else {
+          remainingFieldsCount = 0;
+        }
+
+        const coArrToPrune = resolve(acroForm.get(PDFName.of('CO')));
+        if (coArrToPrune instanceof PDFArray) {
+          const nextCo: Array<ReturnType<PDFArray['get']>> = [];
+          for (let i = 0; i < coArrToPrune.size(); i++) {
+            const rawCo = coArrToPrune.get(i);
+            const resolvedCo = resolve(rawCo);
+            if (isStrippedEntry(rawCo, resolvedCo)) continue;
+            if (resolvedCo instanceof PDFDict) {
+              const coKids = resolve(resolvedCo.get(PDFName.of('Kids')));
+              if (coKids instanceof PDFArray && coKids.size() === 0) continue;
+            }
+            nextCo.push(rawCo);
+          }
+          if (nextCo.length === 0) {
+            acroForm.delete(PDFName.of('CO'));
+          } else if (nextCo.length !== coArrToPrune.size()) {
+            acroForm.set(PDFName.of('CO'), pdfDoc.context.obj(nextCo));
+          }
+        }
+
+        acroForm.delete(PDFName.of('NeedAppearances'));
+      }
+
       let hasSigFieldInAcroForm = hasRemainingSigWidget;
       if (!hasSigFieldInAcroForm) {
         const visitedSigScan = new Set<PDFDict>();
@@ -2120,6 +2530,9 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       }
       if (!hasSigFieldInAcroForm) {
         acroForm.delete(PDFName.of('SigFlags'));
+      }
+      if (remainingFieldsCount === 0 && !hasSigFieldInAcroForm) {
+        pdfDoc.catalog.delete(PDFName.of('AcroForm'));
       }
     }
 

@@ -262,6 +262,7 @@ import {
 import {
   computeInspectZoomScale,
   pageRenderCache,
+  renderPageToImageBitmapViaPdfium,
   resolveInspectBackingScale,
 } from './utils/pageRenderCache';
 import {
@@ -790,6 +791,9 @@ export default function App() {
   );
   bgSanitizeProgressByTabRef.current = bgSanitizeProgressByTab;
   const bgSanitizePromisesRef = useRef<Record<string, Promise<Uint8Array | null>>>({});
+  const startBackgroundSanitizationForTabRef = useRef<
+    ((tabId: string, sourceBytes: Uint8Array, tabFileName: string, isHezProject?: boolean) => void) | null
+  >(null);
   const [fileName, setFileName] = useState<string>('');
   const fileNameRef = useRef<string>('');
   fileNameRef.current = fileName;
@@ -3424,6 +3428,8 @@ export default function App() {
     hasBlockingModal: hasBlockingModalForInspectZoom,
     delegatesRef: viewportDelegatesRef,
   });
+  const renderScaleRef = useRef<number>(renderScale);
+  renderScaleRef.current = renderScale;
 
   const [showVectorLineDebugOverlay, setShowVectorLineDebugOverlay] = useState(false);
   const [showLineEquivDebugOverlay, setShowLineEquivDebugOverlay] = useState(false);
@@ -4244,6 +4250,12 @@ export default function App() {
           const restoredBlueprintMeta = snapshot.blueprintSheetMetaByTab || {};
           const desktop = getDesktopBridge();
           const normalizedTabs: PdfDocumentTab[] = [];
+          const tabsNeedingStartupSanitize: Array<{
+            tabId: string;
+            bytes: Uint8Array;
+            fileName: string;
+            isHezProject: boolean;
+          }> = [];
           for (const t of snapshot.tabs) {
             const restoredFilePath = t.filePath ?? savedFilePaths[t.id] ?? null;
             let workingTab: PdfDocumentTab = restoredFilePath
@@ -4333,6 +4345,12 @@ export default function App() {
                       pdfBytes: hydratedBytes,
                       originalRawPdfBytes: hydratedBytes,
                     };
+                    tabsNeedingStartupSanitize.push({
+                      tabId: workingTab.id,
+                      bytes: hydratedBytes,
+                      fileName: workingTab.fileName,
+                      isHezProject: Boolean(workingTab.hasEmbeddedHez || fastInfo.hasHezProject),
+                    });
                   } else {
                     deferredDiskHydrationByTabRef.current[workingTab.id] = {
                       filePath: trimmedDiskPath,
@@ -4413,6 +4431,19 @@ export default function App() {
                 mergedTabs.find((t) => t.id === snapshot.activeTabId) || mergedTabs[0];
               if (initialActive) {
                 hydrateTabToWorkspace(initialActive);
+              }
+            }
+            if (tabsNeedingStartupSanitize.length > 0) {
+              const mergedIds = new Set(mergedTabs.map((t) => t.id));
+              for (const item of tabsNeedingStartupSanitize) {
+                if (mergedIds.has(item.tabId)) {
+                  startBackgroundSanitizationForTabRef.current?.(
+                    item.tabId,
+                    item.bytes,
+                    item.fileName,
+                    item.isHezProject
+                  );
+                }
               }
             }
           }
@@ -8108,7 +8139,7 @@ export default function App() {
             return null;
           }
 
-          const sanitizedBytes = result.cleanPdfBytes;
+          let sanitizedBytes = result.cleanPdfBytes;
           let workingBytes = sanitizedBytes;
           let ingestedAnnotations: PdfAnnotation[] = [];
           let ingestedPageTabOrders: Record<number, PageTabOrderMode> | undefined;
@@ -8116,9 +8147,10 @@ export default function App() {
           let detectedCustomFormJs = false;
           let detectedXfaForm = false;
 
-          if (!isHezProject && result.hasIngestableAnnotations !== false) {
+          const runIngestionPass = async (inputBytes: Uint8Array, label: string) => {
+            if (isHezProject || result.hasIngestableAnnotations === false) return;
             try {
-              const ingested = await ingestPdfAnnotations(sanitizedBytes);
+              const ingested = await ingestPdfAnnotations(inputBytes);
               if (ingested.hasXfaForm) {
                 detectedXfaForm = true;
               }
@@ -8136,17 +8168,174 @@ export default function App() {
                 ingestedAnnotations = ingested.ingestedAnnotations;
               }
             } catch (ingestErr) {
-              console.warn(`PDF annotation ingestion skipped for "${tabFileName}":`, ingestErr);
+              console.warn(`${label} skipped for "${tabFileName}":`, ingestErr);
             }
-          }
+          };
+
+          await runIngestionPass(sanitizedBytes, 'PDF annotation ingestion');
 
           if (!docTabsRef.current.some((t) => t.id === tabId)) {
             return null;
           }
 
+          // Guard against structural ops that raced ahead on Rust before sanitization finished:
+          // pull the latest bytes from Rust and re-run ingestion before committing so we never
+          // mount interactive overlays on top of an un-stripped Rust document.
+          let syncedAheadFromRust = false;
+          for (let rustSyncAttempt = 0; rustSyncAttempt < 2; rustSyncAttempt++) {
+            if (!rustDocAheadByTabRef.current.has(tabId)) break;
+            const syncedRustBytes = await ensureTabBytesSyncedFromRust(tabId);
+            if (!docTabsRef.current.some((t) => t.id === tabId)) {
+              return null;
+            }
+            if (syncedRustBytes && syncedRustBytes.byteLength > 0) {
+              syncedAheadFromRust = true;
+              sanitizedBytes = syncedRustBytes;
+              workingBytes = syncedRustBytes;
+              ingestedAnnotations = [];
+              ingestedPageTabOrders = undefined;
+              ingestedCalculationOrder = undefined;
+              await runIngestionPass(
+                syncedRustBytes,
+                'PDF annotation re-ingestion after Rust structural sync'
+              );
+              if (!docTabsRef.current.some((t) => t.id === tabId)) {
+                return null;
+              }
+            } else {
+              break;
+            }
+          }
+
           const hasIngestedAnnots = ingestedAnnotations.length > 0;
           const isSilentTier1 =
-            !hasIngestedAnnots && result.tierUsed === 1 && !result.wasRepairedOrUnlocked;
+            !hasIngestedAnnots &&
+            !syncedAheadFromRust &&
+            result.tierUsed === 1 &&
+            !result.wasRepairedOrUnlocked;
+
+          let sanitizedRev: number | null = null;
+          if (!isSilentTier1) {
+            delete diskSyncedBytesByTabRef.current[tabId];
+            pageRenderCache.invalidateTab(tabId);
+            sanitizedRev = pageRenderCache.getTabRevision(tabId);
+            clearPageDataHubRevision(tabId, sanitizedRev);
+            invalidateDocSnapTargets(tabId);
+
+            // Await PDFium bytes registration BEFORE committing annotations/pdfBytes/revision
+            // and BEFORE resolving bgSanitizePromisesRef so no renderer can observe a stale rev-1 doc.
+            const pdfiumRegistered = await pageRenderCache.registerPdfiumDocument({
+              docKey: tabId,
+              revision: sanitizedRev,
+              bytes: workingBytes,
+              useDiskPath: false,
+            });
+
+            if (!docTabsRef.current.some((t) => t.id === tabId)) {
+              return null;
+            }
+
+            // Atomic Pre-Warmed L1 Swap (eliminates double-render flash with 0 ms fast-open cost):
+            // pre-render the currently visible page at its effective scale into L1 before mounting overlays.
+            if (
+              pdfiumRegistered &&
+              tabId === activeDocTabIdRef.current &&
+              hasIngestedAnnots
+            ) {
+              try {
+                const visiblePage = Math.max(1, currentPageRef.current || 1);
+                const liveTabForDim = docTabsRef.current.find((t) => t.id === tabId);
+                const pageDim =
+                  pageDimensionsRef.current[visiblePage] ||
+                  liveTabForDim?.pageDimensions?.[visiblePage] ||
+                  pageDimensionsRef.current[1] ||
+                  liveTabForDim?.pageDimensions?.[1];
+                if (pageDim && pageDim.width > 0 && pageDim.height > 0) {
+                  const isBp = viewModeRef.current === 'blueprint';
+                  const defaultBaseMaxDimPx = isBp ? 2048 : 2400;
+                  const maxTileDpr = isBp ? 2.0 : 2.5;
+                  const dpr = Math.min(
+                    maxTileDpr,
+                    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+                  );
+                  const effScale =
+                    renderScaleRef.current > 0
+                      ? renderScaleRef.current
+                      : scaleRef.current > 0
+                      ? scaleRef.current
+                      : 1;
+                  const rawRenderScale = effScale * dpr;
+                  const maxDim = Math.max(pageDim.width, pageDim.height);
+                  const resolvedBaseMaxDimPx = pageRenderCache.resolveSinglePassMaxDimPx(
+                    pageDim.width,
+                    pageDim.height,
+                    rawRenderScale,
+                    defaultBaseMaxDimPx
+                  );
+                  let cappedAtMaxDim = maxDim * rawRenderScale > resolvedBaseMaxDimPx;
+                  let safeRenderScale = cappedAtMaxDim
+                    ? resolvedBaseMaxDimPx / Math.max(1, maxDim)
+                    : rawRenderScale;
+                  const estW = Math.max(1, Math.round(pageDim.width * safeRenderScale));
+                  const estH = Math.max(1, Math.round(pageDim.height * safeRenderScale));
+                  if (estW * estH > 16_777_216) {
+                    cappedAtMaxDim = maxDim * rawRenderScale > defaultBaseMaxDimPx;
+                    safeRenderScale = cappedAtMaxDim
+                      ? defaultBaseMaxDimPx / Math.max(1, maxDim)
+                      : rawRenderScale;
+                  }
+                  const targetW = Math.max(1, Math.round(pageDim.width * safeRenderScale));
+                  const targetH = Math.max(1, Math.round(pageDim.height * safeRenderScale));
+                  const prewarmedBmp = await renderPageToImageBitmapViaPdfium({
+                    docKey: tabId,
+                    revision: sanitizedRev,
+                    pageIndex: visiblePage - 1,
+                    widthPx: targetW,
+                    heightPx: targetH,
+                    tier: 'fg',
+                  });
+                  if (
+                    docTabsRef.current.some((t) => t.id === tabId) &&
+                    pageRenderCache.getTabRevision(tabId) === sanitizedRev
+                  ) {
+                    pageRenderCache.putL1Bitmap(
+                      tabId,
+                      sanitizedRev,
+                      visiblePage,
+                      prewarmedBmp,
+                      safeRenderScale,
+                      undefined,
+                      {
+                        cappedAtMaxDim: cappedAtMaxDim || safeRenderScale < rawRenderScale - 0.001,
+                        targetActiveScale: effScale,
+                      }
+                    );
+                  } else {
+                    try {
+                      prewarmedBmp.close();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }
+              } catch (prewarmErr) {
+                console.warn(
+                  `[HezPDF] Pre-warm L1 swap skipped for ${tabId} r${sanitizedRev}:`,
+                  prewarmErr
+                );
+              }
+            }
+
+            if (!docTabsRef.current.some((t) => t.id === tabId)) {
+              return null;
+            }
+          } else {
+            const diskEntry = diskSyncedBytesByTabRef.current[tabId];
+            if (diskEntry && diskEntry.bytes === sourceBytes) {
+              diskEntry.bytes = workingBytes;
+            }
+            pageRenderCache.updateTabBytesRefSilently(tabId, workingBytes);
+          }
 
           const mergeIngestedAnnotations = (existing: PdfAnnotation[]): PdfAnnotation[] => {
             if (!hasIngestedAnnots) return existing;
@@ -8176,7 +8365,8 @@ export default function App() {
               existingBaseline.annotations !== annotationsRef.current ||
               existingBaseline.ocrBlocks !== ocrBlocksRef.current ||
               existingBaseline.pageQueuesKey !== JSON.stringify(pageQueuesRef.current || []));
-          const wasAlreadyDirty = Boolean(dirtyTabIdsRef.current[tabId]) || hasPendingActiveEdits;
+          const wasAlreadyDirty =
+            syncedAheadFromRust || Boolean(dirtyTabIdsRef.current[tabId]) || hasPendingActiveEdits;
           const nextActiveAnnotations =
             isActiveTab && hasIngestedAnnots
               ? mergeIngestedAnnotations(annotationsRef.current)
@@ -8185,7 +8375,7 @@ export default function App() {
           const updatedTabs = docTabsRef.current.map((t) => {
             if (t.id !== tabId) return t;
             const nextOrig =
-              !isHezProject || t.originalRawPdfBytes === sourceBytes
+              !syncedAheadFromRust && (!isHezProject || t.originalRawPdfBytes === sourceBytes)
                 ? sanitizedBytes
                 : t.originalRawPdfBytes;
             const nextAnnotations = hasIngestedAnnots
@@ -8245,30 +8435,26 @@ export default function App() {
             workingBytes
           );
 
-          if (!isSilentTier1) {
-            delete diskSyncedBytesByTabRef.current[tabId];
-            pageRenderCache.invalidateTab(tabId);
-            const sanitizedRev = pageRenderCache.getTabRevision(tabId);
-            clearPageDataHubRevision(tabId, sanitizedRev);
-            invalidateDocSnapTargets(tabId);
-            registerTabWithPdfium(tabId, sanitizedRev, workingBytes, updatedTab?.filePath ?? null);
-          } else {
-            const diskEntry = diskSyncedBytesByTabRef.current[tabId];
-            if (diskEntry && diskEntry.bytes === sourceBytes) {
-              diskEntry.bytes = workingBytes;
-            }
-            pageRenderCache.updateTabBytesRefSilently(tabId, workingBytes);
-          }
-
+          // Commit annotations, pdfBytes, and pdfDocRevision together in one synchronous React batch
+          // so interactive form fields mount in the exact same frame PdfPageCanvas swaps in the pre-warmed rev-2 L1 bitmap.
           if (isActiveTab) {
             pdfBytesRef.current = workingBytes;
-            if (!isHezProject || originalRawPdfBytesRef.current === sourceBytes) {
+            if (sanitizedRev !== null) {
+              pdfDocRevisionRef.current = sanitizedRev;
+            }
+            if (
+              !syncedAheadFromRust &&
+              (!isHezProject || originalRawPdfBytesRef.current === sourceBytes)
+            ) {
               originalRawPdfBytesRef.current = sanitizedBytes;
               setOriginalRawPdfBytes(sanitizedBytes);
             }
             if (hasIngestedAnnots) {
               setAnnotations(nextActiveAnnotations ?? mergeIngestedAnnotations(annotationsRef.current));
               setPdfBytes(workingBytes);
+              if (sanitizedRev !== null) {
+                setPdfDocRevision(sanitizedRev);
+              }
               showToast(
                 `Loaded ${ingestedAnnotations.length} editable PDF annotation${
                   ingestedAnnotations.length === 1 ? '' : 's'
@@ -8281,6 +8467,9 @@ export default function App() {
               setPdfBytes(workingBytes);
             } else {
               setPdfBytes(workingBytes);
+              if (sanitizedRev !== null) {
+                setPdfDocRevision(sanitizedRev);
+              }
               if (result.tierUsed === 3) {
                 showToast('Document visually repaired for compatibility');
               } else if (result.tierUsed === 2) {
@@ -8352,8 +8541,9 @@ export default function App() {
 
       bgSanitizePromisesRef.current[tabId] = promise;
     },
-    [requestPdfPassword, setAnnotations, showToast]
+    [ensureTabBytesSyncedFromRust, requestPdfPassword, setAnnotations, showToast]
   );
+  startBackgroundSanitizationForTabRef.current = startBackgroundSanitizationForTab;
 
   // Classify every page individually so mixed PDFs (e.g. vector cover pages + scanned pages),
   // 1-bit CCITT/JBIG2 scans, large-format sheets, vector overlays, existing OCR layers, and
