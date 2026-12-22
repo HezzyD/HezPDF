@@ -20248,19 +20248,19 @@ export default function App() {
                 onPointerMove={handleViewportPointerMove}
                 onPointerUp={handleViewportPointerUp}
                 onPointerLeave={handleViewportPointerLeave}
-                className={`flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] outline-none ${
-                  activeTool === 'hand'
-                    ? isHandTextHoverActive
-                      ? 'cursor-text'
-                      : 'cursor-grab active:cursor-grabbing'
-                    : ''
-                }`}
+                className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none] outline-none cursor-default"
               >
               {hasActiveDoc ? (
                 <div
                   style={{ transformOrigin: 'top left' }}
-                  className={`w-full flex flex-col items-center justify-start gap-6 ${
+                  className={`w-full min-h-full flex flex-col items-center justify-start gap-6 ${
                     fitMode === 'fit-width' ? 'px-2 py-6' : 'px-12 py-6'
+                  } ${
+                    activeTool === 'hand'
+                      ? isHandTextHoverActive
+                        ? 'cursor-text'
+                        : 'cursor-grab active:cursor-grabbing'
+                      : ''
                   }`}
                 >
                   {(() => {
@@ -20590,12 +20590,6 @@ export default function App() {
                 </div>
               )}
               </div>
-              <PageSizePillPopover
-                anchorRect={pageSizePopover?.anchorRect ?? null}
-                prefs={pageSizePillPrefs}
-                onChangePrefs={handleChangePageSizePillPrefs}
-                onClose={handleClosePageSizePopover}
-              />
 
               {(() => {
                 const vpClientW = viewportSize.width || viewportRef.current?.clientWidth || 0;
@@ -20607,7 +20601,12 @@ export default function App() {
                 const activeMaxPanPx =
                   vpClientW > 0 ? Math.max(0, (activePageWidthPx - vpClientW) / 2) : 0;
                 if (activeMaxPanPx <= 1 || vpClientW <= 0) return null;
-                const trackWidthPx = Math.max(80, vpClientW - 24);
+                const vScrollbarW = Math.max(
+                  0,
+                  (viewportRef.current?.offsetWidth ?? vpClientW) - vpClientW
+                );
+                const hArrowBtnW = 15;
+                const trackWidthPx = Math.max(40, vpClientW - hArrowBtnW * 2);
                 const thumbWidthPx = Math.max(
                   36,
                   Math.min(
@@ -20648,56 +20647,163 @@ export default function App() {
                     }
                   }
                 };
+                const startArrowStepPan = (
+                  e: React.PointerEvent<HTMLButtonElement>,
+                  direction: -1 | 1
+                ) => {
+                  if (e.button !== 0) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const btnEl = e.currentTarget;
+                  btnEl.setAttribute('data-pressed', 'true');
+                  const stepPx = Math.max(24, Math.min(80, Math.round(vpClientW * 0.08)));
+                  const stepOnce = () => {
+                    const currentRaw =
+                      localPanByPageRef.current[currentPage] !== undefined
+                        ? localPanByPageRef.current[currentPage]
+                        : globalPanXRef.current;
+                    const clampedCur = Math.max(
+                      -activeMaxPanPx,
+                      Math.min(activeMaxPanPx, currentRaw)
+                    );
+                    const nextPanX = Math.max(
+                      -activeMaxPanPx,
+                      Math.min(activeMaxPanPx, clampedCur + direction * stepPx)
+                    );
+                    applyScrollbarPan(nextPanX);
+                  };
+                  stepOnce();
+                  let repeatInterval: number | null = null;
+                  const repeatDelay = window.setTimeout(() => {
+                    repeatInterval = window.setInterval(stepOnce, 50);
+                  }, 350);
+                  const stop = () => {
+                    btnEl.removeAttribute('data-pressed');
+                    window.clearTimeout(repeatDelay);
+                    if (repeatInterval !== null) {
+                      window.clearInterval(repeatInterval);
+                      repeatInterval = null;
+                    }
+                    window.removeEventListener('pointerup', stop);
+                    window.removeEventListener('pointercancel', stop);
+                    window.removeEventListener('blur', stop);
+                  };
+                  window.addEventListener('pointerup', stop);
+                  window.addEventListener('pointercancel', stop);
+                  window.addEventListener('blur', stop);
+                };
                 return (
                   <div
-                    className="absolute left-2 right-4 bottom-1.5 h-2.5 z-20 rounded-full bg-slate-900/15 hover:bg-slate-900/25 transition-colors cursor-pointer select-none"
-                    onPointerDown={(e) => {
-                      if (e.button !== 0) return;
-                      e.stopPropagation();
-                      const trackRect = e.currentTarget.getBoundingClientRect();
-                      const clickX = e.clientX - trackRect.left - thumbWidthPx / 2;
-                      const travel = Math.max(1, trackRect.width - thumbWidthPx);
-                      const nextFraction = Math.max(0, Math.min(1, clickX / travel));
-                      const nextPanX =
-                        -activeMaxPanPx + nextFraction * (2 * activeMaxPanPx);
-                      applyScrollbarPan(nextPanX);
-                    }}
+                    data-pdf-hscrollbar-row="true"
+                    className="shrink-0 h-[15px] flex select-none cursor-default"
                   >
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label="Scroll left"
+                      data-pdf-hscrollbar-btn="true"
+                      className="w-[15px] h-full shrink-0 flex items-center justify-center p-0 border-0 cursor-default"
+                      onPointerDown={(e) => startArrowStepPan(e, -1)}
+                    >
+                      <svg
+                        width="15"
+                        height="15"
+                        viewBox="0 0 15 15"
+                        aria-hidden="true"
+                        className="w-full h-full pointer-events-none"
+                      >
+                        <polygon points="5.25,7.5 9,3.75 9,11.25" fill="currentColor" />
+                      </svg>
+                    </button>
                     <div
-                      style={{
-                        width: `${thumbWidthPx}px`,
-                        transform: `translate3d(${thumbLeftPx}px, 0, 0)`,
-                      }}
-                      className="h-full rounded-full bg-slate-600/75 hover:bg-slate-700/90 active:bg-slate-800 transition-colors cursor-grab active:cursor-grabbing"
+                      data-pdf-hscrollbar-track="true"
+                      className="relative flex-1 h-full py-[2px] cursor-default"
                       onPointerDown={(e) => {
                         if (e.button !== 0) return;
                         e.stopPropagation();
-                        e.preventDefault();
-                        const trackEl = e.currentTarget.parentElement;
-                        const startClientX = e.clientX;
-                        const startPanX = clampedActivePanX;
-                        const onMove = (ev: PointerEvent) => {
-                          const trackW = trackEl?.clientWidth || trackWidthPx;
-                          const travel = Math.max(1, trackW - thumbWidthPx);
-                          const deltaX = ev.clientX - startClientX;
-                          const deltaPan = (deltaX / travel) * (2 * activeMaxPanPx);
-                          const nextPanX = Math.max(
-                            -activeMaxPanPx,
-                            Math.min(activeMaxPanPx, startPanX + deltaPan)
-                          );
-                          applyScrollbarPan(nextPanX);
-                        };
-                        const onUp = () => {
-                          window.removeEventListener('pointermove', onMove);
-                          window.removeEventListener('pointerup', onUp);
-                        };
-                        window.addEventListener('pointermove', onMove);
-                        window.addEventListener('pointerup', onUp);
+                        const trackRect = e.currentTarget.getBoundingClientRect();
+                        const clickX = e.clientX - trackRect.left - thumbWidthPx / 2;
+                        const travel = Math.max(1, trackRect.width - thumbWidthPx);
+                        const nextFraction = Math.max(0, Math.min(1, clickX / travel));
+                        const nextPanX =
+                          -activeMaxPanPx + nextFraction * (2 * activeMaxPanPx);
+                        applyScrollbarPan(nextPanX);
                       }}
-                    />
+                    >
+                      <div
+                        data-pdf-hscrollbar-thumb="true"
+                        style={{
+                          width: `${thumbWidthPx}px`,
+                          transform: `translate3d(${thumbLeftPx}px, 0, 0)`,
+                        }}
+                        className="h-full cursor-default"
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          e.preventDefault();
+                          const thumbEl = e.currentTarget;
+                          const trackEl = thumbEl.parentElement;
+                          thumbEl.setAttribute('data-dragging', 'true');
+                          const startClientX = e.clientX;
+                          const startPanX = clampedActivePanX;
+                          const onMove = (ev: PointerEvent) => {
+                            const trackW = trackEl?.clientWidth || trackWidthPx;
+                            const travel = Math.max(1, trackW - thumbWidthPx);
+                            const deltaX = ev.clientX - startClientX;
+                            const deltaPan = (deltaX / travel) * (2 * activeMaxPanPx);
+                            const nextPanX = Math.max(
+                              -activeMaxPanPx,
+                              Math.min(activeMaxPanPx, startPanX + deltaPan)
+                            );
+                            applyScrollbarPan(nextPanX);
+                          };
+                          const onUp = () => {
+                            thumbEl.removeAttribute('data-dragging');
+                            window.removeEventListener('pointermove', onMove);
+                            window.removeEventListener('pointerup', onUp);
+                            window.removeEventListener('pointercancel', onUp);
+                          };
+                          window.addEventListener('pointermove', onMove);
+                          window.addEventListener('pointerup', onUp);
+                          window.addEventListener('pointercancel', onUp);
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label="Scroll right"
+                      data-pdf-hscrollbar-btn="true"
+                      className="w-[15px] h-full shrink-0 flex items-center justify-center p-0 border-0 cursor-default"
+                      onPointerDown={(e) => startArrowStepPan(e, 1)}
+                    >
+                      <svg
+                        width="15"
+                        height="15"
+                        viewBox="0 0 15 15"
+                        aria-hidden="true"
+                        className="w-full h-full pointer-events-none"
+                      >
+                        <polygon points="9.75,7.5 6,3.75 6,11.25" fill="currentColor" />
+                      </svg>
+                    </button>
+                    {vScrollbarW > 0 && (
+                      <div
+                        data-pdf-hscrollbar-corner="true"
+                        style={{ width: `${vScrollbarW}px` }}
+                        className="shrink-0 h-full"
+                      />
+                    )}
                   </div>
                 );
               })()}
+
+              <PageSizePillPopover
+                anchorRect={pageSizePopover?.anchorRect ?? null}
+                prefs={pageSizePillPrefs}
+                onChangePrefs={handleChangePageSizePillPrefs}
+                onClose={handleClosePageSizePopover}
+              />
 
               {effectiveInsertionMode &&
                 isDropZoneActive &&

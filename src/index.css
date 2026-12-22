@@ -15,23 +15,159 @@
   }
 }
 
-/* Crisp custom scrollbars for the PDF workspace */
+/* Windows 10 File Explorer classic docked scrollbars (Light Mode) */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 15px;
+  height: 15px;
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: #F0F0F0;
+}
+
+[data-pdf-viewport="true"]::-webkit-scrollbar-track {
+  border-left: 1px solid #D8DEE6;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
-  border-radius: 4px;
+  background: #CDCDCD;
+  border: 2px solid #F0F0F0;
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: #A6A6A6;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: #606060;
+}
+
+::-webkit-scrollbar-corner {
+  background: #F0F0F0;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+}
+
+::-webkit-scrollbar-button:single-button {
+  display: block;
+  width: 15px;
+  height: 15px;
+  background-color: #F0F0F0;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 15px 15px;
+}
+
+::-webkit-scrollbar-button:single-button:hover {
+  background-color: #DADADA;
+}
+
+::-webkit-scrollbar-button:single-button:active {
+  background-color: #606060;
+}
+
+[data-pdf-viewport="true"]::-webkit-scrollbar-button:single-button:vertical {
+  border-left: 1px solid #D8DEE6;
+}
+
+/* Top arrow (Up) */
+::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23606060'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:vertical:decrement:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23000000'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:vertical:decrement:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+/* Bottom arrow (Down) */
+::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23606060'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:vertical:increment:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23000000'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:vertical:increment:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+/* Left arrow */
+::-webkit-scrollbar-button:single-button:horizontal:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23606060'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:horizontal:decrement:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23000000'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:horizontal:decrement:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+/* Right arrow */
+::-webkit-scrollbar-button:single-button:horizontal:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23606060'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:horizontal:increment:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23000000'/%3E%3C/svg%3E");
+}
+
+::-webkit-scrollbar-button:single-button:horizontal:increment:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+/* Docked Horizontal Pan Scrollbar (Light Mode) */
+[data-pdf-hscrollbar-row="true"] {
+  background: #F0F0F0;
+  border-top: 1px solid #D8DEE6;
+}
+
+[data-pdf-hscrollbar-btn="true"] {
+  background: #F0F0F0;
+  color: #606060;
+  border-radius: 0;
+}
+
+[data-pdf-hscrollbar-btn="true"]:hover {
+  background: #DADADA;
+  color: #000000;
+}
+
+[data-pdf-hscrollbar-btn="true"]:active,
+[data-pdf-hscrollbar-btn="true"][data-pressed="true"] {
+  background: #606060;
+  color: #FFFFFF;
+}
+
+[data-pdf-hscrollbar-track="true"] {
+  background: #F0F0F0;
+}
+
+[data-pdf-hscrollbar-thumb="true"] {
+  background: #CDCDCD;
+  border-radius: 0;
+}
+
+[data-pdf-hscrollbar-thumb="true"]:hover {
+  background: #A6A6A6;
+}
+
+[data-pdf-hscrollbar-thumb="true"]:active,
+[data-pdf-hscrollbar-thumb="true"][data-dragging="true"] {
+  background: #606060;
+}
+
+[data-pdf-hscrollbar-corner="true"] {
+  background: #F0F0F0;
 }
 
 /* PDF.js transparent selectable text layer */
@@ -162,13 +298,144 @@ html.reveal-pdf-text-selection .pdf-text-layer:not(.highlight-mode) span::select
   background: rgba(37, 99, 235, 0.45);
 }
 
-/* Custom Dark Scrollbars */
+/* Windows 10 File Explorer classic docked scrollbars (Dark Mode) */
+html.dark ::-webkit-scrollbar-track {
+  background: #171717;
+}
+
+html.dark [data-pdf-viewport="true"]::-webkit-scrollbar-track {
+  border-left: 1px solid #262626;
+}
+
 html.dark ::-webkit-scrollbar-thumb {
-  background: rgba(163, 163, 163, 0.28);
+  background: #4D4D4D;
+  border: 2px solid #171717;
+  border-radius: 0;
 }
 
 html.dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(163, 163, 163, 0.48);
+  background: #7A7A7A;
+}
+
+html.dark ::-webkit-scrollbar-thumb:active {
+  background: #A6A6A6;
+}
+
+html.dark ::-webkit-scrollbar-corner {
+  background: #171717;
+}
+
+html.dark ::-webkit-scrollbar-button:single-button {
+  background-color: #171717;
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:hover {
+  background-color: #373737;
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:active {
+  background-color: #A6A6A6;
+}
+
+html.dark [data-pdf-viewport="true"]::-webkit-scrollbar-button:single-button:vertical {
+  border-left: 1px solid #262626;
+}
+
+/* Top arrow (Up - Dark Mode) */
+html.dark ::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23999999'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:vertical:decrement:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:vertical:decrement:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,5.25 11.25,9 3.75,9' fill='%23171717'/%3E%3C/svg%3E");
+}
+
+/* Bottom arrow (Down - Dark Mode) */
+html.dark ::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23999999'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:vertical:increment:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:vertical:increment:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='7.5,9.75 11.25,6 3.75,6' fill='%23171717'/%3E%3C/svg%3E");
+}
+
+/* Left arrow (Dark Mode) */
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:decrement {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23999999'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:decrement:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:decrement:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='5.25,7.5 9,3.75 9,11.25' fill='%23171717'/%3E%3C/svg%3E");
+}
+
+/* Right arrow (Dark Mode) */
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:increment {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23999999'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:increment:hover {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23FFFFFF'/%3E%3C/svg%3E");
+}
+
+html.dark ::-webkit-scrollbar-button:single-button:horizontal:increment:active {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='15' height='15' viewBox='0 0 15 15'%3E%3Cpolygon points='9.75,7.5 6,3.75 6,11.25' fill='%23171717'/%3E%3C/svg%3E");
+}
+
+/* Docked Horizontal Pan Scrollbar (Dark Mode) */
+html.dark [data-pdf-hscrollbar-row="true"] {
+  background: #171717;
+  border-top: 1px solid #262626;
+}
+
+html.dark [data-pdf-hscrollbar-btn="true"] {
+  background: #171717;
+  color: #999999;
+  border-radius: 0;
+}
+
+html.dark [data-pdf-hscrollbar-btn="true"]:hover {
+  background: #373737;
+  color: #FFFFFF;
+}
+
+html.dark [data-pdf-hscrollbar-btn="true"]:active,
+html.dark [data-pdf-hscrollbar-btn="true"][data-pressed="true"] {
+  background: #A6A6A6;
+  color: #171717;
+}
+
+html.dark [data-pdf-hscrollbar-track="true"] {
+  background: #171717;
+}
+
+html.dark [data-pdf-hscrollbar-thumb="true"] {
+  background: #4D4D4D;
+  border-radius: 0;
+}
+
+html.dark [data-pdf-hscrollbar-thumb="true"]:hover {
+  background: #7A7A7A;
+}
+
+html.dark [data-pdf-hscrollbar-thumb="true"]:active,
+html.dark [data-pdf-hscrollbar-thumb="true"][data-dragging="true"] {
+  background: #A6A6A6;
+}
+
+html.dark [data-pdf-hscrollbar-corner="true"] {
+  background: #171717;
 }
 
 /* --------------------------------------------------------------------------
