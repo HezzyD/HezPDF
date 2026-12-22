@@ -2028,6 +2028,95 @@ export function mapPdfBlendModeName(raw: string | undefined | null): PdfBlendMod
   return PDF_BLEND_MODE_MAP[clean];
 }
 
+function collectUnsupportedBlendModeNamesFromPdfValue(
+  val: unknown,
+  resolve: (v: unknown) => unknown,
+  out: Set<string>
+): void {
+  const resolved = resolve(val);
+  if (resolved instanceof PDFName) {
+    const rawName = decodePdfNameHex(resolved.decodeText()).replace(/^\//, '').trim();
+    if (rawName && !mapPdfBlendModeName(rawName)) {
+      out.add(rawName);
+    }
+    return;
+  }
+  if (resolved instanceof PDFArray) {
+    let anySupported = false;
+    const unsupported: string[] = [];
+    for (let i = 0; i < resolved.size(); i++) {
+      const item = resolve(resolved.get(i));
+      if (item instanceof PDFName) {
+        const rawName = decodePdfNameHex(item.decodeText()).replace(/^\//, '').trim();
+        if (!rawName) continue;
+        if (mapPdfBlendModeName(rawName)) {
+          anySupported = true;
+        } else {
+          unsupported.push(rawName);
+        }
+      }
+    }
+    if (!anySupported) {
+      for (const name of unsupported) out.add(name);
+    }
+  }
+}
+
+/**
+ * Inspects an annotation dictionary's `/BM` entry and its root `/AP /N` `/Resources /ExtGState`
+ * `/BM` entries for any blend mode names not supported by `PdfBlendMode`.
+ */
+export function findUnsupportedPdfBlendModeNames(
+  annotDict: PDFDict,
+  resolve: (v: unknown) => unknown
+): string[] {
+  const unsupported = new Set<string>();
+  collectUnsupportedBlendModeNamesFromPdfValue(
+    annotDict.get(PDFName.of('BM')),
+    resolve,
+    unsupported
+  );
+
+  const apDict = resolve(annotDict.get(PDFName.of('AP')));
+  if (apDict instanceof PDFDict) {
+    let nObj = resolve(apDict.get(PDFName.of('N')));
+    if (nObj instanceof PDFDict && !(nObj instanceof PDFStream)) {
+      const asVal = resolve(annotDict.get(PDFName.of('AS')));
+      const asKey = asVal instanceof PDFName ? asVal : undefined;
+      let resolvedState: unknown = asKey ? resolve(nObj.get(asKey)) : undefined;
+      if (!(resolvedState instanceof PDFStream)) {
+        for (const [, v] of nObj.entries()) {
+          const candidate = resolve(v);
+          if (candidate instanceof PDFStream) {
+            resolvedState = candidate;
+            break;
+          }
+        }
+      }
+      nObj = resolvedState;
+    }
+    if (nObj instanceof PDFStream) {
+      const rootRes = resolve(nObj.dict.get(PDFName.of('Resources')));
+      if (rootRes instanceof PDFDict) {
+        const gsDict = resolve(rootRes.get(PDFName.of('ExtGState')));
+        if (gsDict instanceof PDFDict) {
+          for (const [, vRef] of gsDict.entries()) {
+            const gsObj = resolve(vRef);
+            if (!(gsObj instanceof PDFDict)) continue;
+            collectUnsupportedBlendModeNamesFromPdfValue(
+              gsObj.get(PDFName.of('BM')),
+              resolve,
+              unsupported
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(unsupported);
+}
+
 function readBlendModeFromPdfValue(
   val: unknown,
   resolve: (v: unknown) => unknown
@@ -2066,6 +2155,10 @@ export interface ExtractedStampAppearance {
   effectiveBlendMode?: PdfBlendMode;
 }
 
+export type ExtractStampAppearanceResult =
+  | { ok: true; appearance: ExtractedStampAppearance }
+  | { ok: false; reason: string };
+
 const DIRECT_PAINT_OPS = new Set([
   'S',
   's',
@@ -2095,10 +2188,12 @@ export async function extractStampAppearance(
   rectNums: number[],
   srcDoc: PDFDocument,
   resolve: (v: unknown) => unknown
-): Promise<ExtractedStampAppearance | null> {
+): Promise<ExtractStampAppearanceResult> {
   try {
     const apDict = resolve(annotDict.get(PDFName.of('AP')));
-    if (!(apDict instanceof PDFDict)) return null;
+    if (!(apDict instanceof PDFDict)) {
+      return { ok: false, reason: 'Missing /AP dictionary' };
+    }
 
     let nObj = resolve(apDict.get(PDFName.of('N')));
     if (nObj instanceof PDFDict && !(nObj instanceof PDFStream)) {
@@ -2120,13 +2215,19 @@ export async function extractStampAppearance(
       nObj = resolvedState;
     }
 
-    if (!(nObj instanceof PDFStream)) return null;
+    if (!(nObj instanceof PDFStream)) {
+      return { ok: false, reason: 'Missing /AP /N appearance stream' };
+    }
 
     const rawBytes = nObj instanceof PDFRawStream ? nObj.contents : nObj.getContents();
-    if (!rawBytes || rawBytes.length === 0) return null;
+    if (!rawBytes || rawBytes.length === 0) {
+      return { ok: false, reason: 'Empty /AP /N appearance stream' };
+    }
 
     const contentText = decodeStreamToLatin1(nObj);
-    if (contentText !== null && contentText.trim().length === 0) return null;
+    if (contentText !== null && contentText.trim().length === 0) {
+      return { ok: false, reason: 'Empty /AP /N appearance stream' };
+    }
 
     const streamDict = nObj.dict;
 
@@ -2317,7 +2418,7 @@ export async function extractStampAppearance(
     const tbH = tyMax - tyMin;
 
     if (!Number.isFinite(tbW) || !Number.isFinite(tbH) || tbW <= 1e-4 || tbH <= 1e-4) {
-      return null;
+      return { ok: false, reason: 'Invalid or zero-size /AP /N /BBox' };
     }
 
     // 5. Losslessly package /AP /N into a 1-page micro-PDF
@@ -2422,7 +2523,9 @@ export async function extractStampAppearance(
           canvas.width = Math.max(1, Math.min(2048, Math.round(viewport.width)));
           canvas.height = Math.max(1, Math.min(2048, Math.round(viewport.height)));
           const ctx = canvas.getContext('2d', { alpha: true });
-          if (!ctx) return null;
+          if (!ctx) {
+            return { ok: false, reason: 'Could not create 2D canvas context for /AP /N preview' };
+          }
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           await pdfPage.render({
             canvas,
@@ -2439,8 +2542,8 @@ export async function extractStampAppearance(
           }
         }
       } catch (renderErr) {
-        console.warn('[HezPDF] Failed rendering extracted stamp appearance preview:', renderErr);
-        return null;
+        const msg = renderErr instanceof Error ? renderErr.message : String(renderErr);
+        return { ok: false, reason: `PDF.js /AP /N preview render failed (${msg})` };
       } finally {
         try {
           if (pdfJsDoc) await pdfJsDoc.cleanup();
@@ -2456,16 +2559,19 @@ export async function extractStampAppearance(
     }
 
     return {
-      appearancePdfBase64,
-      appearanceBBox: [0, 0, tbW, tbH],
-      ...(imageDataUrl ? { imageDataUrl } : {}),
-      effectiveOpacity,
-      ...(effectiveBlendMode && effectiveBlendMode !== 'Normal'
-        ? { effectiveBlendMode }
-        : {}),
+      ok: true,
+      appearance: {
+        appearancePdfBase64,
+        appearanceBBox: [0, 0, tbW, tbH],
+        ...(imageDataUrl ? { imageDataUrl } : {}),
+        effectiveOpacity,
+        ...(effectiveBlendMode && effectiveBlendMode !== 'Normal'
+          ? { effectiveBlendMode }
+          : {}),
+      },
     };
   } catch (err) {
-    console.warn('[HezPDF] Failed extracting /Stamp /AP /N appearance:', err);
-    return null;
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `/AP /N extraction error (${msg})` };
   }
 }

@@ -376,6 +376,7 @@ class PageRenderCacheManager {
       promise: Promise<boolean>;
     }
   >();
+  private pdfiumDocReadyListeners = new Map<string, Set<(revision: number) => void>>();
 
   // Adaptive wheel-zoom debounce render timing tracker
   private pageRenderDurationMsByKey = new Map<string, number>();
@@ -455,6 +456,40 @@ class PageRenderCacheManager {
     return this.pdfiumAvailable;
   }
 
+  public subscribePdfiumDocReady(
+    docKey: string,
+    cb: (revision: number) => void
+  ): () => void {
+    if (!docKey) return () => {};
+    let set = this.pdfiumDocReadyListeners.get(docKey);
+    if (!set) {
+      set = new Set();
+      this.pdfiumDocReadyListeners.set(docKey, set);
+    }
+    set.add(cb);
+    return () => {
+      const cur = this.pdfiumDocReadyListeners.get(docKey);
+      if (!cur) return;
+      cur.delete(cb);
+      if (cur.size === 0) {
+        this.pdfiumDocReadyListeners.delete(docKey);
+      }
+    };
+  }
+
+  public notifyPdfiumDocReady(docKey: string, revision: number): void {
+    if (!docKey) return;
+    const set = this.pdfiumDocReadyListeners.get(docKey);
+    if (!set || set.size === 0) return;
+    for (const cb of Array.from(set)) {
+      try {
+        cb(revision);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
   public async registerPdfiumDocument(params: {
     docKey: string;
     revision: number;
@@ -465,15 +500,14 @@ class PageRenderCacheManager {
     const { docKey, revision, filePath, bytes, useDiskPath } = params;
     if (!docKey) return false;
 
-    await this.initRenderEngineStatus();
-    const desktop = getDesktopBridge();
-    if (!this.pdfiumAvailable || !desktop) return false;
+    const desktopSync = getDesktopBridge();
+    if (!desktopSync) return false;
 
     const trimmedPath = filePath?.trim() || '';
-    const wantsPath = Boolean(useDiskPath && trimmedPath && desktop.registerPdfDocPath);
+    const wantsPath = Boolean(useDiskPath && trimmedPath && desktopSync.registerPdfDocPath);
     const mode: 'path' | 'bytes' = wantsPath ? 'path' : 'bytes';
 
-    if (mode === 'bytes' && (!bytes || bytes.byteLength === 0 || !desktop.registerPdfDocBytes)) {
+    if (mode === 'bytes' && (!bytes || bytes.byteLength === 0 || !desktopSync.registerPdfDocBytes)) {
       return false;
     }
 
@@ -484,15 +518,16 @@ class PageRenderCacheManager {
     if (
       existing &&
       existing.revision === revision &&
-      ((existing.mode === 'external' && existing.ready) ||
-        (existing.mode === 'path' && existing.ready) ||
-        (existing.mode === mode &&
-          ((mode === 'path' && existing.path === trimmedPath) ||
-            (mode === 'bytes' && existing.bytesRef === bytes))))
+      existing.mode === mode &&
+      ((mode === 'path' && existing.path === trimmedPath) ||
+        (mode === 'bytes' && existing.bytesRef === bytes))
     ) {
       return existing.ready ? true : existing.promise;
     }
 
+    // Record the pending entry synchronously BEFORE awaiting initRenderEngineStatus() so
+    // concurrent callers of waitForPdfiumDocRegistered(docKey, revision) never observe a stale
+    // prior-revision { ready: true } entry.
     const entry = {
       revision,
       mode,
@@ -504,6 +539,18 @@ class PageRenderCacheManager {
 
     const regPromise = (async () => {
       try {
+        await this.initRenderEngineStatus();
+        const desktop = getDesktopBridge();
+        if (!this.pdfiumAvailable || !desktop) {
+          if (this.pdfiumRegisteredDocs.get(docKey) === entry) {
+            this.pdfiumRegisteredDocs.delete(docKey);
+          }
+          return false;
+        }
+        if (this.pdfiumRegisteredDocs.get(docKey) !== entry) {
+          return false;
+        }
+
         if (mode === 'path' && desktop.registerPdfDocPath) {
           try {
             await desktop.registerPdfDocPath(docKey, revision, trimmedPath);
@@ -517,10 +564,14 @@ class PageRenderCacheManager {
         } else if (bytes && bytes.byteLength > 0 && desktop.registerPdfDocBytes) {
           await desktop.registerPdfDocBytes(docKey, revision, bytes);
         } else {
+          if (this.pdfiumRegisteredDocs.get(docKey) === entry) {
+            this.pdfiumRegisteredDocs.delete(docKey);
+          }
           return false;
         }
         if (this.pdfiumRegisteredDocs.get(docKey) === entry) {
           entry.ready = true;
+          this.notifyPdfiumDocReady(docKey, revision);
           return true;
         }
         return false;
@@ -554,6 +605,7 @@ class PageRenderCacheManager {
       ready: true,
       promise: Promise.resolve(true),
     });
+    this.notifyPdfiumDocReady(docKey, revision);
   }
 
   public markPdfiumDocRegisteredExternally(docKey: string, revision: number): void {
@@ -569,6 +621,7 @@ class PageRenderCacheManager {
       ready: true,
       promise: Promise.resolve(true),
     });
+    this.notifyPdfiumDocReady(docKey, revision);
   }
 
   public unregisterPdfiumDocument(docKey: string): void {
@@ -609,12 +662,15 @@ class PageRenderCacheManager {
   }
 
   public async waitForPdfiumDocRegistered(docKey: string, revision: number): Promise<boolean> {
+    const matchesRevision = (entryRev: number) =>
+      revision <= 0 ? entryRev > 0 : entryRev >= revision;
+
     const immediateEntry = this.pdfiumRegisteredDocs.get(docKey);
     if (
       this.pdfiumAvailable &&
       immediateEntry &&
-      (immediateEntry.revision === revision || revision <= 0) &&
-      immediateEntry.ready
+      immediateEntry.ready &&
+      matchesRevision(immediateEntry.revision)
     ) {
       return true;
     }
@@ -622,12 +678,26 @@ class PageRenderCacheManager {
       await this.engineStatusInitPromise;
     }
     if (!this.pdfiumAvailable) return false;
-    const entry = this.pdfiumRegisteredDocs.get(docKey);
-    if (!entry) return false;
-    if (entry.ready && (entry.revision === revision || entry.revision > 0)) return true;
-    const ok = await entry.promise;
-    const latest = this.pdfiumRegisteredDocs.get(docKey);
-    return Boolean(ok && latest && latest.ready);
+
+    let guard = 0;
+    while (guard < 8) {
+      guard += 1;
+      const entry = this.pdfiumRegisteredDocs.get(docKey);
+      if (!entry) return false;
+      if (entry.ready) {
+        return matchesRevision(entry.revision);
+      }
+      const ok = await entry.promise;
+      const latest = this.pdfiumRegisteredDocs.get(docKey);
+      if (!latest) return false;
+      if (latest !== entry) {
+        // A newer pending registration superseded `entry` while awaiting; verify/await it too.
+        continue;
+      }
+      return Boolean(ok && latest.ready && matchesRevision(latest.revision));
+    }
+    const finalEntry = this.pdfiumRegisteredDocs.get(docKey);
+    return Boolean(finalEntry && finalEntry.ready && matchesRevision(finalEntry.revision));
   }
 
   public async renderPageToImageBitmapViaPdfium(
