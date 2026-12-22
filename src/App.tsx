@@ -8371,6 +8371,8 @@ export default function App() {
     ): Promise<{
       numPages: number;
       cleanableScanPages: number[];
+      rotateOnlyScanPages: number[];
+      monochrome1BitPages: number[];
       ocrTargetPages: number[];
       scanDpiByPage: Record<number, number>;
     }> => {
@@ -8379,6 +8381,8 @@ export default function App() {
         return {
           numPages: tabContext.numPages ?? 0,
           cleanableScanPages: [],
+          rotateOnlyScanPages: [],
+          monochrome1BitPages: [],
           ocrTargetPages: [],
           scanDpiByPage: {},
         };
@@ -8402,6 +8406,8 @@ export default function App() {
           });
           if (Array.isArray(pageClasses)) {
             const cleanableScanPages: number[] = [];
+            const rotateOnlyScanPages: number[] = [];
+            const monochrome1BitPages: number[] = [];
             const ocrTargetPages: number[] = [];
             const scanDpiByPage: Record<number, number> = {};
             const annotatedPages = tabContext.annotatedPages;
@@ -8423,36 +8429,55 @@ export default function App() {
               }
 
               const hasOcr = Boolean(page.hasInvisibleOcrText);
+              const hasHezAnnots = Boolean(annotatedPages?.has(pNum));
+              const isUnprotectedForDeskew =
+                !page.hasVisibleVectorOverlay &&
+                !hasOcr &&
+                !page.hasInteractiveAnnots &&
+                !hasHezAnnots;
+
               if (page.kind === 'monochrome1bit') {
-                // Never re-encode crisp 1-bit CCITT/JBIG2 scans into RGB JPEGs.
+                if (isUnprotectedForDeskew) {
+                  // Clean 1-bit scans get coarse rotate + native 1-bit /FlateDecode deskew at 0.08°
+                  // without color cleanup or RGB JPEG re-encoding.
+                  cleanableScanPages.push(pNum);
+                  monochrome1BitPages.push(pNum);
+                } else {
+                  // Protected 1-bit scans (OCR/overlays/annotations) stay lossless /Rotate only.
+                  rotateOnlyScanPages.push(pNum);
+                }
                 if (!hasOcr) {
                   ocrTargetPages.push(pNum);
                 }
                 continue;
               }
 
-              // Per-page overlay / OCR / annotation protection.
-              const hasHezAnnots = Boolean(annotatedPages?.has(pNum));
-              if (
-                !page.hasVisibleVectorOverlay &&
-                !hasOcr &&
-                !page.hasInteractiveAnnots &&
-                !hasHezAnnots
-              ) {
-                cleanableScanPages.push(pNum);
-              }
-              if (!hasOcr) {
-                ocrTargetPages.push(pNum);
+              if (page.kind === 'cleanableScan') {
+                if (isUnprotectedForDeskew) {
+                  cleanableScanPages.push(pNum);
+                } else {
+                  // Lossless /Rotate never rasterizes or destroys OCR text, links, widgets, or vector markups.
+                  rotateOnlyScanPages.push(pNum);
+                }
+                if (!hasOcr) {
+                  ocrTargetPages.push(pNum);
+                }
               }
             }
 
-            cleanableScanPages.sort((a, b) => a - b);
-            ocrTargetPages.sort((a, b) => a - b);
+            const dedupCleanable = Array.from(new Set(cleanableScanPages)).sort((a, b) => a - b);
+            const dedupRotateOnly = Array.from(new Set(rotateOnlyScanPages)).sort((a, b) => a - b);
+            const dedupMonochrome1Bit = Array.from(new Set(monochrome1BitPages)).sort(
+              (a, b) => a - b
+            );
+            const dedupOcrTargets = Array.from(new Set(ocrTargetPages)).sort((a, b) => a - b);
 
             return {
               numPages: Math.max(tabContext.numPages ?? 0, pageClasses.length),
-              cleanableScanPages,
-              ocrTargetPages,
+              cleanableScanPages: dedupCleanable,
+              rotateOnlyScanPages: dedupRotateOnly,
+              monochrome1BitPages: dedupMonochrome1Bit,
+              ocrTargetPages: dedupOcrTargets,
               scanDpiByPage,
             };
           }
@@ -8465,6 +8490,8 @@ export default function App() {
         return {
           numPages: tabContext?.numPages ?? 0,
           cleanableScanPages: [],
+          rotateOnlyScanPages: [],
+          monochrome1BitPages: [],
           ocrTargetPages: [],
           scanDpiByPage: {},
         };
@@ -8478,6 +8505,8 @@ export default function App() {
           return {
             numPages: 0,
             cleanableScanPages: [],
+            rotateOnlyScanPages: [],
+            monochrome1BitPages: [],
             ocrTargetPages: [],
             scanDpiByPage: {},
           };
@@ -8487,6 +8516,7 @@ export default function App() {
         // Guard destructive raster replacement whenever a page has Link, Widget, or markup annotations.
         const nonBlockingAnnotSubtypes = new Set(['Popup', 'PrinterMark', 'TrapNet']);
         const cleanableScanPages: number[] = [];
+        const rotateOnlyScanPages: number[] = [];
         const ocrTargetPages: number[] = [];
         const annotatedPages = tabContext?.annotatedPages;
 
@@ -8515,10 +8545,63 @@ export default function App() {
 
             let hasImageOp = false;
             let vectorOpCount = 0;
+            let visibleCharsFromOps = 0;
+            let invisibleOcrChars = 0;
+            const renderingModeStack: number[] = [];
+            let currentRenderingMode = 0;
             const fnArray = opList.fnArray;
+            const argsArray = Array.isArray(opList.argsArray) ? opList.argsArray : [];
             for (let i = 0; i < fnArray.length; i++) {
               const fn = fnArray[i];
-              if (
+              if (fn === OPS.save) {
+                renderingModeStack.push(currentRenderingMode);
+              } else if (fn === OPS.restore) {
+                currentRenderingMode = renderingModeStack.pop() ?? 0;
+              } else if (fn === OPS.setTextRenderingMode) {
+                const args = argsArray[i];
+                if (Array.isArray(args) && args.length > 0) {
+                  const modeVal = Number(args[0]);
+                  if (Number.isFinite(modeVal)) {
+                    currentRenderingMode = modeVal;
+                  }
+                }
+              } else if (
+                fn === OPS.showText ||
+                fn === OPS.showSpacedText ||
+                fn === OPS.nextLineShowText ||
+                fn === OPS.nextLineSetSpacingShowText
+              ) {
+                const args = argsArray[i];
+                const glyphs =
+                  fn === OPS.nextLineSetSpacingShowText && Array.isArray(args) && args.length >= 3
+                    ? args[2]
+                    : Array.isArray(args)
+                    ? args[0]
+                    : undefined;
+                let opCharCount = 0;
+                if (typeof glyphs === 'string') {
+                  opCharCount = glyphs.replace(/\s+/g, '').length;
+                } else if (Array.isArray(glyphs)) {
+                  for (let gIdx = 0; gIdx < glyphs.length; gIdx++) {
+                    const g = glyphs[gIdx];
+                    if (!g) continue;
+                    if (typeof g === 'string') {
+                      opCharCount += g.replace(/\s+/g, '').length;
+                    } else if (
+                      typeof g === 'object' &&
+                      'unicode' in g &&
+                      typeof (g as { unicode?: unknown }).unicode === 'string'
+                    ) {
+                      opCharCount += (g as { unicode: string }).unicode.replace(/\s+/g, '').length;
+                    }
+                  }
+                }
+                if (currentRenderingMode === 3) {
+                  invisibleOcrChars += opCharCount;
+                } else {
+                  visibleCharsFromOps += opCharCount;
+                }
+              } else if (
                 fn === OPS.paintImageXObject ||
                 fn === OPS.paintImageXObjectRepeat ||
                 fn === OPS.paintImageMaskXObject ||
@@ -8541,7 +8624,10 @@ export default function App() {
               }
             }
 
-            const isVerifiedScanPage = chars < 40 && hasImageOp && vectorOpCount < 250;
+            const hasInvisibleOcrText = invisibleOcrChars > 0;
+            const effectiveVisibleChars = hasInvisibleOcrText ? visibleCharsFromOps : chars;
+            const isVerifiedScanPage =
+              effectiveVisibleChars < 40 && hasImageOp && vectorOpCount < 250;
             if (!isVerifiedScanPage) {
               continue;
             }
@@ -8556,10 +8642,14 @@ export default function App() {
               : false;
             const hasHezAnnots = Boolean(annotatedPages?.has(p));
 
-            if (!hasBlockingPdfAnnot && !hasHezAnnots) {
+            if (!hasBlockingPdfAnnot && !hasHezAnnots && !hasInvisibleOcrText) {
               cleanableScanPages.push(p);
+            } else {
+              rotateOnlyScanPages.push(p);
             }
-            ocrTargetPages.push(p);
+            if (!hasInvisibleOcrText) {
+              ocrTargetPages.push(p);
+            }
           } finally {
             try {
               page.cleanup();
@@ -8571,8 +8661,10 @@ export default function App() {
 
         return {
           numPages: totalPages,
-          cleanableScanPages,
-          ocrTargetPages,
+          cleanableScanPages: Array.from(new Set(cleanableScanPages)).sort((a, b) => a - b),
+          rotateOnlyScanPages: Array.from(new Set(rotateOnlyScanPages)).sort((a, b) => a - b),
+          monochrome1BitPages: [],
+          ocrTargetPages: Array.from(new Set(ocrTargetPages)).sort((a, b) => a - b),
           scanDpiByPage: {},
         };
       } finally {
@@ -8587,8 +8679,8 @@ export default function App() {
   );
 
   // Automatic hands-off scan pipeline for newly opened scanned/low-text PDFs:
-  // 1) Per-page scan classification -> 2) Coarse orientation + deskew/clean on cleanableScanPages ->
-  // 3) Fast OCR on ocrTargetPages (<=limit auto, >limit prompt)
+  // 1) Per-page scan classification -> 2) Unified coarse orientation (+ deskew/clean on cleanableScanPages,
+  //    lossless /Rotate only on rotateOnlyScanPages) -> 3) Fast OCR on ocrTargetPages (<=limit auto, >limit prompt)
   const runAutoScanFixPipeline = async (tab: PdfDocumentTab) => {
     const hasDeferredDisk = Boolean(
       !tab.pdfBytes && tab.filePath?.trim() && (tab.numPages ?? 0) > 0 && pageRenderCache.isPdfiumAvailable()
@@ -8615,6 +8707,7 @@ export default function App() {
       });
       if (
         assessment.cleanableScanPages.length === 0 &&
+        assessment.rotateOnlyScanPages.length === 0 &&
         assessment.ocrTargetPages.length === 0
       ) {
         return;
@@ -8642,11 +8735,26 @@ export default function App() {
       const latestAnnotatedPages = new Set<number>(
         (latestTab.annotations || []).map((a) => a.pageNumber)
       );
-      const cleanableScanPages = assessment.cleanableScanPages.filter(
+      const cleanableScanPages: number[] = [];
+      const newlyAnnotatedCleanablePages: number[] = [];
+      for (const p of assessment.cleanableScanPages) {
+        if (latestAnnotatedPages.has(p)) {
+          newlyAnnotatedCleanablePages.push(p);
+        } else {
+          cleanableScanPages.push(p);
+        }
+      }
+      const rotateOnlyScanPages = Array.from(
+        new Set([...assessment.rotateOnlyScanPages, ...newlyAnnotatedCleanablePages])
+      ).sort((a, b) => a - b);
+      const monochrome1BitPages = assessment.monochrome1BitPages.filter(
         (p) => !latestAnnotatedPages.has(p)
       );
+      const autoFixPages = Array.from(
+        new Set([...cleanableScanPages, ...rotateOnlyScanPages])
+      ).sort((a, b) => a - b);
       const ocrTargetPages = assessment.ocrTargetPages;
-      if (cleanableScanPages.length === 0 && ocrTargetPages.length === 0) {
+      if (autoFixPages.length === 0 && ocrTargetPages.length === 0) {
         return;
       }
 
@@ -8655,11 +8763,13 @@ export default function App() {
 
       let postDeskewBytes = workingInitialBytes;
       let autoScanModifiedPages = false;
-      if (cleanableScanPages.length > 0) {
-        const res = await estimateAndStraightenPages(cleanableScanPages, {
+      if (autoFixPages.length > 0) {
+        const res = await estimateAndStraightenPages(autoFixPages, {
           detectCoarseFirst: true,
           colorMode: 'auto-clean',
           scanDpiByPage: assessment.scanDpiByPage,
+          rotateOnlyPages: rotateOnlyScanPages,
+          monochrome1BitPages,
           explicitContext: {
             tabId: tab.id,
             initialBytes: workingInitialBytes,
