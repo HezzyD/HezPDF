@@ -70,6 +70,10 @@ pub struct NativePrintMetadata {
     pub print_as_image_dpi: u32,
     #[serde(default)]
     pub choose_paper_source_by_pdf_size: bool,
+    #[serde(default)]
+    pub true_black_scanned_text: bool,
+    #[serde(default)]
+    pub true_black_include_blueprints: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,7 +218,12 @@ mod windows_impl {
         emit_print_progress, DesktopNativePrintResult, DesktopPrinterInfo,
         DesktopPrinterPaperSize, HardwareMarginIn, NativePrintMetadata, PRINT_CANCEL_REQUESTED,
     };
+    use crate::desktop_print_scan::{
+        apply_true_black_scan_pass_bgra, inspect_print_scan_pages_from_bytes,
+        plan_true_black_routes, rewrite_option_b_xobjects_in_memory, TrueBlackPageRoute,
+    };
     use pdfium_render::prelude::*;
+    use std::borrow::Cow;
     use std::ffi::c_void;
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -225,12 +234,12 @@ mod windows_impl {
     use windows::Win32::Graphics::Gdi::{
         CreateDCW, DeleteDC, GetDeviceCaps, ResetDCW, RestoreDC, SaveDC, SetBrushOrgEx, SetMapMode,
         SetStretchBltMode, SetViewportExtEx, SetWindowExtEx, StretchDIBits, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_FALSE, DMCOLLATE_TRUE,
-        DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
-        DM_COLLATE, DM_COPIES, DM_DEFAULTSOURCE, DM_DUPLEX, DM_IN_BUFFER, DM_IN_PROMPT,
-        DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HALFTONE, HDC,
-        HORZRES, LOGPIXELSX, LOGPIXELSY, MM_ANISOTROPIC, PHYSICALHEIGHT, PHYSICALOFFSETX,
-        PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
+        BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DEVMODEW, DIB_RGB_COLORS, DMCOLLATE_FALSE,
+        DMCOLLATE_TRUE, DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DMORIENT_LANDSCAPE,
+        DMORIENT_PORTRAIT, DM_COLLATE, DM_COPIES, DM_DEFAULTSOURCE, DM_DUPLEX, DM_IN_BUFFER,
+        DM_IN_PROMPT, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH,
+        HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, MM_ANISOTROPIC, PHYSICALHEIGHT,
+        PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, SRCCOPY, VERTRES,
     };
     use windows::Win32::Graphics::Printing::{
         ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
@@ -1053,6 +1062,42 @@ mod windows_impl {
             return Err("Printer name cannot be empty".into());
         }
 
+        let (effective_pdf_bytes, true_black_routes): (Cow<'_, [u8]>, Vec<TrueBlackPageRoute>) =
+            if meta.true_black_scanned_text {
+                let classes = inspect_print_scan_pages_from_bytes(pdf_bytes, resource_dir);
+                let planned = plan_true_black_routes(
+                    &classes,
+                    meta.print_as_image,
+                    meta.true_black_scanned_text,
+                    meta.true_black_include_blueprints,
+                );
+                if planned
+                    .iter()
+                    .any(|&r| r == TrueBlackPageRoute::OptionBXObject)
+                {
+                    match rewrite_option_b_xobjects_in_memory(pdf_bytes, &planned) {
+                        Ok((rewritten, next_routes)) => (Cow::Owned(rewritten), next_routes),
+                        Err(_) => {
+                            let downgraded = planned
+                                .into_iter()
+                                .map(|r| {
+                                    if r == TrueBlackPageRoute::OptionBXObject {
+                                        TrueBlackPageRoute::OptionABgraDib
+                                    } else {
+                                        r
+                                    }
+                                })
+                                .collect();
+                            (Cow::Borrowed(pdf_bytes), downgraded)
+                        }
+                    }
+                } else {
+                    (Cow::Borrowed(pdf_bytes), planned)
+                }
+            } else {
+                (Cow::Borrowed(pdf_bytes), Vec::new())
+            };
+
         let pdfium = bind_pdfium(resource_dir)?;
         let (render_page_fn, set_print_mode_fn) = if !meta.print_as_image {
             (
@@ -1210,84 +1255,114 @@ mod windows_impl {
             #[cfg(debug_assertions)]
             let mut pages_printed: i32 = 0;
 
-            if let Some(fpdf_render_page) = render_page_fn {
-                // True Vector printing path via PDFium FPDF_RenderPage directly onto Win32 HDC
+            let bindings = pdfium.bindings();
+            let (_raw_doc, doc_handle, form_handle) =
+                init_raw_doc_with_form(bindings, effective_pdf_bytes.as_ref())?;
+
+            let page_count = bindings.FPDF_GetPageCount(doc_handle);
+            if page_count <= 0 {
+                return Err("PDF document contains no pages".into());
+            }
+
+            let any_vector_page = render_page_fn.is_some()
+                && (0..page_count).any(|idx| {
+                    let route = true_black_routes
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(TrueBlackPageRoute::SkipVector);
+                    route != TrueBlackPageRoute::OptionABgraDib
+                });
+            if any_vector_page {
                 if let Some(fpdf_set_print_mode) = set_print_mode_fn {
                     // FPDF_PRINTMODE_EMF (0): standard GDI vector output that honors MM_ANISOTROPIC
                     // subsampling on both PCL and PostScript drivers.
                     fpdf_set_print_mode(0);
                 }
+            }
 
-                let bindings = pdfium.bindings();
-                let (_raw_doc, doc_handle, form_handle) =
-                    init_raw_doc_with_form(bindings, pdf_bytes)?;
+            const MAX_RASTER_DIM: i32 = 14400;
+            const FPDF_PRINTING_FLAG: i32 = 0x0800;
+            const FPDF_ANNOT_FLAG: i32 = 0x0001;
 
-                let page_count = bindings.FPDF_GetPageCount(doc_handle);
-                if page_count <= 0 {
-                    return Err("PDF document contains no pages".into());
+            for page_idx in 0..page_count {
+                if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                    return Err("print-cancelled".to_string());
+                }
+                emit_print_progress(app, page_idx + 1, page_count, "spooling");
+
+                #[cfg(debug_assertions)]
+                let page_start = Instant::now();
+                #[cfg(debug_assertions)]
+                let load_start = Instant::now();
+                let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+                #[cfg(debug_assertions)]
+                let load_ms = load_start.elapsed().as_millis();
+                if page_handle.is_null() {
+                    return Err(format!("Failed to load PDF page {}", page_idx + 1));
+                }
+                let _raw_page = RawPdfPageGuard {
+                    bindings,
+                    handle: page_handle,
+                };
+                let _form_page = if !form_handle.is_null() {
+                    bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
+                    Some(RawFormPageGuard {
+                        bindings,
+                        page_handle,
+                        form_handle,
+                    })
+                } else {
+                    None
+                };
+
+                let page_w_in =
+                    (bindings.FPDF_GetPageWidthF(page_handle) as f64 / 72.0).max(0.1);
+                let page_h_in =
+                    (bindings.FPDF_GetPageHeightF(page_handle) as f64 / 72.0).max(0.1);
+
+                if meta.choose_paper_source_by_pdf_size {
+                    maybe_switch_page_devmode(
+                        hprinter,
+                        &name_wide,
+                        hdc,
+                        devmode_ptr,
+                        &printer_papers,
+                        page_w_in,
+                        page_h_in,
+                        &mut current_page_spec,
+                    )?;
                 }
 
-                for page_idx in 0..page_count {
-                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
-                        return Err("print-cancelled".to_string());
-                    }
-                    emit_print_progress(app, page_idx + 1, page_count, "spooling");
+                let start_page_res = StartPage(hdc);
+                if start_page_res <= 0 {
+                    return Err(format!(
+                        "StartPage failed on page {} (code {start_page_res})",
+                        page_idx + 1
+                    ));
+                }
 
-                    #[cfg(debug_assertions)]
-                    let page_start = Instant::now();
-                    #[cfg(debug_assertions)]
-                    let load_start = Instant::now();
-                    let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
-                    #[cfg(debug_assertions)]
-                    let load_ms = load_start.elapsed().as_millis();
-                    if page_handle.is_null() {
-                        return Err(format!("Failed to load PDF page {}", page_idx + 1));
-                    }
-                    let _raw_page = RawPdfPageGuard {
-                        bindings,
-                        handle: page_handle,
-                    };
-                    let _form_page = if !form_handle.is_null() {
-                        bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
-                        Some(RawFormPageGuard {
-                            bindings,
-                            page_handle,
-                            form_handle,
-                        })
-                    } else {
-                        None
-                    };
+                let horz_res = GetDeviceCaps(Some(hdc), HORZRES).max(1);
+                let vert_res = GetDeviceCaps(Some(hdc), VERTRES).max(1);
+                let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH).max(horz_res);
+                let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
+                let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
+                let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
 
-                    if meta.choose_paper_source_by_pdf_size {
-                        let page_w_in = (bindings.FPDF_GetPageWidthF(page_handle) as f64 / 72.0).max(0.1);
-                        let page_h_in = (bindings.FPDF_GetPageHeightF(page_handle) as f64 / 72.0).max(0.1);
-                        maybe_switch_page_devmode(
-                            hprinter,
-                            &name_wide,
-                            hdc,
-                            devmode_ptr,
-                            &printer_papers,
-                            page_w_in,
-                            page_h_in,
-                            &mut current_page_spec,
-                        )?;
-                    }
+                let route = true_black_routes
+                    .get(page_idx as usize)
+                    .copied()
+                    .unwrap_or(TrueBlackPageRoute::SkipVector);
+                let use_raster_for_page =
+                    meta.print_as_image || route == TrueBlackPageRoute::OptionABgraDib;
+                let apply_true_black_dib =
+                    meta.true_black_scanned_text && route == TrueBlackPageRoute::OptionABgraDib;
 
-                    let start_page_res = StartPage(hdc);
-                    if start_page_res <= 0 {
-                        return Err(format!(
-                            "StartPage failed on page {} (code {start_page_res})",
-                            page_idx + 1
-                        ));
-                    }
+                #[cfg(debug_assertions)]
+                let render_ms: u128;
 
-                    let horz_res = GetDeviceCaps(Some(hdc), HORZRES).max(1);
-                    let vert_res = GetDeviceCaps(Some(hdc), VERTRES).max(1);
-                    let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH).max(horz_res);
-                    let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
-                    let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
-                    let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
-
+                if !use_raster_for_page {
+                    let fpdf_render_page = render_page_fn
+                        .ok_or_else(|| "Vector print function unavailable".to_string())?;
                     let raw_dpi_x = GetDeviceCaps(Some(hdc), LOGPIXELSX);
                     let raw_dpi_y = GetDeviceCaps(Some(hdc), LOGPIXELSY);
                     let dpi_x = if raw_dpi_x > 0 { raw_dpi_x } else { 300 };
@@ -1341,10 +1416,12 @@ mod windows_impl {
                         log_w,
                         log_h,
                         0,
-                        0x0800 | 0x0001, // FPDF_PRINTING | FPDF_ANNOT
+                        FPDF_PRINTING_FLAG | FPDF_ANNOT_FLAG,
                     );
                     #[cfg(debug_assertions)]
-                    let render_ms = render_start.elapsed().as_millis();
+                    {
+                        render_ms = render_start.elapsed().as_millis();
+                    }
 
                     if saved_dc != 0 {
                         let _ = RestoreDC(hdc, saved_dc);
@@ -1353,122 +1430,21 @@ mod windows_impl {
                     if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
                         return Err("print-cancelled".to_string());
                     }
-
-                    #[cfg(debug_assertions)]
-                    let endpage_start = Instant::now();
-                    let end_page_res = EndPage(hdc);
-                    #[cfg(debug_assertions)]
-                    let endpage_ms = endpage_start.elapsed().as_millis();
-                    if end_page_res <= 0 {
-                        return Err(format!(
-                            "EndPage failed on page {} (code {end_page_res})",
-                            page_idx + 1
-                        ));
-                    }
-
-                    #[cfg(debug_assertions)]
-                    {
-                        total_render_ms += render_ms;
-                        total_endpage_ms += endpage_ms;
-                        pages_printed += 1;
-                        let page_ms = page_start.elapsed().as_millis();
-                        if page_ms > 300 {
-                            eprintln!(
-                                "[HezPDF][Print] slow page {}/{}: {}ms (load={}ms render={}ms endpage={}ms)",
-                                page_idx + 1,
-                                page_count,
-                                page_ms,
-                                load_ms,
-                                render_ms,
-                                endpage_ms
-                            );
-                        }
-                    }
-                }
-            } else {
-                // Optional Raster ("Print as Image") path
-                const MAX_RASTER_DIM: i32 = 14400;
-                const FPDF_PRINTING_FLAG: i32 = 0x0800;
-                const FPDF_ANNOT_FLAG: i32 = 0x0001;
-
-                let bindings = pdfium.bindings();
-                let (_raw_doc, doc_handle, form_handle) =
-                    init_raw_doc_with_form(bindings, pdf_bytes)?;
-
-                let page_count = bindings.FPDF_GetPageCount(doc_handle);
-                if page_count <= 0 {
-                    return Err("PDF document contains no pages".into());
-                }
-
-                for page_idx in 0..page_count {
-                    if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
-                        return Err("print-cancelled".to_string());
-                    }
-                    emit_print_progress(app, page_idx + 1, page_count, "spooling");
-
-                    #[cfg(debug_assertions)]
-                    let page_start = Instant::now();
-                    #[cfg(debug_assertions)]
-                    let load_start = Instant::now();
-                    let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
-                    #[cfg(debug_assertions)]
-                    let load_ms = load_start.elapsed().as_millis();
-                    if page_handle.is_null() {
-                        return Err(format!("Failed to load PDF page {}", page_idx + 1));
-                    }
-                    let _raw_page = RawPdfPageGuard {
-                        bindings,
-                        handle: page_handle,
-                    };
-                    let _form_page = if !form_handle.is_null() {
-                        bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
-                        Some(RawFormPageGuard {
-                            bindings,
-                            page_handle,
-                            form_handle,
-                        })
+                } else {
+                    let (raw_target_w, raw_target_h) = if apply_true_black_dib {
+                        // Render 1:1 at printer physical resolution so GDI does not resample #000000.
+                        (phys_w.max(1), phys_h.max(1))
                     } else {
-                        None
+                        let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f32;
+                        let target_w_from_dpi =
+                            (page_w_in as f32 * dpi).round().max(1.0) as i32;
+                        let target_h_from_dpi =
+                            (page_h_in as f32 * dpi).round().max(1.0) as i32;
+                        (
+                            target_w_from_dpi.min(phys_w).max(1),
+                            target_h_from_dpi.min(phys_h).max(1),
+                        )
                     };
-
-                    let page_w_in =
-                        (bindings.FPDF_GetPageWidthF(page_handle) as f64 / 72.0).max(0.1);
-                    let page_h_in =
-                        (bindings.FPDF_GetPageHeightF(page_handle) as f64 / 72.0).max(0.1);
-
-                    if meta.choose_paper_source_by_pdf_size {
-                        maybe_switch_page_devmode(
-                            hprinter,
-                            &name_wide,
-                            hdc,
-                            devmode_ptr,
-                            &printer_papers,
-                            page_w_in,
-                            page_h_in,
-                            &mut current_page_spec,
-                        )?;
-                    }
-
-                    let start_page_res = StartPage(hdc);
-                    if start_page_res <= 0 {
-                        return Err(format!(
-                            "StartPage failed on page {} (code {start_page_res})",
-                            page_idx + 1
-                        ));
-                    }
-
-                    let horz_res = GetDeviceCaps(Some(hdc), HORZRES).max(1);
-                    let vert_res = GetDeviceCaps(Some(hdc), VERTRES).max(1);
-                    let phys_w = GetDeviceCaps(Some(hdc), PHYSICALWIDTH).max(horz_res);
-                    let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
-                    let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
-                    let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
-
-                    let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f32;
-                    let target_w_from_dpi = (page_w_in as f32 * dpi).round().max(1.0) as i32;
-                    let target_h_from_dpi = (page_h_in as f32 * dpi).round().max(1.0) as i32;
-                    let raw_target_w = target_w_from_dpi.min(phys_w).max(1);
-                    let raw_target_h = target_h_from_dpi.min(phys_h).max(1);
                     let max_dim = raw_target_w.max(raw_target_h);
                     let (target_w, target_h) = if max_dim > MAX_RASTER_DIM {
                         let scale = MAX_RASTER_DIM as f32 / max_dim as f32;
@@ -1521,13 +1497,15 @@ mod windows_impl {
                         );
                     }
                     #[cfg(debug_assertions)]
-                    let render_ms = render_start.elapsed().as_millis();
+                    {
+                        render_ms = render_start.elapsed().as_millis();
+                    }
 
                     if PRINT_CANCEL_REQUESTED.load(Ordering::SeqCst) {
                         return Err("print-cancelled".to_string());
                     }
 
-                    let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *const u8;
+                    let buf_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *mut u8;
                     let stride = bindings.FPDFBitmap_GetStride(bmp);
                     let row_bytes = (target_w as usize) * 4;
                     if buf_ptr.is_null() || stride < 0 || (stride as usize) < row_bytes {
@@ -1537,7 +1515,7 @@ mod windows_impl {
                         ));
                     }
                     let stride_usize = stride as usize;
-                    let tight_bgra: Option<Vec<u8>> = if stride_usize == row_bytes {
+                    let mut tight_bgra: Option<Vec<u8>> = if stride_usize == row_bytes {
                         None
                     } else {
                         let mut packed = Vec::with_capacity(row_bytes * (target_h as usize));
@@ -1550,6 +1528,32 @@ mod windows_impl {
                         }
                         Some(packed)
                     };
+
+                    if apply_true_black_dib {
+                        match tight_bgra {
+                            Some(ref mut packed) => {
+                                apply_true_black_scan_pass_bgra(
+                                    packed,
+                                    target_w as u32,
+                                    target_h as u32,
+                                    row_bytes,
+                                );
+                            }
+                            None => {
+                                let in_place = std::slice::from_raw_parts_mut(
+                                    buf_ptr,
+                                    stride_usize * (target_h as usize),
+                                );
+                                apply_true_black_scan_pass_bgra(
+                                    in_place,
+                                    target_w as u32,
+                                    target_h as u32,
+                                    stride_usize,
+                                );
+                            }
+                        }
+                    }
+
                     let dib_ptr = match tight_bgra {
                         Some(ref packed) => packed.as_ptr() as *const c_void,
                         None => buf_ptr as *const c_void,
@@ -1572,8 +1576,12 @@ mod windows_impl {
                         bmiColors: [Default::default()],
                     };
 
-                    let _ = SetStretchBltMode(hdc, HALFTONE);
-                    let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    if apply_true_black_dib && target_w == phys_w && target_h == phys_h {
+                        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
+                    } else {
+                        let _ = SetStretchBltMode(hdc, HALFTONE);
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                    }
 
                     let lines = StretchDIBits(
                         hdc,
@@ -1593,36 +1601,36 @@ mod windows_impl {
                     if lines == 0 {
                         return Err(format!("StretchDIBits failed on page {}", page_idx + 1));
                     }
+                }
 
-                    #[cfg(debug_assertions)]
-                    let endpage_start = Instant::now();
-                    let end_page_res = EndPage(hdc);
-                    #[cfg(debug_assertions)]
-                    let endpage_ms = endpage_start.elapsed().as_millis();
-                    if end_page_res <= 0 {
-                        return Err(format!(
-                            "EndPage failed on page {} (code {end_page_res})",
-                            page_idx + 1
-                        ));
-                    }
+                #[cfg(debug_assertions)]
+                let endpage_start = Instant::now();
+                let end_page_res = EndPage(hdc);
+                #[cfg(debug_assertions)]
+                let endpage_ms = endpage_start.elapsed().as_millis();
+                if end_page_res <= 0 {
+                    return Err(format!(
+                        "EndPage failed on page {} (code {end_page_res})",
+                        page_idx + 1
+                    ));
+                }
 
-                    #[cfg(debug_assertions)]
-                    {
-                        total_render_ms += render_ms;
-                        total_endpage_ms += endpage_ms;
-                        pages_printed += 1;
-                        let page_ms = page_start.elapsed().as_millis();
-                        if page_ms > 300 {
-                            eprintln!(
-                                "[HezPDF][Print] slow page {}/{}: {}ms (load={}ms render={}ms endpage={}ms)",
-                                page_idx + 1,
-                                page_count,
-                                page_ms,
-                                load_ms,
-                                render_ms,
-                                endpage_ms
-                            );
-                        }
+                #[cfg(debug_assertions)]
+                {
+                    total_render_ms += render_ms;
+                    total_endpage_ms += endpage_ms;
+                    pages_printed += 1;
+                    let page_ms = page_start.elapsed().as_millis();
+                    if page_ms > 300 {
+                        eprintln!(
+                            "[HezPDF][Print] slow page {}/{}: {}ms (load={}ms render={}ms endpage={}ms)",
+                            page_idx + 1,
+                            page_count,
+                            page_ms,
+                            load_ms,
+                            render_ms,
+                            endpage_ms
+                        );
                     }
                 }
             }

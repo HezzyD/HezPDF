@@ -5,6 +5,7 @@ mod desktop_hw;
 mod desktop_incremental_save;
 mod desktop_ocr;
 mod desktop_print;
+mod desktop_print_scan;
 mod desktop_render;
 mod desktop_structural;
 mod pdfium_worker;
@@ -2051,6 +2052,8 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       printAsImage: Boolean(p.printAsImage),
       printAsImageDpi: Number(p.printAsImageDpi) || 300,
       choosePaperSourceByPdfSize: Boolean(p.choosePaperSourceByPdfSize),
+      trueBlackScannedText: Boolean(p.trueBlackScannedText),
+      trueBlackIncludeBlueprints: Boolean(p.trueBlackIncludeBlueprints),
     };
     return await tauriInvoke('desktop_print_pdf_native', pdfBytes, {
       headers: {
@@ -2061,6 +2064,14 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
 
   async function cancelPrintPdfNative() {
     return await tauriInvoke('desktop_cancel_print_native');
+  }
+
+  async function inspectPrintScanPages(params) {
+    const p = params || {};
+    return await tauriInvoke('desktop_inspect_print_scan_pages', {
+      docKey: String(p.docKey || ''),
+      revision: Number(p.revision) || 0,
+    });
   }
 
   function onPrintProgress(cb) {
@@ -3007,6 +3018,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openPrinterProperties,
     printPdfNative,
     cancelPrintPdfNative,
+    inspectPrintScanPages,
     onPrintProgress,
     setHasUnsavedChanges,
     setWindowCloseDisabled,
@@ -3321,6 +3333,7 @@ pub fn run() {
             desktop_print::desktop_open_printer_properties,
             desktop_print::desktop_print_pdf_native,
             desktop_print::desktop_cancel_print_native,
+            desktop_print_scan::desktop_inspect_print_scan_pages,
             desktop_email::desktop_write_temp_email_file,
             desktop_email::desktop_clear_temp_email_dir,
             desktop_email::desktop_copy_files_to_clipboard,

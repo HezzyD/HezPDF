@@ -1386,6 +1386,8 @@ pub struct RenderEngineState {
     cache: Arc<Mutex<RustRenderCache>>,
     search_index_cache: Arc<Mutex<HashMap<(String, u32), Vec<Option<PageSearchIndex>>>>>,
     search_prewarm_in_flight: Arc<Mutex<HashSet<(String, u32)>>>,
+    print_scan_cache:
+        Arc<Mutex<HashMap<(String, u64), Vec<crate::desktop_print_scan::PrintScanPageClass>>>>,
     clean_hez_temp_files: Arc<Mutex<HashMap<String, PathBuf>>>,
     queues: Arc<(Mutex<SharedPoolQueues>, Condvar)>,
     worker_close_queues: Vec<Arc<Mutex<Vec<String>>>>,
@@ -1407,6 +1409,7 @@ impl RenderEngineState {
         let cache = Arc::new(Mutex::new(RustRenderCache::new(cache_budget_bytes)));
         let search_index_cache = Arc::new(Mutex::new(HashMap::new()));
         let search_prewarm_in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let print_scan_cache = Arc::new(Mutex::new(HashMap::new()));
         let clean_hez_temp_files = Arc::new(Mutex::new(HashMap::new()));
         let queues = Arc::new((
             Mutex::new(SharedPoolQueues {
@@ -1435,6 +1438,7 @@ impl RenderEngineState {
                     cache,
                     search_index_cache,
                     search_prewarm_in_flight,
+                    print_scan_cache,
                     clean_hez_temp_files,
                     queues,
                     worker_close_queues: Vec::new(),
@@ -1519,6 +1523,7 @@ impl RenderEngineState {
             cache,
             search_index_cache,
             search_prewarm_in_flight,
+            print_scan_cache,
             clean_hez_temp_files,
             queues,
             worker_close_queues,
@@ -1579,6 +1584,38 @@ impl RenderEngineState {
             .get(doc_key)
             .map(|d| d.source.clone())
             .ok_or_else(|| format!("Document '{doc_key}' is not registered"))
+    }
+
+    pub(crate) fn get_cached_print_scan(
+        &self,
+        doc_key: &str,
+        revision: u64,
+    ) -> Option<Vec<crate::desktop_print_scan::PrintScanPageClass>> {
+        self.print_scan_cache
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(doc_key.to_string(), revision)).cloned())
+    }
+
+    pub(crate) fn set_cached_print_scan(
+        &self,
+        doc_key: String,
+        revision: u64,
+        pages: Vec<crate::desktop_print_scan::PrintScanPageClass>,
+    ) {
+        let still_registered = self
+            .docs
+            .read()
+            .ok()
+            .map(|g| g.contains_key(&doc_key))
+            .unwrap_or(false);
+        if !still_registered {
+            return;
+        }
+        if let Ok(mut map) = self.print_scan_cache.lock() {
+            map.retain(|(k, rev), _| !(k == &doc_key && *rev != revision));
+            map.insert((doc_key, revision), pages);
+        }
     }
 
     pub(crate) fn save_undo_snapshot(
@@ -1739,6 +1776,10 @@ impl RenderEngineState {
             in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != revision));
         }
 
+        if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
+            scan_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != revision as u64));
+        }
+
         Ok(())
     }
 
@@ -1797,6 +1838,10 @@ impl RenderEngineState {
             in_flight.retain(|(k, _)| k != doc_key);
         }
 
+        if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
+            scan_cache.retain(|(k, _), _| k != doc_key);
+        }
+
         self.cancel_prefetch(doc_key);
         self.cancel_queries_for_doc(doc_key);
 
@@ -1830,6 +1875,9 @@ impl RenderEngineState {
             }
             if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
                 in_flight.remove(&(doc_key.to_string(), revision));
+            }
+            if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
+                scan_cache.remove(&(doc_key.to_string(), revision as u64));
             }
         }
     }
@@ -4235,6 +4283,7 @@ pub async fn desktop_extract_hez_project_fast(
     let cache_arc = Arc::clone(&state.cache);
     let search_index_cache_arc = Arc::clone(&state.search_index_cache);
     let search_prewarm_arc = Arc::clone(&state.search_prewarm_in_flight);
+    let print_scan_cache_arc = Arc::clone(&state.print_scan_cache);
     let clean_files_arc = Arc::clone(&state.clean_hez_temp_files);
 
     tokio::task::spawn_blocking(move || {
@@ -4485,6 +4534,9 @@ pub async fn desktop_extract_hez_project_fast(
             if let Ok(mut in_flight) = search_prewarm_arc.lock() {
                 in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != clean_revision));
             }
+            if let Ok(mut scan_cache) = print_scan_cache_arc.lock() {
+                scan_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != clean_revision as u64));
+            }
 
             if let Some(old_clean) = prev_clean_temp {
                 if old_clean != path_buf && is_clean_hez_temp_path(&old_clean) {
@@ -4602,6 +4654,9 @@ pub async fn desktop_extract_hez_project_fast(
         if let Ok(mut in_flight) = search_prewarm_arc.lock() {
             in_flight.retain(|(k, rev)| !(k == &doc_key && *rev != clean_revision));
         }
+        if let Ok(mut scan_cache) = print_scan_cache_arc.lock() {
+            scan_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != clean_revision as u64));
+        }
 
         if let Some(old_clean) = prev_clean_temp {
             if old_clean != clean_pdf_path && is_clean_hez_temp_path(&old_clean) {
@@ -4646,6 +4701,7 @@ mod tests {
             cache: Arc::new(Mutex::new(RustRenderCache::new(MIN_CACHE_BUDGET_BYTES))),
             search_index_cache: Arc::new(Mutex::new(HashMap::new())),
             search_prewarm_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            print_scan_cache: Arc::new(Mutex::new(HashMap::new())),
             undo_snapshots: Arc::new(Mutex::new(HashMap::new())),
             clean_hez_temp_files: Arc::new(Mutex::new(HashMap::new())),
             queues: Arc::new((
