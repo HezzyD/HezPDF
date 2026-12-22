@@ -1710,6 +1710,8 @@ export function getDefaultPrintSettingsForMode(mode: DocumentViewMode): PrintSet
       reversePages: false,
       grayscale: false,
       blackAndWhite: false,
+      trueBlackScannedText: false,
+      trueBlackIncludeBlueprints: false,
       fitToContent: false,
       tileLargePages: false,
       tileOverlapIn: 0.25,
@@ -1740,6 +1742,8 @@ export function getDefaultPrintSettingsForMode(mode: DocumentViewMode): PrintSet
     reversePages: false,
     grayscale: false,
     blackAndWhite: false,
+    trueBlackScannedText: false,
+    trueBlackIncludeBlueprints: false,
     fitToContent: false,
     tileLargePages: false,
     tileOverlapIn: 0.25,
@@ -1917,6 +1921,14 @@ function sanitizePrintSettings(
       typeof raw.reversePages === 'boolean' ? raw.reversePages : fallback.reversePages,
     grayscale,
     blackAndWhite,
+    trueBlackScannedText:
+      typeof raw.trueBlackScannedText === 'boolean'
+        ? raw.trueBlackScannedText
+        : fallback.trueBlackScannedText ?? false,
+    trueBlackIncludeBlueprints:
+      typeof raw.trueBlackIncludeBlueprints === 'boolean'
+        ? raw.trueBlackIncludeBlueprints
+        : fallback.trueBlackIncludeBlueprints ?? false,
     fitToContent:
       typeof raw.fitToContent === 'boolean' ? raw.fitToContent : fallback.fitToContent,
     tileLargePages:

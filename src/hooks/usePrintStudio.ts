@@ -639,6 +639,10 @@ export function usePrintStudio({
               choosePaperSourceByPdfSize: Boolean(settings.choosePaperSourceByPdfSize),
               printAsImage: Boolean(settings.printAsImage || settings.blackAndWhite),
               printAsImageDpi: built.resolvedNumericDpi,
+              trueBlackScannedText: Boolean(
+                settings.trueBlackScannedText && !settings.blackAndWhite && !settings.grayscale
+              ),
+              trueBlackIncludeBlueprints: Boolean(settings.trueBlackIncludeBlueprints),
             });
           } catch (printErr) {
             const errMsg = printErr instanceof Error ? printErr.message : String(printErr ?? '');

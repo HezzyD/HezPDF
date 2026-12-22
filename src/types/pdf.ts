@@ -1443,6 +1443,17 @@ export interface PrintCustomPaperSize {
   heightIn: number;
 }
 
+export interface PrintScanPageClass {
+  pageNumber: number;
+  widthPt: number;
+  heightPt: number;
+  isLargeFormat: boolean;
+  kind: 'vector' | 'monochrome1bit' | 'cleanableScan';
+  xobjectCleanupSupported: boolean;
+  hasVisibleVectorOverlay: boolean;
+  maxScanPixels: number;
+}
+
 export interface PrintSettings {
   scope: PrintScopeMode;
   selectedQueueId: string;
@@ -1458,6 +1469,8 @@ export interface PrintSettings {
   reversePages: boolean;
   grayscale: boolean;
   blackAndWhite: boolean;
+  trueBlackScannedText?: boolean;
+  trueBlackIncludeBlueprints?: boolean;
   fitToContent: boolean;
   tileLargePages: boolean;
   tileOverlapIn: number;
@@ -1478,6 +1491,8 @@ export interface PrintSettings {
   paperTray?: string;
   printAsImage?: boolean;
 }
+
+export type PrintStudioSettings = PrintSettings;
 
 export interface NamedPrintPreset {
   id: string;

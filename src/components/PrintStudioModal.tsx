@@ -12,6 +12,7 @@ import {
   FileText,
   FlipHorizontal2,
   History,
+  Info,
   Loader2,
   Maximize2,
   Minus,
@@ -40,6 +41,7 @@ import type {
   PrintOrientationMode,
   PrintPagePlacement,
   PrintRegionNorm,
+  PrintScanPageClass,
   PrintSettings,
   PrintSubsetMode,
   PrintWhatMode,
@@ -3677,6 +3679,11 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const [probedPageDims, setProbedPageDims] = useState<
     Record<number, { width: number; height: number }>
   >({});
+  const [scanPageClasses, setScanPageClasses] = useState<PrintScanPageClass[] | null>(null);
+  const scanPageClassesCacheRef = useRef<{
+    key: string;
+    classes: PrintScanPageClass[] | null;
+  } | null>(null);
   const [copiesDraft, setCopiesDraft] = useState<string>(() =>
     String(Math.max(1, Math.min(999, Math.round(settings.copies ?? 1))))
   );
@@ -3906,6 +3913,39 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     };
   }, [open]);
 
+  // Asynchronously inspect scanned pages for true-black cleanup when modal opens or docKey/revision changes
+  useEffect(() => {
+    if (!open || !tabId) return;
+    const cacheKey = `${tabId}:${docRevision}`;
+    if (scanPageClassesCacheRef.current?.key === cacheKey) {
+      setScanPageClasses(scanPageClassesCacheRef.current.classes);
+    } else {
+      setScanPageClasses(null);
+    }
+    const desktop = getDesktopBridge();
+    if (!desktop?.inspectPrintScanPages) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await desktop.inspectPrintScanPages!({
+          docKey: tabId,
+          revision: docRevision,
+        });
+        if (cancelled) return;
+        const normalized = Array.isArray(result) ? result : null;
+        scanPageClassesCacheRef.current = { key: cacheKey, classes: normalized };
+        setScanPageClasses(normalized);
+      } catch {
+        // ignore inspection failures
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tabId, docRevision]);
+
   const selectedDesktopPrinter = useMemo<DesktopPrinterInfo | null>(() => {
     if (desktopPrinters.length === 0) return null;
     if (settings.printerName) {
@@ -3963,6 +4003,10 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (Boolean(cur.reversePages) !== Boolean(base.reversePages)) return true;
     if (Boolean(cur.grayscale) !== Boolean(base.grayscale)) return true;
     if (Boolean(cur.blackAndWhite) !== Boolean(base.blackAndWhite)) return true;
+    if (Boolean(cur.trueBlackScannedText) !== Boolean(base.trueBlackScannedText)) return true;
+    if (Boolean(cur.trueBlackIncludeBlueprints) !== Boolean(base.trueBlackIncludeBlueprints)) {
+      return true;
+    }
     if (Boolean(cur.fitToContent) !== Boolean(base.fitToContent)) return true;
     if (Boolean(cur.tileLargePages) !== Boolean(base.tileLargePages)) return true;
     if (Math.abs((cur.tileOverlapIn ?? 0.25) - (base.tileOverlapIn ?? 0.25)) > 0.0005) {
@@ -4386,6 +4430,73 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     if (settings.scope === 'region' && regionPageScope === 'current') return rawRangePages;
     return applyPrintSubsetAndReverse(rawRangePages, settings.subset, settings.reversePages);
   }, [settings.scope, regionPageScope, rawRangePages, settings.subset, settings.reversePages]);
+
+  const scanPageClassByNumber = useMemo<Map<number, PrintScanPageClass>>(() => {
+    const map = new Map<number, PrintScanPageClass>();
+    if (!scanPageClasses) return map;
+    for (const entry of scanPageClasses) {
+      if (entry && typeof entry.pageNumber === 'number') {
+        map.set(entry.pageNumber, entry);
+      }
+    }
+    return map;
+  }, [scanPageClasses]);
+
+  const { cleanedScanCount, excludedBlueprintCount } = useMemo(() => {
+    if (scanPageClassByNumber.size === 0 || resolvedPages.length === 0) {
+      return { cleanedScanCount: 0, excludedBlueprintCount: 0 };
+    }
+    let cleaned = 0;
+    let excluded = 0;
+    const includeBlueprints = Boolean(settings.trueBlackIncludeBlueprints);
+    const seen = new Set<number>();
+    for (const pageNum of resolvedPages) {
+      if (seen.has(pageNum)) continue;
+      seen.add(pageNum);
+      const cls = scanPageClassByNumber.get(pageNum);
+      if (!cls || cls.kind !== 'cleanableScan') continue;
+      if (!cls.isLargeFormat || includeBlueprints) {
+        cleaned += 1;
+      } else {
+        excluded += 1;
+      }
+    }
+    return { cleanedScanCount: cleaned, excludedBlueprintCount: excluded };
+  }, [scanPageClassByNumber, resolvedPages, settings.trueBlackIncludeBlueprints]);
+
+  const isTrueBlackColorModeActive = !settings.blackAndWhite && !settings.grayscale;
+  const isTrueBlackDisabled = !hasDesktopNativePrint || !isTrueBlackColorModeActive;
+
+  const trueBlackPreviewNotice = useMemo<string | null>(() => {
+    if (
+      !hasDesktopNativePrint ||
+      !settings.trueBlackScannedText ||
+      !isTrueBlackColorModeActive ||
+      (cleanedScanCount === 0 && excludedBlueprintCount === 0)
+    ) {
+      return null;
+    }
+    if (cleanedScanCount > 0) {
+      const base = `True-black scan text cleanup active for ${cleanedScanCount} scanned ${
+        cleanedScanCount === 1 ? 'page' : 'pages'
+      }`;
+      if (excludedBlueprintCount > 0) {
+        return `${base} · ${excludedBlueprintCount} large-format ${
+          excludedBlueprintCount === 1 ? 'blueprint' : 'blueprints'
+        } excluded`;
+      }
+      return base;
+    }
+    return `${excludedBlueprintCount} large-format scanned ${
+      excludedBlueprintCount === 1 ? 'blueprint' : 'blueprints'
+    } excluded (enable in Advanced to include)`;
+  }, [
+    hasDesktopNativePrint,
+    settings.trueBlackScannedText,
+    isTrueBlackColorModeActive,
+    cleanedScanCount,
+    excludedBlueprintCount,
+  ]);
 
   // Clamp previewIdx whenever resolvedPages changes
   const safePreviewIdx =
@@ -7570,6 +7681,69 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                           </p>
                         </div>
 
+                        {/* 5b. Print scanned text as true black */}
+                        <div className="space-y-1.5">
+                          <div className="space-y-0.5">
+                            <label
+                              className={`flex items-center gap-2 ${
+                                isTrueBlackDisabled
+                                  ? 'opacity-50 cursor-not-allowed'
+                                  : 'cursor-pointer'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={isTrueBlackDisabled}
+                                checked={Boolean(settings.trueBlackScannedText)}
+                                onChange={(e) =>
+                                  updateSettings({ trueBlackScannedText: e.target.checked })
+                                }
+                                className="accent-blue-600 disabled:cursor-not-allowed"
+                              />
+                              <span>Print scanned text as true black</span>
+                            </label>
+                            <p
+                              className={`pl-5 text-[11px] text-slate-500 leading-snug ${
+                                isTrueBlackDisabled ? 'opacity-60' : ''
+                              }`}
+                            >
+                              Cleans scanned pages so dark text uses pure black (K) toner while
+                              keeping colored logos and markups intact.
+                            </p>
+                          </div>
+
+                          <div className="pl-5 space-y-0.5">
+                            <label
+                              className={`flex items-center gap-2 ${
+                                isTrueBlackDisabled || !settings.trueBlackScannedText
+                                  ? 'opacity-50 cursor-not-allowed'
+                                  : 'cursor-pointer'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={isTrueBlackDisabled || !settings.trueBlackScannedText}
+                                checked={Boolean(settings.trueBlackIncludeBlueprints)}
+                                onChange={(e) =>
+                                  updateSettings({ trueBlackIncludeBlueprints: e.target.checked })
+                                }
+                                className="accent-blue-600 disabled:cursor-not-allowed"
+                              />
+                              <span>Include large-format blueprints</span>
+                            </label>
+                            <p
+                              className={`pl-5 text-[11px] text-slate-500 leading-snug ${
+                                isTrueBlackDisabled || !settings.trueBlackScannedText
+                                  ? 'opacity-60'
+                                  : ''
+                              }`}
+                            >
+                              Not needed if you print blueprints on a black-and-white large-format
+                              laser printer.
+                            </p>
+                          </div>
+                        </div>
+
                         {/* 6. Subset */}
                         <div className="space-y-1">
                           <label className="block text-[11px] font-medium text-slate-600">
@@ -7954,6 +8128,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* True-Black Scanned Text Notice Bar */}
+                  {trueBlackPreviewNotice && (
+                    <div className="shrink-0 flex items-center gap-2 px-3.5 py-1.5 border-b border-blue-200 bg-blue-50 text-[11px] text-blue-800 leading-snug">
+                      <Info className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span className="min-w-0">{trueBlackPreviewNotice}</span>
+                    </div>
+                  )}
 
                   {/* Live Page-on-Paper Preview Stage */}
                   <div
