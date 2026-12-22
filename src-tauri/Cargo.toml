@@ -1,6 +1,6 @@
 [package]
 name = "hezpdf-snap"
-version = "1.7.2"
+version = "1.7.3"
 description = "HezPDF"
 authors = ["Hez"]
 license = ""
