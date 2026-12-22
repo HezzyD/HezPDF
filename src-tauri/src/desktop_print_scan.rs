@@ -46,6 +46,12 @@ pub struct PrintScanPageClass {
     pub xobject_cleanup_supported: bool,
     pub has_visible_vector_overlay: bool,
     pub max_scan_pixels: u64,
+    #[serde(default)]
+    pub has_invisible_ocr_text: bool,
+    #[serde(default)]
+    pub has_interactive_annots: bool,
+    #[serde(default)]
+    pub max_scan_dpi: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +466,24 @@ fn page_has_printable_annots(doc: &Document, page_id: ObjectId) -> bool {
     false
 }
 
+fn page_has_interactive_annots(doc: &Document, page_id: ObjectId) -> bool {
+    let Ok(page_dict) = doc.get_dictionary(page_id) else {
+        return false;
+    };
+    let Ok(annots_obj) = page_dict.get(b"Annots") else {
+        return false;
+    };
+    let Some(Object::Array(annots)) = resolve_object(doc, annots_obj) else {
+        return false;
+    };
+    for entry in annots {
+        if resolve_dict(doc, entry).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy)]
 struct GState {
     ctm: [f64; 6],
@@ -482,9 +506,11 @@ struct PageScanAcc {
     cleanable_area: f64,
     mono1bit_area: f64,
     max_scan_pixels: u64,
+    max_scan_dpi: f32,
     all_cleanable_xobj_supported: bool,
     has_inline_image: bool,
     visible_text_ops: u32,
+    invisible_ocr_text_ops: u32,
     non_trivial_vector_paint_ops: u32,
     cleanable_xobj_ids: Vec<ObjectId>,
     seen_cleanable_ids: HashSet<ObjectId>,
@@ -553,8 +579,12 @@ fn walk_content_for_scan_class(
                 }
             }
             "Tj" | "TJ" | "'" | "\"" => {
-                if gs.text_render_mode != 3 && op.operands.iter().any(operand_has_non_whitespace) {
-                    acc.visible_text_ops = acc.visible_text_ops.saturating_add(1);
+                if op.operands.iter().any(operand_has_non_whitespace) {
+                    if gs.text_render_mode == 3 {
+                        acc.invisible_ocr_text_ops = acc.invisible_ocr_text_ops.saturating_add(1);
+                    } else {
+                        acc.visible_text_ops = acc.visible_text_ops.saturating_add(1);
+                    }
                 }
             }
             "g" => {
@@ -793,6 +823,12 @@ fn walk_content_for_scan_class(
                         if pixels > acc.max_scan_pixels {
                             acc.max_scan_pixels = pixels;
                         }
+                        let dpi_x = (px_w as f64) / (pts_w / 72.0);
+                        let dpi_y = (px_h as f64) / (pts_h / 72.0);
+                        let eff_dpi = dpi_x.max(dpi_y) as f32;
+                        if eff_dpi.is_finite() && eff_dpi > acc.max_scan_dpi {
+                            acc.max_scan_dpi = eff_dpi;
+                        }
 
                         let xobj_ok = matches!(
                             filter,
@@ -841,9 +877,11 @@ pub(crate) fn classify_lopdf_doc(
             cleanable_area: 0.0,
             mono1bit_area: 0.0,
             max_scan_pixels: 0,
+            max_scan_dpi: 0.0,
             all_cleanable_xobj_supported: true,
             has_inline_image: false,
             visible_text_ops: 0,
+            invisible_ocr_text_ops: 0,
             non_trivial_vector_paint_ops: 0,
             cleanable_xobj_ids: Vec::new(),
             seen_cleanable_ids: HashSet::new(),
@@ -866,11 +904,13 @@ pub(crate) fn classify_lopdf_doc(
         }
 
         let has_printable_annots = page_has_printable_annots(doc, page_id);
+        let has_interactive_annots = page_has_interactive_annots(doc, page_id);
+        let has_invisible_ocr_text = acc.invisible_ocr_text_ops > 0;
         let has_visible_vector_overlay = acc.visible_text_ops > 0
             || acc.non_trivial_vector_paint_ops > 0
             || has_printable_annots;
 
-        let (kind, xobject_cleanup_supported, max_scan_pixels, kept_ids) =
+        let (kind, xobject_cleanup_supported, max_scan_pixels, max_scan_dpi, kept_ids) =
             if acc.cleanable_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
                 let supported = acc.all_cleanable_xobj_supported
                     && !acc.has_inline_image
@@ -879,12 +919,13 @@ pub(crate) fn classify_lopdf_doc(
                     PrintScanPageKind::CleanableScan,
                     supported,
                     acc.max_scan_pixels,
+                    acc.max_scan_dpi,
                     acc.cleanable_xobj_ids,
                 )
             } else if acc.mono1bit_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
-                (PrintScanPageKind::Monochrome1bit, false, 0, Vec::new())
+                (PrintScanPageKind::Monochrome1bit, false, 0, 0.0, Vec::new())
             } else {
-                (PrintScanPageKind::Vector, false, 0, Vec::new())
+                (PrintScanPageKind::Vector, false, 0, 0.0, Vec::new())
             };
 
         classes.push(PrintScanPageClass {
@@ -896,6 +937,9 @@ pub(crate) fn classify_lopdf_doc(
             xobject_cleanup_supported,
             has_visible_vector_overlay,
             max_scan_pixels,
+            has_invisible_ocr_text,
+            has_interactive_annots,
+            max_scan_dpi,
         });
         page_xobj_ids.push(kept_ids);
     }
@@ -926,6 +970,7 @@ fn walk_pdfium_obj_for_scan(
     cleanable_area: &mut f64,
     mono1bit_area: &mut f64,
     max_scan_pixels: &mut u64,
+    max_scan_dpi: &mut f32,
     has_overlay: &mut bool,
 ) {
     if obj.is_null() || depth > MAX_FORM_DEPTH {
@@ -951,6 +996,7 @@ fn walk_pdfium_obj_for_scan(
                         cleanable_area,
                         mono1bit_area,
                         max_scan_pixels,
+                        max_scan_dpi,
                         has_overlay,
                     );
                 }
@@ -977,7 +1023,9 @@ fn walk_pdfium_obj_for_scan(
             )) {
                 return;
             }
-            let area = (((right - left).abs() as f64) * ((top - bottom).abs() as f64)).min(page_area);
+            let draw_w_pt = (right - left).abs() as f64;
+            let draw_h_pt = (top - bottom).abs() as f64;
+            let area = (draw_w_pt * draw_h_pt).min(page_area);
 
             let mut meta: FPDF_IMAGEOBJ_METADATA = unsafe { std::mem::zeroed() };
             let got_meta = bindings.is_true(bindings.FPDFImageObj_GetImageMetadata(obj, page, &mut meta));
@@ -988,6 +1036,22 @@ fn walk_pdfium_obj_for_scan(
                 let pixels = (px_w as u64).saturating_mul(px_h as u64);
                 if pixels > *max_scan_pixels {
                     *max_scan_pixels = pixels;
+                }
+                let meta_dpi = if got_meta {
+                    meta.horizontal_dpi.max(meta.vertical_dpi)
+                } else {
+                    0.0
+                };
+                let eff_dpi = if meta_dpi.is_finite() && meta_dpi > 0.0 {
+                    meta_dpi
+                } else if draw_w_pt > 0.0 && draw_h_pt > 0.0 {
+                    ((px_w as f64) / (draw_w_pt / 72.0)).max((px_h as f64) / (draw_h_pt / 72.0))
+                        as f32
+                } else {
+                    0.0
+                };
+                if eff_dpi.is_finite() && eff_dpi > *max_scan_dpi {
+                    *max_scan_dpi = eff_dpi;
                 }
             }
         }
@@ -1035,6 +1099,7 @@ fn inspect_via_pdfium_fallback(
         let mut cleanable_area = 0.0;
         let mut mono1bit_area = 0.0;
         let mut max_scan_pixels = 0u64;
+        let mut max_scan_dpi = 0.0f32;
         let mut has_overlay = false;
 
         let obj_count = bindings.FPDFPage_CountObjects(page);
@@ -1049,6 +1114,7 @@ fn inspect_via_pdfium_fallback(
                 &mut cleanable_area,
                 &mut mono1bit_area,
                 &mut max_scan_pixels,
+                &mut max_scan_dpi,
                 &mut has_overlay,
             );
         }
@@ -1076,6 +1142,13 @@ fn inspect_via_pdfium_fallback(
                 max_scan_pixels
             } else {
                 0
+            },
+            has_invisible_ocr_text: false,
+            has_interactive_annots: false,
+            max_scan_dpi: if kind == PrintScanPageKind::CleanableScan {
+                max_scan_dpi
+            } else {
+                0.0
             },
         });
     }
@@ -1861,6 +1934,9 @@ mod tests {
             xobject_cleanup_supported,
             has_visible_vector_overlay,
             max_scan_pixels,
+            has_invisible_ocr_text: false,
+            has_interactive_annots: false,
+            max_scan_dpi: 0.0,
         }
     }
 
@@ -2208,20 +2284,36 @@ mod tests {
 
         assert_eq!(classes[0].kind, PrintScanPageKind::Vector);
         assert!(classes[0].has_visible_vector_overlay);
+        assert!(!classes[0].has_invisible_ocr_text);
+        assert!(!classes[0].has_interactive_annots);
+        assert_eq!(classes[0].max_scan_dpi, 0.0);
 
         assert_eq!(classes[1].kind, PrintScanPageKind::Monochrome1bit);
         assert!(!classes[1].xobject_cleanup_supported);
+        assert!(!classes[1].has_invisible_ocr_text);
+        assert!(!classes[1].has_interactive_annots);
+        assert_eq!(classes[1].max_scan_dpi, 0.0);
 
         assert_eq!(classes[2].kind, PrintScanPageKind::CleanableScan);
         assert!(classes[2].xobject_cleanup_supported);
+        assert!(classes[2].has_invisible_ocr_text);
+        assert!(!classes[2].has_interactive_annots);
         assert!(
             !classes[2].has_visible_vector_overlay,
             "3 Tr OCR text and white bg fill must not trigger visible vector overlay"
+        );
+        let expected_p3_dpi = 800.0f32 / (612.0f32 / 72.0f32);
+        assert!(
+            (classes[2].max_scan_dpi - expected_p3_dpi).abs() < 0.1,
+            "expected ~{expected_p3_dpi} dpi, got {}",
+            classes[2].max_scan_dpi
         );
 
         assert_eq!(classes[3].kind, PrintScanPageKind::CleanableScan);
         assert!(classes[3].xobject_cleanup_supported);
         assert!(classes[3].has_visible_vector_overlay);
+        assert!(!classes[3].has_invisible_ocr_text);
+        assert!(!classes[3].has_interactive_annots);
 
         let routes = plan_true_black_routes(&classes, false, true, false);
         assert_eq!(
@@ -2257,5 +2349,139 @@ mod tests {
         assert_eq!(&markup_px[0..3], &[255, 255, 255]);
         let ti = ((25 * img_w + 150) * 3) as usize;
         assert_eq!(&markup_px[ti..ti + 3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn lopdf_classifier_detects_interactive_annots_and_300_dpi_and_camel_case_json() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        // Header-only 300 DPI US Letter image (2550x3300 drawn at 612x792 pt)
+        let img_300dpi_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 3300,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        let link_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![72.into(), 700.into(), 200.into(), 720.into()],
+        });
+        let widget_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "F" => 0,
+            "Rect" => vec![72.into(), 650.into(), 220.into(), 670.into()],
+        });
+
+        // Page 1: 300 DPI cleanable scan + /Link annotation
+        let c1 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => img_300dpi_id } },
+            "Contents" => c1,
+            "Annots" => vec![link_annot_id.into()],
+        });
+
+        // Page 2: 300 DPI cleanable scan + non-printing /Widget annotation (F = 0)
+        let c2 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => img_300dpi_id } },
+            "Contents" => c2,
+            "Annots" => vec![widget_annot_id.into()],
+        });
+
+        // Page 3: 300 DPI cleanable scan + 3 Tr invisible OCR text only
+        let c3 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q BT /F1 12 Tf 3 Tr 72 700 Td (OCR) Tj ET".to_vec(),
+        ));
+        let p3 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Im1" => img_300dpi_id },
+            },
+            "Contents" => c3,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into(), p3.into()],
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let classes = inspect_print_scan_pages_from_bytes(&pdf_bytes, None);
+        assert_eq!(classes.len(), 3);
+
+        // Page 1: /Link sets has_interactive_annots without affecting has_visible_vector_overlay
+        assert_eq!(classes[0].kind, PrintScanPageKind::CleanableScan);
+        assert!(classes[0].has_interactive_annots);
+        assert!(!classes[0].has_visible_vector_overlay);
+        assert!(!classes[0].has_invisible_ocr_text);
+        assert!(
+            (classes[0].max_scan_dpi - 300.0).abs() < 0.1,
+            "expected ~300.0 dpi, got {}",
+            classes[0].max_scan_dpi
+        );
+
+        // Page 2: non-printing /Widget (F = 0) sets has_interactive_annots without affecting has_visible_vector_overlay
+        assert_eq!(classes[1].kind, PrintScanPageKind::CleanableScan);
+        assert!(classes[1].has_interactive_annots);
+        assert!(!classes[1].has_visible_vector_overlay);
+        assert!(!classes[1].has_invisible_ocr_text);
+        assert!((classes[1].max_scan_dpi - 300.0).abs() < 0.1);
+
+        // Page 3: 3 Tr sets has_invisible_ocr_text without affecting has_visible_vector_overlay
+        assert_eq!(classes[2].kind, PrintScanPageKind::CleanableScan);
+        assert!(classes[2].has_invisible_ocr_text);
+        assert!(!classes[2].has_visible_vector_overlay);
+        assert!(!classes[2].has_interactive_annots);
+        assert!((classes[2].max_scan_dpi - 300.0).abs() < 0.1);
+
+        // Verify camelCase JSON serialization keys
+        let json = serde_json::to_value(&classes[0]).unwrap();
+        assert_eq!(json.get("hasInvisibleOcrText"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(json.get("hasInteractiveAnnots"), Some(&serde_json::Value::Bool(true)));
+        let dpi_json = json.get("maxScanDpi").and_then(|v| v.as_f64()).unwrap();
+        assert!((dpi_json - 300.0).abs() < 0.1);
     }
 }
