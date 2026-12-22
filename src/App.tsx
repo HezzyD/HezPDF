@@ -96,7 +96,6 @@ import {
   stripInsertRestoreMetaFromTabStateJson,
 } from './types/pdf';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
-import { classifyExtractedTextPagesAsScan } from './utils/scanDeskew';
 import {
   getOrderedFocusableFormFields,
   matchManualTabOrderByPosition,
@@ -8356,8 +8355,9 @@ export default function App() {
     [requestPdfPassword, setAnnotations, showToast]
   );
 
-  // Sample up to the first 5 pages for both text and raster-vs-vector paint operators so pure
-  // vector drawings (e.g. CAD blueprints) are never misclassified as scanned PDFs.
+  // Classify every page individually so mixed PDFs (e.g. vector cover pages + scanned pages),
+  // 1-bit CCITT/JBIG2 scans, large-format sheets, vector overlays, existing OCR layers, and
+  // interactive/markup annotations are each handled safely on a per-page basis.
   const assessPdfScanStatus = useCallback(
     async (
       bytes: Uint8Array,
@@ -8365,129 +8365,146 @@ export default function App() {
         tabId: string;
         revision: number;
         numPages?: number;
-        hasAnnotations?: boolean;
+        isBlueprintMode?: boolean;
+        annotatedPages?: Set<number>;
       }
-    ) => {
+    ): Promise<{
+      numPages: number;
+      cleanableScanPages: number[];
+      ocrTargetPages: number[];
+      scanDpiByPage: Record<number, number>;
+    }> => {
+      // Auto-only blueprint guard (never blocks manual Fix Scan).
+      if (tabContext?.isBlueprintMode) {
+        return {
+          numPages: tabContext.numPages ?? 0,
+          cleanableScanPages: [],
+          ocrTargetPages: [],
+          scanDpiByPage: {},
+        };
+      }
+
       const desktop = getDesktopBridge();
       if (
         tabContext?.tabId &&
-        desktop?.extractPageVectorLines &&
+        desktop?.inspectPrintScanPages &&
         isDesktopPdfiumActiveForDoc(tabContext.tabId, tabContext.revision)
       ) {
-        let totalPages = tabContext.numPages ?? 0;
-        if (totalPages <= 0) {
-          try {
-            const inspected = await inspectPdfPageCountAndDimensionsFromBytes(bytes);
-            totalPages = inspected.numPages;
-          } catch {
-            totalPages = 0;
-          }
-        }
-        const sampleCount = Math.min(totalPages, 5);
-        if (sampleCount <= 0) {
-          return {
-            ...classifyExtractedTextPagesAsScan([]),
-            isScannedOrLowText: false,
-            numPages: 0,
-          };
-        }
-        if (tabContext.hasAnnotations) {
-          return {
-            ...classifyExtractedTextPagesAsScan([]),
-            isScannedOrLowText: false,
-            numPages: totalPages,
-          };
-        }
-
         try {
           const activeRev = pageRenderCache.getPdfiumDocRevision(
             tabContext.tabId,
             tabContext.revision
           );
           await pageRenderCache.waitForPdfiumDocRegistered(tabContext.tabId, activeRev);
-          const effectiveCharCounts: number[] = [];
-          let scanCandidateCount = 0;
+          const pageClasses = await desktop.inspectPrintScanPages({
+            docKey: tabContext.tabId,
+            revision: activeRev,
+          });
+          if (Array.isArray(pageClasses)) {
+            const cleanableScanPages: number[] = [];
+            const ocrTargetPages: number[] = [];
+            const scanDpiByPage: Record<number, number> = {};
+            const annotatedPages = tabContext.annotatedPages;
 
-          for (let p = 1; p <= sampleCount; p++) {
-            const [hubData, vecRes] = await Promise.all([
-              fetchPageUniversalDataViaDesktop(tabContext.tabId, activeRev, p),
-              desktop.extractPageVectorLines({
-                docKey: tabContext.tabId,
-                revision: activeRev,
-                pageIndex: Math.max(0, p - 1),
-                priority: 'low',
-              }),
-            ]);
-            const chars = hubData?.nativeCharCount ?? 0;
-            const hasImageOp = Boolean(vecRes?.hasImages);
-            const vectorOpCount = vecRes?.vectorLines?.length ?? 0;
-            const isScanCandidate = chars < 40 && hasImageOp && vectorOpCount < 250;
-            if (isScanCandidate) {
-              scanCandidateCount += 1;
-              effectiveCharCounts.push(chars);
-            } else {
-              effectiveCharCounts.push(Math.max(chars, 1000));
+            for (const page of pageClasses) {
+              const pNum = page.pageNumber;
+              if (!Number.isInteger(pNum) || pNum < 1) continue;
+              // Skip pure vector pages completely (neither deskew/clean nor OCR).
+              if (page.kind === 'vector') continue;
+              // Auto-only large-format/blueprint guard.
+              if (page.isLargeFormat) continue;
+
+              if (
+                typeof page.maxScanDpi === 'number' &&
+                Number.isFinite(page.maxScanDpi) &&
+                page.maxScanDpi > 0
+              ) {
+                scanDpiByPage[pNum] = page.maxScanDpi;
+              }
+
+              const hasOcr = Boolean(page.hasInvisibleOcrText);
+              if (page.kind === 'monochrome1bit') {
+                // Never re-encode crisp 1-bit CCITT/JBIG2 scans into RGB JPEGs.
+                if (!hasOcr) {
+                  ocrTargetPages.push(pNum);
+                }
+                continue;
+              }
+
+              // Per-page overlay / OCR / annotation protection.
+              const hasHezAnnots = Boolean(annotatedPages?.has(pNum));
+              if (
+                !page.hasVisibleVectorOverlay &&
+                !hasOcr &&
+                !page.hasInteractiveAnnots &&
+                !hasHezAnnots
+              ) {
+                cleanableScanPages.push(pNum);
+              }
+              if (!hasOcr) {
+                ocrTargetPages.push(pNum);
+              }
             }
+
+            cleanableScanPages.sort((a, b) => a - b);
+            ocrTargetPages.sort((a, b) => a - b);
+
+            return {
+              numPages: Math.max(tabContext.numPages ?? 0, pageClasses.length),
+              cleanableScanPages,
+              ocrTargetPages,
+              scanDpiByPage,
+            };
           }
-
-          const baseClassification = classifyExtractedTextPagesAsScan(effectiveCharCounts);
-          const isScannedOrLowText =
-            baseClassification.isScannedOrLowText &&
-            scanCandidateCount > 0 &&
-            scanCandidateCount / sampleCount >= 0.5;
-
-          return {
-            ...baseClassification,
-            isScannedOrLowText,
-            numPages: totalPages,
-          };
         } catch {
           // Fall back to PDF.js assessment if desktop RPC fails
         }
+      }
+
+      if (!bytes || bytes.byteLength === 0) {
+        return {
+          numPages: tabContext?.numPages ?? 0,
+          cleanableScanPages: [],
+          ocrTargetPages: [],
+          scanDpiByPage: {},
+        };
       }
 
       const task = createPdfJsLoadingTask(bytes);
       try {
         const doc = await task.promise;
         const totalPages = doc.numPages;
-        const sampleCount = Math.min(totalPages, 5);
-        if (sampleCount <= 0) {
+        if (totalPages <= 0) {
           return {
-            ...classifyExtractedTextPagesAsScan([]),
-            isScannedOrLowText: false,
             numPages: 0,
+            cleanableScanPages: [],
+            ocrTargetPages: [],
+            scanDpiByPage: {},
           };
         }
 
         const { OPS } = pdfjsLib;
-        const nonMarkupSubtypes = new Set(['Link', 'Widget', 'Popup', 'PrinterMark', 'TrapNet']);
-        const effectiveCharCounts: number[] = [];
-        let scanCandidateCount = 0;
+        // Guard destructive raster replacement whenever a page has Link, Widget, or markup annotations.
+        const nonBlockingAnnotSubtypes = new Set(['Popup', 'PrinterMark', 'TrapNet']);
+        const cleanableScanPages: number[] = [];
+        const ocrTargetPages: number[] = [];
+        const annotatedPages = tabContext?.annotatedPages;
 
-        for (let p = 1; p <= sampleCount; p++) {
+        for (let p = 1; p <= totalPages; p++) {
           const page = await doc.getPage(p);
           try {
+            const vp = page.getViewport({ scale: 1 });
+            const maxSidePt = Math.max(vp.width, vp.height);
+            const minSidePt = Math.min(vp.width, vp.height);
+            if (maxSidePt > 17.5 * 72 || minSidePt > 11.5 * 72) {
+              continue;
+            }
+
             const [tc, opList, pageAnnots] = await Promise.all([
               page.getTextContent(),
               page.getOperatorList(),
               page.getAnnotations(),
             ]);
-
-            const hasMarkupAnnotation = Array.isArray(pageAnnots)
-              ? pageAnnots.some(
-                  (annot) =>
-                    typeof annot?.subtype === 'string' &&
-                    annot.subtype.length > 0 &&
-                    !nonMarkupSubtypes.has(annot.subtype)
-                )
-              : false;
-            if (hasMarkupAnnotation) {
-              return {
-                ...classifyExtractedTextPagesAsScan([]),
-                isScannedOrLowText: false,
-                numPages: totalPages,
-              };
-            }
 
             let chars = 0;
             for (const item of tc.items) {
@@ -8524,13 +8541,25 @@ export default function App() {
               }
             }
 
-            const isScanCandidate = chars < 40 && hasImageOp && vectorOpCount < 250;
-            if (isScanCandidate) {
-              scanCandidateCount += 1;
-              effectiveCharCounts.push(chars);
-            } else {
-              effectiveCharCounts.push(Math.max(chars, 1000));
+            const isVerifiedScanPage = chars < 40 && hasImageOp && vectorOpCount < 250;
+            if (!isVerifiedScanPage) {
+              continue;
             }
+
+            const hasBlockingPdfAnnot = Array.isArray(pageAnnots)
+              ? pageAnnots.some(
+                  (annot) =>
+                    typeof annot?.subtype === 'string' &&
+                    annot.subtype.length > 0 &&
+                    !nonBlockingAnnotSubtypes.has(annot.subtype)
+                )
+              : false;
+            const hasHezAnnots = Boolean(annotatedPages?.has(p));
+
+            if (!hasBlockingPdfAnnot && !hasHezAnnots) {
+              cleanableScanPages.push(p);
+            }
+            ocrTargetPages.push(p);
           } finally {
             try {
               page.cleanup();
@@ -8540,16 +8569,11 @@ export default function App() {
           }
         }
 
-        const baseClassification = classifyExtractedTextPagesAsScan(effectiveCharCounts);
-        const isScannedOrLowText =
-          baseClassification.isScannedOrLowText &&
-          scanCandidateCount > 0 &&
-          scanCandidateCount / sampleCount >= 0.5;
-
         return {
-          ...baseClassification,
-          isScannedOrLowText,
           numPages: totalPages,
+          cleanableScanPages,
+          ocrTargetPages,
+          scanDpiByPage: {},
         };
       } finally {
         try {
@@ -8563,7 +8587,8 @@ export default function App() {
   );
 
   // Automatic hands-off scan pipeline for newly opened scanned/low-text PDFs:
-  // 1) Coarse orientation -> 2) Single-pass deskew -> 3) Fast OCR (<=5p auto, >5p prompt)
+  // 1) Per-page scan classification -> 2) Coarse orientation + deskew/clean on cleanableScanPages ->
+  // 3) Fast OCR on ocrTargetPages (<=limit auto, >limit prompt)
   const runAutoScanFixPipeline = async (tab: PdfDocumentTab) => {
     const hasDeferredDisk = Boolean(
       !tab.pdfBytes && tab.filePath?.trim() && (tab.numPages ?? 0) > 0 && pageRenderCache.isPdfiumAvailable()
@@ -8575,20 +8600,30 @@ export default function App() {
     setAutoScanRunningByTab((prev) => ({ ...prev, [tab.id]: true }));
 
     try {
+      const initialIsBlueprintMode =
+        tab.viewMode === 'blueprint' ||
+        (activeDocTabIdRef.current === tab.id && viewModeRef.current === 'blueprint');
+      const initialAnnotatedPages = new Set<number>(
+        (tab.annotations || []).map((a) => a.pageNumber)
+      );
       const assessment = await assessPdfScanStatus(tab.pdfBytes ?? new Uint8Array(0), {
         tabId: tab.id,
         revision: pageRenderCache.getTabRevision(tab.id),
         numPages: tab.numPages,
-        hasAnnotations: (tab.annotations?.length ?? 0) > 0,
+        isBlueprintMode: initialIsBlueprintMode,
+        annotatedPages: initialAnnotatedPages,
       });
-      if (!assessment.isScannedOrLowText || assessment.numPages <= 0) {
+      if (
+        assessment.cleanableScanPages.length === 0 &&
+        assessment.ocrTargetPages.length === 0
+      ) {
         return;
       }
       if (!docTabsRef.current.some((t) => t.id === tab.id)) {
         return;
       }
 
-      // If background sanitization is still running (or tab is deferred disk-backed), hydrate/sanitize lazily ONLY because a scan was detected
+      // If background sanitization is still running (or tab is deferred disk-backed), hydrate/sanitize lazily ONLY because scan pages were detected
       const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
       const sanitizedBytes = pendingSanitize
         ? await pendingSanitize
@@ -8597,32 +8632,55 @@ export default function App() {
         return;
       }
       const latestTab = docTabsRef.current.find((t) => t.id === tab.id) || tab;
-      if ((latestTab.annotations?.length ?? 0) > 0) {
+      const latestIsBlueprintMode =
+        latestTab.viewMode === 'blueprint' ||
+        (activeDocTabIdRef.current === tab.id && viewModeRef.current === 'blueprint');
+      if (latestIsBlueprintMode) {
         return;
       }
+
+      const latestAnnotatedPages = new Set<number>(
+        (latestTab.annotations || []).map((a) => a.pageNumber)
+      );
+      const cleanableScanPages = assessment.cleanableScanPages.filter(
+        (p) => !latestAnnotatedPages.has(p)
+      );
+      const ocrTargetPages = assessment.ocrTargetPages;
+      if (cleanableScanPages.length === 0 && ocrTargetPages.length === 0) {
+        return;
+      }
+
       const workingInitialBytes = sanitizedBytes || latestTab.pdfBytes || tab.pdfBytes;
       if (!workingInitialBytes) return;
 
-      const allPages = Array.from({ length: assessment.numPages }, (_, i) => i + 1);
-      const res = await estimateAndStraightenPages(allPages, {
-        detectCoarseFirst: true,
-        colorMode: 'auto-clean',
-        explicitContext: {
-          tabId: tab.id,
-          initialBytes: workingInitialBytes,
-          initialOriginalRawBytes: latestTab.originalRawPdfBytes ?? workingInitialBytes,
-          initialAnnotations: latestTab.annotations || [],
-          initialPageDimensions: latestTab.pageDimensions || {},
-          initialOcrBlocks: latestTab.ocrBlocks || [],
-          initialOcrPageMeta: latestTab.ocrPageMeta || {},
-          initialDetectedLines: latestTab.detectedLinesByPage || {},
-        },
-      });
-      if (!res || res.cancelled) return;
-      if (!docTabsRef.current.some((t) => t.id === tab.id)) return;
+      let postDeskewBytes = workingInitialBytes;
+      let autoScanModifiedPages = false;
+      if (cleanableScanPages.length > 0) {
+        const res = await estimateAndStraightenPages(cleanableScanPages, {
+          detectCoarseFirst: true,
+          colorMode: 'auto-clean',
+          scanDpiByPage: assessment.scanDpiByPage,
+          explicitContext: {
+            tabId: tab.id,
+            initialBytes: workingInitialBytes,
+            initialOriginalRawBytes: latestTab.originalRawPdfBytes ?? workingInitialBytes,
+            initialAnnotations: latestTab.annotations || [],
+            initialPageDimensions: latestTab.pageDimensions || {},
+            initialOcrBlocks: latestTab.ocrBlocks || [],
+            initialOcrPageMeta: latestTab.ocrPageMeta || {},
+            initialDetectedLines: latestTab.detectedLinesByPage || {},
+          },
+        });
+        if (!res || res.cancelled) return;
+        if (!docTabsRef.current.some((t) => t.id === tab.id)) return;
+        postDeskewBytes = res.workingBytes;
+        autoScanModifiedPages =
+          res.straightenedCount > 0 || res.coarseRotatedCount > 0 || res.colorCleanedCount > 0;
+      }
 
-      const autoScanModifiedPages =
-        res.straightenedCount > 0 || res.coarseRotatedCount > 0 || res.colorCleanedCount > 0;
+      if (ocrTargetPages.length === 0) {
+        return;
+      }
 
       const desktop = getDesktopBridge();
       const isWindowsDesktopOcr = Boolean(
@@ -8631,8 +8689,8 @@ export default function App() {
       );
       const autoOcrPageLimit = isWindowsDesktopOcr ? 100 : 5;
 
-      if (assessment.numPages <= autoOcrPageLimit) {
-        void startBackgroundOcrJob(tab.id, allPages, 'fast', res.workingBytes, {
+      if (ocrTargetPages.length <= autoOcrPageLimit) {
+        void startBackgroundOcrJob(tab.id, ocrTargetPages, 'fast', postDeskewBytes, {
           fromAutoScan: autoScanModifiedPages,
         });
       } else if (activeDocTabIdRef.current === tab.id) {
@@ -8640,7 +8698,7 @@ export default function App() {
         setOcrOptionsModalOpen(true);
       } else {
         showToast(
-          `Fixed orientation & skew on ${assessment.numPages}-page scan. Open Fix Scan to run OCR.`
+          `Fixed orientation & skew on ${ocrTargetPages.length}-page scan. Open Fix Scan to run OCR.`
         );
       }
     } catch (err) {

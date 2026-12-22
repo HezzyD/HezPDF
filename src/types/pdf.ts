@@ -1452,6 +1452,9 @@ export interface PrintScanPageClass {
   xobjectCleanupSupported: boolean;
   hasVisibleVectorOverlay: boolean;
   maxScanPixels: number;
+  hasInvisibleOcrText?: boolean;
+  hasInteractiveAnnots?: boolean;
+  maxScanDpi?: number;
 }
 
 export interface PrintSettings {
