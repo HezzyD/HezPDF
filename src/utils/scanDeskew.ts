@@ -674,10 +674,12 @@ export function applyScanColorCorrection(
   const binSumG = new Float64Array(4096);
   const binSumB = new Float64Array(4096);
   const lumaHist = new Int32Array(256);
+  const neutralDarkLumaHist = new Int32Array(256);
 
   let totalSamples = 0;
   let darkPixels = 0;
   let tintedDarkPixels = 0;
+  let neutralDarkPixels = 0;
 
   for (let y = startY; y < endY; y += stride) {
     const rowOff = y * width;
@@ -695,9 +697,13 @@ export function applyScanColorCorrection(
       const chroma = maxC - minC;
       if (gray < 140) {
         darkPixels++;
-        const sat = maxC > 0 ? chroma / maxC : 0;
-        if (chroma >= 12 && sat <= 0.45) {
-          tintedDarkPixels++;
+        const sat = chroma / Math.max(maxC, 72);
+        if (chroma < 28 && sat < 0.3) {
+          neutralDarkLumaHist[lBin]++;
+          neutralDarkPixels++;
+          if (chroma >= 10) {
+            tintedDarkPixels++;
+          }
         }
       }
 
@@ -812,8 +818,18 @@ export function applyScanColorCorrection(
   const hasMildBackgroundCast =
     !isStronglyColoredPaper && bgLuma >= 165 && (bgMin < 246 || bgChroma >= 6);
   const hasTintedDarkText = darkPixels >= 20 && tintedDarkPixels / darkPixels >= 0.15;
+  const darkCoreP02 =
+    neutralDarkPixels >= 20
+      ? histogramPercentile(neutralDarkLumaHist, neutralDarkPixels, 0.02)
+      : 0;
+  const hasWashedOutDarkText = neutralDarkPixels >= 20 && darkCoreP02 >= 32;
 
-  if (mode === 'auto-clean' && !hasMildBackgroundCast && !hasTintedDarkText) {
+  if (
+    mode === 'auto-clean' &&
+    !hasMildBackgroundCast &&
+    !hasTintedDarkText &&
+    !hasWashedOutDarkText
+  ) {
     return { applied: false, reason: 'already-clean' };
   }
 
@@ -829,6 +845,9 @@ export function applyScanColorCorrection(
   const gainG = applyWhiteBalance ? 255 / wpG : 1;
   const gainB = applyWhiteBalance ? 255 / wpB : 1;
   const isWhitenMode = mode === 'whiten-background';
+  const applyDarkToe = neutralDarkPixels >= 20;
+  const darkToeBp = Math.max(35, Math.min(55, darkCoreP02 + 12));
+  const invToeSpan = 1 / Math.max(1, 195 - darkToeBp);
 
   for (let i = 0; i < data.length; i += 4) {
     const r0 = data[i];
@@ -859,24 +878,28 @@ export function applyScanColorCorrection(
       }
     }
 
-    // Smooth Text Neutralization: neutralize low-to-moderate saturation dark pixels toward their
-    // existing luminance without crushing luminance, leaving colored ink/stamps/photos untouched.
+    // Smooth Text Neutralization & Adaptive Dark Toe (matched to Rust True-Black pass):
+    // Pull neutral dark scanned text cleanly toward exact R == G == B and #000000 while
+    // keeping colored ink, dark navy/maroon logos, stamps, and embedded photo shadows intact.
     const gray = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
     if (gray < 195) {
       const maxC = r1 >= g1 ? (r1 >= b1 ? r1 : b1) : g1 >= b1 ? g1 : b1;
       const minC = r1 <= g1 ? (r1 <= b1 ? r1 : b1) : g1 <= b1 ? g1 : b1;
       const chroma = maxC - minC;
-      if (chroma > 1) {
-        const sat = maxC > 0 ? chroma / maxC : 0;
-        const darkW = 1 - smoothstep(95, 195, gray);
-        const satW = 1 - smoothstep(0.24, 0.46, sat);
-        const chromaW = 1 - smoothstep(42, 78, chroma);
-        const alpha = darkW * satW * chromaW * 0.88;
-        if (alpha > 0.001) {
-          r1 += (gray - r1) * alpha;
-          g1 += (gray - g1) * alpha;
-          b1 += (gray - b1) * alpha;
-        }
+      const sat = chroma / Math.max(maxC, 72);
+      const darkW = 1 - smoothstep(95, 195, gray);
+      const satW = 1 - smoothstep(0.14, 0.3, sat);
+      const chromaW = 1 - smoothstep(10, 28, chroma);
+      const wNeutral = darkW * satW * chromaW;
+      if (wNeutral > 0.001) {
+        const targetGray = applyDarkToe
+          ? gray <= darkToeBp
+            ? 0
+            : (gray - darkToeBp) * invToeSpan * 195
+          : gray;
+        r1 += (targetGray - r1) * wNeutral;
+        g1 += (targetGray - g1) * wNeutral;
+        b1 += (targetGray - b1) * wNeutral;
       }
     }
 
@@ -901,6 +924,7 @@ export async function straightenPdfPage(
   skewDeg: number,
   options?: {
     targetDpi?: number;
+    nativeDpi?: number;
     maxDimPx?: number;
     pageNumber?: number;
     existingPdfDoc?: PDFDocument;
@@ -924,11 +948,19 @@ export async function straightenPdfPage(
 }> {
   const tRenderStart = performance.now();
   const baseVp = page.getViewport({ scale: 1 });
-  const targetDpi = options?.targetDpi ?? 220;
-  const maxDimPx = options?.maxDimPx ?? 2600;
-  const rawScale = targetDpi / 72;
+  const effectiveTargetDpi =
+    options?.targetDpi ??
+    (options?.nativeDpi && options.nativeDpi > 0
+      ? Math.max(150, Math.min(300, Math.round(options.nativeDpi)))
+      : 240);
+  const maxDimPx = options?.maxDimPx ?? 4200;
+  const MAX_TOTAL_PIXELS = 16_000_000;
+  const rawScale = effectiveTargetDpi / 72;
   const maxPageDim = Math.max(baseVp.width, baseVp.height, 1);
-  const safeScale = maxPageDim * rawScale > maxDimPx ? maxDimPx / maxPageDim : rawScale;
+  const pageAreaPt = Math.max(1, baseVp.width * baseVp.height);
+  const scaleByDim = maxDimPx / maxPageDim;
+  const scaleByPixels = Math.sqrt(MAX_TOTAL_PIXELS / pageAreaPt);
+  const safeScale = Math.min(rawScale, scaleByDim, scaleByPixels);
 
   const vp = page.getViewport({ scale: safeScale });
   const width = Math.max(16, Math.round(vp.width));

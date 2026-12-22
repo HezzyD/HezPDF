@@ -825,6 +825,7 @@ export function useRotationAndScanFix({
       detectCoarseFirst?: boolean;
       skipFineDeskew?: boolean;
       colorMode?: ScanColorMode;
+      scanDpiByPage?: Record<number, number>;
       explicitContext?: {
         tabId: string;
         initialBytes: Uint8Array;
@@ -1263,6 +1264,7 @@ export function useRotationAndScanFix({
                 pageNumber: pNum,
                 existingPdfDoc: docForColor,
                 colorMode: effectiveColorMode,
+                nativeDpi: options.scanDpiByPage?.[pNum],
               });
               straightenMs = Math.round(performance.now() - tColorStart);
               straightenRenderMs = colorRes.renderMs;
@@ -1351,6 +1353,7 @@ export function useRotationAndScanFix({
                     rustPdfiumSyncedRevision = null;
                   }
                   clearPageDataHubRevision(tabId, nextRev);
+                  clearBlueprintSheetMetaCache(tabId);
                   invalidateDocSnapTargets(tabId);
                   const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], commitBytes);
                   if (freshDims[pNum]) {
@@ -1538,6 +1541,7 @@ export function useRotationAndScanFix({
               existingPdfDoc: docForStraighten,
               returnCanvas: true,
               colorMode: effectiveColorMode,
+              nativeDpi: options.scanDpiByPage?.[pNum],
             });
             const pageColorCleaned = Boolean(res.colorCleaned);
             if (pageColorCleaned) {
@@ -1754,6 +1758,7 @@ export function useRotationAndScanFix({
                   rustPdfiumSyncedRevision = null;
                 }
                 clearPageDataHubRevision(tabId, nextRev);
+                clearBlueprintSheetMetaCache(tabId);
                 invalidateDocSnapTargets(tabId);
                 const freshDims = await readFreshPageDimensionsFromDoc(nextDoc, [pNum], commitBytes);
                 if (freshDims[pNum]) {
@@ -1921,13 +1926,20 @@ export function useRotationAndScanFix({
         showToast(`Deskew cancelled (${evaluatedCount}/${sortedPages.length} evaluated).`);
       } else if (liveStraightenedCount === 1) {
         const onlyPage = Number(Object.keys(noticesByPage)[0]);
+        const undoAction = {
+          label: 'Undo',
+          onClick: () => handleUndoRef.current(),
+        };
         if (onlyPage && noticesByPage[onlyPage]) {
-          showToast(noticesByPage[onlyPage]);
+          showToast(noticesByPage[onlyPage], undoAction);
         } else {
-          showToast('Straightened 1 page.');
+          showToast('Straightened 1 page.', undoAction);
         }
       } else if (liveStraightenedCount > 1) {
-        showToast(`Straightened ${liveStraightenedCount} of ${sortedPages.length} pages.`);
+        showToast(`Straightened ${liveStraightenedCount} of ${sortedPages.length} pages.`, {
+          label: 'Undo',
+          onClick: () => handleUndoRef.current(),
+        });
       } else if (colorCleanedOnlyCount > 0) {
         const colorToastMsg =
           effectiveColorMode === 'whiten-background'
@@ -1949,7 +1961,11 @@ export function useRotationAndScanFix({
         showToast(
           options.skipFineDeskew
             ? `Auto-rotated ${coarseRotatedCount} page(s).`
-            : `Auto-rotated ${coarseRotatedCount} page(s); fine skew was below ${SKEW_DEADBAND_DEG}°.`
+            : `Auto-rotated ${coarseRotatedCount} page(s); fine skew was below ${SKEW_DEADBAND_DEG}°.`,
+          {
+            label: 'Undo',
+            onClick: () => handleUndoRef.current(),
+          }
         );
       } else if (options.skipFineDeskew) {
         if (options.detectCoarseFirst && lowConfidenceOrientCount > 0 && confirmedUprightCount === 0) {
