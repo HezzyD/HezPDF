@@ -826,6 +826,8 @@ export function useRotationAndScanFix({
       skipFineDeskew?: boolean;
       colorMode?: ScanColorMode;
       scanDpiByPage?: Record<number, number>;
+      rotateOnlyPages?: number[] | Set<number>;
+      monochrome1BitPages?: number[] | Set<number>;
       explicitContext?: {
         tabId: string;
         initialBytes: Uint8Array;
@@ -870,6 +872,14 @@ export function useRotationAndScanFix({
     }
 
     const sortedPages = Array.from(new Set(targetPages)).sort((a, b) => a - b);
+    const rotateOnlySet =
+      options.rotateOnlyPages instanceof Set
+        ? options.rotateOnlyPages
+        : new Set<number>(options.rotateOnlyPages ?? []);
+    const monochrome1BitSet =
+      options.monochrome1BitPages instanceof Set
+        ? options.monochrome1BitPages
+        : new Set<number>(options.monochrome1BitPages ?? []);
     cancelOcrJobForTab(tabId);
     const engine = getOcrGeometryEngine();
     engine.clearDocCache(tabId);
@@ -1063,6 +1073,9 @@ export function useRotationAndScanFix({
       for (let pageIdx = 0; pageIdx < sortedPages.length; pageIdx++) {
         if (abortCtrl.signal.aborted) break;
         const pNum = sortedPages[pageIdx];
+        const isRotateOnlyPage = rotateOnlySet.has(pNum);
+        const isMonochrome1BitPage = monochrome1BitSet.has(pNum);
+        const pageColorMode: ScanColorMode = isMonochrome1BitPage ? 'none' : effectiveColorMode;
 
         setDeskewJobsByTab((prev) => {
           const cur = prev[tabId];
@@ -1143,10 +1156,12 @@ export function useRotationAndScanFix({
               engine.clearDocCache(tabId);
               coarseOrientMs += Math.round(performance.now() - tCoarseStart);
 
-              const tCoarseReload = performance.now();
-              transient.cleanup();
-              transient = await loadSingleCoarseRotatedPage(doc, pNum);
-              pageLoadMs += Math.round(performance.now() - tCoarseReload);
+              if (!isRotateOnlyPage) {
+                const tCoarseReload = performance.now();
+                transient.cleanup();
+                transient = await loadSingleCoarseRotatedPage(doc, pNum);
+                pageLoadMs += Math.round(performance.now() - tCoarseReload);
+              }
             } else {
               const isConfirmedUpright =
                 orient.confidence >= 0.55 &&
@@ -1163,6 +1178,208 @@ export function useRotationAndScanFix({
           }
 
           if (abortCtrl.signal.aborted) break;
+
+          if (isRotateOnlyPage) {
+            if (coarseDelta !== 0) {
+              await runWithDeskewPdfLock(tabId, async () => {
+                if (abortCtrl.signal.aborted) return;
+                await ensureDeskewUndoPoint(pNum);
+                const doc = await ensureWorkingPdfDoc();
+                const commitBytes = await doc.save({
+                  useObjectStreams: false,
+                  updateFieldAppearances: false,
+                });
+                workingBytes = commitBytes;
+                pendingBinaryPersistBytes = commitBytes;
+                const skipEagerPdfJs = pageRenderCache.isPdfiumAvailable();
+                if (skipEagerPdfJs) {
+                  releaseLazyPdfJsDocForTab(tabId, { destroyInCache: true });
+                }
+                const nextDoc = skipEagerPdfJs
+                  ? null
+                  : await pageRenderCache.getOrLoadTabPdfDoc(tabId, commitBytes);
+                await pageRenderCache.applyStructuralCacheTransform(
+                  tabId,
+                  { kind: 'deskew', pages: [pNum] },
+                  'forward'
+                );
+                const nextRev = pageRenderCache.getTabRevision(tabId);
+                if (skipEagerPdfJs) {
+                  const regOk = await pageRenderCache.registerPdfiumDocument({
+                    docKey: tabId,
+                    revision: nextRev,
+                    filePath: null,
+                    bytes: commitBytes,
+                    useDiskPath: false,
+                  });
+                  rustPdfiumSyncedRevision = regOk ? nextRev : null;
+                } else {
+                  rustPdfiumSyncedRevision = null;
+                }
+                clearPageDataHubRevision(tabId, nextRev);
+                clearBlueprintSheetMetaCache(tabId);
+                invalidateDocSnapTargets(tabId);
+                const freshDims = await readFreshPageDimensionsFromDoc(
+                  nextDoc,
+                  [pNum],
+                  commitBytes
+                );
+                if (freshDims[pNum]) {
+                  workingDimensions[pNum] = freshDims[pNum];
+                }
+                if (activeDocTabIdRef.current === tabId) {
+                  pdfDocForBytesRef.current = commitBytes;
+                  pdfBytesRef.current = commitBytes;
+                  setPdfDoc(nextDoc);
+                  setPdfDocRevision(nextRev);
+                  setPdfBytes(commitBytes);
+                  const nextPageAnnots = workingAnnotations.filter((a) => a.pageNumber === pNum);
+                  setAnnotations((prev) => [
+                    ...prev.filter((a) => a.pageNumber !== pNum),
+                    ...nextPageAnnots,
+                  ]);
+                  if (workingDimensions[pNum]) {
+                    setPageDimensions((prev) => ({
+                      ...prev,
+                      [pNum]: workingDimensions[pNum],
+                    }));
+                  }
+                  setOcrBlocks((prev) => prev.filter((b) => b.pageNumber !== pNum));
+                  setOcrPageMeta((prev) => {
+                    if (!(pNum in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[pNum];
+                    return next;
+                  });
+                  setDetectedLinesByPage((prev) => {
+                    if (!(pNum in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[pNum];
+                    return next;
+                  });
+                  setSearchMatches([]);
+                }
+                setDocTabs((prevTabs) =>
+                  prevTabs.map((t) => {
+                    if (t.id !== tabId) return t;
+                    const nextAnnots = [
+                      ...t.annotations.filter((a) => a.pageNumber !== pNum),
+                      ...workingAnnotations.filter((a) => a.pageNumber === pNum),
+                    ];
+                    const nextDims = workingDimensions[pNum]
+                      ? { ...t.pageDimensions, [pNum]: workingDimensions[pNum] }
+                      : t.pageDimensions;
+                    const nextOcrMeta = { ...t.ocrPageMeta };
+                    delete nextOcrMeta[pNum];
+                    const nextTabLines = { ...t.detectedLinesByPage };
+                    delete nextTabLines[pNum];
+                    const updatedTab: PdfDocumentTab = {
+                      ...t,
+                      pdfBytes: commitBytes,
+                      annotations: nextAnnots,
+                      pageDimensions: nextDims,
+                      ocrBlocks: t.ocrBlocks.filter((b) => b.pageNumber !== pNum),
+                      ocrPageMeta: nextOcrMeta,
+                      detectedLinesByPage: nextTabLines,
+                      updatedAt: Date.now(),
+                    };
+                    void savePersistedTabState(extractTabStateForStorage(updatedTab));
+                    return updatedTab;
+                  })
+                );
+              });
+            }
+
+            if (abortCtrl.signal.aborted) break;
+
+            const totalMs = Math.round(performance.now() - tPageStart);
+            const accountedMs = pageLoadMs + coarseOrientMs;
+            const unaccountedMs = Math.max(0, totalMs - accountedMs);
+
+            const diag: DeskewRunDiagnostics = {
+              pageNumber: pNum,
+              detectedAngleDeg: 0,
+              rawDetectedAngleDeg: null,
+              medianLineAngleDeg: null,
+              appliedAngleDeg: 0,
+              preLineAngleDeg: null,
+              preTextAngleDeg: null,
+              postLineAngleDeg: null,
+              postTextAngleDeg: null,
+              coarseRotationAppliedDeg: coarseDelta,
+              source: 'none',
+              outcome: coarseDelta !== 0 ? 'auto-rotated-only' : 'skipped-deadband',
+              reverted: false,
+              colorModeApplied: undefined,
+              classification: 'none',
+              confidence: 0,
+              lineCountUsed: 0,
+              boxCountUsed: 0,
+              pageLoadMs,
+              coarseOrientMs,
+              renderMs: 0,
+              lineDetectMs: 0,
+              lineRenderMs: 0,
+              lineWorkerMs: 0,
+              fallbackDetectMs: 0,
+              textSkewMs: 0,
+              textSkewRenderMs: 0,
+              textSkewDetMs: 0,
+              straightenMs: 0,
+              straightenRenderMs: 0,
+              straightenCanvasMs: 0,
+              straightenPdfMs: 0,
+              verifyMs: 0,
+              verifyPreTextMs: 0,
+              verifyPostLineMs: 0,
+              verifyPostTextMs: 0,
+              unaccountedMs,
+              totalMs,
+              timestamp: Date.now(),
+            };
+
+            evaluatedCount++;
+            sumPageMs += totalMs;
+            if (coarseDelta !== 0) autoRotatedOnlyCount++;
+            else skippedDeadbandCount++;
+
+            if (coarseDelta !== 0) {
+              const tabHist = (pageTransformHistoryByTabRef.current[tabId] ??= {});
+              const prevHist = tabHist[pNum] || {
+                coarseDeg: 0,
+                manualDeg: 0,
+                isDeskewed: false,
+                isColorCleaned: false,
+              };
+              tabHist[pNum] = {
+                ...prevHist,
+                coarseDeg: (((prevHist.coarseDeg + coarseDelta) % 360) + 360) % 360,
+              };
+              setPageTransformRevision((n) => n + 1);
+            }
+
+            setDeskewDiagnosticsByTab((prev) => ({
+              ...prev,
+              [tabId]: {
+                ...(prev[tabId] || {}),
+                [pNum]: diag,
+              },
+            }));
+
+            setDeskewJobsByTab((prev) => {
+              const cur = prev[tabId];
+              if (!cur || cur.jobId !== jobId) return prev;
+              return {
+                ...prev,
+                [tabId]: {
+                  ...cur,
+                  completedCount: pageIdx + 1,
+                  straightenedCount: liveStraightenedCount,
+                },
+              };
+            });
+            continue;
+          }
 
           const baseVp = transient.page.getViewport({ scale: 1 });
           let lineDetectMs_res: Awaited<
@@ -1257,13 +1474,13 @@ export function useRotationAndScanFix({
             Math.abs(finalSkew.angleDeg) < SKEW_DEADBAND_DEG
           ) {
             let pageColorCleaned = false;
-            if (effectiveColorMode !== 'none') {
+            if (pageColorMode !== 'none') {
               const docForColor = await ensureWorkingPdfDoc();
               const tColorStart = performance.now();
               const colorRes = await straightenPdfPage(workingBytes, transient.page, 0, {
                 pageNumber: pNum,
                 existingPdfDoc: docForColor,
-                colorMode: effectiveColorMode,
+                colorMode: pageColorMode,
                 nativeDpi: options.scanDpiByPage?.[pNum],
               });
               straightenMs = Math.round(performance.now() - tColorStart);
@@ -1473,7 +1690,7 @@ export function useRotationAndScanFix({
               source: finalSkew?.source ?? 'none',
               outcome: coarseDelta !== 0 ? 'auto-rotated-only' : 'skipped-deadband',
               reverted: false,
-              colorModeApplied: pageColorCleaned ? effectiveColorMode : undefined,
+              colorModeApplied: pageColorCleaned ? pageColorMode : undefined,
               classification: 'none',
               confidence: finalSkew?.confidence ?? 0,
               lineCountUsed: finalSkew?.lineCountUsed ?? 0,
@@ -1540,8 +1757,9 @@ export function useRotationAndScanFix({
               pageNumber: pNum,
               existingPdfDoc: docForStraighten,
               returnCanvas: true,
-              colorMode: effectiveColorMode,
+              colorMode: pageColorMode,
               nativeDpi: options.scanDpiByPage?.[pNum],
+              preserveMonochrome1Bit: isMonochrome1BitPage,
             });
             const pageColorCleaned = Boolean(res.colorCleaned);
             if (pageColorCleaned) {
@@ -1922,6 +2140,10 @@ export function useRotationAndScanFix({
 
       engine.clearDocCache(tabId);
 
+      const allPagesRotateOnly =
+        rotateOnlySet.size > 0 && sortedPages.every((p) => rotateOnlySet.has(p));
+      const allPagesSkippedFineDeskew = Boolean(options.skipFineDeskew) || allPagesRotateOnly;
+
       if (wasCancelled) {
         showToast(`Deskew cancelled (${evaluatedCount}/${sortedPages.length} evaluated).`);
       } else if (liveStraightenedCount === 1) {
@@ -1959,7 +2181,7 @@ export function useRotationAndScanFix({
         });
       } else if (coarseRotatedCount > 0) {
         showToast(
-          options.skipFineDeskew
+          allPagesSkippedFineDeskew
             ? `Auto-rotated ${coarseRotatedCount} page(s).`
             : `Auto-rotated ${coarseRotatedCount} page(s); fine skew was below ${SKEW_DEADBAND_DEG}°.`,
           {
@@ -1967,7 +2189,7 @@ export function useRotationAndScanFix({
             onClick: () => handleUndoRef.current(),
           }
         );
-      } else if (options.skipFineDeskew) {
+      } else if (allPagesSkippedFineDeskew) {
         if (options.detectCoarseFirst && lowConfidenceOrientCount > 0 && confirmedUprightCount === 0) {
           showToast(
             sortedPages.length > 1
@@ -1982,7 +2204,7 @@ export function useRotationAndScanFix({
           showToast(
             `Confirmed ${confirmedUprightCount} page(s) upright; ${lowConfidenceOrientCount} page(s) had low confidence and were left unchanged.`
           );
-        } else if (effectiveColorMode !== 'none') {
+        } else if (effectiveColorMode !== 'none' && !allPagesRotateOnly) {
           showToast(
             sortedPages.length > 1
               ? 'Pages confirmed clean and upright — no rotation needed.'

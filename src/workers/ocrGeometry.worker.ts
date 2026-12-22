@@ -1828,7 +1828,7 @@ async function detectTextSkewOnnx(params: {
   const { rgba, width, height, pageWidthPt, pageHeightPt } = params;
   const detSession = await getDetSession();
   const tDetStart = performance.now();
-  const { boxes } = await runDbNetOnRgba(detSession, rgba, width, height, 640, {
+  const { boxes } = await runDbNetOnRgba(detSession, rgba, width, height, 960, {
     thresh: 0.24,
     minBoxScore: 0.38,
   });

@@ -1,4 +1,13 @@
-import { degrees, PDFDocument } from 'pdf-lib';
+import {
+  concatTransformationMatrix,
+  degrees,
+  drawObject,
+  PDFDocument,
+  PDFName,
+  PDFNumber,
+  popGraphicsState,
+  pushGraphicsState,
+} from 'pdf-lib';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import type {
   OcrResultBlock,
@@ -932,6 +941,7 @@ export async function straightenPdfPage(
     returnCanvas?: boolean;
     jpegQuality?: number;
     colorMode?: ScanColorMode;
+    preserveMonochrome1Bit?: boolean;
   }
 ): Promise<{
   nextPdfBytes: Uint8Array;
@@ -946,11 +956,33 @@ export async function straightenPdfPage(
   colorCleanReason?: string;
   canvas?: HTMLCanvasElement;
 }> {
-  const tRenderStart = performance.now();
+  const preserveMonochrome1Bit = Boolean(options?.preserveMonochrome1Bit);
   const baseVp = page.getViewport({ scale: 1 });
+  // 1-bit scans never need color cleanup; skip rasterization completely below the skew deadband.
+  if (preserveMonochrome1Bit && Math.abs(skewDeg) < SKEW_DEADBAND_DEG) {
+    return {
+      nextPdfBytes: pdfBytes,
+      pdfDoc: options?.existingPdfDoc,
+      correctionDeg: 0,
+      pageWidthPt: baseVp.width,
+      pageHeightPt: baseVp.height,
+      renderMs: 0,
+      canvasMs: 0,
+      pdfSaveMs: 0,
+      colorCleaned: false,
+      colorCleanReason: 'monochrome-1bit-skipped',
+    };
+  }
+
+  const tRenderStart = performance.now();
   const effectiveTargetDpi =
     options?.targetDpi ??
-    (options?.nativeDpi && options.nativeDpi > 0
+    (preserveMonochrome1Bit
+      ? Math.max(
+          300,
+          Math.min(400, Math.round(options?.nativeDpi && options.nativeDpi > 0 ? options.nativeDpi : 300))
+        )
+      : options?.nativeDpi && options.nativeDpi > 0
       ? Math.max(150, Math.min(300, Math.round(options.nativeDpi)))
       : 240);
   const maxDimPx = options?.maxDimPx ?? 4200;
@@ -1012,7 +1044,7 @@ export async function straightenPdfPage(
 
   let colorCleaned = false;
   let colorCleanReason: string | undefined;
-  const colorMode = options?.colorMode ?? 'none';
+  const colorMode = preserveMonochrome1Bit ? 'none' : options?.colorMode ?? 'none';
   if (colorMode !== 'none') {
     const colorRes = applyScanColorCorrection(dstCanvas, colorMode);
     colorCleaned = colorRes.applied;
@@ -1035,6 +1067,89 @@ export async function straightenPdfPage(
       renderMs,
       canvasMs,
       pdfSaveMs: 0,
+      colorCleaned: false,
+      colorCleanReason,
+      ...(options?.returnCanvas ? { canvas: dstCanvas } : {}),
+    };
+  }
+
+  if (preserveMonochrome1Bit) {
+    const dstReadCtx = dstCanvas.getContext('2d', { alpha: false });
+    if (!dstReadCtx) {
+      if (!options?.returnCanvas) {
+        dstCanvas.width = 0;
+        dstCanvas.height = 0;
+      }
+      throw new Error('Could not read rotated 1-bit scan canvas.');
+    }
+    const { data: rgba } = dstReadCtx.getImageData(0, 0, width, height);
+    const bytesPerRow = Math.ceil(width / 8);
+    const packedBits = new Uint8Array(bytesPerRow * height);
+    // Slightly stroke-preserving luma threshold so thin 6-8pt strokes and table lines stay crisp.
+    const MONO_1BIT_LUMA_THRESHOLD = 160;
+    for (let y = 0; y < height; y++) {
+      const rowByteOffset = y * bytesPerRow;
+      const rowPixelOffset = y * width;
+      for (let x = 0; x < width; x++) {
+        const idx = (rowPixelOffset + x) * 4;
+        const luma = 0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2];
+        if (luma >= MONO_1BIT_LUMA_THRESHOLD) {
+          packedBits[rowByteOffset + (x >> 3)] |= 0x80 >> (x & 7);
+        }
+      }
+    }
+    const canvasMs = Math.round(performance.now() - tCanvasStart);
+
+    const tPdfStart = performance.now();
+    const pdfDoc =
+      options?.existingPdfDoc ??
+      (await PDFDocument.load(pdfBytes, {
+        ignoreEncryption: false,
+        throwOnInvalidObject: false,
+        updateMetadata: false,
+      }));
+    const resolvedPageNumber = options?.pageNumber ?? page.pageNumber;
+    const targetIndex = Math.max(0, Math.min(pdfDoc.getPageCount() - 1, resolvedPageNumber - 1));
+    const monoStream = pdfDoc.context.flateStream(packedBits, {
+      Type: PDFName.of('XObject'),
+      Subtype: PDFName.of('Image'),
+      Width: PDFNumber.of(width),
+      Height: PDFNumber.of(height),
+      ColorSpace: PDFName.of('DeviceGray'),
+      BitsPerComponent: PDFNumber.of(1),
+    });
+    const imageRef = pdfDoc.context.register(monoStream);
+    const imName = PDFName.of('Im0');
+    const inserted = pdfDoc.insertPage(targetIndex, [baseVp.width, baseVp.height]);
+    inserted.setRotation(degrees(0));
+    inserted.node.setXObject(imName, imageRef);
+    inserted.pushOperators(
+      pushGraphicsState(),
+      concatTransformationMatrix(baseVp.width, 0, 0, baseVp.height, 0, 0),
+      drawObject(imName),
+      popGraphicsState()
+    );
+    pdfDoc.removePage(targetIndex + 1);
+
+    const nextPdfBytes = options?.skipPdfSave
+      ? new Uint8Array(0)
+      : await pdfDoc.save({ useObjectStreams: false, updateFieldAppearances: false });
+    const pdfSaveMs = Math.round(performance.now() - tPdfStart);
+
+    if (!options?.returnCanvas) {
+      dstCanvas.width = 0;
+      dstCanvas.height = 0;
+    }
+
+    return {
+      nextPdfBytes,
+      pdfDoc,
+      correctionDeg,
+      pageWidthPt: baseVp.width,
+      pageHeightPt: baseVp.height,
+      renderMs,
+      canvasMs,
+      pdfSaveMs,
       colorCleaned: false,
       colorCleanReason,
       ...(options?.returnCanvas ? { canvas: dstCanvas } : {}),
