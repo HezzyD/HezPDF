@@ -21112,6 +21112,26 @@ export default function App() {
                 job={deskewJobsByTab[activeDocTabId]}
                 dragResetKey={`${activeDocTabId}:${floatingWindowResetNonce}`}
                 onCancel={() => cancelDeskewJobForTab(activeDocTabId)}
+                onShowFixScanButton={() => {
+                  if (isReadingModeRef.current) {
+                    setIsReadingMode(false);
+                    setIsReadingHeaderRevealed(false);
+                  }
+                  if (activeIsReadOnly && !showRibbonInReadOnly) {
+                    const tid = activeDocTabIdRef.current;
+                    if (tid) {
+                      setShowRibbonInReadOnlyByTab((prev) => ({
+                        ...prev,
+                        [tid]: true,
+                      }));
+                    }
+                  }
+                  setActiveTab('home');
+                  spotlightUiTarget('ribbon-fix-scan', {
+                    label: 'Fix Scan',
+                    durationMs: 2500,
+                  });
+                }}
               />
             )}
 

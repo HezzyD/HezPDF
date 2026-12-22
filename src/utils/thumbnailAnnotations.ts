@@ -5,6 +5,7 @@ import {
   LineCapStyle,
   MeasureSettings,
   PdfAnnotation,
+  PdfBlendMode,
 } from '../types/pdf';
 import { computeScaledDistanceLabel } from './pdfOperations';
 import { getStrokeDashArray, isFormFieldType } from './styleCapabilities';
@@ -67,6 +68,7 @@ export function computePageAnnotationsSignature(
         : null,
       sym: a.stampSymbolId ?? null,
       img: a.imageDataUrl ? `${a.imageDataUrl.length}:${a.imageDataUrl.slice(-24)}` : null,
+      ap: a.appearancePdfBase64 ? a.appearancePdfBase64.length : null,
       twFit: Boolean(a.typewriterShrinkToFit),
       du: a.distanceUnit ?? null,
       ds: a.distanceScale ?? null,
@@ -89,6 +91,36 @@ export function computePageAnnotationsSignature(
     hash = Math.imul(hash, 16777619);
   }
   return `${pageAnnotations.length}_${(hash >>> 0).toString(36)}`;
+}
+
+function pdfBlendModeToCanvasComposite(blendMode?: PdfBlendMode): GlobalCompositeOperation {
+  if (!blendMode || blendMode === 'Normal') return 'source-over';
+  switch (blendMode) {
+    case 'Multiply':
+      return 'multiply';
+    case 'Screen':
+      return 'screen';
+    case 'Overlay':
+      return 'overlay';
+    case 'Darken':
+      return 'darken';
+    case 'Lighten':
+      return 'lighten';
+    case 'ColorDodge':
+      return 'color-dodge';
+    case 'ColorBurn':
+      return 'color-burn';
+    case 'HardLight':
+      return 'hard-light';
+    case 'SoftLight':
+      return 'soft-light';
+    case 'Difference':
+      return 'difference';
+    case 'Exclusion':
+      return 'exclusion';
+    default:
+      return 'source-over';
+  }
 }
 
 function parseDashArray(dashStr: string | undefined): number[] {
@@ -1028,6 +1060,9 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     if (annot.type === 'signature' || annot.type === 'image-stamp') {
       const symbolDef = annot.stampSymbolId ? getStampSymbolById(annot.stampSymbolId) : undefined;
       ctx.save();
+      if (annot.style.blendMode && annot.style.blendMode !== 'Normal') {
+        ctx.globalCompositeOperation = pdfBlendModeToCanvasComposite(annot.style.blendMode);
+      }
       if (annot.rotation) {
         ctx.translate(x + w / 2, y + h / 2);
         ctx.rotate((annot.rotation * Math.PI) / 180);
@@ -1060,16 +1095,26 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         }
       } else if (annot.imageDataUrl && loadedImages.has(annot.imageDataUrl)) {
         const img = loadedImages.get(annot.imageDataUrl)!;
-        const iw = Math.max(1, img.naturalWidth || img.width);
-        const ih = Math.max(1, img.naturalHeight || img.height);
-        const ratio = Math.min(w / iw, h / ih);
-        const dw = iw * ratio;
-        const dh = ih * ratio;
-        const dx = x + (w - dw) / 2;
-        const dy = y + (h - dh) / 2;
         ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
-        ctx.drawImage(img, dx, dy, dw, dh);
-      } else {
+        if (annot.appearancePdfBase64) {
+          const rotNorm = ((Math.round(annot.rotation || 0) % 360) + 360) % 360;
+          const swapDims = rotNorm === 90 || rotNorm === 270;
+          const dw = swapDims ? h : w;
+          const dh = swapDims ? w : h;
+          const dx = x + (w - dw) / 2;
+          const dy = y + (h - dh) / 2;
+          ctx.drawImage(img, dx, dy, dw, dh);
+        } else {
+          const iw = Math.max(1, img.naturalWidth || img.width);
+          const ih = Math.max(1, img.naturalHeight || img.height);
+          const ratio = Math.min(w / iw, h / ih);
+          const dw = iw * ratio;
+          const dh = ih * ratio;
+          const dx = x + (w - dw) / 2;
+          const dy = y + (h - dh) / 2;
+          ctx.drawImage(img, dx, dy, dw, dh);
+        }
+      } else if (!annot.appearancePdfBase64) {
         const bCol = annot.style.strokeColor;
         const fCol = annot.style.fillColor;
         const tCol = annot.style.textColor || annot.style.strokeColor || '#DC2626';

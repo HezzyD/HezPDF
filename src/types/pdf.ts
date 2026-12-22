@@ -188,10 +188,25 @@ export type AnnotationType =
   | 'image-stamp'
   | 'ink';
 
+export type PdfBlendMode =
+  | 'Normal'
+  | 'Multiply'
+  | 'Screen'
+  | 'Overlay'
+  | 'Darken'
+  | 'Lighten'
+  | 'ColorDodge'
+  | 'ColorBurn'
+  | 'HardLight'
+  | 'SoftLight'
+  | 'Difference'
+  | 'Exclusion';
+
 export interface AnnotationStyle {
   strokeColor: string;
   fillColor: string;
   opacity: number;
+  blendMode?: PdfBlendMode;
   borderOpacity?: number;
   fillOpacity?: number;
   highlightTextOpacity?: number;
@@ -449,6 +464,18 @@ export interface PdfAnnotation {
   fieldName?: string;
   formField?: FormFieldConfig;
   imageDataUrl?: string;
+  appearancePdfBase64?: string;
+  appearanceBBox?: [number, number, number, number];
+  stampMeta?: {
+    name?: string;
+    subject?: string;
+    author?: string;
+    intent?: string;
+    contents?: string;
+    createdDate?: string;
+    modifiedDate?: string;
+    flags?: number;
+  };
   stampId?: string;
   stampSymbolId?: string;
   writingLineOffsetY?: number;

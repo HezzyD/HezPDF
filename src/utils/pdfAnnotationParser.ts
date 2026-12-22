@@ -5,20 +5,26 @@ import {
   PDFHexString,
   PDFName,
   PDFNumber,
+  PDFObjectCopier,
   PDFRawStream,
   PDFRef,
   PDFStream,
   PDFString,
   decodePDFRawStream,
+  drawObject,
+  popGraphicsState,
+  pushGraphicsState,
 } from 'pdf-lib';
 import {
   AnnotationStyle,
   LineCapAlign,
   LineCapStyle,
   LineStyle,
+  PdfBlendMode,
   RichTextRun,
   TextAlignment,
 } from '../types/pdf';
+import { createPdfJsLoadingTask, ensurePdfJsWorkerConfigured } from './pdfJsConfig';
 import { normalizeRuns } from './richText';
 import {
   STANDARD_PDF_FONT_COURIER,
@@ -1998,4 +2004,468 @@ export function parseAppearanceStream(
     fillColor: paintState.fill?.color,
     fillOpacity: paintState.fill?.opacity,
   };
+}
+
+const PDF_BLEND_MODE_MAP: Record<string, PdfBlendMode> = {
+  Normal: 'Normal',
+  Compatible: 'Normal',
+  Multiply: 'Multiply',
+  Screen: 'Screen',
+  Overlay: 'Overlay',
+  Darken: 'Darken',
+  Lighten: 'Lighten',
+  ColorDodge: 'ColorDodge',
+  ColorBurn: 'ColorBurn',
+  HardLight: 'HardLight',
+  SoftLight: 'SoftLight',
+  Difference: 'Difference',
+  Exclusion: 'Exclusion',
+};
+
+export function mapPdfBlendModeName(raw: string | undefined | null): PdfBlendMode | undefined {
+  if (!raw) return undefined;
+  const clean = raw.replace(/^\//, '').trim();
+  return PDF_BLEND_MODE_MAP[clean];
+}
+
+function readBlendModeFromPdfValue(
+  val: unknown,
+  resolve: (v: unknown) => unknown
+): PdfBlendMode | undefined {
+  const resolved = resolve(val);
+  if (resolved instanceof PDFName) {
+    return mapPdfBlendModeName(decodePdfNameHex(resolved.decodeText()));
+  }
+  if (resolved instanceof PDFArray) {
+    for (let i = 0; i < resolved.size(); i++) {
+      const item = resolve(resolved.get(i));
+      if (item instanceof PDFName) {
+        const mapped = mapPdfBlendModeName(decodePdfNameHex(item.decodeText()));
+        if (mapped) return mapped;
+      }
+    }
+  }
+  return undefined;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + CHUNK));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export interface ExtractedStampAppearance {
+  appearancePdfBase64: string;
+  appearanceBBox: [number, number, number, number];
+  imageDataUrl?: string;
+  effectiveOpacity: number;
+  effectiveBlendMode?: PdfBlendMode;
+}
+
+const DIRECT_PAINT_OPS = new Set([
+  'S',
+  's',
+  'f',
+  'F',
+  'f*',
+  'B',
+  'B*',
+  'b',
+  'b*',
+  'Tj',
+  'TJ',
+  "'",
+  '"',
+  'sh',
+  'BI',
+]);
+
+/**
+ * Losslessly extracts a `/Stamp` annotation's `/AP /N` Form XObject (resolving `/AS` if `/N`
+ * is a state sub-dictionary), detects effective `/BM` blend mode and root `/ExtGState` `/ca`
+ * opacity, packages `/AP /N` into a normalized 1-page micro-PDF without re-encoding images or
+ * vector streams, and renders an alpha-enabled PNG preview via PDF.js.
+ */
+export async function extractStampAppearance(
+  annotDict: PDFDict,
+  rectNums: number[],
+  srcDoc: PDFDocument,
+  resolve: (v: unknown) => unknown
+): Promise<ExtractedStampAppearance | null> {
+  try {
+    const apDict = resolve(annotDict.get(PDFName.of('AP')));
+    if (!(apDict instanceof PDFDict)) return null;
+
+    let nObj = resolve(apDict.get(PDFName.of('N')));
+    if (nObj instanceof PDFDict && !(nObj instanceof PDFStream)) {
+      const asVal = resolve(annotDict.get(PDFName.of('AS')));
+      const asKey = asVal instanceof PDFName ? asVal : undefined;
+      let resolvedState: unknown;
+      if (asKey) {
+        resolvedState = resolve(nObj.get(asKey));
+      }
+      if (!(resolvedState instanceof PDFStream)) {
+        for (const [, v] of nObj.entries()) {
+          const candidate = resolve(v);
+          if (candidate instanceof PDFStream) {
+            resolvedState = candidate;
+            break;
+          }
+        }
+      }
+      nObj = resolvedState;
+    }
+
+    if (!(nObj instanceof PDFStream)) return null;
+
+    const rawBytes = nObj instanceof PDFRawStream ? nObj.contents : nObj.getContents();
+    if (!rawBytes || rawBytes.length === 0) return null;
+
+    const contentText = decodeStreamToLatin1(nObj);
+    if (contentText !== null && contentText.trim().length === 0) return null;
+
+    const streamDict = nObj.dict;
+
+    // 1. Inspect annotation /CA and /BM
+    const annotCaObj = resolve(annotDict.get(PDFName.of('CA')));
+    const annotCa =
+      annotCaObj instanceof PDFNumber && Number.isFinite(annotCaObj.asNumber())
+        ? clamp01(annotCaObj.asNumber())
+        : undefined;
+    const annotBm = readBlendModeFromPdfValue(annotDict.get(PDFName.of('BM')), resolve);
+
+    // 2. Inspect root /Resources /ExtGState in /AP /N
+    const rootGsMap = new Map<
+      string,
+      { ca?: number; CA?: number; bm?: PdfBlendMode }
+    >();
+    const rootRes = resolve(streamDict.get(PDFName.of('Resources')));
+    if (rootRes instanceof PDFDict) {
+      const gsDict = resolve(rootRes.get(PDFName.of('ExtGState')));
+      if (gsDict instanceof PDFDict) {
+        for (const [kObj, vRef] of gsDict.entries()) {
+          const gsObj = resolve(vRef);
+          if (!(gsObj instanceof PDFDict)) continue;
+          const caObj = resolve(gsObj.get(PDFName.of('ca')));
+          const CAObj = resolve(gsObj.get(PDFName.of('CA')));
+          const bm = readBlendModeFromPdfValue(gsObj.get(PDFName.of('BM')), resolve);
+          rootGsMap.set(decodePdfNameHex(kObj.decodeText()), {
+            ca:
+              caObj instanceof PDFNumber && Number.isFinite(caObj.asNumber())
+                ? clamp01(caObj.asNumber())
+                : undefined,
+            CA:
+              CAObj instanceof PDFNumber && Number.isFinite(CAObj.asNumber())
+                ? clamp01(CAObj.asNumber())
+                : undefined,
+            bm,
+          });
+        }
+      }
+    }
+
+    // 3. Walk root /AP /N tokens to detect /BM and /ca applied around Do invocations
+    let detectedApBm: PdfBlendMode | undefined;
+    let hasDirectPaintOps = false;
+    const doSamples: Array<{ ca?: number; bm?: PdfBlendMode; gsNames: string[] }> = [];
+
+    if (contentText && rootGsMap.size > 0) {
+      const tokens = tokenizePdfContentStream(contentText);
+      const operands: StreamToken[] = [];
+      interface RootGsFrame {
+        ca?: number;
+        bm?: PdfBlendMode;
+        gsNames: string[];
+      }
+      const stack: RootGsFrame[] = [];
+      let cur: RootGsFrame = { gsNames: [] };
+
+      for (const tok of tokens) {
+        if (tok.kind !== 'op') {
+          operands.push(tok);
+          continue;
+        }
+        const op = tok.value;
+        if (op === 'q') {
+          stack.push({ ca: cur.ca, bm: cur.bm, gsNames: [...cur.gsNames] });
+        } else if (op === 'Q') {
+          const prev = stack.pop();
+          if (prev) cur = prev;
+        } else if (op === 'gs' && operands.length >= 1) {
+          const nameTok = operands[operands.length - 1];
+          if (nameTok.kind === 'name') {
+            const entry = rootGsMap.get(nameTok.value);
+            if (entry) {
+              if (entry.ca !== undefined) cur.ca = entry.ca;
+              if (entry.bm !== undefined) cur.bm = entry.bm;
+              if (!cur.gsNames.includes(nameTok.value)) {
+                cur.gsNames.push(nameTok.value);
+              }
+            }
+          }
+        } else if (op === 'Do') {
+          doSamples.push({ ca: cur.ca, bm: cur.bm, gsNames: [...cur.gsNames] });
+          if (cur.bm && cur.bm !== 'Normal' && !detectedApBm) {
+            detectedApBm = cur.bm;
+          }
+        } else if (DIRECT_PAINT_OPS.has(op)) {
+          hasDirectPaintOps = true;
+          if (cur.bm && cur.bm !== 'Normal' && !detectedApBm) {
+            detectedApBm = cur.bm;
+          }
+        }
+        operands.length = 0;
+      }
+    } else if (!contentText && rootGsMap.size > 0) {
+      // Fallback if content stream couldn't be decoded: check root ExtGState entries for non-Normal BM
+      for (const entry of rootGsMap.values()) {
+        if (entry.bm && entry.bm !== 'Normal') {
+          detectedApBm = entry.bm;
+          break;
+        }
+      }
+    }
+
+    // Determine if all root painting is uniform Do invocation(s) sharing the same root ExtGState /ca
+    let uniformDoCa: number | undefined;
+    let uniformDoGsNamesToNeutralize: Set<string> | null = null;
+    if (!hasDirectPaintOps && doSamples.length > 0) {
+      const firstCa = doSamples[0].ca;
+      const allSameCa =
+        firstCa !== undefined &&
+        doSamples.every((s) => s.ca !== undefined && Math.abs(s.ca - firstCa) < 1e-3);
+      if (allSameCa) {
+        uniformDoCa = firstCa;
+        uniformDoGsNamesToNeutralize = new Set<string>();
+        for (const sample of doSamples) {
+          for (const gsName of sample.gsNames) {
+            uniformDoGsNamesToNeutralize.add(gsName);
+          }
+        }
+      }
+    }
+
+    // Combine effective opacity without double-multiplying when annot /CA mirrors root /ExtGState /ca
+    let effectiveOpacity = 1;
+    let hoistedDoCa = false;
+    if (uniformDoCa !== undefined && uniformDoCa < 0.999) {
+      hoistedDoCa = true;
+      if (
+        annotCa === undefined ||
+        Math.abs(annotCa - 1) < 1e-3 ||
+        Math.abs(annotCa - uniformDoCa) < 0.02
+      ) {
+        effectiveOpacity = uniformDoCa;
+      } else {
+        effectiveOpacity = clamp01(annotCa * uniformDoCa);
+      }
+    } else if (annotCa !== undefined) {
+      effectiveOpacity = annotCa;
+    }
+    effectiveOpacity = Math.max(0.05, Math.min(1, effectiveOpacity));
+
+    const effectiveBlendMode: PdfBlendMode | undefined =
+      annotBm && annotBm !== 'Normal'
+        ? annotBm
+        : detectedApBm && detectedApBm !== 'Normal'
+          ? detectedApBm
+          : annotBm || detectedApBm;
+
+    const shouldNeutralizeHoistedBm =
+      Boolean(
+        effectiveBlendMode &&
+          effectiveBlendMode !== 'Normal' &&
+          !hasDirectPaintOps &&
+          doSamples.length > 0 &&
+          doSamples.every((s) => s.bm === effectiveBlendMode)
+      );
+
+    // 4. Compute normalized /BBox and /Matrix in [0, 0, tbW, tbH]
+    const rectW = rectNums.length >= 4 ? Math.abs(rectNums[2] - rectNums[0]) : 0;
+    const rectH = rectNums.length >= 4 ? Math.abs(rectNums[3] - rectNums[1]) : 0;
+    const rawBBox = readNumArrayFromDict(streamDict.get(PDFName.of('BBox')), resolve);
+    const hasValidBBox =
+      rawBBox.length >= 4 &&
+      rawBBox.every((n) => Number.isFinite(n)) &&
+      Math.abs(rawBBox[2] - rawBBox[0]) > 1e-4 &&
+      Math.abs(rawBBox[3] - rawBBox[1]) > 1e-4;
+    const bbox: [number, number, number, number] = hasValidBBox
+      ? [rawBBox[0], rawBBox[1], rawBBox[2], rawBBox[3]]
+      : [0, 0, rectW, rectH];
+
+    const rawMat = readNumArrayFromDict(streamDict.get(PDFName.of('Matrix')), resolve);
+    const apMatrix: PdfMatrix =
+      rawMat.length >= 6 && rawMat.every((n) => Number.isFinite(n))
+        ? [rawMat[0], rawMat[1], rawMat[2], rawMat[3], rawMat[4], rawMat[5]]
+        : [...IDENTITY_MATRIX];
+
+    const corners = [
+      applyPdfMatrix(apMatrix, bbox[0], bbox[1]),
+      applyPdfMatrix(apMatrix, bbox[2], bbox[1]),
+      applyPdfMatrix(apMatrix, bbox[2], bbox[3]),
+      applyPdfMatrix(apMatrix, bbox[0], bbox[3]),
+    ];
+    const txMin = Math.min(...corners.map((p) => p.x));
+    const txMax = Math.max(...corners.map((p) => p.x));
+    const tyMin = Math.min(...corners.map((p) => p.y));
+    const tyMax = Math.max(...corners.map((p) => p.y));
+    const tbW = txMax - txMin;
+    const tbH = tyMax - tyMin;
+
+    if (!Number.isFinite(tbW) || !Number.isFinite(tbH) || tbW <= 1e-4 || tbH <= 1e-4) {
+      return null;
+    }
+
+    // 5. Losslessly package /AP /N into a 1-page micro-PDF
+    const apDoc = await PDFDocument.create({ updateMetadata: false });
+    const apPage = apDoc.addPage([tbW, tbH]);
+
+    const copier = PDFObjectCopier.for(srcDoc.context, apDoc.context);
+    const copiedForm = copier.copy(nObj);
+
+    // Ensure required Form XObject entries exist and normalize /Matrix origin to [0, 0, tbW, tbH]
+    copiedForm.dict.set(PDFName.of('Type'), PDFName.of('XObject'));
+    copiedForm.dict.set(PDFName.of('Subtype'), PDFName.of('Form'));
+    if (!hasValidBBox) {
+      copiedForm.dict.set(PDFName.of('BBox'), apDoc.context.obj(bbox));
+    }
+    const normalizedMatrix: PdfMatrix = [
+      apMatrix[0],
+      apMatrix[1],
+      apMatrix[2],
+      apMatrix[3],
+      apMatrix[4] - txMin,
+      apMatrix[5] - tyMin,
+    ];
+    copiedForm.dict.set(PDFName.of('Matrix'), apDoc.context.obj(normalizedMatrix));
+
+    // Neutralize hoisted root ExtGState /ca (and matching /CA or uniform /BM) on a cloned dict
+    // so live canvas preview & PDF re-export never double-apply opacity or lock blendMode.
+    const gsNamesToNeutralize = new Set<string>();
+    if (hoistedDoCa && uniformDoGsNamesToNeutralize) {
+      uniformDoGsNamesToNeutralize.forEach((n) => gsNamesToNeutralize.add(n));
+    }
+    if (shouldNeutralizeHoistedBm) {
+      for (const sample of doSamples) {
+        sample.gsNames.forEach((n) => gsNamesToNeutralize.add(n));
+      }
+    }
+    if (gsNamesToNeutralize.size > 0) {
+      const copiedResRaw = copiedForm.dict.get(PDFName.of('Resources'));
+      const copiedRes =
+        copiedResRaw instanceof PDFRef ? apDoc.context.lookup(copiedResRaw) : copiedResRaw;
+      if (copiedRes instanceof PDFDict) {
+        const copiedGsRaw = copiedRes.get(PDFName.of('ExtGState'));
+        const copiedGsDict =
+          copiedGsRaw instanceof PDFRef ? apDoc.context.lookup(copiedGsRaw) : copiedGsRaw;
+        if (copiedGsDict instanceof PDFDict) {
+          const nextRes = copiedRes.clone(apDoc.context);
+          const nextGsDict = copiedGsDict.clone(apDoc.context);
+          for (const [kObj, vVal] of copiedGsDict.entries()) {
+            const decodedKey = decodePdfNameHex(kObj.decodeText());
+            if (!gsNamesToNeutralize.has(decodedKey)) continue;
+            const entryObj = vVal instanceof PDFRef ? apDoc.context.lookup(vVal) : vVal;
+            if (!(entryObj instanceof PDFDict)) continue;
+            const clonedEntry = entryObj.clone(apDoc.context);
+            if (hoistedDoCa && uniformDoCa !== undefined) {
+              clonedEntry.set(PDFName.of('ca'), PDFNumber.of(1));
+              const existingCA = clonedEntry.get(PDFName.of('CA'));
+              const resolvedCA =
+                existingCA instanceof PDFRef ? apDoc.context.lookup(existingCA) : existingCA;
+              if (
+                resolvedCA instanceof PDFNumber &&
+                Math.abs(resolvedCA.asNumber() - uniformDoCa) < 0.02
+              ) {
+                clonedEntry.set(PDFName.of('CA'), PDFNumber.of(1));
+              }
+            }
+            if (shouldNeutralizeHoistedBm) {
+              clonedEntry.set(PDFName.of('BM'), PDFName.of('Normal'));
+            }
+            nextGsDict.set(kObj, apDoc.context.register(clonedEntry));
+          }
+          nextRes.set(PDFName.of('ExtGState'), nextGsDict);
+          copiedForm.dict.set(PDFName.of('Resources'), nextRes);
+        }
+      }
+    }
+
+    const copiedFormRef = apDoc.context.register(copiedForm);
+    const xObjKey = apPage.node.newXObject('StampAp', copiedFormRef);
+    apPage.pushOperators(pushGraphicsState(), drawObject(xObjKey), popGraphicsState());
+
+    const microPdfBytes = await apDoc.save({
+      useObjectStreams: false,
+      updateFieldAppearances: false,
+    });
+    const appearancePdfBase64 = uint8ArrayToBase64(microPdfBytes);
+
+    // 6. Render alpha-enabled PNG preview via PDF.js for interactive DOM & thumbnails
+    let imageDataUrl: string | undefined;
+    if (typeof document !== 'undefined') {
+      await ensurePdfJsWorkerConfigured();
+      const loadingTask = createPdfJsLoadingTask(microPdfBytes, undefined, { skipSlice: false });
+      let pdfJsDoc: Awaited<typeof loadingTask.promise> | null = null;
+      try {
+        pdfJsDoc = await loadingTask.promise;
+        const pdfPage = await pdfJsDoc.getPage(1);
+        try {
+          const maxDimPt = Math.max(1, tbW, tbH);
+          const desiredScale = maxDimPt < 180 ? 3 : 2.5;
+          const renderScale = Math.max(0.1, Math.min(desiredScale, 2048 / maxDimPt));
+          const viewport = pdfPage.getViewport({ scale: renderScale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.min(2048, Math.round(viewport.width)));
+          canvas.height = Math.max(1, Math.min(2048, Math.round(viewport.height)));
+          const ctx = canvas.getContext('2d', { alpha: true });
+          if (!ctx) return null;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          await pdfPage.render({
+            canvas,
+            canvasContext: ctx,
+            viewport,
+            background: 'rgba(0,0,0,0)',
+          }).promise;
+          imageDataUrl = canvas.toDataURL('image/png');
+        } finally {
+          try {
+            pdfPage.cleanup();
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      } catch (renderErr) {
+        console.warn('[HezPDF] Failed rendering extracted stamp appearance preview:', renderErr);
+        return null;
+      } finally {
+        try {
+          if (pdfJsDoc) await pdfJsDoc.cleanup();
+        } catch {
+          // ignore cleanup errors
+        }
+        try {
+          await loadingTask.destroy();
+        } catch {
+          // ignore destroy errors
+        }
+      }
+    }
+
+    return {
+      appearancePdfBase64,
+      appearanceBBox: [0, 0, tbW, tbH],
+      ...(imageDataUrl ? { imageDataUrl } : {}),
+      effectiveOpacity,
+      ...(effectiveBlendMode && effectiveBlendMode !== 'Normal'
+        ? { effectiveBlendMode }
+        : {}),
+    };
+  } catch (err) {
+    console.warn('[HezPDF] Failed extracting /Stamp /AP /N appearance:', err);
+    return null;
+  }
 }

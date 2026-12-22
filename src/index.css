@@ -1376,3 +1376,17 @@ html.dark [data-pdf-paper="true"].bg-slate-50\/50 {
   background-color: #FFFFFF;
 }
 
+/* Bottom-right scan status pill inline link (Dark Mode high-contrast blue) */
+html.dark [data-scan-pill-link="true"] {
+  color: #60A5FA;
+}
+
+html.dark [data-scan-pill-link="true"]:hover {
+  color: #93C5FD;
+}
+
+html.dark [data-scan-pill-link="true"]:active {
+  color: #BFDBFE;
+}
+
+
