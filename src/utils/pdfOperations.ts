@@ -39,6 +39,7 @@ import {
   reduceRotation,
   rgb,
   setCharacterSpacing,
+  setGraphicsState,
   setLineJoin,
   setWordSpacing,
 } from 'pdf-lib';
@@ -62,6 +63,7 @@ import {
   MeasureSettings,
   PageTabOrderMode,
   PdfAnnotation,
+  PdfBlendMode,
   RichTextRun,
 } from '../types/pdf';
 import {
@@ -108,6 +110,15 @@ import {
   resolveRotatedBoxGeometry,
   resolveTextboxEffectiveFontSizePt,
 } from './textboxLayout';
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
 function measurePdfStyledTextPt(
   text: string,
@@ -5039,11 +5050,89 @@ export async function applyFlattenedAnnotationsToDoc(
           }
           break;
         }
-        if (annot.imageDataUrl && annot.imageDataUrl.startsWith('data:image/png')) {
+        let drewAppearancePdf = false;
+        if (annot.appearancePdfBase64) {
+          try {
+            const apBytes = base64ToUint8Array(annot.appearancePdfBase64);
+            const apDoc = await PDFDocument.load(apBytes, {
+              ignoreEncryption: false,
+              throwOnInvalidObject: false,
+              updateMetadata: false,
+            });
+            const apPages = apDoc.getPages();
+            if (apPages.length > 0) {
+              const embeddedPage = await pdfDoc.embedPage(apPages[0]);
+              let ax = x;
+              let ay = bottomY;
+              let drawW = w;
+              let drawH = h;
+              if (ccwDeg === 90) {
+                ax = x + w;
+                ay = bottomY;
+                drawW = h;
+                drawH = w;
+              } else if (ccwDeg === 180) {
+                ax = x + w;
+                ay = bottomY + h;
+              } else if (ccwDeg === 270) {
+                ax = x;
+                ay = bottomY + h;
+                drawW = h;
+                drawH = w;
+              } else if (ccwDeg !== 0) {
+                const cx = x + w / 2;
+                const cy = bottomY + h / 2;
+                const rad = (ccwDeg * Math.PI) / 180;
+                ax = cx - (w / 2) * Math.cos(rad) + (h / 2) * Math.sin(rad);
+                ay = cy - (w / 2) * Math.sin(rad) - (h / 2) * Math.cos(rad);
+              }
+              const effOp = Math.max(0, Math.min(1, opacity));
+              const blendModeName: PdfBlendMode = annot.style.blendMode || 'Normal';
+              const gsDict = pdfDoc.context.obj({
+                Type: PDFName.of('ExtGState'),
+                ca: effOp,
+                CA: effOp,
+                BM: PDFName.of(blendModeName),
+              });
+              const gsKey = page.node.newExtGState('GS', gsDict);
+              page.pushOperators(pushGraphicsState(), setGraphicsState(gsKey));
+              try {
+                page.drawPage(embeddedPage, {
+                  x: ax,
+                  y: ay,
+                  width: Math.max(1, drawW),
+                  height: Math.max(1, drawH),
+                  rotate: degrees(ccwDeg),
+                });
+              } finally {
+                page.pushOperators(popGraphicsState());
+              }
+              drewAppearancePdf = true;
+            }
+          } catch (apErr) {
+            log(
+              `Warning: failed embedding appearancePdfBase64 for ${rawAnnot.id}; falling back to imageDataUrl: ${
+                apErr instanceof Error ? apErr.message : String(apErr)
+              }`
+            );
+            drewAppearancePdf = false;
+          }
+        }
+        if (drewAppearancePdf) {
+          break;
+        }
+        const isPngDataUrl = Boolean(annot.imageDataUrl?.startsWith('data:image/png'));
+        const isJpegDataUrl = Boolean(
+          annot.imageDataUrl?.startsWith('data:image/jpeg') ||
+            annot.imageDataUrl?.startsWith('data:image/jpg')
+        );
+        if (annot.imageDataUrl && (isPngDataUrl || isJpegDataUrl)) {
           try {
             const base64 = annot.imageDataUrl.split(',')[1];
-            const pngBytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-            const embedded = await pdfDoc.embedPng(pngBytes);
+            const imgBytes = base64ToUint8Array(base64);
+            const embedded = isJpegDataUrl
+              ? await pdfDoc.embedJpg(imgBytes)
+              : await pdfDoc.embedPng(imgBytes);
             let ax = x;
             let ay = bottomY;
             let drawW = w;
@@ -5061,17 +5150,46 @@ export async function applyFlattenedAnnotationsToDoc(
               ay = bottomY + h;
               drawW = h;
               drawH = w;
+            } else if (ccwDeg !== 0) {
+              const cx = x + w / 2;
+              const cy = bottomY + h / 2;
+              const rad = (ccwDeg * Math.PI) / 180;
+              ax = cx - (w / 2) * Math.cos(rad) + (h / 2) * Math.sin(rad);
+              ay = cy - (w / 2) * Math.sin(rad) - (h / 2) * Math.cos(rad);
             }
-            page.drawImage(embedded, {
-              x: ax,
-              y: ay,
-              width: Math.max(12, drawW),
-              height: Math.max(12, drawH),
-              rotate: degrees(ccwDeg),
-              opacity,
-            });
+            const effOp = Math.max(0, Math.min(1, opacity));
+            if (annot.style.blendMode && annot.style.blendMode !== 'Normal') {
+              const gsDict = pdfDoc.context.obj({
+                Type: PDFName.of('ExtGState'),
+                ca: effOp,
+                CA: effOp,
+                BM: PDFName.of(annot.style.blendMode),
+              });
+              const gsKey = page.node.newExtGState('GS', gsDict);
+              page.pushOperators(pushGraphicsState(), setGraphicsState(gsKey));
+              try {
+                page.drawImage(embedded, {
+                  x: ax,
+                  y: ay,
+                  width: Math.max(12, drawW),
+                  height: Math.max(12, drawH),
+                  rotate: degrees(ccwDeg),
+                });
+              } finally {
+                page.pushOperators(popGraphicsState());
+              }
+            } else {
+              page.drawImage(embedded, {
+                x: ax,
+                y: ay,
+                width: Math.max(12, drawW),
+                height: Math.max(12, drawH),
+                rotate: degrees(ccwDeg),
+                opacity: effOp,
+              });
+            }
           } catch {
-            // Fallback text stamp if PNG embedding fails
+            // Fallback text stamp if image embedding fails
             if (annot.text) {
               const safeFallback = sanitizePdfWinAnsiText(annot.text, helveticaBold, true);
               if (safeFallback) {

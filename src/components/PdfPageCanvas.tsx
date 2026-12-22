@@ -41,6 +41,7 @@ import {
   PageTabOrderMode,
   PageTriageInfo,
   PdfAnnotation,
+  PdfBlendMode,
   PendingCursorPaste,
   PredefinedStamp,
   PrintMarginEdge,
@@ -189,6 +190,38 @@ import {
   registerKnownPageSizePt,
   resolveCanvasFontFamily,
 } from '../utils/formFieldFit';
+
+function pdfBlendModeToCss(
+  blendMode?: PdfBlendMode
+): React.CSSProperties['mixBlendMode'] | undefined {
+  if (!blendMode || blendMode === 'Normal') return undefined;
+  switch (blendMode) {
+    case 'Multiply':
+      return 'multiply';
+    case 'Screen':
+      return 'screen';
+    case 'Overlay':
+      return 'overlay';
+    case 'Darken':
+      return 'darken';
+    case 'Lighten':
+      return 'lighten';
+    case 'ColorDodge':
+      return 'color-dodge';
+    case 'ColorBurn':
+      return 'color-burn';
+    case 'HardLight':
+      return 'hard-light';
+    case 'SoftLight':
+      return 'soft-light';
+    case 'Difference':
+      return 'difference';
+    case 'Exclusion':
+      return 'exclusion';
+    default:
+      return undefined;
+  }
+}
 
 function getFormFieldEffectiveFontPt(item: PdfAnnotation, boxHeightPt: number): number {
   const borderW = getEffectiveFieldBorderWidthPt(item.style);
@@ -19047,6 +19080,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const useAutoLegacyTypewriterHeight =
           isTypewriter && !annot.typewriterShrinkToFit && !isEditing;
 
+        const isAppearanceStamp =
+          (annot.type === 'image-stamp' || annot.type === 'signature') &&
+          Boolean(annot.appearancePdfBase64);
+        const appRotDeg = isAppearanceStamp ? normalizeTypewriterRotationDeg(annot.rotation) : 0;
+        const appSwapLocal = isAppearanceStamp && (appRotDeg === 90 || appRotDeg === 270);
         const twRotDeg = twLocal ? twLocal.rotDeg : 0;
         const twRawLocalW =
           twLocal && (twRotDeg === 90 || twRotDeg === 270) ? hRaw : wRaw;
@@ -19054,10 +19092,30 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           twLocal && (twRotDeg === 90 || twRotDeg === 270) ? wRaw : hRaw;
         const twCx = (annot.x + annot.width / 2) * widthPx;
         const twCy = (annot.y + annot.height / 2) * heightPx;
-        const divLeft = isTypewriter && twRotDeg !== 0 ? twCx - twRawLocalW / 2 : x;
-        const divTop = isTypewriter && twRotDeg !== 0 ? twCy - twRawLocalH / 2 : y;
-        const divWidth = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalW) : w;
-        const divMinOrFixedH = isTypewriter && twRotDeg !== 0 ? Math.max(12, twRawLocalH) : h;
+        const divLeft =
+          isTypewriter && twRotDeg !== 0
+            ? twCx - twRawLocalW / 2
+            : appSwapLocal
+            ? twCx - hRaw / 2
+            : x;
+        const divTop =
+          isTypewriter && twRotDeg !== 0
+            ? twCy - twRawLocalH / 2
+            : appSwapLocal
+            ? twCy - wRaw / 2
+            : y;
+        const divWidth =
+          isTypewriter && twRotDeg !== 0
+            ? Math.max(12, twRawLocalW)
+            : appSwapLocal
+            ? Math.max(12, hRaw)
+            : w;
+        const divMinOrFixedH =
+          isTypewriter && twRotDeg !== 0
+            ? Math.max(12, twRawLocalH)
+            : appSwapLocal
+            ? Math.max(12, wRaw)
+            : h;
         const twEditingMinHPx =
           isTypewriter && isEditing && !annot.typewriterShrinkToFit && twRotDeg === 0
             ? (measureTypewriterContentAtScale1Pt(annot).contentH +
@@ -19074,7 +19132,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const divTransformOrigin =
           isTypewriter && twRotDeg !== 0
             ? `${twRawLocalW / 2}px ${twRawLocalH / 2}px`
+            : appSwapLocal
+            ? `${hRaw / 2}px ${wRaw / 2}px`
             : undefined;
+        const annotMixBlendMode = pdfBlendModeToCss(annot.style.blendMode);
         const formAlignItems = isFormField
           ? (annot.type === 'form-textfield' && annot.formField?.multiline) || isListboxField
             ? 'flex-start'
@@ -19542,6 +19603,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 2
                   : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
               opacity: isHiddenOrNoViewInFormMode ? 0.45 : htmlWrapperDimOpacity,
+              mixBlendMode: annotMixBlendMode,
               boxShadow: boxShadowStyle,
               outline: boxOutlineStyle,
               outlineOffset: boxOutlineOffset,
@@ -21529,7 +21591,32 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             })()}
 
             {(annot.type === 'signature' || annot.type === 'image-stamp') && (
-              <div className="w-full h-full flex items-center justify-center overflow-clip">
+              <div
+                className="w-full h-full flex items-center justify-center overflow-clip"
+                style={
+                  isAppearanceStamp && (hasBorder || hasFill)
+                    ? {
+                        boxSizing: 'border-box',
+                        border: hasBorder
+                          ? `${Math.max(1, (annot.style.strokeWidth ?? 0) * scale)}px solid ${
+                              stampColorToRgba(
+                                annot.style.strokeColor,
+                                (annot.style.borderOpacity ?? 1) * (annot.style.opacity ?? 1),
+                                'transparent'
+                              )
+                            }`
+                          : undefined,
+                        backgroundColor: hasFill
+                          ? stampColorToRgba(
+                              annot.style.fillColor,
+                              (annot.style.fillOpacity ?? 1) * (annot.style.opacity ?? 1),
+                              'transparent'
+                            )
+                          : undefined,
+                      }
+                    : undefined
+                }
+              >
                 {symbolDef ? (
                   <StampSymbolSvg
                     symbol={symbolDef}
@@ -21539,12 +21626,14 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 ) : annot.imageDataUrl ? (
                   <img
                     src={annot.imageDataUrl}
-                    alt={annot.text || 'Stamp'}
+                    alt={annot.stampMeta?.subject || annot.stampMeta?.name || annot.text || 'Stamp'}
                     draggable={false}
-                    className="w-full h-full object-contain pointer-events-none"
+                    className={`w-full h-full ${
+                      isAppearanceStamp ? 'object-fill' : 'object-contain'
+                    } pointer-events-none`}
                     style={{ opacity: annot.style.opacity ?? 1 }}
                   />
-                ) : (
+                ) : isAppearanceStamp ? null : (
                   (() => {
                     const masterOp = annot.style.opacity ?? 1;
                     const borderRgba = stampColorToRgba(
@@ -23470,7 +23559,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             annot.type === 'checkmark' ||
             annot.type === 'ink';
           const handleBoxTransform =
-            annot.type !== 'typewriter' && !isViewportAabbSvgShape && annot.rotation
+            annot.type !== 'typewriter' &&
+            !isViewportAabbSvgShape &&
+            !annot.appearancePdfBase64 &&
+            annot.rotation
               ? `rotate(${annot.rotation}deg)`
               : undefined;
 

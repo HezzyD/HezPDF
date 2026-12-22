@@ -1978,7 +1978,8 @@ export const DeskewProgressCard: React.FC<{
   dragResetKey?: string | number;
   stacked?: boolean;
   onCancel: () => void;
-}> = ({ job, dragResetKey, stacked = false, onCancel }) => {
+  onShowFixScanButton?: () => void;
+}> = ({ job, dragResetKey, stacked = false, onCancel, onShowFixScanButton }) => {
   const { containerRef, isDragging, hasMoved, handleDragPointerDown, dragStyle } =
     useDraggableFloatingPosition('deskew-progress-card', dragResetKey, { width: 288, height: 132 });
   const pct =
@@ -2041,7 +2042,18 @@ export const DeskewProgressCard: React.FC<{
       </div>
 
       <p className="text-[11px] text-slate-500 leading-tight">
-        You can review or revert scan edits anytime from Fix Scan.
+        You can revert scan edits anytime:{' '}
+        <button
+          type="button"
+          data-scan-pill-link="true"
+          onClick={(e) => {
+            e.stopPropagation();
+            onShowFixScanButton?.();
+          }}
+          className="inline p-0 m-0 border-0 bg-transparent align-baseline cursor-pointer underline underline-offset-2 font-medium text-blue-600 hover:text-blue-700 active:text-blue-800 transition-colors"
+        >
+          Show Fix Scan Button
+        </button>
       </p>
     </div>
   );

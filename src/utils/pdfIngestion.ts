@@ -28,6 +28,7 @@ import {
   decodePdfTextNormalized,
   decodePdfTextRaw,
   extractFontResourceMap,
+  extractStampAppearance,
   mapPdfLineEndingToCap,
   normalizeOrthoDeg,
   parseAppearanceStream,
@@ -398,7 +399,8 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       };
     };
 
-    pages.forEach((page, pIdx) => {
+    for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+      const page = pages[pIdx];
       const pageNumber = pIdx + 1;
       const rawTabsName = readNameStr(page.node.get(PDFName.of('Tabs')));
       const pageTabMode: PageTabOrderMode =
@@ -407,7 +409,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
       let manualTabSeq = 0;
 
       const annotsRaw = resolve(page.node.get(PDFName.of('Annots')));
-      if (!(annotsRaw instanceof PDFArray) || annotsRaw.size() === 0) return;
+      if (!(annotsRaw instanceof PDFArray) || annotsRaw.size() === 0) continue;
 
       // Intersect CropBox with MediaBox to match PDF.js page.view exactly
       const mediaBox = page.getMediaBox();
@@ -1361,37 +1363,82 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
         } else if (subtype === 'Stamp' && baseRect) {
           const stampName = readNameStr(dict.get(PDFName.of('Name')));
           const subj = decodePdfTextNormalized(resolve(dict.get(PDFName.of('Subj'))));
-          const label = (contents || subj || stampName || 'APPROVED')
-            .replace(/^SB/, '')
-            .toUpperCase();
-          const stampDictRot =
-            readOptionalNumber(dict.get(PDFName.of('Rotate'))) ??
-            readOptionalNumber(dict.get(PDFName.of('Rotation')));
-          const stampCcw =
-            apInfo.dominantTextCcwDeg ??
-            (apInfo.apMatrixCcwDeg !== undefined && apInfo.apMatrixCcwDeg !== 0
-              ? apInfo.apMatrixCcwDeg
-              : undefined) ??
-            (stampDictRot !== undefined ? normalizeOrthoDeg(stampDictRot) : undefined) ??
-            (isNoRotate && pageRot !== 0 ? pageRot : 0);
-          const stampCwRot = normalizeOrthoDeg(-stampCcw);
-          created = {
-            id: nextId(),
-            type: 'image-stamp',
-            pageNumber,
-            ...baseRect,
-            ...(stampCwRot !== 0 ? { rotation: stampCwRot } : {}),
-            text: label,
-            style: makeStyle({
-              strokeColor:
-                cColor.hex ||
-                apInfo.strokeColor ||
-                apInfo.dominantTextColor ||
-                stampColorForLabel(label),
-              borderOpacity: apInfo.strokeOpacity ?? 1,
-            }),
-            createdAt: baseTime + seq,
-          };
+          const stampAuthor = decodePdfTextNormalized(resolve(dict.get(PDFName.of('T'))));
+          const stampCreatedDate = decodePdfTextNormalized(
+            resolve(dict.get(PDFName.of('CreationDate')))
+          );
+          const stampModifiedDate = decodePdfTextNormalized(resolve(dict.get(PDFName.of('M'))));
+
+          const extractedStamp = await extractStampAppearance(dict, rectNums, pdfDoc, resolve);
+          if (extractedStamp) {
+            const stampMeta: NonNullable<PdfAnnotation['stampMeta']> = {
+              ...(stampName ? { name: stampName } : {}),
+              ...(subj ? { subject: subj } : {}),
+              ...(stampAuthor ? { author: stampAuthor } : {}),
+              ...(intent ? { intent } : {}),
+              ...(contents ? { contents } : {}),
+              ...(stampCreatedDate ? { createdDate: stampCreatedDate } : {}),
+              ...(stampModifiedDate ? { modifiedDate: stampModifiedDate } : {}),
+              ...(rawAnnotF !== undefined ? { flags: rawAnnotF } : {}),
+            };
+            created = {
+              id: nextId(),
+              type: 'image-stamp',
+              pageNumber,
+              ...baseRect,
+              appearancePdfBase64: extractedStamp.appearancePdfBase64,
+              appearanceBBox: extractedStamp.appearanceBBox,
+              ...(extractedStamp.imageDataUrl
+                ? { imageDataUrl: extractedStamp.imageDataUrl }
+                : {}),
+              ...(Object.keys(stampMeta).length > 0 ? { stampMeta } : {}),
+              style: makeStyle({
+                strokeColor: 'transparent',
+                strokeWidth: 0,
+                borderOpacity: 0,
+                fillColor: 'transparent',
+                fillOpacity: 0,
+                opacity: extractedStamp.effectiveOpacity,
+                ...(extractedStamp.effectiveBlendMode
+                  ? { blendMode: extractedStamp.effectiveBlendMode }
+                  : {}),
+              }),
+              createdAt: baseTime + seq,
+            };
+          } else {
+            const label = (contents || subj || stampName || 'APPROVED')
+              .replace(/^SB/, '')
+              .toUpperCase();
+            const stampDictRot =
+              readOptionalNumber(dict.get(PDFName.of('Rotate'))) ??
+              readOptionalNumber(dict.get(PDFName.of('Rotation')));
+            const stampCcw =
+              apInfo.dominantTextCcwDeg ??
+              (apInfo.apMatrixCcwDeg !== undefined && apInfo.apMatrixCcwDeg !== 0
+                ? apInfo.apMatrixCcwDeg
+                : undefined) ??
+              (stampDictRot !== undefined ? normalizeOrthoDeg(stampDictRot) : undefined) ??
+              (isNoRotate && pageRot !== 0 ? pageRot : 0);
+            const stampCwRot = normalizeOrthoDeg(-stampCcw);
+            created = {
+              id: nextId(),
+              type: 'image-stamp',
+              pageNumber,
+              ...baseRect,
+              ...(stampCwRot !== 0 ? { rotation: stampCwRot } : {}),
+              text: label,
+              style: makeStyle({
+                strokeColor:
+                  cColor.hex ||
+                  apInfo.strokeColor ||
+                  apInfo.dominantTextColor ||
+                  stampColorForLabel(label),
+                strokeWidth: 2,
+                borderOpacity: apInfo.strokeOpacity ?? 1,
+              }),
+              createdAt: baseTime + seq,
+            };
+          }
         } else if (subtype === 'Widget' && baseRect) {
           const fieldName = getFullQualifiedFieldName(dict);
           const fieldVal = decodePdfTextNormalized(getInheritable(dict, 'V'));
@@ -2029,7 +2076,7 @@ export async function ingestPdfAnnotations(pdfBytes: Uint8Array): Promise<PdfIng
           page.node.set(PDFName.of('Annots'), nextArr);
         }
       }
-    });
+    }
 
     if (!modifiedPdf) {
       return {
