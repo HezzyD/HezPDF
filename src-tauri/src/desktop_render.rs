@@ -1741,20 +1741,46 @@ impl RenderEngineState {
         revision: u32,
         source: DocSource,
     ) -> Result<(), String> {
-        let old_doc = {
+        let (rejected_stale_source, old_doc) = {
             let mut guard = self
                 .docs
                 .write()
                 .map_err(|_| "Document registry lock poisoned".to_string())?;
-            guard.insert(
-                doc_key.clone(),
-                RegisteredDoc {
-                    revision,
-                    source,
-                    page_count: None,
-                },
-            )
+            if let Some(existing) = guard.get(&doc_key) {
+                if revision < existing.revision {
+                    (Some(source), None)
+                } else {
+                    let prev = guard.insert(
+                        doc_key.clone(),
+                        RegisteredDoc {
+                            revision,
+                            source,
+                            page_count: None,
+                        },
+                    );
+                    (None, prev)
+                }
+            } else {
+                let prev = guard.insert(
+                    doc_key.clone(),
+                    RegisteredDoc {
+                        revision,
+                        source,
+                        page_count: None,
+                    },
+                );
+                (None, prev)
+            }
         };
+
+        if let Some(rejected) = rejected_stale_source {
+            if let DocSource::TempFile(rejected_path) = rejected {
+                if !self.is_temp_path_referenced(&rejected_path) {
+                    remove_temp_file_best_effort(rejected_path);
+                }
+            }
+            return Ok(());
+        }
 
         if let Some(prev) = old_doc {
             if let DocSource::TempFile(old_path) = prev.source {
@@ -5562,5 +5588,89 @@ mod tests {
         let fire_res = search_cached_pages_in_memory(&pages, "fire");
         assert_eq!(fire_res.matches.len(), 1);
         assert!((fire_res.matches[0].width - 0.020).abs() < 0.0005);
+    }
+
+    #[test]
+    fn register_doc_rejects_stale_lower_revision_and_allows_same_revision_replace() {
+        let state = make_headless_state();
+        let pid = std::process::id();
+        let seq = NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed);
+        let stale_temp = std::env::temp_dir().join(format!("hezpdf_test_stale_{pid}_{seq}.pdf"));
+        let replaced_temp =
+            std::env::temp_dir().join(format!("hezpdf_test_replaced_{pid}_{seq}.pdf"));
+        std::fs::write(&stale_temp, b"%PDF-stale").unwrap();
+        std::fs::write(&replaced_temp, b"%PDF-replaced").unwrap();
+
+        // 1. Register rev 2, then late out-of-order rev 1 with TempFile
+        let rev2_bytes = Arc::new(b"%PDF-rev2".to_vec());
+        state
+            .register_doc(
+                "doc-mono".to_string(),
+                2,
+                DocSource::InlineBytes(Arc::clone(&rev2_bytes)),
+            )
+            .unwrap();
+        state
+            .register_doc(
+                "doc-mono".to_string(),
+                1,
+                DocSource::TempFile(stale_temp.clone()),
+            )
+            .unwrap();
+
+        {
+            let guard = state.docs.read().unwrap();
+            let entry = guard.get("doc-mono").expect("doc-mono should remain registered");
+            assert_eq!(entry.revision, 2);
+            match &entry.source {
+                DocSource::InlineBytes(bytes) => assert_eq!(bytes.as_slice(), b"%PDF-rev2"),
+                _ => panic!("Expected rev 2 InlineBytes source to remain active"),
+            }
+        }
+        assert!(
+            !stale_temp.exists(),
+            "Rejected stale TempFile should be cleaned up"
+        );
+
+        // 2. Same-revision replacements: Path -> TempFile -> InlineBytes
+        state
+            .register_doc(
+                "doc-same-rev".to_string(),
+                2,
+                DocSource::Path(PathBuf::from("original.pdf")),
+            )
+            .unwrap();
+        state
+            .register_doc(
+                "doc-same-rev".to_string(),
+                2,
+                DocSource::TempFile(replaced_temp.clone()),
+            )
+            .unwrap();
+        state
+            .register_doc(
+                "doc-same-rev".to_string(),
+                2,
+                DocSource::InlineBytes(Arc::new(b"%PDF-same-rev-bytes".to_vec())),
+            )
+            .unwrap();
+
+        {
+            let guard = state.docs.read().unwrap();
+            let entry = guard
+                .get("doc-same-rev")
+                .expect("doc-same-rev should be registered");
+            assert_eq!(entry.revision, 2);
+            match &entry.source {
+                DocSource::InlineBytes(bytes) => {
+                    assert_eq!(bytes.as_slice(), b"%PDF-same-rev-bytes")
+                }
+                _ => panic!("Expected same-rev InlineBytes source to replace TempFile"),
+            }
+        }
+        assert!(
+            !replaced_temp.exists(),
+            "Replaced same-revision TempFile should be cleaned up"
+        );
     }
 }
