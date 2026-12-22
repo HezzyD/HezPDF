@@ -516,6 +516,38 @@ struct PageScanAcc {
     seen_cleanable_ids: HashSet<ObjectId>,
 }
 
+fn resolve_image_mask_dims(doc: &Document, img_dict: &Dictionary) -> (u32, u32) {
+    let mut max_w = 0u32;
+    let mut max_h = 0u32;
+    for key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+        let Ok(mask_obj) = img_dict.get(key) else {
+            continue;
+        };
+        let Some(Object::Stream(mask_stream)) = resolve_object(doc, mask_obj) else {
+            continue;
+        };
+        let mw = mask_stream
+            .dict
+            .get(b"Width")
+            .ok()
+            .and_then(|o| resolve_object(doc, o))
+            .and_then(|o| o.as_i64().ok())
+            .filter(|&v| v > 0 && v <= 65536)
+            .unwrap_or(0) as u32;
+        let mh = mask_stream
+            .dict
+            .get(b"Height")
+            .ok()
+            .and_then(|o| resolve_object(doc, o))
+            .and_then(|o| o.as_i64().ok())
+            .filter(|&v| v > 0 && v <= 65536)
+            .unwrap_or(0) as u32;
+        max_w = max_w.max(mw);
+        max_h = max_h.max(mh);
+    }
+    (max_w, max_h)
+}
+
 fn walk_content_for_scan_class(
     doc: &Document,
     content_bytes: &[u8],
@@ -782,9 +814,17 @@ fn walk_content_for_scan_class(
                             .filter(|&v| v > 0 && v <= 65536)
                             .unwrap_or(0) as u32;
 
-                        if px_w.max(px_h) < SCAN_MIN_PIXEL_SIDE {
+                        let (mask_w, mask_h) = resolve_image_mask_dims(doc, &stream.dict);
+                        let eff_px_w = px_w.max(mask_w);
+                        let eff_px_h = px_h.max(mask_h);
+
+                        if eff_px_w.max(eff_px_h) < SCAN_MIN_PIXEL_SIDE {
                             continue;
                         }
+
+                        let dpi_x = (eff_px_w as f64) / (pts_w / 72.0);
+                        let dpi_y = (eff_px_h as f64) / (pts_h / 72.0);
+                        let eff_dpi = dpi_x.max(dpi_y) as f32;
 
                         let is_image_mask = matches!(
                             stream.dict.get(b"ImageMask").ok().and_then(|o| resolve_object(doc, o)),
@@ -807,6 +847,9 @@ fn walk_content_for_scan_class(
 
                         if is_1bit {
                             acc.mono1bit_area += area;
+                            if eff_dpi.is_finite() && eff_dpi > acc.max_scan_dpi {
+                                acc.max_scan_dpi = eff_dpi;
+                            }
                             continue;
                         }
 
@@ -823,9 +866,6 @@ fn walk_content_for_scan_class(
                         if pixels > acc.max_scan_pixels {
                             acc.max_scan_pixels = pixels;
                         }
-                        let dpi_x = (px_w as f64) / (pts_w / 72.0);
-                        let dpi_y = (px_h as f64) / (pts_h / 72.0);
-                        let eff_dpi = dpi_x.max(dpi_y) as f32;
                         if eff_dpi.is_finite() && eff_dpi > acc.max_scan_dpi {
                             acc.max_scan_dpi = eff_dpi;
                         }
@@ -923,7 +963,42 @@ pub(crate) fn classify_lopdf_doc(
                     acc.cleanable_xobj_ids,
                 )
             } else if acc.mono1bit_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
-                (PrintScanPageKind::Monochrome1bit, false, 0, 0.0, Vec::new())
+                (
+                    PrintScanPageKind::Monochrome1bit,
+                    false,
+                    0,
+                    acc.max_scan_dpi,
+                    Vec::new(),
+                )
+            } else if (acc.cleanable_area + acc.mono1bit_area) / page_area
+                >= SCAN_MIN_COVERAGE_RATIO
+            {
+                if acc.cleanable_area > 0.0 {
+                    let supported = acc.mono1bit_area == 0.0
+                        && acc.all_cleanable_xobj_supported
+                        && !acc.has_inline_image
+                        && !acc.cleanable_xobj_ids.is_empty();
+                    let kept_ids = if supported {
+                        acc.cleanable_xobj_ids
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        PrintScanPageKind::CleanableScan,
+                        supported,
+                        acc.max_scan_pixels,
+                        acc.max_scan_dpi,
+                        kept_ids,
+                    )
+                } else {
+                    (
+                        PrintScanPageKind::Monochrome1bit,
+                        false,
+                        0,
+                        acc.max_scan_dpi,
+                        Vec::new(),
+                    )
+                }
             } else {
                 (PrintScanPageKind::Vector, false, 0, 0.0, Vec::new())
             };
@@ -1029,6 +1104,21 @@ fn walk_pdfium_obj_for_scan(
 
             let mut meta: FPDF_IMAGEOBJ_METADATA = unsafe { std::mem::zeroed() };
             let got_meta = bindings.is_true(bindings.FPDFImageObj_GetImageMetadata(obj, page, &mut meta));
+            let meta_dpi = if got_meta {
+                meta.horizontal_dpi.max(meta.vertical_dpi)
+            } else {
+                0.0
+            };
+            let eff_dpi = if meta_dpi.is_finite() && meta_dpi > 0.0 {
+                meta_dpi
+            } else if draw_w_pt > 0.0 && draw_h_pt > 0.0 {
+                ((px_w as f64) / (draw_w_pt / 72.0)).max((px_h as f64) / (draw_h_pt / 72.0)) as f32
+            } else {
+                0.0
+            };
+            if eff_dpi.is_finite() && eff_dpi > *max_scan_dpi {
+                *max_scan_dpi = eff_dpi;
+            }
             if got_meta && meta.bits_per_pixel == 1 {
                 *mono1bit_area += area;
             } else {
@@ -1036,22 +1126,6 @@ fn walk_pdfium_obj_for_scan(
                 let pixels = (px_w as u64).saturating_mul(px_h as u64);
                 if pixels > *max_scan_pixels {
                     *max_scan_pixels = pixels;
-                }
-                let meta_dpi = if got_meta {
-                    meta.horizontal_dpi.max(meta.vertical_dpi)
-                } else {
-                    0.0
-                };
-                let eff_dpi = if meta_dpi.is_finite() && meta_dpi > 0.0 {
-                    meta_dpi
-                } else if draw_w_pt > 0.0 && draw_h_pt > 0.0 {
-                    ((px_w as f64) / (draw_w_pt / 72.0)).max((px_h as f64) / (draw_h_pt / 72.0))
-                        as f32
-                } else {
-                    0.0
-                };
-                if eff_dpi.is_finite() && eff_dpi > *max_scan_dpi {
-                    *max_scan_dpi = eff_dpi;
                 }
             }
         }
@@ -1125,6 +1199,12 @@ fn inspect_via_pdfium_fallback(
             PrintScanPageKind::CleanableScan
         } else if mono1bit_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
             PrintScanPageKind::Monochrome1bit
+        } else if (cleanable_area + mono1bit_area) / page_area >= SCAN_MIN_COVERAGE_RATIO {
+            if cleanable_area > 0.0 {
+                PrintScanPageKind::CleanableScan
+            } else {
+                PrintScanPageKind::Monochrome1bit
+            }
         } else {
             PrintScanPageKind::Vector
         };
@@ -1145,7 +1225,10 @@ fn inspect_via_pdfium_fallback(
             },
             has_invisible_ocr_text: false,
             has_interactive_annots: false,
-            max_scan_dpi: if kind == PrintScanPageKind::CleanableScan {
+            max_scan_dpi: if matches!(
+                kind,
+                PrintScanPageKind::CleanableScan | PrintScanPageKind::Monochrome1bit
+            ) {
                 max_scan_dpi
             } else {
                 0.0
@@ -2292,7 +2375,12 @@ mod tests {
         assert!(!classes[1].xobject_cleanup_supported);
         assert!(!classes[1].has_invisible_ocr_text);
         assert!(!classes[1].has_interactive_annots);
-        assert_eq!(classes[1].max_scan_dpi, 0.0);
+        let expected_p2_dpi = (800.0f32 / (612.0f32 / 72.0f32)).max(1000.0f32 / (792.0f32 / 72.0f32));
+        assert!(
+            (classes[1].max_scan_dpi - expected_p2_dpi).abs() < 0.1,
+            "expected ~{expected_p2_dpi} dpi, got {}",
+            classes[1].max_scan_dpi
+        );
 
         assert_eq!(classes[2].kind, PrintScanPageKind::CleanableScan);
         assert!(classes[2].xobject_cleanup_supported);
@@ -2483,5 +2571,221 @@ mod tests {
         assert_eq!(json.get("hasInteractiveAnnots"), Some(&serde_json::Value::Bool(true)));
         let dpi_json = json.get("maxScanDpi").and_then(|v| v.as_f64()).unwrap();
         assert!((dpi_json - 300.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn lopdf_classifier_handles_1bit_dpi_mrc_masks_and_mixed_strips() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let ccitt_300_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 3300,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 1,
+                "Filter" => "CCITTFaxDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        let bg_100_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 850,
+                "Height" => 1100,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        let image_mask_300_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "ImageMask" => true,
+                "Width" => 2550,
+                "Height" => 3300,
+                "BitsPerComponent" => 1,
+                "Filter" => "JBIG2Decode",
+            },
+            vec![0u8; 16],
+        ));
+
+        let smask_300_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 3300,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        // 75 DPI base image (637x825 drawn at 612x792 pt) paired with 300 DPI /SMask
+        let fg_75_with_smask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 637,
+                "Height" => 825,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+                "SMask" => smask_300_id,
+            },
+            vec![0u8; 16],
+        ));
+
+        // 40% height strips on US Letter (316.8 pt of 792 pt) at 300 DPI
+        let color_strip_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 1320,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let mono_strip_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 1320,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 1,
+                "Filter" => "CCITTFaxDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        // Page 1: 300 DPI 1-bit CCITT scan
+        let c1 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => ccitt_300_id } },
+            "Contents" => c1,
+        });
+
+        // Page 2: MRC 100 DPI RGB JPEG background + 300 DPI 1-bit /ImageMask true
+        let c2 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Bg Do Q q 612 0 0 792 0 0 cm /Mk Do Q".to_vec(),
+        ));
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "Bg" => bg_100_id,
+                    "Mk" => image_mask_300_id,
+                }
+            },
+            "Contents" => c2,
+        });
+
+        // Page 3: MRC 75 DPI RGB base + 300 DPI /SMask stream
+        let c3 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Fg Do Q".to_vec(),
+        ));
+        let p3 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Fg" => fg_75_with_smask_id } },
+            "Contents" => c3,
+        });
+
+        // Page 4: Mixed-strip scan (40% 300 DPI color + 40% 300 DPI 1-bit CCITT)
+        let c4 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 316.8 0 0 cm /CStrip Do Q q 612 0 0 316.8 0 316.8 cm /MStrip Do Q".to_vec(),
+        ));
+        let p4 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "CStrip" => color_strip_id,
+                    "MStrip" => mono_strip_id,
+                }
+            },
+            "Contents" => c4,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into(), p3.into(), p4.into()],
+                "Count" => 4,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let classes = inspect_print_scan_pages_from_bytes(&pdf_bytes, None);
+        assert_eq!(classes.len(), 4);
+
+        // (a) 1-bit scan reports true max_scan_dpi
+        assert_eq!(classes[0].kind, PrintScanPageKind::Monochrome1bit);
+        assert!(!classes[0].xobject_cleanup_supported);
+        assert!(
+            (classes[0].max_scan_dpi - 300.0).abs() < 0.1,
+            "expected ~300.0 dpi for 1-bit scan, got {}",
+            classes[0].max_scan_dpi
+        );
+
+        // (b1) MRC 100 DPI background + 300 DPI /ImageMask true reports ~300 DPI
+        assert_eq!(classes[1].kind, PrintScanPageKind::CleanableScan);
+        assert!(
+            (classes[1].max_scan_dpi - 300.0).abs() < 0.1,
+            "expected ~300.0 dpi for MRC /ImageMask scan, got {}",
+            classes[1].max_scan_dpi
+        );
+
+        // (b2) MRC 75 DPI base + 300 DPI /SMask reports ~300 DPI and keeps Option B disabled
+        assert_eq!(classes[2].kind, PrintScanPageKind::CleanableScan);
+        assert!(!classes[2].xobject_cleanup_supported);
+        assert!(
+            (classes[2].max_scan_dpi - 300.0).abs() < 0.1,
+            "expected ~300.0 dpi for MRC /SMask scan, got {}",
+            classes[2].max_scan_dpi
+        );
+
+        // (c) 40% color strip + 40% 1-bit strip classifies as CleanableScan with Option B disabled
+        assert_eq!(classes[3].kind, PrintScanPageKind::CleanableScan);
+        assert!(!classes[3].xobject_cleanup_supported);
+        assert!(
+            (classes[3].max_scan_dpi - 300.0).abs() < 0.1,
+            "expected ~300.0 dpi for mixed-strip scan, got {}",
+            classes[3].max_scan_dpi
+        );
     }
 }
