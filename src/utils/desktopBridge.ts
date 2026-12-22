@@ -1,7 +1,7 @@
-import type { SavedWindowBounds } from '../types/pdf';
+import type { PrintScanPageClass, SavedWindowBounds } from '../types/pdf';
 import type { PdfSizeBreakdown } from './pdfCompressionCore';
 import { isAllowedExternalUri } from './pdfLinkUtils';
-export type { SavedWindowBounds };
+export type { PrintScanPageClass, SavedWindowBounds };
 
 export interface DesktopOpenedFile {
   path: string;
@@ -107,6 +107,8 @@ export interface DesktopNativePrintPayload {
   printAsImage: boolean;
   printAsImageDpi: number;
   choosePaperSourceByPdfSize?: boolean;
+  trueBlackScannedText?: boolean;
+  trueBlackIncludeBlueprints?: boolean;
 }
 
 export interface DesktopNativePrintResult {
@@ -418,6 +420,10 @@ export interface HezPdfDesktopBridge {
   openPrinterProperties?: (printerName: string) => Promise<void>;
   printPdfNative?: (payload: DesktopNativePrintPayload) => Promise<DesktopNativePrintResult>;
   cancelPrintPdfNative?: () => Promise<void>;
+  inspectPrintScanPages?: (params: {
+    docKey: string;
+    revision: number;
+  }) => Promise<PrintScanPageClass[] | null>;
   openNewBlankWindow?: (options?: { dropAtCursor?: boolean }) => Promise<void>;
   openFilesInNewWindow?: (
     files: Array<{
@@ -977,6 +983,29 @@ export async function startCurrentWindowDragging(): Promise<boolean> {
   }
 }
 
+export async function inspectPrintScanPages(params: {
+  docKey: string;
+  revision: number;
+}): Promise<PrintScanPageClass[] | null> {
+  if (!params || typeof params.docKey !== 'string' || !params.docKey.trim()) {
+    return null;
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const result = await invoke<PrintScanPageClass[] | null>(
+      'desktop_inspect_print_scan_pages',
+      {
+        docKey: params.docKey,
+        revision: params.revision,
+      }
+    );
+    return Array.isArray(result) ? result : null;
+  } catch {
+    return null;
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1008,6 +1037,10 @@ export const desktopBridge: {
     insertAtIndex?: number | null
   ) => Promise<boolean>;
   deleteTransferFile?: (path: string) => Promise<void>;
+  inspectPrintScanPages?: (params: {
+    docKey: string;
+    revision: number;
+  }) => Promise<PrintScanPageClass[] | null>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1025,6 +1058,7 @@ export const desktopBridge: {
   restoreWindowAtBounds,
   restoreTabToWindow,
   deleteTransferFile,
+  inspectPrintScanPages,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1078,6 +1112,9 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.deleteTransferFile !== 'function') {
       bridge.deleteTransferFile = deleteTransferFile;
+    }
+    if (typeof bridge.inspectPrintScanPages !== 'function') {
+      bridge.inspectPrintScanPages = inspectPrintScanPages;
     }
     return bridge;
   }
