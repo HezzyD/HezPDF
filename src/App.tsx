@@ -8609,6 +8609,16 @@ export default function App() {
               if (page.kind === 'vector') continue;
               // Auto-only large-format/blueprint guard.
               if (page.isLargeFormat) continue;
+              // Skip digital/hybrid pages using the same thresholds as the Web/PDF.js fallback path.
+              const hasDetailedCounts =
+                typeof page.visibleTextChars === 'number' ||
+                typeof page.vectorPaintOps === 'number';
+              const isDigitalOrHybridPage = hasDetailedCounts
+                ? (page.visibleTextChars ?? 0) >= 40 || (page.vectorPaintOps ?? 0) >= 250
+                : Boolean(page.hasVisibleVectorOverlay);
+              if (isDigitalOrHybridPage) {
+                continue;
+              }
 
               if (
                 typeof page.maxScanDpi === 'number' &&
