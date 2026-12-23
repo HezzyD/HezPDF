@@ -281,6 +281,17 @@ export type NativeDialogOverlayState = {
   phase: 'picking' | 'writing';
 } | null;
 
+export type DesktopExitUpdatePhase = 'idle' | 'checking' | 'downloading' | 'installing';
+
+export interface DesktopExitUpdateWakeResult {
+  reopenRequested: boolean;
+  paths: string[];
+}
+
+export interface DesktopPrepareExitUpdateInstallResult {
+  shouldRestart: boolean;
+}
+
 export interface HezPdfDesktopBridge {
   isDesktop: true;
   platform?: 'windows' | 'macos' | 'linux';
@@ -415,6 +426,10 @@ export interface HezPdfDesktopBridge {
   ) => () => void;
   setHasUnsavedChanges?: (hasUnsaved: boolean) => void;
   forceCloseWindow?: () => Promise<void>;
+  hideWindow?: () => Promise<boolean>;
+  setExitUpdatePhase?: (phase: DesktopExitUpdatePhase, version?: string) => Promise<void>;
+  consumeExitUpdateWake?: () => Promise<DesktopExitUpdateWakeResult>;
+  prepareExitUpdateInstall?: () => Promise<DesktopPrepareExitUpdateInstallResult>;
   onCloseRequested?: (cb: (info?: { isLastWindow?: boolean }) => void) => () => void;
   listPrinters?: () => Promise<DesktopPrinterInfo[]>;
   openPrinterProperties?: (printerName: string) => Promise<void>;
@@ -1006,6 +1021,68 @@ export async function inspectPrintScanPages(params: {
   }
 }
 
+export async function hideWindow(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    const result = await invoke<boolean | void>('desktop_hide_window');
+    return result !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function setExitUpdatePhase(
+  phase: DesktopExitUpdatePhase,
+  version?: string
+): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  try {
+    await invoke<void>('desktop_set_exit_update_phase', {
+      phase,
+      version: version ?? null,
+    });
+  } catch {
+    // ignore on web or older desktop builds without exit-update IPC
+  }
+}
+
+export async function consumeExitUpdateWake(): Promise<DesktopExitUpdateWakeResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return { reopenRequested: false, paths: [] };
+  try {
+    const raw = await invoke<{
+      reopenRequested?: boolean;
+      reopen_requested?: boolean;
+      paths?: unknown;
+    } | null>('desktop_consume_exit_update_wake');
+    const reopenRequested = Boolean(raw?.reopenRequested ?? raw?.reopen_requested);
+    const paths = Array.isArray(raw?.paths)
+      ? raw.paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+    return { reopenRequested, paths };
+  } catch {
+    return { reopenRequested: false, paths: [] };
+  }
+}
+
+export async function prepareExitUpdateInstall(): Promise<DesktopPrepareExitUpdateInstallResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return { shouldRestart: false };
+  try {
+    const raw = await invoke<{
+      shouldRestart?: boolean;
+      should_restart?: boolean;
+    } | null>('desktop_prepare_exit_update_install');
+    return {
+      shouldRestart: Boolean(raw?.shouldRestart ?? raw?.should_restart),
+    };
+  } catch {
+    return { shouldRestart: false };
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1041,6 +1118,10 @@ export const desktopBridge: {
     docKey: string;
     revision: number;
   }) => Promise<PrintScanPageClass[] | null>;
+  hideWindow?: () => Promise<boolean>;
+  setExitUpdatePhase?: (phase: DesktopExitUpdatePhase, version?: string) => Promise<void>;
+  consumeExitUpdateWake?: () => Promise<DesktopExitUpdateWakeResult>;
+  prepareExitUpdateInstall?: () => Promise<DesktopPrepareExitUpdateInstallResult>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1059,6 +1140,10 @@ export const desktopBridge: {
   restoreTabToWindow,
   deleteTransferFile,
   inspectPrintScanPages,
+  hideWindow,
+  setExitUpdatePhase,
+  consumeExitUpdateWake,
+  prepareExitUpdateInstall,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1115,6 +1200,18 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.inspectPrintScanPages !== 'function') {
       bridge.inspectPrintScanPages = inspectPrintScanPages;
+    }
+    if (typeof bridge.hideWindow !== 'function') {
+      bridge.hideWindow = hideWindow;
+    }
+    if (typeof bridge.setExitUpdatePhase !== 'function') {
+      bridge.setExitUpdatePhase = setExitUpdatePhase;
+    }
+    if (typeof bridge.consumeExitUpdateWake !== 'function') {
+      bridge.consumeExitUpdateWake = consumeExitUpdateWake;
+    }
+    if (typeof bridge.prepareExitUpdateInstall !== 'function') {
+      bridge.prepareExitUpdateInstall = prepareExitUpdateInstall;
     }
     return bridge;
   }

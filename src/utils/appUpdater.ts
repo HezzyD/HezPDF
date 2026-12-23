@@ -1,4 +1,11 @@
-import { getDesktopBridge } from './desktopBridge';
+import {
+  consumeExitUpdateWake as bridgeConsumeExitUpdateWake,
+  getDesktopBridge,
+  hideWindow as bridgeHideWindow,
+  prepareExitUpdateInstall as bridgePrepareExitUpdateInstall,
+  setExitUpdatePhase as bridgeSetExitUpdatePhase,
+  type DesktopExitUpdatePhase,
+} from './desktopBridge';
 
 export type AppUpdateStatus =
   | 'idle'
@@ -16,6 +23,10 @@ export interface AppUpdateState {
   errorMessage: string | null;
   isRechecking?: boolean;
   recheckMessage?: string | null;
+}
+
+export interface ExitUpdateResult {
+  abortedForReopen: boolean;
 }
 
 interface TauriUpdateHandle {
@@ -59,7 +70,7 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternalsLike;
     __TAURI__?: TauriGlobalLike;
-    __hezpdfInstallStagedUpdateOnExit?: () => Promise<boolean>;
+    __hezpdfInstallStagedUpdateOnExit?: () => Promise<ExitUpdateResult>;
   }
 }
 
@@ -191,12 +202,12 @@ async function checkForTauriUpdate(): Promise<TauriUpdateHandle | null> {
           throw new Error('Staged update has not been downloaded yet.');
         }
         const bytesRid = downloadedBytesRid;
-        downloadedBytesRid = null;
         await invoke('plugin:updater|install', {
           rid: metadata.rid,
           bytesRid,
           ...(options ? { options } : {}),
         });
+        downloadedBytesRid = null;
       },
     };
     return handle;
@@ -274,6 +285,17 @@ export async function isLastTauriWindow(fallbackIsLastWindow?: boolean): Promise
 
 export async function hideCurrentTauriWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
+
+  try {
+    const desktop = getDesktopBridge();
+    const hidden =
+      typeof desktop?.hideWindow === 'function'
+        ? await desktop.hideWindow()
+        : await bridgeHideWindow();
+    if (hidden) return;
+  } catch {
+    // fall through to Tauri plugin / IPC fallbacks
+  }
 
   try {
     const winPkg = '@tauri-apps/api/window';
@@ -586,9 +608,63 @@ export async function installStagedUpdateNow(): Promise<boolean> {
   }
 }
 
-export async function installStagedUpdateOnExit(): Promise<boolean> {
+async function setExitUpdatePhaseSafe(
+  phase: DesktopExitUpdatePhase,
+  version?: string
+): Promise<void> {
+  const desktop = getDesktopBridge();
+  try {
+    if (typeof desktop?.setExitUpdatePhase === 'function') {
+      await desktop.setExitUpdatePhase(phase, version);
+      return;
+    }
+    await bridgeSetExitUpdatePhase(phase, version);
+  } catch {
+    // ignore on web or older desktop builds
+  }
+}
+
+async function consumeExitUpdateWakeSafe(): Promise<{
+  reopenRequested: boolean;
+  paths: string[];
+}> {
+  const desktop = getDesktopBridge();
+  try {
+    if (typeof desktop?.consumeExitUpdateWake === 'function') {
+      return await desktop.consumeExitUpdateWake();
+    }
+    return await bridgeConsumeExitUpdateWake();
+  } catch {
+    return { reopenRequested: false, paths: [] };
+  }
+}
+
+async function prepareExitUpdateInstallSafe(): Promise<{ shouldRestart: boolean }> {
+  const desktop = getDesktopBridge();
+  try {
+    if (typeof desktop?.prepareExitUpdateInstall === 'function') {
+      return await desktop.prepareExitUpdateInstall();
+    }
+    return await bridgePrepareExitUpdateInstall();
+  } catch {
+    return { shouldRestart: false };
+  }
+}
+
+async function invokeExitUpdateInstall(
+  update: TauriUpdateHandle,
+  shouldRestart: boolean
+): Promise<void> {
+  try {
+    await update.install({ restartAfterInstall: shouldRestart });
+  } catch {
+    await update.install();
+  }
+}
+
+export async function installStagedUpdateOnExit(): Promise<ExitUpdateResult> {
   if (!isTauriRuntime() || !stagedUpdate || isInstalling) {
-    return false;
+    return { abortedForReopen: false };
   }
 
   isInstalling = true;
@@ -596,16 +672,22 @@ export async function installStagedUpdateOnExit(): Promise<boolean> {
   stagedUpdate = null;
 
   try {
-    try {
-      await update.install({ restartAfterInstall: false });
-    } catch {
-      await update.install();
+    await setExitUpdatePhaseSafe('downloading', update.version);
+    const { shouldRestart } = await prepareExitUpdateInstallSafe();
+    await invokeExitUpdateInstall(update, shouldRestart);
+    if (shouldRestart && !isWindowsPlatform()) {
+      try {
+        await relaunchTauriApp();
+      } catch {
+        // ignore relaunch errors after install succeeded
+      }
     }
-    return true;
+    return { abortedForReopen: false };
   } catch {
-    // Never interrupt or block window exit if background install encounters an error
+    // Always clean up splash and recover the window if the user requested reopen
     isInstalling = false;
-    return false;
+    const wake = await consumeExitUpdateWakeSafe();
+    return { abortedForReopen: wake.reopenRequested };
   }
 }
 
@@ -623,6 +705,7 @@ async function raceWithTimeout<T>(
 
   try {
     const guarded = promise.then((value) => ({ timedOut: false as const, value }));
+    guarded.catch(() => {});
     return await Promise.race([guarded, timeoutPromise]);
   } finally {
     if (timerId !== null) {
@@ -634,9 +717,9 @@ async function raceWithTimeout<T>(
 export async function checkAndInstallUpdateOnExit(options?: {
   checkTimeoutMs?: number;
   installTimeoutMs?: number;
-}): Promise<boolean> {
+}): Promise<ExitUpdateResult> {
   if (!isTauriRuntime() || isInstalling) {
-    return false;
+    return { abortedForReopen: false };
   }
 
   if (stagedUpdate) {
@@ -646,51 +729,90 @@ export async function checkAndInstallUpdateOnExit(options?: {
   const checkTimeoutMs = options?.checkTimeoutMs ?? 6_000;
   const installTimeoutMs = options?.installTimeoutMs ?? 60_000;
 
+  // Checking phase (zero cooldown — checks on every last-window close)
+  await setExitUpdatePhaseSafe('checking');
+
   let update: TauriUpdateHandle | null = null;
   try {
     const checkResult = await raceWithTimeout(checkForTauriUpdate(), checkTimeoutMs);
     if (checkResult.timedOut || !checkResult.value) {
-      return false;
+      const wake = await consumeExitUpdateWakeSafe();
+      return { abortedForReopen: wake.reopenRequested };
     }
     update = checkResult.value;
   } catch {
-    return false;
+    const wake = await consumeExitUpdateWakeSafe();
+    return { abortedForReopen: wake.reopenRequested };
   }
 
   if (isInstalling) {
-    return false;
+    const wake = await consumeExitUpdateWakeSafe();
+    return { abortedForReopen: wake.reopenRequested };
   }
   isInstalling = true;
 
-  try {
-    const installResult = await raceWithTimeout(
-      (async () => {
-        if (typeof update.download === 'function' && typeof update.install === 'function') {
-          await update.download();
-          try {
-            await update.install({ restartAfterInstall: false });
-          } catch {
-            await update.install();
-          }
-          return true;
-        }
-        if (typeof update.downloadAndInstall === 'function') {
-          await update.downloadAndInstall();
-          return true;
-        }
-        return false;
-      })(),
-      installTimeoutMs
-    );
+  await setExitUpdatePhaseSafe('downloading', update.version);
 
-    if (installResult.timedOut || !installResult.value) {
-      isInstalling = false;
-      return false;
+  try {
+    if (typeof update.download === 'function' && typeof update.install === 'function') {
+      const downloadResult = await raceWithTimeout(
+        (async () => {
+          await update.download();
+          return true;
+        })(),
+        installTimeoutMs
+      );
+
+      if (downloadResult.timedOut || !downloadResult.value) {
+        isInstalling = false;
+        const wake = await consumeExitUpdateWakeSafe();
+        return { abortedForReopen: wake.reopenRequested };
+      }
+
+      const { shouldRestart } = await prepareExitUpdateInstallSafe();
+      await invokeExitUpdateInstall(update, shouldRestart);
+      if (shouldRestart && !isWindowsPlatform()) {
+        try {
+          await relaunchTauriApp();
+        } catch {
+          // ignore relaunch errors after install succeeded
+        }
+      }
+      return { abortedForReopen: false };
     }
-    return true;
-  } catch {
+
+    if (typeof update.downloadAndInstall === 'function') {
+      const { shouldRestart } = await prepareExitUpdateInstallSafe();
+      const installResult = await raceWithTimeout(
+        (async () => {
+          await update.downloadAndInstall!();
+          return true;
+        })(),
+        installTimeoutMs
+      );
+      if (installResult.timedOut || !installResult.value) {
+        isInstalling = false;
+        const wake = await consumeExitUpdateWakeSafe();
+        return { abortedForReopen: wake.reopenRequested };
+      }
+      if (shouldRestart && !isWindowsPlatform()) {
+        try {
+          await relaunchTauriApp();
+        } catch {
+          // ignore relaunch errors after install succeeded
+        }
+      }
+      return { abortedForReopen: false };
+    }
+
     isInstalling = false;
-    return false;
+    const wake = await consumeExitUpdateWakeSafe();
+    return { abortedForReopen: wake.reopenRequested };
+  } catch {
+    // Always clean up splash and recover the window if the user requested reopen
+    isInstalling = false;
+    const wake = await consumeExitUpdateWakeSafe();
+    return { abortedForReopen: wake.reopenRequested };
   }
 }
 
