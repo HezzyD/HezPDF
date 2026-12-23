@@ -52,6 +52,12 @@ pub struct PrintScanPageClass {
     pub has_interactive_annots: bool,
     #[serde(default)]
     pub max_scan_dpi: f32,
+    #[serde(default)]
+    pub visible_text_ops: u32,
+    #[serde(default)]
+    pub visible_text_chars: u32,
+    #[serde(default)]
+    pub vector_paint_ops: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,12 +429,98 @@ fn parse_supported_channels(doc: &Document, dict: &Dictionary) -> Option<usize> 
     }
 }
 
-fn operand_has_non_whitespace(obj: &Object) -> bool {
+fn operand_non_whitespace_char_count(obj: &Object) -> u32 {
     match obj {
-        Object::String(bytes, _) => bytes.iter().any(|b| !b.is_ascii_whitespace()),
-        Object::Array(arr) => arr.iter().any(operand_has_non_whitespace),
-        _ => false,
+        Object::String(bytes, _) => {
+            if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                return bytes[2..]
+                    .chunks_exact(2)
+                    .filter(|pair| {
+                        let code = u16::from_be_bytes([pair[0], pair[1]]);
+                        code != 0 && !(code <= 0x7F && (code as u8).is_ascii_whitespace())
+                    })
+                    .count() as u32;
+            }
+            if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+                let pair_count = bytes.len() / 2;
+                let even_zero_count = bytes.iter().step_by(2).filter(|&&b| b == 0).count();
+                if even_zero_count * 2 >= pair_count {
+                    return bytes
+                        .chunks_exact(2)
+                        .filter(|pair| {
+                            let code = u16::from_be_bytes([pair[0], pair[1]]);
+                            code != 0 && !(code <= 0x7F && (code as u8).is_ascii_whitespace())
+                        })
+                        .count() as u32;
+                }
+            }
+            bytes
+                .iter()
+                .filter(|b| **b != 0 && !b.is_ascii_whitespace())
+                .count() as u32
+        }
+        Object::Array(arr) => arr
+            .iter()
+            .map(operand_non_whitespace_char_count)
+            .fold(0u32, u32::saturating_add),
+        _ => 0,
     }
+}
+
+fn is_axis_aligned_full_page_quad(pts: &[(f64, f64)], ctm: [f64; 6], page_area: f64) -> bool {
+    if page_area <= 0.0 {
+        return false;
+    }
+    let valid_len = pts.len() == 4
+        || (pts.len() == 5
+            && (pts[4].0 - pts[0].0).abs() <= 1e-3
+            && (pts[4].1 - pts[0].1).abs() <= 1e-3);
+    if !valid_len {
+        return false;
+    }
+
+    let mut transformed = [(0.0f64, 0.0f64); 4];
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..4 {
+        let (x, y) = pts[i];
+        let tx = ctm[0] * x + ctm[2] * y + ctm[4];
+        let ty = ctm[1] * x + ctm[3] * y + ctm[5];
+        if !tx.is_finite() || !ty.is_finite() {
+            return false;
+        }
+        transformed[i] = (tx, ty);
+        min_x = min_x.min(tx);
+        max_x = max_x.max(tx);
+        min_y = min_y.min(ty);
+        max_y = max_y.max(ty);
+    }
+
+    let mut prev_is_horiz: Option<bool> = None;
+    for i in 0..4 {
+        let (x0, y0) = transformed[i];
+        let (x1, y1) = transformed[(i + 1) % 4];
+        let dx = (x1 - x0).abs();
+        let dy = (y1 - y0).abs();
+        let is_horiz = if dy <= 0.5 && dx > 0.5 {
+            true
+        } else if dx <= 0.5 && dy > 0.5 {
+            false
+        } else {
+            return false;
+        };
+        if let Some(prev) = prev_is_horiz {
+            if prev == is_horiz {
+                return false;
+            }
+        }
+        prev_is_horiz = Some(is_horiz);
+    }
+
+    let bbox_area = (max_x - min_x) * (max_y - min_y);
+    bbox_area >= page_area * 0.90
 }
 
 fn page_has_printable_annots(doc: &Document, page_id: ObjectId) -> bool {
@@ -510,6 +602,7 @@ struct PageScanAcc {
     all_cleanable_xobj_supported: bool,
     has_inline_image: bool,
     visible_text_ops: u32,
+    visible_text_chars: u32,
     invisible_ocr_text_ops: u32,
     non_trivial_vector_paint_ops: u32,
     cleanable_xobj_ids: Vec<ObjectId>,
@@ -578,6 +671,9 @@ fn walk_content_for_scan_class(
 
     let mut path_has_ops = false;
     let mut path_is_single_full_page_rect = false;
+    let mut poly_pts = [(0.0f64, 0.0f64); 5];
+    let mut poly_len: usize = 0;
+    let mut poly_valid = true;
 
     for op in &content.operations {
         match op.operator.as_str() {
@@ -611,11 +707,18 @@ fn walk_content_for_scan_class(
                 }
             }
             "Tj" | "TJ" | "'" | "\"" => {
-                if op.operands.iter().any(operand_has_non_whitespace) {
+                let char_count = op
+                    .operands
+                    .iter()
+                    .map(operand_non_whitespace_char_count)
+                    .fold(0u32, u32::saturating_add);
+                if char_count > 0 {
                     if gs.text_render_mode == 3 {
                         acc.invisible_ocr_text_ops = acc.invisible_ocr_text_ops.saturating_add(1);
                     } else {
                         acc.visible_text_ops = acc.visible_text_ops.saturating_add(1);
+                        acc.visible_text_chars =
+                            acc.visible_text_chars.saturating_add(char_count);
                     }
                 }
             }
@@ -661,6 +764,12 @@ fn walk_content_for_scan_class(
                         .iter()
                         .take(3)
                         .all(|o| obj_as_f64(o).map(|v| v >= 0.99).unwrap_or(false));
+                } else if op.operands.len() == 4 {
+                    gs.fill_is_white = op
+                        .operands
+                        .iter()
+                        .take(4)
+                        .all(|o| obj_as_f64(o).map(|v| v <= 0.01).unwrap_or(false));
                 } else {
                     gs.fill_is_white = false;
                 }
@@ -682,20 +791,71 @@ fn walk_content_for_scan_class(
                 } else {
                     path_is_single_full_page_rect = false;
                 }
+                poly_valid = false;
                 path_has_ops = true;
             }
-            "m" | "l" | "c" | "v" | "y" | "h" => {
+            "m" => {
+                if !path_has_ops && op.operands.len() == 2 {
+                    if let (Some(x), Some(y)) = (
+                        obj_as_f64(&op.operands[0]),
+                        obj_as_f64(&op.operands[1]),
+                    ) {
+                        poly_pts[0] = (x, y);
+                        poly_len = 1;
+                        poly_valid = true;
+                    } else {
+                        poly_valid = false;
+                    }
+                } else {
+                    poly_valid = false;
+                }
                 path_has_ops = true;
                 path_is_single_full_page_rect = false;
+            }
+            "l" => {
+                if poly_valid && poly_len >= 1 && poly_len < 5 && op.operands.len() == 2 {
+                    if let (Some(x), Some(y)) = (
+                        obj_as_f64(&op.operands[0]),
+                        obj_as_f64(&op.operands[1]),
+                    ) {
+                        poly_pts[poly_len] = (x, y);
+                        poly_len += 1;
+                    } else {
+                        poly_valid = false;
+                    }
+                } else {
+                    poly_valid = false;
+                }
+                path_has_ops = true;
+                path_is_single_full_page_rect = false;
+            }
+            "c" | "v" | "y" => {
+                path_has_ops = true;
+                path_is_single_full_page_rect = false;
+                poly_valid = false;
+            }
+            "h" => {
+                // Closepath: preserve full-page re / 4-corner quad flags so `re h f` and
+                // `m l l l h f` white backgrounds are still exempted.
+                path_has_ops = true;
             }
             "n" => {
                 // Clip-only endpath; does not paint vector ink.
                 path_has_ops = false;
                 path_is_single_full_page_rect = false;
+                poly_len = 0;
+                poly_valid = true;
             }
             "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                let is_full_page_rect = path_is_single_full_page_rect
+                    || (poly_valid
+                        && is_axis_aligned_full_page_quad(
+                            &poly_pts[..poly_len],
+                            gs.ctm,
+                            acc.page_area,
+                        ));
                 let is_white_bg_fill = gs.fill_is_white
-                    && path_is_single_full_page_rect
+                    && is_full_page_rect
                     && matches!(op.operator.as_str(), "f" | "F" | "f*");
                 if path_has_ops && !is_white_bg_fill {
                     acc.non_trivial_vector_paint_ops =
@@ -703,6 +863,8 @@ fn walk_content_for_scan_class(
                 }
                 path_has_ops = false;
                 path_is_single_full_page_rect = false;
+                poly_len = 0;
+                poly_valid = true;
             }
             "BI" => {
                 acc.has_inline_image = true;
@@ -921,6 +1083,7 @@ pub(crate) fn classify_lopdf_doc(
             all_cleanable_xobj_supported: true,
             has_inline_image: false,
             visible_text_ops: 0,
+            visible_text_chars: 0,
             invisible_ocr_text_ops: 0,
             non_trivial_vector_paint_ops: 0,
             cleanable_xobj_ids: Vec::new(),
@@ -1015,6 +1178,9 @@ pub(crate) fn classify_lopdf_doc(
             has_invisible_ocr_text,
             has_interactive_annots,
             max_scan_dpi,
+            visible_text_ops: acc.visible_text_ops,
+            visible_text_chars: acc.visible_text_chars,
+            vector_paint_ops: acc.non_trivial_vector_paint_ops,
         });
         page_xobj_ids.push(kept_ids);
     }
@@ -1046,6 +1212,8 @@ fn walk_pdfium_obj_for_scan(
     mono1bit_area: &mut f64,
     max_scan_pixels: &mut u64,
     max_scan_dpi: &mut f32,
+    visible_text_ops: &mut u32,
+    vector_paint_ops: &mut u32,
     has_overlay: &mut bool,
 ) {
     if obj.is_null() || depth > MAX_FORM_DEPTH {
@@ -1072,6 +1240,8 @@ fn walk_pdfium_obj_for_scan(
                         mono1bit_area,
                         max_scan_pixels,
                         max_scan_dpi,
+                        visible_text_ops,
+                        vector_paint_ops,
                         has_overlay,
                     );
                 }
@@ -1129,7 +1299,12 @@ fn walk_pdfium_obj_for_scan(
                 }
             }
         }
-        FPDF_PAGEOBJ_TEXT | FPDF_PAGEOBJ_PATH => {
+        FPDF_PAGEOBJ_TEXT => {
+            *visible_text_ops = visible_text_ops.saturating_add(1);
+            *has_overlay = true;
+        }
+        FPDF_PAGEOBJ_PATH => {
+            *vector_paint_ops = vector_paint_ops.saturating_add(1);
             *has_overlay = true;
         }
         _ => {}
@@ -1174,6 +1349,8 @@ fn inspect_via_pdfium_fallback(
         let mut mono1bit_area = 0.0;
         let mut max_scan_pixels = 0u64;
         let mut max_scan_dpi = 0.0f32;
+        let mut visible_text_ops = 0u32;
+        let mut vector_paint_ops = 0u32;
         let mut has_overlay = false;
 
         let obj_count = bindings.FPDFPage_CountObjects(page);
@@ -1189,8 +1366,33 @@ fn inspect_via_pdfium_fallback(
                 &mut mono1bit_area,
                 &mut max_scan_pixels,
                 &mut max_scan_dpi,
+                &mut visible_text_ops,
+                &mut vector_paint_ops,
                 &mut has_overlay,
             );
+        }
+
+        let mut visible_text_chars = 0u32;
+        let text_page = bindings.FPDFText_LoadPage(page);
+        if !text_page.is_null() {
+            let char_count = bindings.FPDFText_CountChars(text_page);
+            for char_idx in 0..char_count.max(0) {
+                let code = bindings.FPDFText_GetUnicode(text_page, char_idx);
+                if code == 0 || code == 0xFFFE || code == 0xFFFF || (0xDC00..=0xDFFF).contains(&code)
+                {
+                    continue;
+                }
+                if (0xD800..=0xDBFF).contains(&code) {
+                    visible_text_chars = visible_text_chars.saturating_add(1);
+                    continue;
+                }
+                if let Some(ch) = char::from_u32(code) {
+                    if !ch.is_whitespace() {
+                        visible_text_chars = visible_text_chars.saturating_add(1);
+                    }
+                }
+            }
+            bindings.FPDFText_ClosePage(text_page);
         }
 
         bindings.FPDF_ClosePage(page);
@@ -1233,6 +1435,9 @@ fn inspect_via_pdfium_fallback(
             } else {
                 0.0
             },
+            visible_text_ops,
+            visible_text_chars,
+            vector_paint_ops,
         });
     }
 
@@ -2020,6 +2225,9 @@ mod tests {
             has_invisible_ocr_text: false,
             has_interactive_annots: false,
             max_scan_dpi: 0.0,
+            visible_text_ops: 0,
+            visible_text_chars: 0,
+            vector_paint_ops: 0,
         }
     }
 
@@ -2787,5 +2995,141 @@ mod tests {
             "expected ~300.0 dpi for mixed-strip scan, got {}",
             classes[3].max_scan_dpi
         );
+    }
+
+    #[test]
+    fn lopdf_classifier_reports_text_vector_counts_and_ignores_benign_scanner_artifacts() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let ccitt_300_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 3300,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 1,
+                "Filter" => "CCITTFaxDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let rgb_300_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2550,
+                "Height" => 3300,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        // Page 1: Digital/hybrid page (300 DPI 1-bit CCITT bg + >= 40 visible chars + 1 vector line)
+        let c1 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q BT /F1 12 Tf 0 Tr 72 700 Td (This is a digital hybrid document containing plenty of embedded text.) Tj ET 72 680 m 540 680 l S".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Im1" => ccitt_300_id },
+            },
+            "Contents" => c1,
+        });
+
+        // Page 2: Scan page with short Bates stamp ("BATES-00142" = 11 chars)
+        let c2 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q BT /F1 10 Tf 0 Tr 480 24 Td (BATES-00142) Tj ET".to_vec(),
+        ));
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Im1" => rgb_300_id },
+            },
+            "Contents" => c2,
+        });
+
+        // Page 3: Pure scan with benign scanner artifacts (`re h f`, CMYK `0 0 0 0 scn` quad, `<0020> Tj`)
+        let c3 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 1 1 1 rg 0 0 612 792 re h f Q q 0 0 0 0 scn 0 0 m 612 0 l 612 792 l 0 792 l h f Q q 612 0 0 792 0 0 cm /Im1 Do Q BT /F1 12 Tf 0 Tr 72 700 Td <0020> Tj ET".to_vec(),
+        ));
+        let p3 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Im1" => rgb_300_id },
+            },
+            "Contents" => c3,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into(), p3.into()],
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let classes = inspect_print_scan_pages_from_bytes(&pdf_bytes, None);
+        assert_eq!(classes.len(), 3);
+
+        // Page 1: Digital/hybrid page
+        assert_eq!(classes[0].kind, PrintScanPageKind::Monochrome1bit);
+        assert!(classes[0].has_visible_vector_overlay);
+        assert!(classes[0].visible_text_ops >= 1);
+        assert!(
+            classes[0].visible_text_chars >= 40,
+            "expected >= 40 visible chars, got {}",
+            classes[0].visible_text_chars
+        );
+        assert_eq!(classes[0].vector_paint_ops, 1);
+
+        // Page 2: Bates-stamped scan keeps strict has_visible_vector_overlay for Print Studio
+        assert_eq!(classes[1].kind, PrintScanPageKind::CleanableScan);
+        assert!(classes[1].has_visible_vector_overlay);
+        assert_eq!(classes[1].visible_text_ops, 1);
+        assert_eq!(classes[1].visible_text_chars, 11);
+        assert_eq!(classes[1].vector_paint_ops, 0);
+
+        // Page 3: Benign scanner artifacts produce zero vector/text overlay counts
+        assert_eq!(classes[2].kind, PrintScanPageKind::CleanableScan);
+        assert!(!classes[2].has_visible_vector_overlay);
+        assert!(!classes[2].has_invisible_ocr_text);
+        assert_eq!(classes[2].vector_paint_ops, 0);
+        assert_eq!(classes[2].visible_text_ops, 0);
+        assert_eq!(classes[2].visible_text_chars, 0);
+
+        // Verify camelCase JSON serialization keys
+        let json = serde_json::to_value(&classes[1]).unwrap();
+        assert_eq!(json.get("visibleTextOps"), Some(&serde_json::Value::from(1)));
+        assert_eq!(json.get("visibleTextChars"), Some(&serde_json::Value::from(11)));
+        assert_eq!(json.get("vectorPaintOps"), Some(&serde_json::Value::from(0)));
     }
 }
