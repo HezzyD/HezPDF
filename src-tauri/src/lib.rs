@@ -10,6 +10,7 @@ mod desktop_render;
 mod desktop_structural;
 mod pdfium_worker;
 mod tab_detach_ghost;
+mod update_splash;
 
 pub use desktop_render::{
     DesktopDocOutlineAndLabelsResult, DesktopFastOpenPdfInfo, DesktopPageTextResult,
@@ -21,8 +22,9 @@ pub use pdfium_worker::run_pdfium_worker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
     WebviewWindow, WebviewWindowBuilder,
@@ -301,6 +303,214 @@ pub struct ClosedWindowSnapshot {
     pub files: Vec<IncomingNewWindowFile>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExitUpdatePhase {
+    Idle,
+    Checking,
+    Downloading { version: Option<String> },
+    Installing { version: Option<String> },
+}
+
+impl Default for ExitUpdatePhase {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExitUpdateState {
+    pub phase: ExitUpdatePhase,
+    pub reopen_requested: bool,
+    pub queued_paths: Vec<String>,
+}
+
+const PENDING_UPDATE_OPEN_FILE_NAME: &str = "pending-update-open.json";
+const PENDING_UPDATE_OPEN_MAX_AGE_MS: u64 = 120_000;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PendingUpdateOpenFile {
+    timestamp_ms: u64,
+    paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitUpdateWakeResult {
+    pub reopen_requested: bool,
+    pub paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareExitUpdateInstallResult {
+    pub should_restart: bool,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn append_deduped_paths(target: &mut Vec<String>, incoming: Vec<String>) {
+    let mut seen: HashSet<String> = target
+        .iter()
+        .filter_map(|p| normalize_tracked_path(p))
+        .collect();
+    for path in incoming {
+        if let Some(norm) = normalize_tracked_path(&path) {
+            if seen.insert(norm) {
+                target.push(path);
+            }
+        }
+    }
+}
+
+fn normalize_update_version(version: Option<String>) -> Option<String> {
+    version.and_then(|raw| {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed)
+            .trim();
+        if stripped.is_empty() {
+            None
+        } else {
+            Some(stripped.to_string())
+        }
+    })
+}
+
+fn parse_exit_update_phase(phase: &str, version: Option<String>) -> Result<ExitUpdatePhase, String> {
+    let normalized = phase.trim().to_ascii_lowercase();
+    let ver = normalize_update_version(version);
+    match normalized.as_str() {
+        "idle" => Ok(ExitUpdatePhase::Idle),
+        "checking" => Ok(ExitUpdatePhase::Checking),
+        "downloading" => Ok(ExitUpdatePhase::Downloading { version: ver }),
+        "installing" => Ok(ExitUpdatePhase::Installing { version: ver }),
+        other => Err(format!("Unknown exit update phase: {other}")),
+    }
+}
+
+fn splash_copy_for_exit_update(phase: &ExitUpdatePhase, has_paths: bool) -> (String, String) {
+    match phase {
+        ExitUpdatePhase::Checking => (
+            "Checking for updates...".to_string(),
+            if has_paths {
+                "Opening your PDF when done..."
+            } else {
+                "HezPDF will open automatically..."
+            }
+            .to_string(),
+        ),
+        ExitUpdatePhase::Downloading { version } => (
+            if let Some(v) = version {
+                format!("Updating HezPDF to v{v}...")
+            } else {
+                "Updating HezPDF...".to_string()
+            },
+            if has_paths {
+                "Your PDF will open automatically..."
+            } else {
+                "HezPDF will open automatically..."
+            }
+            .to_string(),
+        ),
+        ExitUpdatePhase::Installing { version } => (
+            if let Some(v) = version {
+                format!("Installing update v{v}...")
+            } else {
+                "Installing update...".to_string()
+            },
+            if has_paths {
+                "Opening your PDF when done..."
+            } else {
+                "HezPDF will open automatically..."
+            }
+            .to_string(),
+        ),
+        ExitUpdatePhase::Idle => (String::new(), String::new()),
+    }
+}
+
+fn pending_update_open_file_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(PENDING_UPDATE_OPEN_FILE_NAME))
+}
+
+fn write_pending_update_open_file_to_path(
+    file_path: &std::path::Path,
+    paths: &[String],
+    timestamp_ms: u64,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(parent) = file_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = PendingUpdateOpenFile {
+        timestamp_ms,
+        paths: paths.to_vec(),
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = std::fs::write(file_path, json);
+    }
+}
+
+fn write_pending_update_open_file(app: &tauri::AppHandle, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(file_path) = pending_update_open_file_path(app) {
+        write_pending_update_open_file_to_path(&file_path, paths, now_epoch_ms());
+    }
+}
+
+fn consume_pending_update_open_file_at_path(
+    file_path: &std::path::Path,
+    now_ms: u64,
+) -> Vec<String> {
+    if !file_path.is_file() {
+        return Vec::new();
+    }
+    let content = std::fs::read_to_string(file_path).ok();
+    // Always remove immediately so malformed or stale files never linger.
+    let _ = std::fs::remove_file(file_path);
+
+    let Some(raw) = content else {
+        return Vec::new();
+    };
+    let Ok(record) = serde_json::from_str::<PendingUpdateOpenFile>(&raw) else {
+        return Vec::new();
+    };
+    if now_ms.saturating_sub(record.timestamp_ms) > PENDING_UPDATE_OPEN_MAX_AGE_MS {
+        return Vec::new();
+    }
+
+    let valid: Vec<String> = record
+        .paths
+        .into_iter()
+        .filter(|p| is_supported_pdf_path(std::path::Path::new(p)))
+        .collect();
+    let mut deduped = Vec::new();
+    append_deduped_paths(&mut deduped, valid);
+    deduped
+}
+
+fn consume_pending_update_open_file(app: &tauri::AppHandle) -> Vec<String> {
+    match pending_update_open_file_path(app) {
+        Some(file_path) => consume_pending_update_open_file_at_path(&file_path, now_epoch_ms()),
+        None => Vec::new(),
+    }
+}
+
 pub struct DesktopAppState {
     pub next_window_id: AtomicUsize,
     pub unsaved_windows: Mutex<HashSet<String>>,
@@ -308,6 +518,8 @@ pub struct DesktopAppState {
     pub last_focused_window: Mutex<Option<String>>,
     pub open_files_by_window: Mutex<HashMap<String, Vec<String>>>,
     pub closed_windows: Mutex<Vec<ClosedWindowSnapshot>>,
+    pub temp_dirs_cleaned: AtomicBool,
+    pub exit_update: Mutex<ExitUpdateState>,
 }
 
 impl Default for DesktopAppState {
@@ -319,6 +531,8 @@ impl Default for DesktopAppState {
             last_focused_window: Mutex::new(None),
             open_files_by_window: Mutex::new(HashMap::new()),
             closed_windows: Mutex::new(Vec::new()),
+            temp_dirs_cleaned: AtomicBool::new(false),
+            exit_update: Mutex::new(ExitUpdateState::default()),
         }
     }
 }
@@ -390,7 +604,7 @@ fn cleanup_window_state(app: &tauri::AppHandle, label: &str) {
     }
 
     let is_last_remaining = app.webview_windows().keys().all(|k| k == label);
-    if is_last_remaining {
+    if is_last_remaining && !state.temp_dirs_cleaned.swap(true, Ordering::AcqRel) {
         desktop_email::clear_temp_email_dir_internal();
         clear_temp_transfer_dir_internal();
         desktop_render::clear_temp_render_dir_internal();
@@ -795,6 +1009,7 @@ fn spawn_hezpdf_window_with_placement(
         }
     }
 
+    state.temp_dirs_cleaned.store(false, Ordering::Release);
     attach_close_guard(&window);
     let _ = window.show();
 
@@ -965,10 +1180,126 @@ fn desktop_set_has_unsaved_changes(
 }
 
 #[tauri::command]
+fn desktop_hide_window(window: WebviewWindow) {
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn desktop_set_exit_update_phase(
+    state: State<'_, DesktopAppState>,
+    phase: String,
+    version: Option<String>,
+) -> Result<(), String> {
+    let new_phase = parse_exit_update_phase(&phase, version)?;
+    let (reopen_requested, has_paths) = {
+        let mut guard = state
+            .exit_update
+            .lock()
+            .map_err(|_| "Failed to lock exit_update state".to_string())?;
+        guard.phase = new_phase.clone();
+        (guard.reopen_requested, !guard.queued_paths.is_empty())
+    };
+
+    if new_phase == ExitUpdatePhase::Idle {
+        update_splash::hide();
+    } else if reopen_requested
+        && matches!(
+            new_phase,
+            ExitUpdatePhase::Checking
+                | ExitUpdatePhase::Downloading { .. }
+                | ExitUpdatePhase::Installing { .. }
+        )
+    {
+        let (title, subtitle) = splash_copy_for_exit_update(&new_phase, has_paths);
+        update_splash::show_or_update(&title, &subtitle);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_consume_exit_update_wake(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+) -> ExitUpdateWakeResult {
+    update_splash::hide();
+    let (reopen_requested, paths) = match state.exit_update.lock() {
+        Ok(mut guard) => {
+            guard.phase = ExitUpdatePhase::Idle;
+            let reopen = std::mem::take(&mut guard.reopen_requested);
+            let queued = std::mem::take(&mut guard.queued_paths);
+            (reopen, queued)
+        }
+        Err(_) => (false, Vec::new()),
+    };
+
+    if reopen_requested {
+        let target_window = app
+            .get_webview_window("main")
+            .or_else(|| app.webview_windows().into_values().next());
+        if let Some(window) = target_window {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+            if !paths.is_empty() {
+                queue_and_notify_window(&app, window.label(), paths.clone(), false, "os", None);
+            }
+        }
+    }
+
+    ExitUpdateWakeResult {
+        reopen_requested,
+        paths,
+    }
+}
+
+#[tauri::command]
+fn desktop_prepare_exit_update_install(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopAppState>,
+) -> PrepareExitUpdateInstallResult {
+    let (reopen_requested, queued_paths) = match state.exit_update.lock() {
+        Ok(mut guard) => {
+            let version = match &guard.phase {
+                ExitUpdatePhase::Downloading { version }
+                | ExitUpdatePhase::Installing { version } => version.clone(),
+                _ => None,
+            };
+            guard.phase = ExitUpdatePhase::Installing { version };
+            (guard.reopen_requested, guard.queued_paths.clone())
+        }
+        Err(_) => (false, Vec::new()),
+    };
+
+    if reopen_requested {
+        if !queued_paths.is_empty() {
+            write_pending_update_open_file(&app, &queued_paths);
+        }
+        let subtitle = if queued_paths.is_empty() {
+            "HezPDF will open automatically..."
+        } else {
+            "Opening your PDF when done..."
+        };
+        update_splash::show_or_update("Installing update...", subtitle);
+        PrepareExitUpdateInstallResult {
+            should_restart: true,
+        }
+    } else {
+        PrepareExitUpdateInstallResult {
+            should_restart: false,
+        }
+    }
+}
+
+#[tauri::command]
 fn desktop_force_close(window: WebviewWindow) -> Result<(), String> {
     let label = window.label().to_string();
-    cleanup_window_state(window.app_handle(), &label);
-    window.destroy().map_err(|e| e.to_string())
+    let app = window.app_handle().clone();
+    update_splash::hide();
+    let _ = window.hide();
+    let destroy_res = window.destroy().map_err(|e| e.to_string());
+    cleanup_window_state(&app, &label);
+    destroy_res
 }
 
 #[tauri::command]
@@ -3022,6 +3353,11 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     onPrintProgress,
     setHasUnsavedChanges,
     setWindowCloseDisabled,
+    hideWindow: () => tauriInvoke('desktop_hide_window'),
+    setExitUpdatePhase: (phase, version) =>
+      tauriInvoke('desktop_set_exit_update_phase', { phase, version: version ?? null }),
+    consumeExitUpdateWake: () => tauriInvoke('desktop_consume_exit_update_wake'),
+    prepareExitUpdateInstall: () => tauriInvoke('desktop_prepare_exit_update_install'),
     forceCloseWindow,
     onCloseRequested,
     openNewBlankWindow,
@@ -3251,6 +3587,35 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let intercepted = {
+                let state = app.state::<DesktopAppState>();
+                let lock_res = state.exit_update.lock();
+                if let Ok(mut guard) = lock_res {
+                    if guard.phase != ExitUpdatePhase::Idle {
+                        let incoming_paths = extract_pdf_paths_from_args(&argv);
+                        guard.reopen_requested = true;
+                        append_deduped_paths(&mut guard.queued_paths, incoming_paths);
+                        Some((guard.phase.clone(), guard.queued_paths.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some((phase_snapshot, paths_snapshot)) = intercepted {
+                if matches!(phase_snapshot, ExitUpdatePhase::Installing { .. })
+                    && !paths_snapshot.is_empty()
+                {
+                    write_pending_update_open_file(app, &paths_snapshot);
+                }
+                let (title, subtitle) =
+                    splash_copy_for_exit_update(&phase_snapshot, !paths_snapshot.is_empty());
+                update_splash::show_or_update(&title, &subtitle);
+                return;
+            }
+
             let paths = extract_pdf_paths_from_args(&argv);
             let last_focused = app
                 .state::<DesktopAppState>()
@@ -3290,6 +3655,10 @@ pub fn run() {
             app_start_dragging,
             get_clipboard_sequence_number,
             desktop_set_has_unsaved_changes,
+            desktop_hide_window,
+            desktop_set_exit_update_phase,
+            desktop_consume_exit_update_wake,
+            desktop_prepare_exit_update_install,
             desktop_force_close,
             desktop_report_open_files,
             desktop_prompt_native_close_fallback,
@@ -3420,7 +3789,9 @@ pub fn run() {
                 }
 
                 let args: Vec<String> = std::env::args().collect();
-                let startup_paths = extract_pdf_paths_from_args(&args);
+                let mut startup_paths = extract_pdf_paths_from_args(&args);
+                let handoff_paths = consume_pending_update_open_file(app.handle());
+                append_deduped_paths(&mut startup_paths, handoff_paths);
                 if !startup_paths.is_empty() {
                     queue_and_notify_window(
                         app.handle(),
@@ -3440,4 +3811,150 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hezpdf_lib_test_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn append_deduped_paths_preserves_order_and_dedupes() {
+        let mut target = vec![r"C:\Docs\Alpha.pdf".to_string()];
+        append_deduped_paths(
+            &mut target,
+            vec![
+                #[cfg(target_os = "windows")]
+                r"c:\docs\alpha.pdf".to_string(),
+                #[cfg(not(target_os = "windows"))]
+                r"C:\Docs\Alpha.pdf".to_string(),
+                r"C:\Docs\Beta.hez".to_string(),
+                r"C:\Docs\Beta.hez".to_string(),
+            ],
+        );
+        assert_eq!(
+            target,
+            vec![
+                r"C:\Docs\Alpha.pdf".to_string(),
+                r"C:\Docs\Beta.hez".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_exit_update_phase_and_splash_copy() {
+        assert_eq!(parse_exit_update_phase("idle", None).unwrap(), ExitUpdatePhase::Idle);
+        assert_eq!(
+            parse_exit_update_phase("Checking", None).unwrap(),
+            ExitUpdatePhase::Checking
+        );
+        assert_eq!(
+            parse_exit_update_phase("downloading", Some(" v1.8.0 ".to_string())).unwrap(),
+            ExitUpdatePhase::Downloading {
+                version: Some("1.8.0".to_string())
+            }
+        );
+        assert_eq!(
+            parse_exit_update_phase("INSTALLING", Some("   ".to_string())).unwrap(),
+            ExitUpdatePhase::Installing { version: None }
+        );
+        assert!(parse_exit_update_phase("unknown", None).is_err());
+
+        let (dl_title, dl_sub) = splash_copy_for_exit_update(
+            &ExitUpdatePhase::Downloading {
+                version: Some("1.8.0".to_string()),
+            },
+            true,
+        );
+        assert_eq!(dl_title, "Updating HezPDF to v1.8.0...");
+        assert_eq!(dl_sub, "Your PDF will open automatically...");
+
+        let (chk_title, chk_sub) = splash_copy_for_exit_update(&ExitUpdatePhase::Checking, false);
+        assert_eq!(chk_title, "Checking for updates...");
+        assert_eq!(chk_sub, "HezPDF will open automatically...");
+
+        let (inst_title, inst_sub) = splash_copy_for_exit_update(
+            &ExitUpdatePhase::Installing {
+                version: Some("1.8.0".to_string()),
+            },
+            true,
+        );
+        assert_eq!(inst_title, "Installing update v1.8.0...");
+        assert_eq!(inst_sub, "Opening your PDF when done...");
+    }
+
+    #[test]
+    fn pending_update_open_file_filters_and_removes() {
+        let dir = unique_temp_dir("fresh");
+        let pdf_path = dir.join("sample.pdf");
+        let hez_path = dir.join("project.hez");
+        let txt_path = dir.join("notes.txt");
+        let missing_pdf = dir.join("missing.pdf");
+        std::fs::write(&pdf_path, b"stub").unwrap();
+        std::fs::write(&hez_path, b"stub").unwrap();
+        std::fs::write(&txt_path, b"stub").unwrap();
+
+        let handoff = dir.join(PENDING_UPDATE_OPEN_FILE_NAME);
+        let paths = vec![
+            pdf_path.to_string_lossy().into_owned(),
+            pdf_path.to_string_lossy().into_owned(),
+            hez_path.to_string_lossy().into_owned(),
+            txt_path.to_string_lossy().into_owned(),
+            missing_pdf.to_string_lossy().into_owned(),
+        ];
+
+        write_pending_update_open_file_to_path(&handoff, &paths, 1_000_000);
+        assert!(handoff.is_file());
+
+        let result = consume_pending_update_open_file_at_path(&handoff, 1_000_500);
+        assert!(!handoff.exists());
+        assert_eq!(
+            result,
+            vec![
+                pdf_path.to_string_lossy().into_owned(),
+                hez_path.to_string_lossy().into_owned()
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_update_open_file_discards_stale_and_malformed() {
+        let dir = unique_temp_dir("stale");
+        let pdf_path = dir.join("sample.pdf");
+        std::fs::write(&pdf_path, b"stub").unwrap();
+        let handoff = dir.join(PENDING_UPDATE_OPEN_FILE_NAME);
+
+        write_pending_update_open_file_to_path(
+            &handoff,
+            &[pdf_path.to_string_lossy().into_owned()],
+            1_000_000,
+        );
+        let stale = consume_pending_update_open_file_at_path(
+            &handoff,
+            1_000_000 + PENDING_UPDATE_OPEN_MAX_AGE_MS + 1,
+        );
+        assert!(!handoff.exists());
+        assert!(stale.is_empty());
+
+        std::fs::write(&handoff, "{not valid json").unwrap();
+        let malformed = consume_pending_update_open_file_at_path(&handoff, 2_000_000);
+        assert!(!handoff.exists());
+        assert!(malformed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
