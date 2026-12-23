@@ -3768,13 +3768,32 @@ export default function App() {
       } catch {
         // ignore storage errors
       }
+      const desktop = getDesktopBridge();
+      const canReopenFromDisk = Boolean(desktop?.openPdfDiskFast || desktop?.readPdfFile);
       for (const tab of persistableTabs) {
         if (tab.pdfBytes) {
-          await savePersistedTabBinaryRaw(
-            tab.id,
-            tab.originalRawPdfBytes || tab.pdfBytes,
-            tab.pdfBytes
+          const hasDiskPath = Boolean(tab.filePath && tab.filePath.trim());
+          const isTabDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
+          const baseline = cleanBaselineByTabRef.current[tab.id];
+          const bytesMatchCleanBaseline = Boolean(
+            baseline && baseline.pdfBytes && baseline.pdfBytes === tab.pdfBytes
           );
+          const hasUnsavedRustEdits =
+            rustDocAheadByTabRef.current.has(tab.id) ||
+            rustStructuralDirtySinceSaveRef.current.has(tab.id);
+          const skipRedundantBlobRewrite =
+            canReopenFromDisk &&
+            hasDiskPath &&
+            !isTabDirty &&
+            !hasUnsavedRustEdits &&
+            bytesMatchCleanBaseline;
+          if (!skipRedundantBlobRewrite) {
+            await savePersistedTabBinaryRaw(
+              tab.id,
+              tab.originalRawPdfBytes || tab.pdfBytes,
+              tab.pdfBytes
+            );
+          }
         }
         await savePersistedTabStateRaw(extractTabStateForStorage(tab));
       }
@@ -4607,26 +4626,49 @@ export default function App() {
     []
   );
 
-  const finalizeDesktopWindowClose = async (hintIsLastWindow?: boolean) => {
-    try {
-      const openSnapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
-      if (openSnapshotTabs.length > 0) {
-        await recordClosedDesktopWindowSnapshot(openSnapshotTabs);
+  const isClosingWindowRef = useRef(false);
+
+  const finalizeDesktopWindowClose = async (
+    hintIsLastWindow?: boolean,
+    alreadyHidden?: boolean
+  ) => {
+    isClosingWindowRef.current = true;
+    const isTauri = isTauriRuntime();
+    let lastWindow = Boolean(hintIsLastWindow);
+    if (isTauri) {
+      try {
+        lastWindow = await isLastTauriWindow(hintIsLastWindow);
+      } catch {
+        lastWindow = Boolean(hintIsLastWindow);
       }
-    } catch {
-      // Never block window closing if recording closed window fails
     }
+
+    // Skip in-memory closed-window snapshot on last-window exit (discarded immediately on process exit)
+    if (!lastWindow && !hintIsLastWindow) {
+      try {
+        const openSnapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
+        if (openSnapshotTabs.length > 0) {
+          await recordClosedDesktopWindowSnapshot(openSnapshotTabs);
+        }
+      } catch {
+        // Never block window closing if recording closed window fails
+      }
+    }
+
     try {
-      if (isTauriRuntime()) {
-        const lastWindow = await isLastTauriWindow(hintIsLastWindow);
+      if (isTauri) {
         const hasStagedUpdate = getAppUpdateState().status === 'ready';
         const autoUpdateOnExit = generalSettingsRef.current.autoInstallUpdatesSilently !== false;
         if (lastWindow && (hasStagedUpdate || autoUpdateOnExit)) {
-          await hideCurrentTauriWindow();
-          if (hasStagedUpdate) {
-            await installStagedUpdateOnExit();
-          } else if (autoUpdateOnExit) {
-            await checkAndInstallUpdateOnExit();
+          if (!alreadyHidden) {
+            await hideCurrentTauriWindow();
+          }
+          const exitResult = hasStagedUpdate
+            ? await installStagedUpdateOnExit()
+            : await checkAndInstallUpdateOnExit();
+          if (exitResult.abortedForReopen) {
+            isClosingWindowRef.current = false;
+            return;
           }
         }
       }
@@ -4640,21 +4682,23 @@ export default function App() {
     () => {}
   );
   handleWindowCloseRequestedRef.current = (info?: { isLastWindow?: boolean }) => {
-    if (isPrintModalVisibleOnActiveTabRef.current) {
+    if (isPrintModalVisibleOnActiveTabRef.current || isClosingWindowRef.current) {
       return;
     }
     void (async () => {
       const isLastWindow = Boolean(info?.isLastWindow);
       const snapshotTabs = buildActiveTabSnapshot(docTabsRef.current);
 
-      // Case 1: Closing the last window with "Restore open tabs on startup" ON -> silently save session and close
+      // Case 1: Closing the last window with "Restore open tabs on startup" ON -> hide immediately, save session, and close
       if (isLastWindow && generalSettingsRef.current.restoreTabsOnStartup) {
+        isClosingWindowRef.current = true;
+        await hideCurrentTauriWindow();
         try {
           await flushWindowSessionForNextStartup(snapshotTabs, activeDocTabIdRef.current);
         } catch (err) {
           console.error('Failed to flush last-window session before close:', err);
         }
-        await finalizeDesktopWindowClose(isLastWindow);
+        await finalizeDesktopWindowClose(isLastWindow, true);
         return;
       }
 
@@ -4664,6 +4708,12 @@ export default function App() {
         ? snapshotTabs.filter((t) => Boolean(dirtyTabIdsRef.current[t.id]) && isTabDocumentBacked(t))
         : [];
       if (dirtyTabs.length === 0) {
+        isClosingWindowRef.current = true;
+        let didHideWindow = false;
+        if (isLastWindow) {
+          await hideCurrentTauriWindow();
+          didHideWindow = true;
+        }
         if (isLastWindow && !generalSettingsRef.current.restoreTabsOnStartup) {
           try {
             await clearPersistedSessionForBlankStartup();
@@ -4671,7 +4721,7 @@ export default function App() {
             console.error('Failed to clear persisted session before close:', err);
           }
         }
-        await finalizeDesktopWindowClose(isLastWindow);
+        await finalizeDesktopWindowClose(isLastWindow, didHideWindow);
         return;
       }
 
