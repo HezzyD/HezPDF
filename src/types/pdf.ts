@@ -1482,6 +1482,9 @@ export interface PrintScanPageClass {
   hasInvisibleOcrText?: boolean;
   hasInteractiveAnnots?: boolean;
   maxScanDpi?: number;
+  visibleTextOps?: number;
+  visibleTextChars?: number;
+  vectorPaintOps?: number;
 }
 
 export interface PrintSettings {
