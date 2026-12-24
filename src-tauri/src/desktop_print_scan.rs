@@ -17,7 +17,9 @@ use tauri::{Manager, State};
 pub const LARGE_FORMAT_LONG_PT: f32 = 17.5 * 72.0; // 1260.0 pt
 pub const LARGE_FORMAT_SHORT_PT: f32 = 11.5 * 72.0; // 828.0 pt
 pub const SCAN_MIN_COVERAGE_RATIO: f64 = 0.45;
-pub const SCAN_MIN_PIXEL_SIDE: u32 = 800;
+pub const SCAN_MIN_SCALED_COVERAGE_RATIO: f64 = 0.25;
+pub const SCAN_MIN_SCALED_PIXEL_SIDE: u32 = 600;
+pub const SCAN_MIN_PIXEL_SIDE: u32 = 450;
 pub const MAX_OPTION_B_STANDARD_PAGES: usize = 15;
 pub const MAX_OPTION_B_BLUEPRINT_PAGES: usize = 3;
 pub const MAX_OPTION_B_SCAN_PIXELS: u64 = 100_000_000;
@@ -429,6 +431,37 @@ fn parse_supported_channels(doc: &Document, dict: &Dictionary) -> Option<usize> 
     }
 }
 
+fn is_cleanable_option_a_colorspace(doc: &Document, dict: &Dictionary) -> bool {
+    let Ok(cs_obj) = dict.get(b"ColorSpace") else {
+        return parse_scan_filter(doc, dict) == ScanImageFilterKind::Jpx;
+    };
+    let Some(resolved) = resolve_object(doc, cs_obj) else {
+        return false;
+    };
+    match resolved {
+        Object::Name(n) => matches!(
+            n.as_slice(),
+            b"DeviceRGB" | b"DeviceGray" | b"DeviceCMYK"
+        ),
+        Object::Array(arr) => {
+            let Some(first_name) = arr
+                .first()
+                .and_then(|o| resolve_object(doc, o))
+                .and_then(|o| o.as_name().ok())
+            else {
+                return false;
+            };
+            match first_name {
+                b"DeviceRGB" | b"CalRGB" | b"DeviceGray" | b"CalGray" | b"DeviceCMYK"
+                | b"Lab" | b"Indexed" | b"Separation" | b"DeviceN" => true,
+                b"ICCBased" => matches!(get_icc_components(doc, cs_obj), Some(1 | 3 | 4)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn operand_non_whitespace_char_count(obj: &Object) -> u32 {
     match obj {
         Object::String(bytes, _) => {
@@ -599,6 +632,8 @@ struct PageScanAcc {
     mono1bit_area: f64,
     max_scan_pixels: u64,
     max_scan_dpi: f32,
+    max_scan_side: u32,
+    cleanable_image_draws: u32,
     all_cleanable_xobj_supported: bool,
     has_inline_image: bool,
     visible_text_ops: u32,
@@ -1015,15 +1050,21 @@ fn walk_content_for_scan_class(
                             continue;
                         }
 
-                        if bpc != 8 {
+                        let opt_b_channels = if bpc == 8 {
+                            parse_supported_channels(doc, &stream.dict)
+                        } else {
+                            None
+                        };
+                        let is_cleanable_non_1bit = opt_b_channels.is_some()
+                            || (matches!(bpc, 2 | 4 | 8 | 16)
+                                && is_cleanable_option_a_colorspace(doc, &stream.dict));
+                        if !is_cleanable_non_1bit {
                             continue;
                         }
 
-                        let Some(channels) = parse_supported_channels(doc, &stream.dict) else {
-                            continue;
-                        };
-
                         acc.cleanable_area += area;
+                        acc.cleanable_image_draws = acc.cleanable_image_draws.saturating_add(1);
+                        acc.max_scan_side = acc.max_scan_side.max(eff_px_w.max(eff_px_h));
                         let pixels = (px_w as u64).saturating_mul(px_h as u64);
                         if pixels > acc.max_scan_pixels {
                             acc.max_scan_pixels = pixels;
@@ -1032,25 +1073,29 @@ fn walk_content_for_scan_class(
                             acc.max_scan_dpi = eff_dpi;
                         }
 
-                        let xobj_ok = matches!(
-                            filter,
-                            ScanImageFilterKind::Dct
-                                | ScanImageFilterKind::Flate
-                                | ScanImageFilterKind::Raw
-                        ) && !stream.dict.has(b"Decode")
-                            && !stream.dict.has(b"SMask")
-                            && !stream.dict.has(b"Mask")
-                            && (filter != ScanImageFilterKind::Flate
-                                || parse_flate_decode_parms(
-                                    doc,
-                                    &stream.dict,
-                                    channels,
-                                    px_w as usize,
-                                )
-                                .is_some());
+                        let xobj_ok = if let Some(channels) = opt_b_channels {
+                            matches!(
+                                filter,
+                                ScanImageFilterKind::Dct
+                                    | ScanImageFilterKind::Flate
+                                    | ScanImageFilterKind::Raw
+                            ) && !stream.dict.has(b"Decode")
+                                && !stream.dict.has(b"SMask")
+                                && !stream.dict.has(b"Mask")
+                                && (filter != ScanImageFilterKind::Flate
+                                    || parse_flate_decode_parms(
+                                        doc,
+                                        &stream.dict,
+                                        channels,
+                                        px_w as usize,
+                                    )
+                                    .is_some())
+                        } else {
+                            false
+                        };
 
                         acc.all_cleanable_xobj_supported &= xobj_ok;
-                        if acc.seen_cleanable_ids.insert(xobj_id) {
+                        if opt_b_channels.is_some() && acc.seen_cleanable_ids.insert(xobj_id) {
                             acc.cleanable_xobj_ids.push(xobj_id);
                         }
                     }
@@ -1080,6 +1125,8 @@ pub(crate) fn classify_lopdf_doc(
             mono1bit_area: 0.0,
             max_scan_pixels: 0,
             max_scan_dpi: 0.0,
+            max_scan_side: 0,
+            cleanable_image_draws: 0,
             all_cleanable_xobj_supported: true,
             has_inline_image: false,
             visible_text_ops: 0,
@@ -1113,19 +1160,28 @@ pub(crate) fn classify_lopdf_doc(
             || acc.non_trivial_vector_paint_ops > 0
             || has_printable_annots;
 
+        let cleanable_ratio = acc.cleanable_area / page_area;
+        let mono1bit_ratio = acc.mono1bit_area / page_area;
+        let has_large_vector_body =
+            acc.visible_text_chars >= 40 || acc.non_trivial_vector_paint_ops > 20;
+        let scaled_cleanable = cleanable_ratio >= SCAN_MIN_SCALED_COVERAGE_RATIO
+            && acc.max_scan_side >= SCAN_MIN_SCALED_PIXEL_SIDE
+            && !has_large_vector_body;
+        let single_xobj_supported = acc.cleanable_image_draws == 1
+            && acc.all_cleanable_xobj_supported
+            && !acc.has_inline_image
+            && !acc.cleanable_xobj_ids.is_empty();
+
         let (kind, xobject_cleanup_supported, max_scan_pixels, max_scan_dpi, kept_ids) =
-            if acc.cleanable_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
-                let supported = acc.all_cleanable_xobj_supported
-                    && !acc.has_inline_image
-                    && !acc.cleanable_xobj_ids.is_empty();
+            if cleanable_ratio >= SCAN_MIN_COVERAGE_RATIO || scaled_cleanable {
                 (
                     PrintScanPageKind::CleanableScan,
-                    supported,
+                    acc.mono1bit_area == 0.0 && single_xobj_supported,
                     acc.max_scan_pixels,
                     acc.max_scan_dpi,
                     acc.cleanable_xobj_ids,
                 )
-            } else if acc.mono1bit_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
+            } else if mono1bit_ratio >= SCAN_MIN_COVERAGE_RATIO {
                 (
                     PrintScanPageKind::Monochrome1bit,
                     false,
@@ -1137,10 +1193,7 @@ pub(crate) fn classify_lopdf_doc(
                 >= SCAN_MIN_COVERAGE_RATIO
             {
                 if acc.cleanable_area > 0.0 {
-                    let supported = acc.mono1bit_area == 0.0
-                        && acc.all_cleanable_xobj_supported
-                        && !acc.has_inline_image
-                        && !acc.cleanable_xobj_ids.is_empty();
+                    let supported = acc.mono1bit_area == 0.0 && single_xobj_supported;
                     let kept_ids = if supported {
                         acc.cleanable_xobj_ids
                     } else {
@@ -1212,6 +1265,7 @@ fn walk_pdfium_obj_for_scan(
     mono1bit_area: &mut f64,
     max_scan_pixels: &mut u64,
     max_scan_dpi: &mut f32,
+    max_scan_side: &mut u32,
     visible_text_ops: &mut u32,
     vector_paint_ops: &mut u32,
     has_overlay: &mut bool,
@@ -1240,6 +1294,7 @@ fn walk_pdfium_obj_for_scan(
                         mono1bit_area,
                         max_scan_pixels,
                         max_scan_dpi,
+                        max_scan_side,
                         visible_text_ops,
                         vector_paint_ops,
                         has_overlay,
@@ -1293,6 +1348,7 @@ fn walk_pdfium_obj_for_scan(
                 *mono1bit_area += area;
             } else {
                 *cleanable_area += area;
+                *max_scan_side = (*max_scan_side).max(px_w.max(px_h));
                 let pixels = (px_w as u64).saturating_mul(px_h as u64);
                 if pixels > *max_scan_pixels {
                     *max_scan_pixels = pixels;
@@ -1349,6 +1405,7 @@ fn inspect_via_pdfium_fallback(
         let mut mono1bit_area = 0.0;
         let mut max_scan_pixels = 0u64;
         let mut max_scan_dpi = 0.0f32;
+        let mut max_scan_side = 0u32;
         let mut visible_text_ops = 0u32;
         let mut vector_paint_ops = 0u32;
         let mut has_overlay = false;
@@ -1366,6 +1423,7 @@ fn inspect_via_pdfium_fallback(
                 &mut mono1bit_area,
                 &mut max_scan_pixels,
                 &mut max_scan_dpi,
+                &mut max_scan_side,
                 &mut visible_text_ops,
                 &mut vector_paint_ops,
                 &mut has_overlay,
@@ -1397,9 +1455,16 @@ fn inspect_via_pdfium_fallback(
 
         bindings.FPDF_ClosePage(page);
 
-        let kind = if cleanable_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
+        let cleanable_ratio = cleanable_area / page_area;
+        let mono1bit_ratio = mono1bit_area / page_area;
+        let has_large_vector_body = visible_text_chars >= 40 || vector_paint_ops > 20;
+        let scaled_cleanable = cleanable_ratio >= SCAN_MIN_SCALED_COVERAGE_RATIO
+            && max_scan_side >= SCAN_MIN_SCALED_PIXEL_SIDE
+            && !has_large_vector_body;
+
+        let kind = if cleanable_ratio >= SCAN_MIN_COVERAGE_RATIO || scaled_cleanable {
             PrintScanPageKind::CleanableScan
-        } else if mono1bit_area / page_area >= SCAN_MIN_COVERAGE_RATIO {
+        } else if mono1bit_ratio >= SCAN_MIN_COVERAGE_RATIO {
             PrintScanPageKind::Monochrome1bit
         } else if (cleanable_area + mono1bit_area) / page_area >= SCAN_MIN_COVERAGE_RATIO {
             if cleanable_area > 0.0 {
@@ -1596,7 +1661,7 @@ where
     let peak_g = bin_sum_g[chosen_bin] as f32 / peak_n;
     let peak_b = bin_sum_b[chosen_bin] as f32 / peak_n;
 
-    const CLUSTER_RADIUS_SQ: f32 = 42.0 * 42.0;
+    const CLUSTER_RADIUS_SQ: f32 = 56.0 * 56.0;
     let mut cluster_hist_r = [0u32; 256];
     let mut cluster_hist_g = [0u32; 256];
     let mut cluster_hist_b = [0u32; 256];
@@ -1644,8 +1709,9 @@ where
     let bg_chroma = bg_max - bg_min;
     let bg_sat = if bg_max > 0.0 { bg_chroma / bg_max } else { 0.0 };
 
-    // Photo guard
-    if cluster_ratio < 0.55 || bg_luma < 135.0 {
+    // Photo guard (tolerates dense shaded forms & mild uneven lighting on bright white paper)
+    let min_cluster_ratio = if bg_luma >= 180.0 { 0.42 } else { 0.55 };
+    if cluster_ratio < min_cluster_ratio || bg_luma < 135.0 {
         return None;
     }
 
@@ -1691,12 +1757,12 @@ where
         y += stride;
     }
 
-    let dark_core_p02 = if dark_count >= 10 {
-        histogram_percentile(&dark_hist, dark_count, 0.02) as f32
+    let dark_core_p08 = if dark_count >= 10 {
+        histogram_percentile(&dark_hist, dark_count, 0.08) as f32
     } else {
         40.0
     };
-    let bp = (dark_core_p02 + 20.0).clamp(50.0, 75.0);
+    let bp = (dark_core_p08 + 20.0).clamp(60.0, 85.0);
     let inv_span = 1.0 / (wp - bp).max(1.0);
 
     Some(TrueBlackParams {
@@ -1714,7 +1780,11 @@ fn transform_rgb_pixel(r: u8, g: u8, b: u8, p: &TrueBlackParams) -> (u8, u8, u8)
     let g1 = (g as f32 * p.gain_g).min(255.0);
     let b1 = (b as f32 * p.gain_b).min(255.0);
     let (luma, w_neutral, _) = compute_neutral_weight(r1, g1, b1);
-    let luma_out = ((luma - p.bp) * p.inv_span).clamp(0.0, 1.0) * 255.0;
+    let t = ((luma - p.bp) * p.inv_span).clamp(0.0, 1.0);
+    let t_dark = t.powf(1.75);
+    let w_toe = 1.0 - smoothstep(0.42, 0.72, t);
+    let t_out = t + (t_dark - t) * w_toe;
+    let luma_out = t_out * 255.0;
 
     if w_neutral >= 0.999 {
         let v = luma_out.round().clamp(0.0, 255.0) as u8;
@@ -3131,5 +3201,363 @@ mod tests {
         assert_eq!(json.get("visibleTextOps"), Some(&serde_json::Value::from(1)));
         assert_eq!(json.get("visibleTextChars"), Some(&serde_json::Value::from(11)));
         assert_eq!(json.get("vectorPaintOps"), Some(&serde_json::Value::from(0)));
+    }
+
+    #[test]
+    fn localized_mid_dark_toe_darkens_thin_lines_without_crushing_shading() {
+        let w = 100u32;
+        let h = 100u32;
+        let mut rgb = vec![255u8; (w * h * 3) as usize];
+
+        let set_px = |buf: &mut [u8], x: u32, y: u32, v: u8| {
+            let i = ((y * w + x) * 3) as usize;
+            buf[i] = v;
+            buf[i + 1] = v;
+            buf[i + 2] = v;
+        };
+
+        // Dark text core at luma 35 (enough pixels so p08 ~= 35 -> bp = 60)
+        for y in 15..25 {
+            for x in 15..55 {
+                set_px(&mut rgb, x, y, 35);
+            }
+        }
+        // Tiny dark barcode/block at luma 5 (< 8% of dark pixels; must not drag bp down)
+        for y in 15..18 {
+            for x in 60..66 {
+                set_px(&mut rgb, x, y, 5);
+            }
+        }
+        // Thin neutral gray lines (luma 100, 120, 140)
+        for x in 15..80 {
+            set_px(&mut rgb, x, 40, 100);
+            set_px(&mut rgb, x, 45, 120);
+            set_px(&mut rgb, x, 50, 140);
+        }
+        // #D9D9D9 table header fill (luma 217)
+        for y in 60..70 {
+            for x in 15..80 {
+                set_px(&mut rgb, x, y, 217);
+            }
+        }
+
+        assert!(apply_true_black_scan_pass_rgb(&mut rgb, w, h));
+
+        let px_at = |x: u32, y: u32| rgb[((y * w + x) * 3) as usize];
+        let out_100 = px_at(30, 40);
+        let out_120 = px_at(30, 45);
+        let out_140 = px_at(30, 50);
+        let out_217 = px_at(30, 65);
+
+        assert!(
+            out_100 <= 25,
+            "expected luma 100 thin line <= 25, got {out_100}"
+        );
+        assert!(
+            out_120 <= 45,
+            "expected luma 120 thin line <= 45, got {out_120}"
+        );
+        assert!(
+            out_140 <= 70,
+            "expected luma 140 thin line <= 70, got {out_140}"
+        );
+        assert!(
+            (out_217 as i32 - 217).abs() <= 3,
+            "expected #D9D9D9 (217) to stay within +-3, got {out_217}"
+        );
+    }
+
+    #[test]
+    fn photo_guard_tolerates_dense_white_form_and_skips_dark_photo() {
+        let w = 100u32;
+        let h = 100u32;
+
+        // Dense white-paper form (~48% white paper inside inner 86% crop, rest dark/shaded blocks)
+        let mut form = vec![248u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if y >= 10 && y < 48 {
+                    let i = ((y * w + x) * 3) as usize;
+                    form[i] = 175;
+                    form[i + 1] = 175;
+                    form[i + 2] = 175;
+                } else if y >= 48 && y < 56 {
+                    let i = ((y * w + x) * 3) as usize;
+                    form[i] = 40;
+                    form[i + 1] = 40;
+                    form[i + 2] = 40;
+                }
+            }
+        }
+        assert!(
+            apply_true_black_scan_pass_rgb(&mut form, w, h),
+            "dense white-paper form should pass photo guard"
+        );
+
+        // Dark-background photo (bg_luma < 135) must remain skipped
+        let mut dark_photo = vec![90u8; (w * h * 3) as usize];
+        for y in 20..40 {
+            for x in 20..40 {
+                let i = ((y * w + x) * 3) as usize;
+                dark_photo[i] = 20;
+                dark_photo[i + 1] = 25;
+                dark_photo[i + 2] = 30;
+            }
+        }
+        let orig = dark_photo.clone();
+        assert!(!apply_true_black_scan_pass_rgb(&mut dark_photo, w, h));
+        assert_eq!(dark_photo, orig);
+    }
+
+    #[test]
+    fn lopdf_classifier_handles_cmyk_4bit_indexed_tiled_and_scaled_scans() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+
+        let cmyk_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1200,
+                "Height" => 1500,
+                "ColorSpace" => "DeviceCMYK",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let gray4_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1200,
+                "Height" => 1500,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 4,
+                "Filter" => "FlateDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let indexed_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1200,
+                "Height" => 1500,
+                "ColorSpace" => vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Name(b"DeviceRGB".to_vec()),
+                    Object::Integer(15),
+                    Object::String(vec![0u8; 48], lopdf::StringFormat::Hexadecimal),
+                ],
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let tile_512_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 512,
+                "Height" => 512,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let scaled_rgb_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1200,
+                "Height" => 1500,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+        let small_logo_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 500,
+                "Height" => 500,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            vec![0u8; 16],
+        ));
+
+        // Page 1: Full-page DeviceCMYK 8-bit DCT scan
+        let c1 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => cmyk_img_id } },
+            "Contents" => c1,
+        });
+
+        // Page 2: Full-page DeviceGray 4-bit Flate scan
+        let c2 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => gray4_img_id } },
+            "Contents" => c2,
+        });
+
+        // Page 3: Full-page Indexed 8-bit scan
+        let c3 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q".to_vec(),
+        ));
+        let p3 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => indexed_img_id } },
+            "Contents" => c3,
+        });
+
+        // Page 4: Tiled 2x3 grid of 512x512 RGB JPEG tiles covering 100% of Letter page
+        let c4 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 306 0 0 264 0 0 cm /T Do Q \
+              q 306 0 0 264 306 0 cm /T Do Q \
+              q 306 0 0 264 0 264 cm /T Do Q \
+              q 306 0 0 264 306 264 cm /T Do Q \
+              q 306 0 0 264 0 528 cm /T Do Q \
+              q 306 0 0 264 306 528 cm /T Do Q"
+                .to_vec(),
+        ));
+        let p4 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "T" => tile_512_id } },
+            "Contents" => c4,
+        });
+
+        // Page 5: Scaled-down imposed scan (~30% coverage, 1200x1500 px + 8 bleed-mark lines, no vector body)
+        let c5 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 330 0 0 440 141 176 cm /Im1 Do Q \
+              130 176 m 141 176 l S 141 165 m 141 176 l S \
+              471 176 m 482 176 l S 471 165 m 471 176 l S \
+              130 616 m 141 616 l S 141 616 m 141 627 l S \
+              471 616 m 482 616 l S 471 616 m 471 627 l S"
+                .to_vec(),
+        ));
+        let p5 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => scaled_rgb_id } },
+            "Contents" => c5,
+        });
+
+        // Page 6: Digital vector page (>= 40 visible chars + 30% embedded photo)
+        let c6 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 330 0 0 440 141 176 cm /Im1 Do Q \
+              BT /F1 12 Tf 0 Tr 72 700 Td (This is a digital brochure page with plenty of native vector text content.) Tj ET"
+                .to_vec(),
+        ));
+        let p6 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+                "XObject" => dictionary! { "Im1" => scaled_rgb_id },
+            },
+            "Contents" => c6,
+        });
+
+        // Page 7: Small 500x500 logo covering < 10% of page
+        let c7 = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 180 0 0 180 72 580 cm /Logo Do Q".to_vec(),
+        ));
+        let p7 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Logo" => small_logo_id } },
+            "Contents" => c7,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![
+                    p1.into(),
+                    p2.into(),
+                    p3.into(),
+                    p4.into(),
+                    p5.into(),
+                    p6.into(),
+                    p7.into(),
+                ],
+                "Count" => 7,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let classes = inspect_print_scan_pages_from_bytes(&pdf_bytes, None);
+        assert_eq!(classes.len(), 7);
+
+        for i in 0..4 {
+            assert_eq!(
+                classes[i].kind,
+                PrintScanPageKind::CleanableScan,
+                "page {} should be CleanableScan",
+                i + 1
+            );
+            assert!(
+                !classes[i].xobject_cleanup_supported,
+                "page {} should force Option A (xobject_cleanup_supported = false)",
+                i + 1
+            );
+        }
+
+        assert_eq!(classes[4].kind, PrintScanPageKind::CleanableScan);
+        assert_eq!(classes[5].kind, PrintScanPageKind::Vector);
+        assert_eq!(classes[6].kind, PrintScanPageKind::Vector);
+
+        let routes = plan_true_black_routes(&classes, false, true, false);
+        for i in 0..4 {
+            assert_eq!(
+                routes[i],
+                TrueBlackPageRoute::OptionABgraDib,
+                "page {} should route to OptionABgraDib",
+                i + 1
+            );
+        }
     }
 }
