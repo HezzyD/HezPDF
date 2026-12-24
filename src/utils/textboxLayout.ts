@@ -7,6 +7,10 @@ import {
 } from '../types/pdf';
 import { getAnnotationRuns, splitRunsIntoLines } from './richText';
 import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
+import {
+  getTypewriterDescenderBufferPt,
+  getTypewriterTopTrimPt,
+} from './typewriterLayout';
 
 const PAGE_RIGHT_CLAMP_NORM = 0.996;
 const PAGE_LEFT_CLAMP_NORM = 0.004;
@@ -84,6 +88,30 @@ export function resolveTextboxEffectiveFontSizePt(
   return isSupOrSub
     ? Math.max(TEXTBOX_MIN_SUP_SUB_FONT_PT, base * TEXTBOX_SUP_SUB_SCALE)
     : base;
+}
+
+export function getTextboxTopTrimPt(style: AnnotationStyle): number {
+  const baseFontPt = resolveTextboxEffectiveFontSizePt(style.fontSize, style.textScript);
+  const lh = resolveTextboxLineHeight(style);
+  return getTypewriterTopTrimPt(
+    baseFontPt,
+    lh,
+    style.fontFamily,
+    style.fontWeight,
+    style.fontStyle
+  );
+}
+
+export function getTextboxDescenderBufferPt(style: AnnotationStyle): number {
+  const baseFontPt = resolveTextboxEffectiveFontSizePt(style.fontSize, style.textScript);
+  const lh = resolveTextboxLineHeight(style);
+  return getTypewriterDescenderBufferPt(
+    baseFontPt,
+    lh,
+    style.fontFamily,
+    style.fontWeight,
+    style.fontStyle
+  );
 }
 
 export interface TextboxBoxMetrics {
@@ -423,7 +451,7 @@ function measureUnwrappedContentWidthCanvas(
     maxLineW +
       indentPt +
       (borderPt + innerPadPt) * 2 +
-      0.5
+      0.35
   );
 }
 
@@ -452,8 +480,15 @@ function measureUnwrappedOuterWidthPt(
     ? inner.getBoundingClientRect().width
     : Math.max(0, host.getBoundingClientRect().width - borderPt * 2 - Math.max(0, innerPadPt) * 2);
 
-  // Adjust for any inline-block charScaleX > 100% since CSS transform doesn't push parent layout width
-  if (inner) {
+  // Only run per-span offsetWidth fallback when a span actually applies charScaleX !== 100
+  // (since CSS transform doesn't push parent layout width); otherwise keep exact subpixel inner width.
+  const hasScaledSpan = Boolean(
+    inner &&
+      Array.from(inner.querySelectorAll('span')).some((s) =>
+        Boolean((s as HTMLElement).style.transform)
+      )
+  );
+  if (inner && hasScaledSpan) {
     let maxLineScaledW = 0;
     for (const lineEl of Array.from(inner.children) as HTMLElement[]) {
       let lineW = 0;
@@ -472,7 +507,7 @@ function measureUnwrappedOuterWidthPt(
 
   return Math.max(
     TEXTBOX_MIN_SIZE_PT,
-    contentW + (borderPt + innerPadPt) * 2 + 0.5
+    contentW + (borderPt + innerPadPt) * 2 + 0.35
   );
 }
 
@@ -529,7 +564,8 @@ function measureWrappedOuterHeightPt(
   const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const spaceBeforePt = style.spaceBefore ?? 0;
   const spaceAfterPt = style.spaceAfter ?? 0;
-  const bottomBufferPt = 0.5;
+  const topTrimPt = getTextboxTopTrimPt(style);
+  const descenderPadPt = getTextboxDescenderBufferPt(style);
 
   const host = getSharedMeasureHost();
   if (!host) {
@@ -537,8 +573,9 @@ function measureWrappedOuterHeightPt(
     return Math.max(
       TEXTBOX_MIN_SIZE_PT,
       lineCount * (baseStrutPt * lh + spaceBeforePt + spaceAfterPt) +
-        (borderPt + innerPadPt) * 2 +
-        bottomBufferPt
+        descenderPadPt -
+        topTrimPt +
+        (borderPt + innerPadPt) * 2
     );
   }
 
@@ -556,7 +593,7 @@ function measureWrappedOuterHeightPt(
     : host.getBoundingClientRect().height - (borderPt + innerPadPt) * 2;
   return Math.max(
     TEXTBOX_MIN_SIZE_PT,
-    innerH + (borderPt + innerPadPt) * 2 + bottomBufferPt
+    innerH + descenderPadPt - topTrimPt + (borderPt + innerPadPt) * 2
   );
 }
 

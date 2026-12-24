@@ -22,7 +22,13 @@ import { loadImageElement } from './signatureCleanup';
 import { getAnnotationRuns } from './richText';
 import { computeFormFieldFontSizePt, resolveCanvasFontFamily, wrapTextToWidthPt } from './formFieldFit';
 import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayout';
-import { computeTextboxBoxMetrics, resolveRotatedBoxGeometry } from './textboxLayout';
+import {
+  computeTextboxBoxMetrics,
+  getTextboxDescenderBufferPt,
+  getTextboxTopTrimPt,
+  resolveRotatedBoxGeometry,
+  resolveTextboxEffectiveFontSizePt,
+} from './textboxLayout';
 import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
@@ -360,9 +366,15 @@ function drawTextLinesOnCanvas(
   if (!fullText) return;
 
   const isTypewriter = annot.type === 'typewriter';
-  const baseFsPt = customFontSizePt ?? (annot.style.fontSize || 12);
+  const isUnifiedBox = annot.type === 'textbox' || annot.type === 'callout';
+  const isTrimmedTextAnnot = isTypewriter || isUnifiedBox;
+  const baseFsPt =
+    customFontSizePt ??
+    (isUnifiedBox
+      ? resolveTextboxEffectiveFontSizePt(annot.style.fontSize, annot.style.textScript)
+      : annot.style.fontSize || 12);
   const fontSizePx = Math.max(2, baseFsPt * scale * fitScale);
-  const lineHeightRatio = Math.max(isTypewriter ? 0.8 : 0.85, annot.style.lineHeight ?? 1);
+  const lineHeightRatio = Math.max(isTrimmedTextAnnot ? 0.8 : 0.85, annot.style.lineHeight ?? 1);
   const lineStepPx = fontSizePx * lineHeightRatio;
   const availW = Math.max(4, widthPx - paddingPx * 2);
 
@@ -383,7 +395,7 @@ function drawTextLinesOnCanvas(
   ctx.font = `${fontStyle} ${fontWeight} ${fontSizePx}px ${fontFam}`;
   ctx.fillStyle = textColor;
   ctx.globalAlpha = Math.max(0, Math.min(1, textOpacity));
-  ctx.textBaseline = isTypewriter ? 'alphabetic' : 'top';
+  ctx.textBaseline = isTrimmedTextAnnot ? 'alphabetic' : 'top';
 
   const align = annot.style.textAlign || 'left';
   ctx.textAlign = align === 'center' ? 'center' : align === 'right' ? 'right' : 'left';
@@ -405,7 +417,7 @@ function drawTextLinesOnCanvas(
   const vAlign = annot.style.verticalAlign || 'top';
   const spaceBeforePx = isTypewriter ? (annot.style.spaceBefore ?? 0) * fitScale * scale : 0;
   const spaceAfterPx = isTypewriter ? (annot.style.spaceAfter ?? 0) * fitScale * scale : 0;
-  const twBaselineOffPt = isTypewriter
+  const baselineOffPt = isTrimmedTextAnnot
     ? getTypewriterBaselineOffsetPt(
         baseFsPt * fitScale,
         lineHeightRatio,
@@ -414,7 +426,7 @@ function drawTextLinesOnCanvas(
         fontStyle
       )
     : 0;
-  const twTopTrimPt = isTypewriter
+  const topTrimPt = isTypewriter
     ? getTypewriterTopTrimPt(
         baseFsPt,
         lineHeightRatio,
@@ -422,8 +434,10 @@ function drawTextLinesOnCanvas(
         fontWeight,
         fontStyle
       ) * fitScale
+    : isUnifiedBox
+    ? getTextboxTopTrimPt(annot.style)
     : 0;
-  const twDescenderPadPt = isTypewriter
+  const descenderPadPt = isTypewriter
     ? getTypewriterDescenderBufferPt(
         baseFsPt,
         lineHeightRatio,
@@ -431,12 +445,14 @@ function drawTextLinesOnCanvas(
         fontWeight,
         fontStyle
       ) * fitScale
+    : isUnifiedBox
+    ? getTextboxDescenderBufferPt(annot.style)
     : 0;
-  const totalTextH = isTypewriter
+  const totalTextH = isTrimmedTextAnnot
     ? Math.max(
         0,
         wrappedLines.length * (lineStepPx + spaceBeforePx + spaceAfterPx) +
-          (twDescenderPadPt - twTopTrimPt) * scale
+          (descenderPadPt - topTrimPt) * scale
       )
     : wrappedLines.length * lineStepPx;
   const innerH = Math.max(0, heightPx - vPadPx * 2);
@@ -450,10 +466,10 @@ function drawTextLinesOnCanvas(
 
   for (const line of wrappedLines) {
     if (!options?.noClip && curY > topPx + heightPx) break;
-    if (isTypewriter) {
+    if (isTrimmedTextAnnot) {
       curY += spaceBeforePx;
       if (line) {
-        ctx.fillText(line, drawX, curY + (twBaselineOffPt - twTopTrimPt) * scale);
+        ctx.fillText(line, drawX, curY + (baselineOffPt - topTrimPt) * scale);
       }
       curY += lineStepPx + spaceAfterPx;
     } else {

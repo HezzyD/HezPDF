@@ -109,6 +109,8 @@ import {
   TEXTBOX_MIN_SIZE_PT,
   computeTextboxBoxMetrics,
   getPdfRotationBasis,
+  getTextboxDescenderBufferPt,
+  getTextboxTopTrimPt,
   localBoxPointToPdf,
   normalizeAngleDeg,
   resolveRotatedBoxGeometry,
@@ -3409,7 +3411,9 @@ export async function applyFlattenedAnnotationsToDoc(
             }
           );
 
-          const totalBlockH = visualLines.reduce(
+          const tbTopTrimPt = getTextboxTopTrimPt(annot.style);
+          const tbDescenderPadPt = getTextboxDescenderBufferPt(annot.style);
+          const totalLinesH = visualLines.reduce(
             (acc, l) =>
               acc +
               (l.isParaStart ? spaceBeforePt : 0) +
@@ -3417,6 +3421,7 @@ export async function applyFlattenedAnnotationsToDoc(
               (l.isParaEnd ? spaceAfterPt : 0),
             0
           );
+          const totalBlockH = Math.max(0, totalLinesH + tbDescenderPadPt - tbTopTrimPt);
           const vShiftPt =
             vAlign === 'middle'
               ? Math.max(0, (innerH - totalBlockH) / 2)
@@ -3426,7 +3431,7 @@ export async function applyFlattenedAnnotationsToDoc(
 
           let anyBoxOverflow = totalBlockH > innerH + 1;
           let anyPageOverflow = false;
-          let cursorFromTop = chromePad + vShiftPt;
+          let cursorFromTop = chromePad + vShiftPt - tbTopTrimPt;
           const { ux, uy, upX, upY } = getPdfRotationBasis(ccwDeg);
           const rotArg = ccwDeg !== 0 ? degrees(ccwDeg) : undefined;
 
