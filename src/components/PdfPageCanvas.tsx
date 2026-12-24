@@ -2445,7 +2445,6 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
-        overflow: disableClipForBleed ? 'visible' : undefined,
         overflowX:
           disableClipForBleed
             ? 'visible'
@@ -2541,7 +2540,6 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           height: hasNegPad ? 'auto' : isTypewriter || isUnifiedBox ? undefined : '100%',
           minHeight: isTypewriter || isUnifiedBox ? 0 : undefined,
           margin: hasNegPad ? `${boxPadPt * scale}px` : undefined,
-          overflow: disableClipForBleed ? 'visible' : undefined,
           overflowX: disableClipForBleed
             ? 'visible'
             : isFormRichText && annot.formField?.scrollLongText === false

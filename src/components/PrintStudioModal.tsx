@@ -695,6 +695,63 @@ export function applyHighContrastBlackAndWhitePass(
   ctx.putImageData(imgData, 0, 0);
 }
 
+function parseColorRgbForLuminance(color: string | undefined): [number, number, number] | null {
+  if (!color) return null;
+  const raw = color.trim().toLowerCase();
+  if (!raw || raw === 'transparent' || raw === 'none') return null;
+  if (raw === 'white') return [255, 255, 255];
+  if (raw.startsWith('#')) {
+    const hex = raw.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16);
+      const g = parseInt(hex[1] + hex[1], 16);
+      const b = parseInt(hex[2] + hex[2], 16);
+      const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) : 255;
+      if (a === 0 || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+      return [r, g, b];
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) : 255;
+      if (a === 0 || Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+      return [r, g, b];
+    }
+    return null;
+  }
+  const rgbMatch = raw.match(
+    /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/
+  );
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1]);
+    const g = Number(rgbMatch[2]);
+    const b = Number(rgbMatch[3]);
+    if (rgbMatch[4] !== undefined) {
+      const aRaw = rgbMatch[4];
+      const a = aRaw.endsWith('%') ? parseFloat(aRaw) / 100 : parseFloat(aRaw);
+      if (!Number.isFinite(a) || a <= 0) return null;
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return null;
+    return [r, g, b];
+  }
+  return null;
+}
+
+function hasNearWhiteVisibleFill(annot: PdfAnnotation): boolean {
+  const style = annot.style;
+  if (!style) return false;
+  if ((style.opacity ?? 1) <= 0) return false;
+  const defaultFillOpacity =
+    annot.type === 'textbox' ? 1 : annot.type === 'callout' ? 0.95 : 0;
+  const fillOpacity = style.fillOpacity ?? defaultFillOpacity;
+  if (fillOpacity <= 0) return false;
+  const rgb = parseColorRgbForLuminance(style.fillColor);
+  if (!rgb) return false;
+  const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  return lum >= 245;
+}
+
 export function evaluateRegionFitOnPaper(
   regWIn: number,
   regHIn: number,
@@ -866,7 +923,7 @@ const PaperPreviewSurface: React.FC<PaperPreviewSurfaceProps> = ({
   const cropBottomPct = Math.max(2, Math.min(96, 100 - (imgTopPct + imgHeightPct)));
 
   const cssFilter = blackAndWhite
-    ? 'grayscale(1) contrast(2.2)'
+    ? 'url(#hezpdf-bw-preview-filter)'
     : grayscale
     ? 'grayscale(1)'
     : 'none';
@@ -3722,6 +3779,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
   const [previewZoom, setPreviewZoom] = useState<number>(1);
   const [enlargedOpen, setEnlargedOpen] = useState<boolean>(false);
   const [enlargedZoom, setEnlargedZoom] = useState<number>(1);
+  const [previewOverprint, setPreviewOverprint] = useState<boolean>(false);
 
   // Rendered preview Blob URL + actual active page dimensions
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
@@ -4498,6 +4556,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     excludedBlueprintCount,
   ]);
 
+  const hasAnnotationsOnlyWhiteFill = useMemo<boolean>(() => {
+    if (settings.printWhat !== 'annotations-only' || resolvedPages.length === 0) return false;
+    const targetPageSet = new Set<number>(resolvedPages);
+    const targetAnnots = annotations.filter((a) => targetPageSet.has(a.pageNumber));
+    const { filteredAnnotations } = filterAnnotationsForPrintWhat(targetAnnots, 'annotations-only');
+    return filteredAnnotations.some((a) => hasNearWhiteVisibleFill(a));
+  }, [settings.printWhat, resolvedPages, annotations]);
+
   // Clamp previewIdx whenever resolvedPages changes
   const safePreviewIdx =
     resolvedPages.length > 0 ? Math.min(previewIdx, resolvedPages.length - 1) : 0;
@@ -5273,17 +5339,87 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         activePageAnnotations,
         settings.printWhat
       );
+      const simulateOverprint = settings.printWhat === 'annotations-only' && previewOverprint;
+      const shouldRenderPreviewPdfPage = shouldRenderPdfPage || simulateOverprint;
 
       let page: PDFPageProxy | null = null;
       const canvas = document.createElement('canvas');
       let decodedBitmap: ImageBitmap | null = null;
+
+      const drawPreviewAnnotations = async (
+        targetCtx: CanvasRenderingContext2D,
+        targetW: number,
+        targetH: number,
+        drawOpts: {
+          canvasWidth: number;
+          canvasHeight: number;
+          baseWidthPt: number;
+          baseHeightPt: number;
+          offsetX?: number;
+          offsetY?: number;
+        }
+      ) => {
+        if (filteredAnnotations.length === 0) return;
+        if (simulateOverprint) {
+          const annotCanvas = document.createElement('canvas');
+          annotCanvas.width = targetW;
+          annotCanvas.height = targetH;
+          const annotCtx = annotCanvas.getContext('2d');
+          if (!annotCtx) return;
+          try {
+            if (drawOpts.offsetX || drawOpts.offsetY) {
+              annotCtx.save();
+              annotCtx.translate(drawOpts.offsetX ?? 0, drawOpts.offsetY ?? 0);
+            }
+            await drawAnnotationsOnThumbnailCanvas({
+              ctx: annotCtx,
+              pageAnnotations: filteredAnnotations,
+              canvasWidth: drawOpts.canvasWidth,
+              canvasHeight: drawOpts.canvasHeight,
+              baseWidthPt: drawOpts.baseWidthPt,
+              baseHeightPt: drawOpts.baseHeightPt,
+              measureSettings,
+              distanceScale,
+            });
+            if (drawOpts.offsetX || drawOpts.offsetY) {
+              annotCtx.restore();
+            }
+            if (cancelled) return;
+            targetCtx.save();
+            targetCtx.globalCompositeOperation = 'multiply';
+            targetCtx.drawImage(annotCanvas, 0, 0);
+            targetCtx.restore();
+          } finally {
+            annotCanvas.width = 0;
+            annotCanvas.height = 0;
+          }
+          return;
+        }
+        if (drawOpts.offsetX || drawOpts.offsetY) {
+          targetCtx.save();
+          targetCtx.translate(drawOpts.offsetX ?? 0, drawOpts.offsetY ?? 0);
+        }
+        await drawAnnotationsOnThumbnailCanvas({
+          ctx: targetCtx,
+          pageAnnotations: filteredAnnotations,
+          canvasWidth: drawOpts.canvasWidth,
+          canvasHeight: drawOpts.canvasHeight,
+          baseWidthPt: drawOpts.baseWidthPt,
+          baseHeightPt: drawOpts.baseHeightPt,
+          measureSettings,
+          distanceScale,
+        });
+        if (drawOpts.offsetX || drawOpts.offsetY) {
+          targetCtx.restore();
+        }
+      };
 
       try {
         let baseWidthPt = cachedPageDim?.width ?? 0;
         let baseHeightPt = cachedPageDim?.height ?? 0;
 
         let cachedBlob: Blob | null = null;
-        if (shouldRenderPdfPage) {
+        if (shouldRenderPreviewPdfPage) {
           cachedBlob = await pageRenderCache.getPreviewBlob(
             tabId,
             docRevision,
@@ -5326,7 +5462,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         );
 
         // Ultra-fast zero-canvas path: cached PDF preview + no annotations + no crop
-        if (shouldRenderPdfPage && cachedBlob && filteredAnnotations.length === 0 && !needsCrop) {
+        if (shouldRenderPreviewPdfPage && cachedBlob && filteredAnnotations.length === 0 && !needsCrop) {
           const url = URL.createObjectURL(cachedBlob);
           if (cancelled) {
             URL.revokeObjectURL(url);
@@ -5355,7 +5491,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           ctx.fillStyle = '#ffffff';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-          if (shouldRenderPdfPage) {
+          if (shouldRenderPreviewPdfPage) {
             const fullW = Math.max(1, Math.round(fullScaledW));
             const fullH = Math.max(1, Math.round(fullScaledH));
             const clipX = Math.max(0, Math.min(fullW - 1, Math.floor(originXPx)));
@@ -5420,21 +5556,14 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             }
           }
 
-          if (filteredAnnotations.length > 0) {
-            ctx.save();
-            ctx.translate(-originXPx, -originYPx);
-            await drawAnnotationsOnThumbnailCanvas({
-              ctx,
-              pageAnnotations: filteredAnnotations,
-              canvasWidth: fullScaledW,
-              canvasHeight: fullScaledH,
-              baseWidthPt,
-              baseHeightPt,
-              measureSettings,
-              distanceScale,
-            });
-            ctx.restore();
-          }
+          await drawPreviewAnnotations(ctx, canvas.width, canvas.height, {
+            canvasWidth: fullScaledW,
+            canvasHeight: fullScaledH,
+            baseWidthPt,
+            baseHeightPt,
+            offsetX: -originXPx,
+            offsetY: -originYPx,
+          });
 
           if (cancelled) return;
           const outBlob = await new Promise<Blob | null>((res) =>
@@ -5453,7 +5582,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         const maxBaseSide = Math.max(1, baseWidthPt, baseHeightPt);
         const renderScale = Math.min(2.2, maxPreviewSide / maxBaseSide);
 
-        if (shouldRenderPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
+        if (shouldRenderPreviewPdfPage && cachedBlob && typeof createImageBitmap === 'function') {
           try {
             decodedBitmap = await createImageBitmap(cachedBlob);
             if (cancelled) return;
@@ -5464,18 +5593,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
               ctx.drawImage(decodedBitmap, 0, 0, canvas.width, canvas.height);
-              if (filteredAnnotations.length > 0) {
-                await drawAnnotationsOnThumbnailCanvas({
-                  ctx,
-                  pageAnnotations: filteredAnnotations,
-                  canvasWidth: canvas.width,
-                  canvasHeight: canvas.height,
-                  baseWidthPt,
-                  baseHeightPt,
-                  measureSettings,
-                  distanceScale,
-                });
-              }
+              await drawPreviewAnnotations(ctx, canvas.width, canvas.height, {
+                canvasWidth: canvas.width,
+                canvasHeight: canvas.height,
+                baseWidthPt,
+                baseHeightPt,
+              });
             }
           } catch {
             decodedBitmap = null;
@@ -5483,7 +5606,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
         }
 
         if (!decodedBitmap) {
-          if (shouldRenderPdfPage) {
+          if (shouldRenderPreviewPdfPage) {
             const targetW = Math.max(1, Math.round(baseWidthPt * renderScale));
             const targetH = Math.max(1, Math.round(baseHeightPt * renderScale));
             canvas.width = targetW;
@@ -5538,18 +5661,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               if (cancelled) return;
             }
 
-            if (filteredAnnotations.length > 0) {
-              await drawAnnotationsOnThumbnailCanvas({
-                ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: canvas.width,
-                canvasHeight: canvas.height,
-                baseWidthPt,
-                baseHeightPt,
-                measureSettings,
-                distanceScale,
-              });
-            }
+            await drawPreviewAnnotations(ctx, canvas.width, canvas.height, {
+              canvasWidth: canvas.width,
+              canvasHeight: canvas.height,
+              baseWidthPt,
+              baseHeightPt,
+            });
           } else {
             canvas.width = Math.max(1, Math.round(baseWidthPt * renderScale));
             canvas.height = Math.max(1, Math.round(baseHeightPt * renderScale));
@@ -5557,18 +5674,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
             if (!ctx) return;
             ctx.fillStyle = '#ffffff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
-            if (filteredAnnotations.length > 0) {
-              await drawAnnotationsOnThumbnailCanvas({
-                ctx,
-                pageAnnotations: filteredAnnotations,
-                canvasWidth: canvas.width,
-                canvasHeight: canvas.height,
-                baseWidthPt,
-                baseHeightPt,
-                measureSettings,
-                distanceScale,
-              });
-            }
+            await drawPreviewAnnotations(ctx, canvas.width, canvas.height, {
+              canvasWidth: canvas.width,
+              canvasHeight: canvas.height,
+              baseWidthPt,
+              baseHeightPt,
+            });
           }
         }
 
@@ -5628,6 +5739,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
     activePreviewPage,
     numPages,
     settings.printWhat,
+    previewOverprint,
     activePageAnnotations,
     cachedPageDim?.width,
     cachedPageDim?.height,
@@ -6080,6 +6192,29 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
 
   return (
     <>
+      <svg
+        aria-hidden="true"
+        width="0"
+        height="0"
+        style={{
+          position: 'absolute',
+          width: 0,
+          height: 0,
+          overflow: 'hidden',
+          pointerEvents: 'none',
+        }}
+      >
+        <defs>
+          <filter id="hezpdf-bw-preview-filter" colorInterpolationFilters="sRGB">
+            <feColorMatrix type="saturate" values="0" />
+            <feComponentTransfer>
+              <feFuncR type="linear" slope={16} intercept={-13.806} />
+              <feFuncG type="linear" slope={16} intercept={-13.806} />
+              <feFuncB type="linear" slope={16} intercept={-13.806} />
+            </feComponentTransfer>
+          </filter>
+        </defs>
+      </svg>
       <OverlayPortal id="print-studio-modal" open={open}>
         {({ zIndex, bringToFront }) => (
           <div
@@ -8129,6 +8264,34 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     </div>
                   </div>
 
+                  {/* Preview-only Overprint Simulation Toggle (Annotations Only) */}
+                  {settings.printWhat === 'annotations-only' && (
+                    <div className="shrink-0 flex items-center justify-between gap-2 px-3.5 py-1.5 border-b border-slate-200 bg-slate-50/90">
+                      <label
+                        title="Preview how annotations will align on a pre-printed page. White fills appear transparent just as they will on paper. Still prints annotations only."
+                        className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={previewOverprint}
+                          onChange={(e) => setPreviewOverprint(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500/30 cursor-pointer"
+                        />
+                        <span>Preview over document (simulate overprint)</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {/* White-Fill Overprint Notice Bar (Annotations Only) */}
+                  {hasAnnotationsOnlyWhiteFill && (
+                    <div className="shrink-0 flex items-center gap-2 px-3.5 py-1.5 border-b border-amber-200 bg-amber-50 text-[11px] text-amber-900 leading-snug">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span className="min-w-0">
+                        White annotation backgrounds won&apos;t cover pre-printed ink (standard printers don&apos;t print white toner).
+                      </span>
+                    </div>
+                  )}
+
                   {/* True-Black Scanned Text Notice Bar */}
                   {trueBlackPreviewNotice && (
                     <div className="shrink-0 flex items-center gap-2 px-3.5 py-1.5 border-b border-blue-200 bg-blue-50 text-[11px] text-blue-800 leading-snug">
@@ -8584,6 +8747,32 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {settings.printWhat === 'annotations-only' && (
+                <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-1.5 border-b border-slate-700 bg-slate-800/80">
+                  <label
+                    title="Preview how annotations will align on a pre-printed page. White fills appear transparent just as they will on paper. Still prints annotations only."
+                    className="inline-flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={previewOverprint}
+                      onChange={(e) => setPreviewOverprint(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-slate-600 text-blue-500 focus:ring-blue-500/40 cursor-pointer"
+                    />
+                    <span>Preview over document (simulate overprint)</span>
+                  </label>
+                </div>
+              )}
+
+              {hasAnnotationsOnlyWhiteFill && (
+                <div className="shrink-0 flex items-center gap-2 px-4 py-1.5 border-b border-amber-800/60 bg-amber-950/60 text-xs text-amber-200 leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="min-w-0">
+                    White annotation backgrounds won&apos;t cover pre-printed ink (standard printers don&apos;t print white toner).
+                  </span>
+                </div>
+              )}
 
               <PaperPreviewSurface
                 previewUrl={previewBlobUrl}
