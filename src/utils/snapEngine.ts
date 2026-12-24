@@ -27,6 +27,7 @@ import {
   getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
   getTypewriterPaddingPt,
+  getTypewriterTopTrimPt,
   normalizeTypewriterRotationDeg,
 } from './typewriterLayout';
 import type { UniversalTextItem } from './pageDataHub';
@@ -4030,6 +4031,13 @@ export function solveTextAnnotationMoveSnap(params: {
           fontFamily,
           fontWeight === 'bold' ? 'bold' : 'normal',
           fontStyle === 'italic' ? 'italic' : 'normal'
+        ) -
+        getTypewriterTopTrimPt(
+          fontSizePt,
+          lineHeight,
+          fontFamily,
+          fontWeight === 'bold' ? 'bold' : 'normal',
+          fontStyle === 'italic' ? 'italic' : 'normal'
         ) +
         spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
@@ -4547,6 +4555,13 @@ export function solveSmartTypewriterSnap(params: {
       fontFamily,
       fontWeight === 'bold' ? 'bold' : 'normal',
       fontStyle === 'italic' ? 'italic' : 'normal'
+    ) -
+    getTypewriterTopTrimPt(
+      fontSizePt,
+      lineHeight,
+      fontFamily,
+      fontWeight === 'bold' ? 'bold' : 'normal',
+      fontStyle === 'italic' ? 'italic' : 'normal'
     ) +
     spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
@@ -4598,7 +4613,7 @@ export function solveSmartTypewriterSnap(params: {
       const minFloorW = hasCustomText ? 4 : 24;
       const sampleW = Math.max(
         minFloorW,
-        Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + 0.5
+        measuredPreviewW + padXPt + boxBorderPt * 2
       );
       const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
       const boxWidthPt = Math.min(maxSymW, sampleW);
@@ -4774,7 +4789,7 @@ export function solveSmartTypewriterSnap(params: {
   const minFloorW = hasCustomText ? 4 : 24;
   const initialSampleW = Math.max(
     minFloorW,
-    Math.ceil(initialMeasuredW) + padXPt + boxBorderPt * 2 + 0.5
+    initialMeasuredW + padXPt + boxBorderPt * 2
   );
   const unsnappedLeftBoxPt =
     baseTextAlign === 'center'
@@ -5175,7 +5190,7 @@ export function solveSmartTypewriterSnap(params: {
   );
   const sampleW = Math.max(
     minFloorW,
-    Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + 0.5
+    measuredPreviewW + padXPt + boxBorderPt * 2
   );
   let boxLeftPt = anchorXPt;
   let boxWidthPt = sampleW;
@@ -7208,6 +7223,16 @@ export function augmentSnapTargetsWithAnnotations(
         annot.type === 'typewriter' ? getTypewriterBorderPt(annot.style) : 0;
       const twPadPt =
         annot.type === 'typewriter' ? getTypewriterPaddingPt(annot.style) : 0;
+      const twTopTrimPt =
+        annot.type === 'typewriter'
+          ? getTypewriterTopTrimPt(
+              annot.style?.fontSize || 12,
+              annot.style?.lineHeight,
+              annot.style?.fontFamily,
+              annot.style?.fontWeight,
+              annot.style?.fontStyle
+            ) * twFitScale
+          : 0;
       const baselineOffsetPt =
         twBorderPt +
         twPadPt +
@@ -7217,7 +7242,8 @@ export function augmentSnapTargetsWithAnnotations(
           annot.style?.fontFamily,
           annot.style?.fontWeight,
           annot.style?.fontStyle
-        ) +
+        ) -
+        twTopTrimPt +
         (annot.style?.spaceBefore ?? 0) * twFitScale;
       const baselineYPt = yPt + baselineOffsetPt;
       const ascenderYPt = annot.type === 'textbox' ? vY : yPt;

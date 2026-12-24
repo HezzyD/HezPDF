@@ -173,11 +173,63 @@ export function getTypewriterDescenderBufferPt(
     ) {
       const fontBoxRatio = (m.fontBoundingBoxAscent + m.fontBoundingBoxDescent) / 100;
       const overhangRatio = Math.max(0, (fontBoxRatio - lh) / 2);
-      return overhangRatio > 0 ? safeFont * overhangRatio + 0.5 : 0;
+      return overhangRatio > 0 ? safeFont * overhangRatio + 0.25 : 0;
     }
   }
   const fallbackOverhangRatio = Math.max(0, (1.14 - lh) / 2);
-  return fallbackOverhangRatio > 0 ? safeFont * fallbackOverhangRatio + 0.5 : 0;
+  return fallbackOverhangRatio > 0 ? safeFont * fallbackOverhangRatio + 0.25 : 0;
+}
+
+const twCapHeightRatioCache = new Map<string, number>();
+
+/**
+ * Cached top trim (in PDF pt at scale 1) that removes excess top accent air above
+ * capital letters on line 1, leaving ~0.25pt symmetric clearance above cap height
+ * (matching the ~0.25pt bottom descender clearance). Applied once to the top of the text block.
+ */
+export function getTypewriterTopTrimPt(
+  fontSizePt: number,
+  lineHeight = 1,
+  fontFamily?: string,
+  fontWeight?: 'normal' | 'bold',
+  fontStyle?: 'normal' | 'italic'
+): number {
+  const safeFont = Math.max(4, fontSizePt || 12);
+  const lh = Math.max(0.8, lineHeight || 1);
+  const resolvedFam = fontFamily
+    ? normalizeToStandardPdfFontFamily(fontFamily)
+    : 'Helvetica, Arial, sans-serif';
+  const fStyle = fontStyle === 'italic' ? 'italic ' : '';
+  const fWeight = fontWeight === 'bold' ? 'bold ' : '';
+  const cacheKey = `${fStyle}|${fWeight}|${resolvedFam}`;
+
+  let capRatio = twCapHeightRatioCache.get(cacheKey);
+  if (capRatio === undefined) {
+    capRatio = 0.718;
+    const ctx = getTwCanvasCtx();
+    if (ctx) {
+      ctx.font = `${fStyle}${fWeight}100px ${resolvedFam}`;
+      const m = ctx.measureText('H');
+      if (
+        typeof m.actualBoundingBoxAscent === 'number' &&
+        Number.isFinite(m.actualBoundingBoxAscent) &&
+        m.actualBoundingBoxAscent > 0
+      ) {
+        capRatio = m.actualBoundingBoxAscent / 100;
+      }
+    }
+    twCapHeightRatioCache.set(cacheKey, capRatio);
+  }
+
+  const capHeightPt = safeFont * capRatio;
+  const baselineOff = getTypewriterBaselineOffsetPt(
+    safeFont,
+    lh,
+    fontFamily,
+    fontWeight,
+    fontStyle
+  );
+  return Math.max(0, baselineOff - capHeightPt - 0.25);
 }
 
 export function computeTypewriterInitialHeightPt(
@@ -195,13 +247,21 @@ export function computeTypewriterInitialHeightPt(
     style.fontWeight,
     style.fontStyle
   );
+  const topTrimPt = getTypewriterTopTrimPt(
+    fontSizePt,
+    lh,
+    style.fontFamily,
+    style.fontWeight,
+    style.fontStyle
+  );
   const lineCount = isTypewriterEmptyOrPhantomNewline(text)
     ? 1
     : Math.max(1, (text || '').split('\n').length);
   return Math.max(
     6,
     lineCount * (fontSizePt * lh + (style.spaceBefore ?? 0) + (style.spaceAfter ?? 0)) +
-      descenderPadPt +
+      descenderPadPt -
+      topTrimPt +
       padPt * 2 +
       borderPt * 2
   );
@@ -335,7 +395,7 @@ function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
   for (const lineEl of Array.from(inner.children) as HTMLElement[]) {
     let lineW = 0;
     for (const span of Array.from(lineEl.children) as HTMLElement[]) {
-      lineW += Math.max(span.getBoundingClientRect().width, span.offsetWidth);
+      lineW += span.getBoundingClientRect().width;
     }
     if (lineW > maxScaledW) maxScaledW = lineW;
   }
@@ -366,9 +426,16 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
       style.fontWeight,
       style.fontStyle
     );
+    const topTrimPt = getTypewriterTopTrimPt(
+      effBaseFontPt,
+      lh,
+      style.fontFamily,
+      style.fontWeight,
+      style.fontStyle
+    );
     const singleLineH = Math.max(
       4,
-      effBaseFontPt * lh + spaceBeforePt + spaceAfterPt + descenderPadPt
+      effBaseFontPt * lh + spaceBeforePt + spaceAfterPt + descenderPadPt - topTrimPt
     );
     return { contentW: indentPt, contentH: singleLineH, lineCount: 1 };
   }
@@ -378,11 +445,16 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
   const lineCount = Math.max(1, runLines.length);
 
   let totalLinesH = 0;
+  let firstLineMaxFontPt = effBaseFontPt;
+  let firstLineFontFam = style.fontFamily;
+  let firstLineFontWeight = style.fontWeight;
+  let firstLineFontStyle = style.fontStyle;
   let lastLineMaxFontPt = effBaseFontPt;
   let lastLineFontFam = style.fontFamily;
   let lastLineFontWeight = style.fontWeight;
   let lastLineFontStyle = style.fontStyle;
-  for (const line of runLines) {
+  for (let lIdx = 0; lIdx < runLines.length; lIdx++) {
+    const line = runLines[lIdx];
     let maxLineFontPt = effBaseFontPt;
     let lineFontFam = style.fontFamily;
     let lineFontWeight = style.fontWeight;
@@ -401,6 +473,12 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
       }
     }
     totalLinesH += maxLineFontPt * lh;
+    if (lIdx === 0) {
+      firstLineMaxFontPt = maxLineFontPt;
+      firstLineFontFam = lineFontFam;
+      firstLineFontWeight = lineFontWeight;
+      firstLineFontStyle = lineFontStyle;
+    }
     lastLineMaxFontPt = maxLineFontPt;
     lastLineFontFam = lineFontFam;
     lastLineFontWeight = lineFontWeight;
@@ -413,9 +491,16 @@ export function measureTypewriterContentAtScale1Pt(annot: PdfAnnotation): {
     lastLineFontWeight,
     lastLineFontStyle
   );
+  const topTrimPt = getTypewriterTopTrimPt(
+    firstLineMaxFontPt,
+    lh,
+    firstLineFontFam,
+    firstLineFontWeight,
+    firstLineFontStyle
+  );
   const contentH = Math.max(
     4,
-    totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt) + descenderPadPt
+    totalLinesH + lineCount * (spaceBeforePt + spaceAfterPt) + descenderPadPt - topTrimPt
   );
 
   const domW = measureContentWidthDomPt(annot);
@@ -475,6 +560,14 @@ export function getTypewriterBaselineOffsetFromTopPt(
   const effFontPt = Math.max(2, line1MetricPt * fitScale);
   const lh = Math.max(0.8, style.lineHeight ?? 1);
   const spaceBeforePt = (style.spaceBefore ?? 0) * fitScale;
+  const topTrimPt =
+    getTypewriterTopTrimPt(
+      line1MetricPt,
+      lh,
+      line1FontFam,
+      line1FontWeight,
+      line1FontStyle
+    ) * fitScale;
   return (
     borderPt +
     padPt +
@@ -485,7 +578,8 @@ export function getTypewriterBaselineOffsetFromTopPt(
       line1FontFam,
       line1FontWeight,
       line1FontStyle
-    )
+    ) -
+    topTrimPt
   );
 }
 
@@ -741,7 +835,7 @@ export function computeTypewriterTypingPatch(
     6,
     borderPt * 2 + 4,
     borderPt * 2 + padXPt + 4,
-    prevContent.contentW * activeScale + padXPt + borderPt * 2 + 0.5
+    prevContent.contentW * activeScale + padXPt + borderPt * 2
   );
   const prevNeededWPt = prevIsEmpty
     ? measurePlaceholderFloorWidthPt(prevAnnot) * activeScale
@@ -750,7 +844,7 @@ export function computeTypewriterTypingPatch(
     6,
     borderPt * 2 + 4,
     borderPt * 2 + padXPt + 4,
-    nextContent.contentW * activeScale + padXPt + borderPt * 2 + 0.5
+    nextContent.contentW * activeScale + padXPt + borderPt * 2
   );
   const nextNeededWPt = nextIsEmpty
     ? measurePlaceholderFloorWidthPt(nextAnnot) * activeScale
@@ -788,9 +882,9 @@ export function computeTypewriterTypingPatch(
 
   const clampedHPt = Math.min(localPageH - curYPt, targetHPt);
 
-  const xChanged = Math.abs(nextXPt - curXPt) > 0.25;
-  const wChanged = Math.abs(clampedWPt - curWPt) > 0.25;
-  const hChanged = Math.abs(clampedHPt - curHPt) > 0.25;
+  const xChanged = Math.abs(nextXPt - curXPt) > 0.05;
+  const wChanged = Math.abs(clampedWPt - curWPt) > 0.05;
+  const hChanged = Math.abs(clampedHPt - curHPt) > 0.05;
   if (!xChanged && !wChanged && !hChanged) return null;
 
   const vp = localFrameBoxToViewport(
@@ -810,17 +904,17 @@ export function computeTypewriterTypingPatch(
   const origHPt = prevAnnot.height * ph;
 
   const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
-  if (Math.abs(vp.xPt - origXPt) > 0.25) {
+  if (Math.abs(vp.xPt - origXPt) > 0.05) {
     patch.x = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.xPt / pw));
   }
-  if (Math.abs(vp.yPt - origYPt) > 0.25) {
+  if (Math.abs(vp.yPt - origYPt) > 0.05) {
     patch.y = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.yPt / ph));
   }
-  if (Math.abs(vp.wPt - origWPt) > 0.25) {
+  if (Math.abs(vp.wPt - origWPt) > 0.05) {
     const effX = patch.x ?? prevAnnot.x;
     patch.width = Math.max(0.005, Math.min(1 - effX, vp.wPt / pw));
   }
-  if (Math.abs(vp.hPt - origHPt) > 0.25) {
+  if (Math.abs(vp.hPt - origHPt) > 0.05) {
     const effY = patch.y ?? prevAnnot.y;
     patch.height = Math.max(0.005, Math.min(1 - effY, vp.hPt / ph));
   }
@@ -857,7 +951,7 @@ export function computeTypewriterBlurTrimPatch(
     6,
     borderPt * 2 + 4,
     borderPt * 2 + padXPt + 4,
-    content.contentW + padXPt + borderPt * 2 + 0.5
+    content.contentW + padXPt + borderPt * 2
   );
   const placeholderWPt = measurePlaceholderFloorWidthPt(annot);
 
@@ -865,9 +959,9 @@ export function computeTypewriterBlurTrimPatch(
 
   // Trim minor residual excess or leftover placeholder width for short text without shrinking manually widened boxes
   const shouldTrimW =
-    curWPt > tightWPt + 0.5 &&
+    curWPt > tightWPt + 0.05 &&
     (curWPt <= tightWPt + 4 || Math.abs(curWPt - placeholderWPt) <= 3);
-  const shouldTrimH = curHPt > tightHPt + 0.5 && curHPt <= tightHPt + 4;
+  const shouldTrimH = curHPt > tightHPt + 0.05 && curHPt <= tightHPt + 4;
   if (!shouldTrimW && !shouldTrimH) return null;
 
   const targetWPt = shouldTrimW ? tightWPt : curWPt;
@@ -902,17 +996,17 @@ export function computeTypewriterBlurTrimPatch(
   const origHPt = annot.height * ph;
 
   const patch: Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> = {};
-  if (Math.abs(vp.xPt - origXPt) > 0.25) {
+  if (Math.abs(vp.xPt - origXPt) > 0.05) {
     patch.x = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.xPt / pw));
   }
-  if (Math.abs(vp.yPt - origYPt) > 0.25) {
+  if (Math.abs(vp.yPt - origYPt) > 0.05) {
     patch.y = Math.max(0, Math.min(1 - PAGE_CLAMP_EPS, vp.yPt / ph));
   }
-  if (Math.abs(vp.wPt - origWPt) > 0.25) {
+  if (Math.abs(vp.wPt - origWPt) > 0.05) {
     const effX = patch.x ?? annot.x;
     patch.width = Math.max(0.005, Math.min(1 - effX, vp.wPt / pw));
   }
-  if (Math.abs(vp.hPt - origHPt) > 0.25) {
+  if (Math.abs(vp.hPt - origHPt) > 0.05) {
     const effY = patch.y ?? annot.y;
     patch.height = Math.max(0.005, Math.min(1 - effY, vp.hPt / ph));
   }
@@ -1231,7 +1325,7 @@ export function applyTypewriterLayoutAfterStyleChange(
         6,
         borderPt * 2 + 4,
         borderPt * 2 + padXPt + 4,
-        content.contentW + padXPt + borderPt * 2 + 0.5
+        content.contentW + padXPt + borderPt * 2
       );
   const targetHPt = Math.max(6, content.contentH + padPt * 2 + borderPt * 2);
 

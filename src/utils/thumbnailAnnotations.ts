@@ -25,8 +25,11 @@ import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayou
 import { computeTextboxBoxMetrics, resolveRotatedBoxGeometry } from './textboxLayout';
 import {
   computeTypewriterFitScale,
+  getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
+  getTypewriterDescenderBufferPt,
   getTypewriterPaddingPt,
+  getTypewriterTopTrimPt,
   isTypewriterAutoShrinkEnabled,
   resolveTypewriterLocalSizePt,
 } from './typewriterLayout';
@@ -356,10 +359,11 @@ function drawTextLinesOnCanvas(
   const fullText = runs.map((r) => r.text).join('');
   if (!fullText) return;
 
+  const isTypewriter = annot.type === 'typewriter';
   const baseFsPt = customFontSizePt ?? (annot.style.fontSize || 12);
   const fontSizePx = Math.max(2, baseFsPt * scale * fitScale);
-  const lineHeightRatio = annot.style.lineHeight ?? 1;
-  const lineStepPx = fontSizePx * Math.max(0.85, lineHeightRatio);
+  const lineHeightRatio = Math.max(isTypewriter ? 0.8 : 0.85, annot.style.lineHeight ?? 1);
+  const lineStepPx = fontSizePx * lineHeightRatio;
   const availW = Math.max(4, widthPx - paddingPx * 2);
 
   const fontFam = resolveCanvasFontFamily(annot.style.fontFamily);
@@ -379,7 +383,7 @@ function drawTextLinesOnCanvas(
   ctx.font = `${fontStyle} ${fontWeight} ${fontSizePx}px ${fontFam}`;
   ctx.fillStyle = textColor;
   ctx.globalAlpha = Math.max(0, Math.min(1, textOpacity));
-  ctx.textBaseline = 'top';
+  ctx.textBaseline = isTypewriter ? 'alphabetic' : 'top';
 
   const align = annot.style.textAlign || 'left';
   ctx.textAlign = align === 'center' ? 'center' : align === 'right' ? 'right' : 'left';
@@ -399,7 +403,42 @@ function drawTextLinesOnCanvas(
       : leftPx + paddingPx;
   const vPadPx = verticalPaddingPx ?? paddingPx;
   const vAlign = annot.style.verticalAlign || 'top';
-  const totalTextH = wrappedLines.length * lineStepPx;
+  const spaceBeforePx = isTypewriter ? (annot.style.spaceBefore ?? 0) * fitScale * scale : 0;
+  const spaceAfterPx = isTypewriter ? (annot.style.spaceAfter ?? 0) * fitScale * scale : 0;
+  const twBaselineOffPt = isTypewriter
+    ? getTypewriterBaselineOffsetPt(
+        baseFsPt * fitScale,
+        lineHeightRatio,
+        annot.style.fontFamily,
+        fontWeight,
+        fontStyle
+      )
+    : 0;
+  const twTopTrimPt = isTypewriter
+    ? getTypewriterTopTrimPt(
+        baseFsPt,
+        lineHeightRatio,
+        annot.style.fontFamily,
+        fontWeight,
+        fontStyle
+      ) * fitScale
+    : 0;
+  const twDescenderPadPt = isTypewriter
+    ? getTypewriterDescenderBufferPt(
+        baseFsPt,
+        lineHeightRatio,
+        annot.style.fontFamily,
+        fontWeight,
+        fontStyle
+      ) * fitScale
+    : 0;
+  const totalTextH = isTypewriter
+    ? Math.max(
+        0,
+        wrappedLines.length * (lineStepPx + spaceBeforePx + spaceAfterPx) +
+          (twDescenderPadPt - twTopTrimPt) * scale
+      )
+    : wrappedLines.length * lineStepPx;
   const innerH = Math.max(0, heightPx - vPadPx * 2);
   const vShiftPx =
     vAlign === 'middle'
@@ -411,10 +450,18 @@ function drawTextLinesOnCanvas(
 
   for (const line of wrappedLines) {
     if (!options?.noClip && curY > topPx + heightPx) break;
-    if (line) {
-      ctx.fillText(line, drawX, curY);
+    if (isTypewriter) {
+      curY += spaceBeforePx;
+      if (line) {
+        ctx.fillText(line, drawX, curY + (twBaselineOffPt - twTopTrimPt) * scale);
+      }
+      curY += lineStepPx + spaceAfterPx;
+    } else {
+      if (line) {
+        ctx.fillText(line, drawX, curY);
+      }
+      curY += lineStepPx;
     }
-    curY += lineStepPx;
   }
 
   ctx.restore();
