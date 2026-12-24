@@ -275,9 +275,11 @@ import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
 import {
   TEXTBOX_INDENT_STEP_PT,
   TEXTBOX_MIN_SIZE_PT,
+  computeTextboxAutoGrowBlurTrimPatch,
   computeTextboxAutoGrowPatch,
   computeTextboxBoxMetrics,
   detectTextboxPrintMarginBumps,
+  getTextboxInnerPaddingPt,
   resolveRotatedBoxGeometry,
   resolveTextboxEffectiveFontSizePt,
   resolveTextboxLineHeight,
@@ -1188,8 +1190,13 @@ const RichTextInlineDisplay: React.FC<{
   const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
 
   const isTypewriter = annot.type === 'typewriter';
-  const twAutoShrink = isTypewriter ? isTypewriterAutoShrinkEnabled(annot) : true;
   const useFlexVerticalAlign = isUnifiedBox || isFormRichText || isTypewriter;
+  const boxPadPt = isTypewriter
+    ? getTypewriterPaddingPt(annot.style)
+    : isUnifiedBox
+    ? getTextboxInnerPaddingPt(annot.style, annot.type === 'callout')
+    : 0;
+  const hasNegPad = boxPadPt < 0;
   const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
   const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
@@ -1309,16 +1316,13 @@ const RichTextInlineDisplay: React.FC<{
         style={{
           display: 'flex',
           flexDirection: 'column',
-          flex: isTypewriter ? '1 1 auto' : undefined,
-          width: '100%',
+          flex: isTypewriter || isUnifiedBox ? '1 1 auto' : undefined,
+          width: hasNegPad ? 'auto' : '100%',
           minWidth: 0,
-          height: isTypewriter ? undefined : '100%',
-          minHeight: isTypewriter ? 0 : undefined,
-          overflow: isFormRichText
-            ? 'hidden'
-            : isTypewriter && !twAutoShrink
-            ? 'visible'
-            : undefined,
+          height: hasNegPad ? 'auto' : isTypewriter || isUnifiedBox ? undefined : '100%',
+          minHeight: isTypewriter || isUnifiedBox ? 0 : undefined,
+          margin: hasNegPad ? `${boxPadPt * scale}px` : undefined,
+          overflow: isFormRichText ? 'hidden' : 'visible',
         }}
       >
         {blockContent}
@@ -1808,7 +1812,13 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
   const isTypewriter = annot.type === 'typewriter';
   const useFlexVerticalAlign = isUnifiedBox || isFormRichText || isTypewriter;
-  const twAutoShrink = isTypewriter ? isTypewriterAutoShrinkEnabled(annot) : true;
+  const boxPadPt = isTypewriter
+    ? getTypewriterPaddingPt(annot.style)
+    : isUnifiedBox
+    ? getTextboxInnerPaddingPt(annot.style, annot.type === 'callout')
+    : 0;
+  const hasNegPad = boxPadPt < 0;
+  const disableClipForBleed = isTypewriter || hasNegPad;
   const twDescenderPadPx =
     isTypewriter && vAlign === 'top'
       ? getTypewriterDescenderBufferPt(
@@ -2089,22 +2099,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
-        overflow: isTypewriter ? (twAutoShrink ? 'hidden' : 'visible') : undefined,
+        overflow: disableClipForBleed ? 'visible' : undefined,
         overflowX:
-          isTypewriter
-            ? twAutoShrink
-              ? 'hidden'
-              : 'visible'
+          disableClipForBleed
+            ? 'visible'
             : !isUnifiedBox && !isFormRichText
             ? scrollOverflow.x
               ? 'auto'
               : 'hidden'
             : undefined,
         overflowY:
-          isTypewriter
-            ? twAutoShrink
-              ? 'hidden'
-              : 'visible'
+          disableClipForBleed
+            ? 'visible'
             : !isUnifiedBox && !isFormRichText
             ? scrollOverflow.y
               ? 'auto'
@@ -2147,7 +2153,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         color: '#94A3B8',
         opacity: 0.75,
         whiteSpace: 'pre',
-        overflow: 'hidden',
+        overflow: disableClipForBleed ? 'visible' : 'hidden',
       }}
     >
       {placeholderText}
@@ -2170,23 +2176,22 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           position: 'relative',
           display: 'flex',
           flexDirection: 'column',
-          flex: isTypewriter ? '1 1 auto' : undefined,
-          width: '100%',
-          height: isTypewriter ? undefined : '100%',
-          minHeight: isTypewriter ? 0 : undefined,
-          overflowX: isTypewriter
-            ? twAutoShrink
-              ? 'hidden'
-              : 'visible'
+          flex: isTypewriter || isUnifiedBox ? '1 1 auto' : undefined,
+          width: hasNegPad ? 'auto' : '100%',
+          minWidth: 0,
+          height: hasNegPad ? 'auto' : isTypewriter || isUnifiedBox ? undefined : '100%',
+          minHeight: isTypewriter || isUnifiedBox ? 0 : undefined,
+          margin: hasNegPad ? `${boxPadPt * scale}px` : undefined,
+          overflow: disableClipForBleed ? 'visible' : undefined,
+          overflowX: disableClipForBleed
+            ? 'visible'
             : isFormRichText && annot.formField?.scrollLongText === false
             ? 'hidden'
             : scrollOverflow.x
             ? 'auto'
             : 'hidden',
-          overflowY: isTypewriter
-            ? twAutoShrink
-              ? 'hidden'
-              : 'visible'
+          overflowY: disableClipForBleed
+            ? 'visible'
             : isFormRichText && annot.formField?.scrollLongText === false
             ? 'hidden'
             : scrollOverflow.y
@@ -7175,6 +7180,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   );
 
   const lastFittedEditAnnotIdRef = useRef<string | null>(null);
+  const textboxAutoGrowExpandedInSessionRef = useRef<string | null>(null);
 
   useEffect(() => {
     const prevEditingId = prevEditingAnnotIdRef.current;
@@ -7188,6 +7194,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       const prevAnnot = pageAnnotationsRef.current.find((a) => a.id === prevEditingId);
       if (prevAnnot && prevAnnot.type === 'typewriter' && baseSize.width > 0 && baseSize.height > 0) {
         const trimPatch = computeTypewriterBlurTrimPatch(prevAnnot, baseSize.width, baseSize.height);
+        if (trimPatch) {
+          onUpdateAnnotation(prevAnnot.id, trimPatch, { skipHistory: true });
+        }
+      }
+    }
+    if (
+      prevEditingId &&
+      prevEditingId !== editingAnnotId &&
+      textboxAutoGrowExpandedInSessionRef.current === prevEditingId
+    ) {
+      textboxAutoGrowExpandedInSessionRef.current = null;
+      const prevAnnot = pageAnnotationsRef.current.find((a) => a.id === prevEditingId);
+      if (prevAnnot && prevAnnot.type === 'textbox' && baseSize.width > 0 && baseSize.height > 0) {
+        const trimPatch = computeTextboxAutoGrowBlurTrimPatch(
+          prevAnnot,
+          baseSize.width,
+          baseSize.height
+        );
         if (trimPatch) {
           onUpdateAnnotation(prevAnnot.id, trimPatch, { skipHistory: true });
         }
@@ -19009,6 +19033,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
                 style={{
                   boxSizing: 'border-box',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'visible',
                   left: `${localLeft}px`,
                   top: `${localTop}px`,
                   width: `${localW}px`,
@@ -19031,7 +19058,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                         } ${toRgba(annot.style.strokeColor, borderOp) || annot.style.strokeColor}`
                       : undefined,
                   backgroundColor: hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
-                  padding: `${boxM.innerPaddingPt * scale}px`,
+                  padding: boxM.innerPaddingPt > 0 ? `${boxM.innerPaddingPt * scale}px` : '0px',
                   cursor: bypassHit
                     ? undefined
                     : isDocumentReadOnly
@@ -19129,6 +19156,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     } else {
                       setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
                     }
+                    if (annot.type === 'textbox' && annot.style.autoGrowRight && growPatch) {
+                      textboxAutoGrowExpandedInSessionRef.current = annot.id;
+                    }
                     if (textEditHistoryRecordedRef.current !== annot.id) {
                       onBeginAnnotationEdit?.();
                       textEditHistoryRecordedRef.current = annot.id;
@@ -19147,6 +19177,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onExit={() => {
                     if (textEditHistoryRecordedRef.current === annot.id) {
                       textEditHistoryRecordedRef.current = null;
+                    }
+                    if (textboxAutoGrowExpandedInSessionRef.current === annot.id) {
+                      textboxAutoGrowExpandedInSessionRef.current = null;
+                      const latestAnnot =
+                        pageAnnotationsRef.current.find((a) => a.id === annot.id) || annot;
+                      const trimPatch = computeTextboxAutoGrowBlurTrimPatch(
+                        latestAnnot,
+                        baseSize.width,
+                        baseSize.height
+                      );
+                      if (trimPatch) {
+                        onUpdateAnnotation(annot.id, trimPatch, { skipHistory: true });
+                      }
                     }
                     setAutoGrowMarginBumps((prev) => (prev.length > 0 ? [] : prev));
                     setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
@@ -19802,7 +19845,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               backgroundColor:
                 isTypewriter && hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
               padding: isTypewriter
-                ? `${getTypewriterPaddingPt(annot.style) * scale}px`
+                ? getTypewriterPaddingPt(annot.style) > 0
+                  ? `${getTypewriterPaddingPt(annot.style) * scale}px`
+                  : '0px'
                 : undefined,
               cursor: bypassHit
                 ? undefined
@@ -19818,7 +19863,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 ? 'text'
                 : 'move',
               ...formFieldStyleOverrides,
-              ...(isEditableDropdownPopoverOpen || (isTypewriter && !twAutoShrink)
+              ...(isEditableDropdownPopoverOpen || isTypewriter
                 ? { overflow: 'visible' }
                 : {}),
               justifyContent: formJustifyContent ?? formFieldStyleOverrides.justifyContent,
@@ -23176,14 +23221,61 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const spaceBeforePx = (activeStyle.spaceBefore ?? 0) * scale;
         const spaceAfterPx = (activeStyle.spaceAfter ?? 0) * scale;
         const padPx = getTypewriterPaddingPt(activeStyle) * scale;
+        const hasNegPreviewPad = padPx < 0;
         const hasCharScale = Boolean(activeStyle.charScaleX && activeStyle.charScaleX !== 100);
         const textLines = (typewriterPreview.placeholderText || '').split('\n');
+
+        const previewLineNodes = textLines.map((lineText, lIdx) => (
+          <div
+            key={lIdx}
+            style={{
+              boxSizing: 'content-box',
+              minHeight: `${effFontPx * lh}px`,
+              paddingTop: spaceBeforePx > 0 ? `${spaceBeforePx}px` : undefined,
+              paddingBottom: spaceAfterPx > 0 ? `${spaceAfterPx}px` : undefined,
+            }}
+          >
+            <span
+              style={{
+                fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
+                fontSize: `${effFontPx}px`,
+                fontWeight: activeStyle.fontWeight || 'normal',
+                fontStyle: activeStyle.fontStyle || 'normal',
+                textDecoration: decors.length > 0 ? decors.join(' ') : undefined,
+                color: activeStyle.textColor || '#0F172A',
+                opacity: (activeStyle.textOpacity ?? 1) * baseOpacity,
+                backgroundColor:
+                  activeStyle.textHighlightColor &&
+                  activeStyle.textHighlightColor !== 'transparent'
+                    ? activeStyle.textHighlightColor
+                    : undefined,
+                letterSpacing: activeStyle.letterSpacing
+                  ? `${activeStyle.letterSpacing * scale}px`
+                  : undefined,
+                wordSpacing: activeStyle.wordSpacing
+                  ? `${activeStyle.wordSpacing * scale}px`
+                  : undefined,
+                verticalAlign: isSup ? 'super' : isSub ? 'sub' : undefined,
+                display: hasCharScale ? 'inline-block' : undefined,
+                transform: hasCharScale
+                  ? `scaleX(${(activeStyle.charScaleX ?? 100) / 100})`
+                  : undefined,
+                transformOrigin: 'left center',
+              }}
+            >
+              {lineText.length === 0 ? '\u200B' : lineText}
+            </span>
+          </div>
+        ));
 
         return (
           <div
             className="absolute pointer-events-none whitespace-pre box-border"
             style={{
               zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
+              display: hasNegPreviewPad ? 'flex' : undefined,
+              flexDirection: hasNegPreviewPad ? 'column' : undefined,
+              overflow: 'visible',
               left: `${typewriterPreview.boxLeftPt * scale}px`,
               top: `${typewriterPreview.boxTopPt * scale}px`,
               width: `${typewriterPreview.boxWidthPt * scale}px`,
@@ -23201,10 +23293,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               backgroundColor: hasFill
                 ? twToRgba(activeStyle.fillColor, fillOp)
                 : 'rgba(239, 246, 255, 0.35)',
-              paddingLeft: `${padPx + indentPx}px`,
-              paddingRight: `${padPx}px`,
-              paddingTop: `${padPx}px`,
-              paddingBottom: `${padPx}px`,
+              paddingLeft: hasNegPreviewPad ? 0 : `${padPx + indentPx}px`,
+              paddingRight: hasNegPreviewPad ? 0 : `${padPx}px`,
+              paddingTop: hasNegPreviewPad ? 0 : `${padPx}px`,
+              paddingBottom: hasNegPreviewPad ? 0 : `${padPx}px`,
               fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
               fontSize: `${effFontPx}px`,
               fontWeight: activeStyle.fontWeight || 'normal',
@@ -23214,48 +23306,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               tabSize: 4,
             }}
           >
-            {textLines.map((lineText, lIdx) => (
+            {hasNegPreviewPad ? (
               <div
-                key={lIdx}
                 style={{
-                  boxSizing: 'content-box',
-                  minHeight: `${effFontPx * lh}px`,
-                  paddingTop: spaceBeforePx > 0 ? `${spaceBeforePx}px` : undefined,
-                  paddingBottom: spaceAfterPx > 0 ? `${spaceAfterPx}px` : undefined,
+                  margin: `${padPx}px`,
+                  paddingLeft: indentPx > 0 ? `${indentPx}px` : undefined,
                 }}
               >
-                <span
-                  style={{
-                    fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
-                    fontSize: `${effFontPx}px`,
-                    fontWeight: activeStyle.fontWeight || 'normal',
-                    fontStyle: activeStyle.fontStyle || 'normal',
-                    textDecoration: decors.length > 0 ? decors.join(' ') : undefined,
-                    color: activeStyle.textColor || '#0F172A',
-                    opacity: (activeStyle.textOpacity ?? 1) * baseOpacity,
-                    backgroundColor:
-                      activeStyle.textHighlightColor &&
-                      activeStyle.textHighlightColor !== 'transparent'
-                        ? activeStyle.textHighlightColor
-                        : undefined,
-                    letterSpacing: activeStyle.letterSpacing
-                      ? `${activeStyle.letterSpacing * scale}px`
-                      : undefined,
-                    wordSpacing: activeStyle.wordSpacing
-                      ? `${activeStyle.wordSpacing * scale}px`
-                      : undefined,
-                    verticalAlign: isSup ? 'super' : isSub ? 'sub' : undefined,
-                    display: hasCharScale ? 'inline-block' : undefined,
-                    transform: hasCharScale
-                      ? `scaleX(${(activeStyle.charScaleX ?? 100) / 100})`
-                      : undefined,
-                    transformOrigin: 'left center',
-                  }}
-                >
-                  {lineText.length === 0 ? '\u200B' : lineText}
-                </span>
+                {previewLineNodes}
               </div>
-            ))}
+            ) : (
+              previewLineNodes
+            )}
           </div>
         );
       })()}

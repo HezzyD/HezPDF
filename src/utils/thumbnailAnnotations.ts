@@ -815,7 +815,10 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         localH,
         boxM.chromePt * scale,
         scale,
-        1
+        1,
+        undefined,
+        undefined,
+        { noClip: boxM.innerPaddingPt < 0 }
       );
       ctx.restore();
       continue;
@@ -871,7 +874,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         fitScale,
         undefined,
         (twBorderPt + twPadPt) * scale,
-        { disableWrap: true, noClip: !twAutoShrink }
+        { disableWrap: true, noClip: !twAutoShrink || twPadPt < 0 }
       );
       ctx.restore();
       continue;

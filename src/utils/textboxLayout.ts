@@ -64,10 +64,11 @@ export function getTextboxInnerPaddingPt(
   if (!hasTextboxBoxBackgroundOrBorder(style, isCallout)) return 0;
   const raw = style.paddingPt ?? TEXTBOX_INNER_PADDING_PT;
   const clamped = Math.max(
-    0,
+    -12,
     Math.min(72, Number.isFinite(raw) ? raw : TEXTBOX_INNER_PADDING_PT)
   );
-  return Math.round(clamped * 1000) / 1000;
+  const rounded = Math.round(clamped * 1000) / 1000;
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function resolveTextboxLineHeight(style: AnnotationStyle): number {
@@ -258,6 +259,7 @@ function populateMeasureDom(
   annot: PdfAnnotation,
   opts: {
     widthPx: string;
+    targetOuterWidthPt?: number;
     whiteSpace: 'pre' | 'pre-wrap';
     wordBreak: 'normal' | 'break-word';
   }
@@ -273,15 +275,34 @@ function populateMeasureDom(
 
   host.replaceChildren();
   host.style.boxSizing = 'border-box';
-  host.style.width = opts.widthPx;
   host.style.height = 'auto';
   host.style.minWidth = '0';
   host.style.minHeight = '0';
-  host.style.padding = `${padPt}px`;
   host.style.border = borderPt > 0 ? `${borderPt}px solid transparent` : '0px solid transparent';
 
   const inner = document.createElement('div');
   inner.style.boxSizing = 'border-box';
+
+  // CSS ignores negative padding, so emulate negative inner padding by setting host padding to 0
+  // and expanding inner's layout width by |padPt| * 2 when wrapping at a target outer width.
+  if (padPt < 0) {
+    host.style.padding = '0px';
+    if (opts.widthPx === 'max-content') {
+      host.style.width = 'max-content';
+      inner.style.width = 'max-content';
+    } else {
+      const targetOuterW = opts.targetOuterWidthPt ?? parseFloat(opts.widthPx);
+      const safeOuterW = Number.isFinite(targetOuterW) ? targetOuterW : TEXTBOX_MIN_SIZE_PT;
+      const innerAvailW = Math.max(2, safeOuterW - (borderPt + padPt) * 2);
+      host.style.width = 'auto';
+      inner.style.width = `${innerAvailW}px`;
+    }
+  } else {
+    host.style.width = opts.widthPx;
+    host.style.padding = `${padPt}px`;
+    inner.style.width = opts.widthPx === 'max-content' ? 'max-content' : 'auto';
+  }
+
   inner.style.textAlign = style.textAlign || annot.textAlign || 'left';
   inner.style.fontFamily = resolveLayoutFontFamily(style.fontFamily);
   inner.style.fontSize = `${baseStrutPt}px`;
@@ -348,7 +369,10 @@ function populateMeasureDom(
   host.appendChild(inner);
 }
 
-function measureUnwrappedContentWidthCanvas(annot: PdfAnnotation): number {
+function measureUnwrappedContentWidthCanvas(
+  annot: PdfAnnotation,
+  includeApproachBuffer = true
+): number {
   const ctx = getSharedCanvasCtx();
   const runs = getAnnotationRuns(annot);
   const lines = splitRunsIntoLines(runs);
@@ -395,28 +419,33 @@ function measureUnwrappedContentWidthCanvas(annot: PdfAnnotation): number {
   const borderPt = getTextboxBorderPt(style);
   const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
-  return (
+  const approachBufferPt = includeApproachBuffer ? Math.max(8, baseFontPt * 0.65) : 0;
+  return Math.max(
+    TEXTBOX_MIN_SIZE_PT,
     maxLineW +
-    indentPt +
-    innerPadPt * 2 +
-    borderPt * 2 +
-    0.5 +
-    Math.max(8, baseFontPt * 0.65)
+      indentPt +
+      (borderPt + innerPadPt) * 2 +
+      0.5 +
+      approachBufferPt
   );
 }
 
-function measureUnwrappedOuterWidthPt(annot: PdfAnnotation): number {
+function measureUnwrappedOuterWidthPt(
+  annot: PdfAnnotation,
+  includeApproachBuffer = true
+): number {
   const style = annot.style;
   const baseFontPt = style.fontSize || 12;
   const borderPt = getTextboxBorderPt(style);
+  const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
   // Trigger buffer lets Auto Grow Right expand smoothly as text approaches the inline end edge
-  // and ensures PDF export never prematurely wraps.
-  const approachBufferPt = Math.max(8, baseFontPt * 0.65);
+  // while typing, and is trimmed back to tight content width on blur.
+  const approachBufferPt = includeApproachBuffer ? Math.max(8, baseFontPt * 0.65) : 0;
 
   const host = getSharedMeasureHost();
   if (!host) {
-    return measureUnwrappedContentWidthCanvas(annot);
+    return measureUnwrappedContentWidthCanvas(annot, includeApproachBuffer);
   }
 
   populateMeasureDom(host, annot, {
@@ -425,10 +454,12 @@ function measureUnwrappedOuterWidthPt(annot: PdfAnnotation): number {
     wordBreak: 'normal',
   });
 
-  let domOuterW = host.getBoundingClientRect().width;
+  const inner = host.firstElementChild as HTMLElement | null;
+  let contentW = inner
+    ? inner.getBoundingClientRect().width
+    : Math.max(0, host.getBoundingClientRect().width - borderPt * 2 - Math.max(0, innerPadPt) * 2);
 
   // Adjust for any inline-block charScaleX > 100% since CSS transform doesn't push parent layout width
-  const inner = host.firstElementChild as HTMLElement | null;
   if (inner) {
     let maxLineScaledW = 0;
     for (const lineEl of Array.from(inner.children) as HTMLElement[]) {
@@ -440,14 +471,16 @@ function measureUnwrappedOuterWidthPt(annot: PdfAnnotation): number {
       }
       if (lineW > maxLineScaledW) maxLineScaledW = lineW;
     }
-    const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
-    const minFromScaled = maxLineScaledW + indentPt + innerPadPt * 2 + borderPt * 2;
-    if (minFromScaled > domOuterW) {
-      domOuterW = minFromScaled;
+    const minFromScaled = maxLineScaledW + indentPt;
+    if (minFromScaled > contentW) {
+      contentW = minFromScaled;
     }
   }
 
-  return domOuterW + 0.5 + approachBufferPt;
+  return Math.max(
+    TEXTBOX_MIN_SIZE_PT,
+    contentW + (borderPt + innerPadPt) * 2 + 0.5 + approachBufferPt
+  );
 }
 
 /**
@@ -476,14 +509,19 @@ export function measureTextboxTextBlockHeightPt(
     return lineCount * (baseStrutPt * lh + spaceBeforePt + spaceAfterPt);
   }
 
+  const safeOuterW = Math.max(TEXTBOX_MIN_SIZE_PT, targetOuterWidthPt);
   populateMeasureDom(host, annot, {
-    widthPx: `${Math.max(TEXTBOX_MIN_SIZE_PT, targetOuterWidthPt)}px`,
+    widthPx: `${safeOuterW}px`,
+    targetOuterWidthPt: safeOuterW,
     whiteSpace: allowWrap ? 'pre-wrap' : 'pre',
     wordBreak: allowWrap ? 'break-word' : 'normal',
   });
 
-  const domOuterH = host.getBoundingClientRect().height;
-  return Math.max(baseStrutPt * lh + spaceBeforePt + spaceAfterPt, domOuterH - chromePt * 2);
+  const inner = host.firstElementChild as HTMLElement | null;
+  const innerH = inner
+    ? inner.getBoundingClientRect().height
+    : host.getBoundingClientRect().height - chromePt * 2;
+  return Math.max(baseStrutPt * lh + spaceBeforePt + spaceAfterPt, innerH);
 }
 
 function measureWrappedOuterHeightPt(
@@ -492,34 +530,41 @@ function measureWrappedOuterHeightPt(
   allowWrap: boolean
 ): number {
   const style = annot.style;
-  const baseFontPt = style.fontSize || 12;
   const lh = resolveTextboxLineHeight(style);
   const baseStrutPt = resolveTextboxEffectiveFontSizePt(style.fontSize, style.textScript);
   const borderPt = getTextboxBorderPt(style);
+  const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const spaceBeforePt = style.spaceBefore ?? 0;
   const spaceAfterPt = style.spaceAfter ?? 0;
-  const bottomBufferPt = Math.max(3, baseFontPt * 0.2);
+  const bottomBufferPt = 0.5;
 
   const host = getSharedMeasureHost();
   if (!host) {
     const lineCount = Math.max(1, (annot.text || '').split('\n').length);
-    const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
-    return (
+    return Math.max(
+      TEXTBOX_MIN_SIZE_PT,
       lineCount * (baseStrutPt * lh + spaceBeforePt + spaceAfterPt) +
-      innerPadPt * 2 +
-      borderPt * 2 +
-      bottomBufferPt
+        (borderPt + innerPadPt) * 2 +
+        bottomBufferPt
     );
   }
 
+  const safeTargetW = Math.max(TEXTBOX_MIN_SIZE_PT, targetWidthPt);
   populateMeasureDom(host, annot, {
-    widthPx: `${Math.max(TEXTBOX_MIN_SIZE_PT, targetWidthPt)}px`,
+    widthPx: `${safeTargetW}px`,
+    targetOuterWidthPt: safeTargetW,
     whiteSpace: allowWrap ? 'pre-wrap' : 'pre',
     wordBreak: allowWrap ? 'break-word' : 'normal',
   });
 
-  const domOuterH = host.getBoundingClientRect().height;
-  return domOuterH + bottomBufferPt;
+  const inner = host.firstElementChild as HTMLElement | null;
+  const innerH = inner
+    ? inner.getBoundingClientRect().height
+    : host.getBoundingClientRect().height - (borderPt + innerPadPt) * 2;
+  return Math.max(
+    TEXTBOX_MIN_SIZE_PT,
+    innerH + (borderPt + innerPadPt) * 2 + bottomBufferPt
+  );
 }
 
 export function isTextboxAutoGrowRightClamped(annot: PdfAnnotation): boolean {
@@ -843,6 +888,96 @@ export function applyTextboxAutoGrow(
     ...annot,
     ...patch,
     ...(keepSquare ? { squareWrap: true } : {}),
+  };
+}
+
+/**
+ * On edit commit / blur: trims excess live-editing `approachBufferPt` horizontal padding
+ * added by `autoGrowRight` back to tight unwrapped content width, respecting alignment and
+ * 0/90/180/270 rotations. Never shrinks a manually widened box.
+ */
+export function computeTextboxAutoGrowBlurTrimPatch(
+  annot: PdfAnnotation,
+  pageWidthPt: number,
+  pageHeightPt: number
+): Partial<Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height'>> | null {
+  if (
+    annot.type !== 'textbox' ||
+    !annot.style.autoGrowRight ||
+    annot.squareWrap ||
+    !(annot.text || '').trim()
+  ) {
+    return null;
+  }
+
+  const safePw = Math.max(1, pageWidthPt || 612);
+  const safePh = Math.max(1, pageHeightPt || 792);
+  const xNorm = Math.max(0, Math.min(1, annot.x));
+  const yNorm = Math.max(0, Math.min(1, annot.y));
+  const wNorm = Math.max(0.005, Math.min(1 - xNorm, annot.width));
+  const hNorm = Math.max(0.005, Math.min(1 - yNorm, annot.height));
+
+  const rot = Math.round(normalizeAngleDeg(annot.rotation || 0) / 90) * 90;
+  const modRot = ((rot % 360) + 360) % 360;
+  const isQuarter = modRot === 90 || modRot === 270;
+
+  const xPt = xNorm * safePw;
+  const yPt = yNorm * safePh;
+  const curAabbWPt = wNorm * safePw;
+  const curAabbHPt = hNorm * safePh;
+  const curLocalWPt = isQuarter ? curAabbHPt : curAabbWPt;
+
+  const tightWPt = measureUnwrappedOuterWidthPt(annot, false);
+  const liveWPt = measureUnwrappedOuterWidthPt(annot, true);
+
+  // Only trim width when sitting in the temporary autoGrowRight approach-buffer zone
+  // so manually widened boxes are never shrunk.
+  if (!(curLocalWPt > tightWPt + 0.5 && curLocalWPt <= liveWPt + 2.5)) {
+    return null;
+  }
+
+  const shrinkW = curLocalWPt - tightWPt;
+  const hAlign = annot.style.textAlign || annot.textAlign || 'left';
+  let trimLeft = 0;
+  let trimRight = 0;
+  if (hAlign === 'right') {
+    trimLeft = shrinkW;
+  } else if (hAlign === 'center') {
+    trimLeft = shrinkW / 2;
+    trimRight = shrinkW / 2;
+  } else {
+    trimRight = shrinkW;
+  }
+
+  let nextXPt = xPt;
+  let nextYPt = yPt;
+  let nextAabbWPt = curAabbWPt;
+  let nextAabbHPt = curAabbHPt;
+
+  if (modRot === 90) {
+    nextYPt = yPt + trimLeft;
+    nextAabbHPt = Math.max(TEXTBOX_MIN_SIZE_PT, curAabbHPt - shrinkW);
+  } else if (modRot === 180) {
+    nextXPt = xPt + trimRight;
+    nextAabbWPt = Math.max(TEXTBOX_MIN_SIZE_PT, curAabbWPt - shrinkW);
+  } else if (modRot === 270) {
+    nextYPt = yPt + trimRight;
+    nextAabbHPt = Math.max(TEXTBOX_MIN_SIZE_PT, curAabbHPt - shrinkW);
+  } else {
+    nextXPt = xPt + trimLeft;
+    nextAabbWPt = Math.max(TEXTBOX_MIN_SIZE_PT, curAabbWPt - shrinkW);
+  }
+
+  const finalXNorm = Math.max(0, Math.min(1, nextXPt / safePw));
+  const finalYNorm = Math.max(0, Math.min(1, nextYPt / safePh));
+  const finalWNorm = Math.max(0.005, Math.min(1 - finalXNorm, nextAabbWPt / safePw));
+  const finalHNorm = Math.max(0.005, Math.min(1 - finalYNorm, nextAabbHPt / safePh));
+
+  return {
+    x: finalXNorm,
+    y: finalYNorm,
+    width: finalWNorm,
+    height: finalHNorm,
   };
 }
 

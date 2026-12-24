@@ -2791,12 +2791,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         ? TEXTBOX_INNER_PADDING_PT
         : 2;
     const raw = primary ? primary.style.paddingPt ?? fallbackPt : effectiveStyle.paddingPt ?? 2;
-    const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : fallbackPt));
-    return Math.round(clamped * 1000) / 1000;
+    const clamped = Math.max(-12, Math.min(72, Number.isFinite(raw) ? raw : fallbackPt));
+    const rounded = Math.round(clamped * 1000) / 1000;
+    return rounded === 0 ? 0 : rounded;
   })();
   const formatTwPaddingPt = (v: number): string => {
-    const clamped = Math.max(0, Math.min(72, Number.isFinite(v) ? v : 2));
-    return String(Math.round(clamped * 1000) / 1000);
+    const clamped = Math.max(-12, Math.min(72, Number.isFinite(v) ? v : 2));
+    const rounded = Math.round(clamped * 1000) / 1000;
+    return String(rounded === 0 ? 0 : rounded);
   };
   useEffect(() => {
     if (!twPadFocused) {
@@ -2812,10 +2814,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
     const parsed = cleaned === '' ? NaN : Number(cleaned);
     if (Number.isFinite(parsed)) {
-      const clamped = Math.max(0, Math.min(72, parsed));
+      const clamped = Math.max(-12, Math.min(72, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
-      onUpdateStyle({ paddingPt: rounded });
-      setTwPadDraft(String(rounded));
+      const normalized = rounded === 0 ? 0 : rounded;
+      onUpdateStyle({ paddingPt: normalized });
+      setTwPadDraft(String(normalized));
     } else {
       setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
     }
@@ -7204,7 +7207,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         className="relative w-full"
                         title={
                           boxPadHasBorderOrFill
-                            ? 'Box Padding — space between text and its border or background fill (click to type or choose a preset)'
+                            ? 'Box Padding — space between text and border or fill (negative values tighten; click to type or choose a preset)'
                             : 'Box Padding — space between text and border/fill. Add a border or background fill to adjust.'
                         }
                       >
@@ -7335,7 +7338,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   Box Padding
                                 </div>
                                 <div className="text-[10px] text-slate-500 leading-snug mt-0.5">
-                                  Space between text and border or fill
+                                  Space between text and border or fill (negative values tighten)
                                 </div>
                               </div>
                               {[0, 2, 4, 6, 8].map((padOpt) => (

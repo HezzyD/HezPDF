@@ -106,14 +106,15 @@ export const hasTypewriterBoxChrome = hasTypewriterBoxBackgroundOrBorder;
 
 /**
  * Symmetric 4-sided inner padding (in PDF pt at scale 1, strictly inside border) for Typewriter boxes:
- * defaults to 2pt (clamped 0..72, max 3 decimal places) when a visible border or background fill is present,
+ * defaults to 2pt (clamped -12..72, max 3 decimal places) when a visible border or background fill is present,
  * and 0pt when borderless & transparent so the box hugs the text tightly.
  */
 export function getTypewriterPaddingPt(style: AnnotationStyle): number {
   if (!hasTypewriterBoxBackgroundOrBorder(style)) return 0;
   const raw = style.paddingPt ?? 2;
-  const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : 2));
-  return Math.round(clamped * 1000) / 1000;
+  const clamped = Math.max(-12, Math.min(72, Number.isFinite(raw) ? raw : 2));
+  const rounded = Math.round(clamped * 1000) / 1000;
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function getTypewriterPadSidePt(style: AnnotationStyle): number {
@@ -755,6 +756,8 @@ export function computeTypewriterTypingPatch(
     ? measurePlaceholderFloorWidthPt(prevAnnot) * activeScale
     : prevTightWPt + caretBufferPt;
   const nextTightWPt = Math.max(
+    6,
+    borderPt * 2 + 4,
     borderPt * 2 + padXPt + 4,
     nextContent.contentW * activeScale + padXPt + borderPt * 2 + 0.5
   );
@@ -862,6 +865,8 @@ export function computeTypewriterBlurTrimPatch(
   const content = measureTypewriterContentAtScale1Pt(annot);
 
   const tightWPt = Math.max(
+    6,
+    borderPt * 2 + 4,
     borderPt * 2 + padXPt + 4,
     content.contentW + padXPt + borderPt * 2 + 0.5
   );
@@ -1159,7 +1164,12 @@ export function applyTypewriterLayoutAfterStyleChange(
 
   const targetWPt = isEmpty
     ? measurePlaceholderFloorWidthPt(resetShrinkAnnot)
-    : Math.max(borderPt * 2 + padXPt + 4, content.contentW + padXPt + borderPt * 2 + 0.5);
+    : Math.max(
+        6,
+        borderPt * 2 + 4,
+        borderPt * 2 + padXPt + 4,
+        content.contentW + padXPt + borderPt * 2 + 0.5
+      );
   const targetHPt = Math.max(6, content.contentH + padPt * 2 + borderPt * 2);
 
   const align = resetShrinkAnnot.style.textAlign || resetShrinkAnnot.textAlign || 'left';
@@ -1238,7 +1248,12 @@ export function computeTypewriterFitBoxPatch(
 
   const requiredWPt = isEmpty
     ? measurePlaceholderFloorWidthPt(annot)
-    : Math.max(borderPt * 2 + padXPt + 4, content.contentW + padXPt + borderPt * 2);
+    : Math.max(
+        6,
+        borderPt * 2 + 4,
+        borderPt * 2 + padXPt + 4,
+        content.contentW + padXPt + borderPt * 2
+      );
   const requiredHPt = Math.max(6, content.contentH + padPt * 2 + borderPt * 2);
 
   const needsW = curWPt < requiredWPt - 0.5;
