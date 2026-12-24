@@ -230,6 +230,7 @@ import {
   isLineCapToolOrType,
   isTextCapableFormFieldType,
   isTextOrMarkColorCapable,
+  resolveAnnotationPresetId,
 } from './utils/styleCapabilities';
 import {
   applyTypewriterTextLayout,
@@ -13935,7 +13936,23 @@ export default function App() {
     [presetScopeTool, toolPresets]
   );
 
-  const activePresetId = useMemo(() => {
+  const displayedPresetId = useMemo(() => {
+    if (selectedAnnotations.length > 0) {
+      let sharedId: string | null = null;
+      for (let i = 0; i < selectedAnnotations.length; i++) {
+        const item = selectedAnnotations[i];
+        const itemTool = toolKeyForAnnotation(item);
+        const itemPresets = getPresetsForTool(itemTool, toolPresets);
+        const matchedId = resolveAnnotationPresetId(item, itemPresets);
+        if (!matchedId) return null;
+        if (i === 0) {
+          sharedId = matchedId;
+        } else if (matchedId !== sharedId) {
+          return null;
+        }
+      }
+      return sharedId;
+    }
     if (!presetScopeTool) return null;
     const savedId = toolActivePresets[presetScopeTool];
     if (savedId && activePresets.some((p) => p.id === savedId)) {
@@ -13946,10 +13963,20 @@ export default function App() {
       return lockedPreset.id;
     }
     return null;
-  }, [presetScopeTool, toolActivePresets, activePresets]);
+  }, [selectedAnnotations, toolPresets, presetScopeTool, toolActivePresets, activePresets]);
+
   if (annotationActionsDelegatesRef.current) {
     annotationActionsDelegatesRef.current.presetScopeTool = presetScopeTool;
-    annotationActionsDelegatesRef.current.activePresetId = activePresetId;
+    annotationActionsDelegatesRef.current.activePresetId = displayedPresetId;
+    annotationActionsDelegatesRef.current.toolPresets = toolPresets;
+    annotationActionsDelegatesRef.current.getCreationPresetIdForTool = (tool: ToolId) => {
+      const list = getPresetsForTool(tool, toolPresets);
+      const savedId = toolActivePresets[tool];
+      if (savedId && list.some((p) => p.id === savedId)) {
+        return savedId;
+      }
+      return getLockedPresetForTool(tool)?.id ?? null;
+    };
   }
 
   const isSignatureFormatContext = useMemo(() => {
@@ -14766,7 +14793,7 @@ export default function App() {
         }
       }
 
-      handleUpdateStyle(patch, { fromPreset: true });
+      handleUpdateStyle(patch, { fromPreset: true, presetId });
     },
     [
       isSignatureFormatContext,
@@ -20336,7 +20363,7 @@ export default function App() {
         onChangeTextCase={handleChangeTextCase}
         onToggleTextList={handleToggleTextList}
         presets={activePresets}
-        activePresetId={activePresetId}
+        activePresetId={displayedPresetId}
         onSelectPreset={handleSelectPreset}
         onOpenPresetModal={(initialSection) => {
           if (isSignatureFormatContext) return;
@@ -22928,7 +22955,7 @@ export default function App() {
         <FormatPresetModal
           key={`format-preset-${activeUiTabKey}`}
           presets={activePresets}
-          activePresetId={activePresetId}
+          activePresetId={displayedPresetId}
           activeTool={presetScopeTool}
           initialSection={presetModalInitialSection}
           allowBorder={presetScopeTool !== 'area-highlight' && presetScopeTool !== 'highlight'}

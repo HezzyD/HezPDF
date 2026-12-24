@@ -4018,7 +4018,7 @@ export function solveTextAnnotationMoveSnap(params: {
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
   const safeBorderPt = Math.max(0, borderPt);
-  const safePadPt = Math.max(0, padPt);
+  const safePadPt = Number.isFinite(padPt) ? padPt : 0;
   const baselineOffsetPt =
     baselineOffsetPtOverride !== undefined
       ? baselineOffsetPtOverride
@@ -4524,7 +4524,12 @@ export function solveSmartTypewriterSnap(params: {
   } = params;
 
   const boxBorderPt = Math.max(0, borderPt);
-  const padSidePt = Math.max(0, padSidePtParam ?? (boxBorderPt > 0 ? 2 : 0));
+  const padSidePt =
+    padSidePtParam !== undefined && Number.isFinite(padSidePtParam)
+      ? padSidePtParam
+      : boxBorderPt > 0
+      ? 2
+      : 0;
   const padXPt = padSidePt * 2;
 
   const lineThresholdPt = resolveEffectiveSnapThresholdPt(
@@ -4590,11 +4595,10 @@ export function solveSmartTypewriterSnap(params: {
           wordSpacing,
         }
       );
-      const caretBufferPt = Math.max(8, fontSizePt * 0.55);
       const minFloorW = hasCustomText ? 4 : 24;
       const sampleW = Math.max(
         minFloorW,
-        Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
+        Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + 0.5
       );
       const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
       const boxWidthPt = Math.min(maxSymW, sampleW);
@@ -4755,7 +4759,6 @@ export function solveSmartTypewriterSnap(params: {
   const guides: SnapGuideLine[] = [];
 
   const textEdgeInsetPt = padSidePt + boxBorderPt;
-  const caretBufferPt = Math.max(8, fontSizePt * 0.55);
   const initialMeasuredW = measureTypewriterTextWidthPt(
     placeholderText,
     fontSizePt,
@@ -4771,7 +4774,7 @@ export function solveSmartTypewriterSnap(params: {
   const minFloorW = hasCustomText ? 4 : 24;
   const initialSampleW = Math.max(
     minFloorW,
-    Math.ceil(initialMeasuredW) + padXPt + boxBorderPt * 2 + caretBufferPt
+    Math.ceil(initialMeasuredW) + padXPt + boxBorderPt * 2 + 0.5
   );
   const unsnappedLeftBoxPt =
     baseTextAlign === 'center'
@@ -5172,7 +5175,7 @@ export function solveSmartTypewriterSnap(params: {
   );
   const sampleW = Math.max(
     minFloorW,
-    Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
+    Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + 0.5
   );
   let boxLeftPt = anchorXPt;
   let boxWidthPt = sampleW;

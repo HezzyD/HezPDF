@@ -1371,6 +1371,73 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   const handledRestoreFocusNonceRef = useRef<number | null>(null);
   const latestTextLenRef = useRef<number>((annot.text || '').length);
   latestTextLenRef.current = (annot.text || '').length;
+  const latestAnnotRef = useRef<PdfAnnotation>(annot);
+  latestAnnotRef.current = annot;
+
+  type EditorUndoSnapshot = {
+    text: string;
+    runs: RichTextRun[] | undefined;
+    selStart: number;
+    selEnd: number;
+  };
+  const undoStackRef = useRef<EditorUndoSnapshot[]>([]);
+  const redoStackRef = useRef<EditorUndoSnapshot[]>([]);
+  const lastTypedCommitAtRef = useRef<number>(0);
+  const lastTypedKindRef = useRef<'insert' | 'boundary' | 'delete' | 'other'>('other');
+  const pendingShortcutUndoCaptureRef = useRef<boolean>(false);
+
+  const cloneEditorRuns = useCallback((runs?: RichTextRun[]): RichTextRun[] | undefined => {
+    if (!runs || runs.length === 0) return undefined;
+    return runs.map((r) => ({
+      text: r.text,
+      ...(r.style ? { style: { ...r.style } } : {}),
+    }));
+  }, []);
+
+  const pushEditorUndoSnapshot = useCallback(
+    (
+      nextSnap: EditorUndoSnapshot,
+      kind: 'insert' | 'boundary' | 'delete' | 'other',
+      forceNewEntry: boolean
+    ) => {
+      const stack = undoStackRef.current;
+      if (stack.length === 0) {
+        const cur = latestAnnotRef.current;
+        const curSel = lastSelectionRef.current;
+        stack.push({
+          text: cur.text || '',
+          runs: cloneEditorRuns(cur.runs),
+          selStart: curSel.start,
+          selEnd: curSel.end,
+        });
+      }
+      const now = Date.now();
+      const canCoalesce =
+        !forceNewEntry &&
+        kind === 'insert' &&
+        lastTypedKindRef.current === 'insert' &&
+        stack.length > 1 &&
+        now - lastTypedCommitAtRef.current <= 500;
+      const cloned: EditorUndoSnapshot = {
+        text: nextSnap.text,
+        runs: cloneEditorRuns(nextSnap.runs),
+        selStart: nextSnap.selStart,
+        selEnd: nextSnap.selEnd,
+      };
+      if (canCoalesce) {
+        stack[stack.length - 1] = cloned;
+      } else {
+        stack.push(cloned);
+        if (stack.length > 200) {
+          stack.shift();
+        }
+      }
+      redoStackRef.current = [];
+      lastTypedKindRef.current = kind;
+      lastTypedCommitAtRef.current = now;
+    },
+    [cloneEditorRuns]
+  );
 
   const [scrollOverflow, setScrollOverflow] = useState<{ x: boolean; y: boolean }>({
     x: false,
@@ -1384,6 +1451,11 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   useEffect(() => {
     if (!isEditing) {
       wasEditingRef.current = false;
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      lastTypedCommitAtRef.current = 0;
+      lastTypedKindRef.current = 'other';
+      pendingShortcutUndoCaptureRef.current = false;
       return;
     }
     const enteredNewly = !wasEditingRef.current;
@@ -1401,6 +1473,21 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           : { start: endLen, end: endLen };
       lastSelectionRef.current = initSel;
       pendingRestoreSelRef.current = initSel;
+      if (enteredNewly) {
+        const startAnnot = latestAnnotRef.current;
+        undoStackRef.current = [
+          {
+            text: startAnnot.text || '',
+            runs: cloneEditorRuns(startAnnot.runs),
+            selStart: initSel.start,
+            selEnd: initSel.end,
+          },
+        ];
+        redoStackRef.current = [];
+        lastTypedCommitAtRef.current = 0;
+        lastTypedKindRef.current = 'other';
+        pendingShortcutUndoCaptureRef.current = false;
+      }
       requestAnimationFrame(() => {
         const el = editorRef.current;
         if (!el) return;
@@ -1414,7 +1501,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         });
       });
     }
-  }, [isEditing, focusNonce, annot.id, onSelectionChange, selectAllOnInitialFocus]);
+  }, [isEditing, focusNonce, annot.id, onSelectionChange, selectAllOnInitialFocus, cloneEditorRuns]);
 
   // Restore focus & preserved selection after native toolbar controls (e.g. Font Size <select>)
   useEffect(() => {
@@ -1591,6 +1678,21 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     }
     suppressSelectionReportRef.current = false;
 
+    if (pendingShortcutUndoCaptureRef.current) {
+      pendingShortcutUndoCaptureRef.current = false;
+      const selAfter = lastSelectionRef.current;
+      pushEditorUndoSnapshot(
+        {
+          text: annot.text || '',
+          runs: annot.runs,
+          selStart: selAfter.start,
+          selEnd: selAfter.end,
+        },
+        'other',
+        true
+      );
+    }
+
     const scrollTarget = isUnifiedBox ? scrollWrapRef.current || el : el;
     if (annot.type === 'textbox' && (annot.style.autoGrowRight || annot.style.autoGrowDown)) {
       if (scrollTarget.scrollLeft !== 0) scrollTarget.scrollLeft = 0;
@@ -1619,6 +1721,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     noWrapLineForEffect,
     isFormRichText,
     formFontSizePt,
+    pushEditorUndoSnapshot,
   ]);
 
   const reportSelection = useCallback(() => {
@@ -1664,6 +1767,13 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         start: 0,
         end: 0,
       });
+      if ((annot.text || '').length > 0) {
+        pushEditorUndoSnapshot(
+          { text: '', runs: undefined, selStart: 0, selEnd: 0 },
+          'delete',
+          true
+        );
+      }
       onManualEdit();
       onCommit('', undefined);
       onAfterCommitText?.('');
@@ -1704,6 +1814,22 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       start: Math.min(nextStart, nextEnd),
       end: Math.max(nextStart, nextEnd),
     };
+    const prevText = annot.text || '';
+    const isSingleCharInsert =
+      cleanText.length === prevText.length + 1 &&
+      nextSel.start === nextSel.end &&
+      nextSel.start > 0;
+    const insertedChar = isSingleCharInsert ? cleanText[nextSel.start - 1] : '';
+    const isBoundaryChar = /[\s.,!?;:'"()[\]{}\-/\\]/.test(insertedChar);
+    const isDeletion = cleanText.length < prevText.length;
+    const editKind: 'insert' | 'boundary' | 'delete' | 'other' = isSingleCharInsert
+      ? isBoundaryChar
+        ? 'boundary'
+        : 'insert'
+      : isDeletion
+      ? 'delete'
+      : 'other';
+
     lastSelectionRef.current = nextSel;
     pendingRestoreSelRef.current = nextSel;
     onSelectionChange({
@@ -1714,8 +1840,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     onManualEdit();
     if (annot.runs && annot.runs.length > 0) {
       const updated = updateRunsFromPlainTextDiff(annot, cleanText);
+      pushEditorUndoSnapshot(
+        { text: updated.text, runs: updated.runs, selStart: nextSel.start, selEnd: nextSel.end },
+        editKind,
+        editKind !== 'insert'
+      );
       onCommit(updated.text, updated.runs);
     } else {
+      pushEditorUndoSnapshot(
+        { text: cleanText, runs: undefined, selStart: nextSel.start, selEnd: nextSel.end },
+        editKind,
+        editKind !== 'insert'
+      );
       onCommit(cleanText, undefined);
     }
     onAfterCommitText?.(cleanText);
@@ -1729,6 +1865,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     onSanitizationNotice,
     onSelectionChange,
     onAfterCommitText,
+    pushEditorUndoSnapshot,
   ]);
 
   const applySpliceEdit = useCallback(
@@ -1755,11 +1892,26 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         start: caret,
         end: caret,
       });
+      pushEditorUndoSnapshot(
+        { text: next.text, runs: next.runs, selStart: caret, selEnd: caret },
+        'other',
+        true
+      );
       onManualEdit();
       onCommit(next.text, next.runs);
       onAfterCommitText?.(next.text);
     },
-    [annot, isFormRichText, multiline, maxLength, onCommit, onManualEdit, onSelectionChange, onAfterCommitText]
+    [
+      annot,
+      isFormRichText,
+      multiline,
+      maxLength,
+      onCommit,
+      onManualEdit,
+      onSelectionChange,
+      onAfterCommitText,
+      pushEditorUndoSnapshot,
+    ]
   );
 
   if (!isEditing) {
@@ -1906,10 +2058,70 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         const el = editorRef.current;
         if ((e.ctrlKey || e.metaKey) && !e.altKey) {
           const key = e.key.toLowerCase();
+          if (key === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (undoStackRef.current.length > 1) {
+              const popped = undoStackRef.current.pop()!;
+              redoStackRef.current.push(popped);
+              const target = undoStackRef.current[undoStackRef.current.length - 1];
+              lastTypedKindRef.current = 'other';
+              lastTypedCommitAtRef.current = 0;
+              const nextSel = {
+                start: Math.min(target.text.length, target.selStart),
+                end: Math.min(target.text.length, target.selEnd),
+              };
+              lastSelectionRef.current = nextSel;
+              pendingRestoreSelRef.current = nextSel;
+              onSelectionChange({
+                annotId: annot.id,
+                start: nextSel.start,
+                end: nextSel.end,
+              });
+              onCommit(target.text, cloneEditorRuns(target.runs));
+              onAfterCommitText?.(target.text);
+              if (el && document.activeElement !== el) {
+                el.focus({ preventScroll: true });
+                resetHiddenAncestorScroll(el);
+              }
+            }
+            return;
+          }
+          if (key === 'y' || (key === 'z' && e.shiftKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (redoStackRef.current.length > 0) {
+              const target = redoStackRef.current.pop()!;
+              undoStackRef.current.push(target);
+              lastTypedKindRef.current = 'other';
+              lastTypedCommitAtRef.current = 0;
+              const nextSel = {
+                start: Math.min(target.text.length, target.selStart),
+                end: Math.min(target.text.length, target.selEnd),
+              };
+              lastSelectionRef.current = nextSel;
+              pendingRestoreSelRef.current = nextSel;
+              onSelectionChange({
+                annotId: annot.id,
+                start: nextSel.start,
+                end: nextSel.end,
+              });
+              onCommit(target.text, cloneEditorRuns(target.runs));
+              onAfterCommitText?.(target.text);
+              if (el && document.activeElement !== el) {
+                el.focus({ preventScroll: true });
+                resetHiddenAncestorScroll(el);
+              }
+            }
+            return;
+          }
           if (key === 'b' || key === 'i' || key === 'u') {
             e.preventDefault();
             const cur = (el ? getEditableSelectionOffsets(el) : null) || lastSelectionRef.current;
             pendingRestoreSelRef.current = cur;
+            lastTypedKindRef.current = 'other';
+            lastTypedCommitAtRef.current = 0;
+            pendingShortcutUndoCaptureRef.current = true;
             onShortcut(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline', cur);
             return;
           }
@@ -1927,9 +2139,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           if (alreadyEmpty) {
             e.preventDefault();
             if (curText.length > 0) {
-              lastSelectionRef.current = { start: 0, end: 0 };
-              pendingRestoreSelRef.current = { start: 0, end: 0 };
+              const zeroSel = { start: 0, end: 0 };
+              lastSelectionRef.current = zeroSel;
+              pendingRestoreSelRef.current = zeroSel;
               onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
+              pushEditorUndoSnapshot(
+                { text: '', runs: undefined, selStart: 0, selEnd: 0 },
+                'delete',
+                true
+              );
               onManualEdit();
               onCommit('', undefined);
               onAfterCommitText?.('');
@@ -1951,6 +2169,11 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             lastSelectionRef.current = zeroSel;
             pendingRestoreSelRef.current = zeroSel;
             onSelectionChange({ annotId: annot.id, start: 0, end: 0 });
+            pushEditorUndoSnapshot(
+              { text: '', runs: undefined, selStart: 0, selEnd: 0 },
+              'delete',
+              true
+            );
             onManualEdit();
             onCommit('', undefined);
             onAfterCommitText?.('');
@@ -17996,7 +18219,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const y = annot.y * heightPx;
         const wRaw = annot.width * widthPx;
         const hRaw = annot.height * heightPx;
-        const minAnnotPx = isFormFieldType(annot.type) ? 4 : 12;
+        const minAnnotPx = isFormFieldType(annot.type) || annot.type === 'typewriter' ? 4 : 12;
         const w = Math.max(minAnnotPx, wRaw);
         const h = Math.max(minAnnotPx, hRaw);
 
@@ -19326,13 +19549,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             : y;
         const divWidth =
           isTypewriter && twRotDeg !== 0
-            ? Math.max(12, twRawLocalW)
+            ? Math.max(4, twRawLocalW)
             : appSwapLocal
             ? Math.max(12, hRaw)
             : w;
         const divMinOrFixedH =
           isTypewriter && twRotDeg !== 0
-            ? Math.max(12, twRawLocalH)
+            ? Math.max(4, twRawLocalH)
             : appSwapLocal
             ? Math.max(12, wRaw)
             : h;

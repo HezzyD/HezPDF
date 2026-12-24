@@ -371,13 +371,12 @@ function populateMeasureDom(
 
 function measureUnwrappedContentWidthCanvas(
   annot: PdfAnnotation,
-  includeApproachBuffer = true
+  _includeApproachBuffer = false
 ): number {
   const ctx = getSharedCanvasCtx();
   const runs = getAnnotationRuns(annot);
   const lines = splitRunsIntoLines(runs);
   const style = annot.style;
-  const baseFontPt = style.fontSize || 12;
 
   let maxLineW = 0;
   for (const line of lines) {
@@ -419,33 +418,27 @@ function measureUnwrappedContentWidthCanvas(
   const borderPt = getTextboxBorderPt(style);
   const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
-  const approachBufferPt = includeApproachBuffer ? Math.max(8, baseFontPt * 0.65) : 0;
   return Math.max(
     TEXTBOX_MIN_SIZE_PT,
     maxLineW +
       indentPt +
       (borderPt + innerPadPt) * 2 +
-      0.5 +
-      approachBufferPt
+      0.5
   );
 }
 
 function measureUnwrappedOuterWidthPt(
   annot: PdfAnnotation,
-  includeApproachBuffer = true
+  _includeApproachBuffer = false
 ): number {
   const style = annot.style;
-  const baseFontPt = style.fontSize || 12;
   const borderPt = getTextboxBorderPt(style);
   const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
-  // Trigger buffer lets Auto Grow Right expand smoothly as text approaches the inline end edge
-  // while typing, and is trimmed back to tight content width on blur.
-  const approachBufferPt = includeApproachBuffer ? Math.max(8, baseFontPt * 0.65) : 0;
 
   const host = getSharedMeasureHost();
   if (!host) {
-    return measureUnwrappedContentWidthCanvas(annot, includeApproachBuffer);
+    return measureUnwrappedContentWidthCanvas(annot, false);
   }
 
   populateMeasureDom(host, annot, {
@@ -479,7 +472,7 @@ function measureUnwrappedOuterWidthPt(
 
   return Math.max(
     TEXTBOX_MIN_SIZE_PT,
-    contentW + (borderPt + innerPadPt) * 2 + 0.5 + approachBufferPt
+    contentW + (borderPt + innerPadPt) * 2 + 0.5
   );
 }
 
@@ -625,8 +618,64 @@ const STYLE_KEYS_AFFECTING_TEXTBOX_AUTOGROW = new Set<string>([
   'autoGrowDown',
 ]);
 
+const CHROME_ONLY_TEXTBOX_STYLE_KEYS = new Set<string>([
+  'paddingPt',
+  'strokeColor',
+  'strokeWidth',
+  'borderOpacity',
+  'fillColor',
+  'fillOpacity',
+  'lineStyle',
+  'opacity',
+  'blendMode',
+]);
+
+export function isTextboxChromeOnlyStyleChange(changedKeys: string[]): boolean {
+  return changedKeys.length > 0 && changedKeys.every((k) => CHROME_ONLY_TEXTBOX_STYLE_KEYS.has(k));
+}
+
 export function shouldStyleChangeTriggerTextboxAutoGrow(changedKeys: string[]): boolean {
   return changedKeys.some((k) => STYLE_KEYS_AFFECTING_TEXTBOX_AUTOGROW.has(k));
+}
+
+/**
+ * Adjusts an existing Textbox/Callout symmetrically around stationary text when
+ * effective box chrome (`borderPt + innerPaddingPt`) changes (e.g. changing `paddingPt`
+ * or toggling border/fill visibility).
+ */
+export function applyTextboxChromeDeltaAfterStyleChange(
+  prevAnnot: PdfAnnotation,
+  nextAnnot: PdfAnnotation,
+  dim?: Pick<PageDimension, 'width' | 'height'>
+): PdfAnnotation {
+  if (nextAnnot.type !== 'textbox' && nextAnnot.type !== 'callout') return nextAnnot;
+  const isCallout = nextAnnot.type === 'callout';
+  const prevChromePt =
+    getTextboxBorderPt(prevAnnot.style) + getTextboxInnerPaddingPt(prevAnnot.style, isCallout);
+  const nextChromePt =
+    getTextboxBorderPt(nextAnnot.style) + getTextboxInnerPaddingPt(nextAnnot.style, isCallout);
+  const deltaChrome = nextChromePt - prevChromePt;
+  if (Math.abs(deltaChrome) < 1e-4) return nextAnnot;
+
+  const safePw = Math.max(1, dim?.width || 612);
+  const safePh = Math.max(1, dim?.height || 792);
+  const prevX = Math.max(0, Math.min(1, nextAnnot.x)) * safePw;
+  const prevY = Math.max(0, Math.min(1, nextAnnot.y)) * safePh;
+  const prevW = Math.max(0.005, nextAnnot.width) * safePw;
+  const prevH = Math.max(0.005, nextAnnot.height) * safePh;
+
+  const nextW = Math.min(safePw, Math.max(TEXTBOX_MIN_SIZE_PT, prevW + deltaChrome * 2));
+  const nextH = Math.min(safePh, Math.max(TEXTBOX_MIN_SIZE_PT, prevH + deltaChrome * 2));
+  const nextX = Math.max(0, Math.min(safePw - nextW, prevX - (nextW - prevW) / 2));
+  const nextY = Math.max(0, Math.min(safePh - nextH, prevY - (nextH - prevH) / 2));
+
+  return {
+    ...nextAnnot,
+    x: nextX / safePw,
+    y: nextY / safePh,
+    width: nextW / safePw,
+    height: nextH / safePh,
+  };
 }
 
 export interface TextboxPrintMarginClampOptions {

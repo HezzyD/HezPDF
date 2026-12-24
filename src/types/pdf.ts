@@ -463,6 +463,7 @@ export interface PdfAnnotation {
   text?: string;
   runs?: RichTextRun[];
   textAlign?: TextAlignment;
+  presetId?: string;
   fieldName?: string;
   formField?: FormFieldConfig;
   imageDataUrl?: string;
