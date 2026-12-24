@@ -279,7 +279,9 @@ import {
   computeTextboxAutoGrowPatch,
   computeTextboxBoxMetrics,
   detectTextboxPrintMarginBumps,
+  getTextboxDescenderBufferPt,
   getTextboxInnerPaddingPt,
+  getTextboxTopTrimPt,
   resolveRotatedBoxGeometry,
   resolveTextboxEffectiveFontSizePt,
   resolveTextboxLineHeight,
@@ -1202,8 +1204,9 @@ const RichTextInlineDisplay: React.FC<{
   const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
   const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
-  let twTopTrimPx = 0;
-  let twDescenderPadPx = 0;
+  const isTrimmedBox = isTypewriter || isUnifiedBox;
+  let topTrimPx = 0;
+  let descenderPadPx = 0;
   if (isTypewriter) {
     const baseMetricPt =
       isBaseSup || isBaseSub ? Math.max(2, resolvedBasePt * 0.72) : resolvedBasePt;
@@ -1245,10 +1248,13 @@ const RichTextInlineDisplay: React.FC<{
         }
       }
     }
-    twTopTrimPx =
+    topTrimPx =
       getTypewriterTopTrimPt(firstPt, lh, firstFam, firstWeight, firstStyle) * effScale * scale;
-    twDescenderPadPx =
+    descenderPadPx =
       getTypewriterDescenderBufferPt(lastPt, lh, lastFam, lastWeight, lastStyle) * effScale * scale;
+  } else if (isUnifiedBox) {
+    topTrimPx = getTextboxTopTrimPt(annot.style) * scale;
+    descenderPadPx = getTextboxDescenderBufferPt(annot.style) * scale;
   }
 
   const lineNodes = runLines.map((line, lIdx) => (
@@ -1326,9 +1332,9 @@ const RichTextInlineDisplay: React.FC<{
     <div
       onPointerDown={selectableText ? () => onTextSelectPointerDown?.() : undefined}
       style={{
-        display: isTypewriter ? 'flex' : 'block',
-        flexDirection: isTypewriter ? 'column' : undefined,
-        overflow: isTypewriter ? 'visible' : undefined,
+        display: isTrimmedBox ? 'flex' : 'block',
+        flexDirection: isTrimmedBox ? 'column' : undefined,
+        overflow: isTrimmedBox ? 'visible' : undefined,
         width: '100%',
         minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
         maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
@@ -1361,11 +1367,11 @@ const RichTextInlineDisplay: React.FC<{
           : {}),
       }}
     >
-      {isTypewriter ? (
+      {isTrimmedBox ? (
         <div
           style={{
-            marginTop: `-${twTopTrimPx}px`,
-            paddingBottom: twDescenderPadPx > 0 ? `${twDescenderPadPx}px` : undefined,
+            marginTop: `-${topTrimPx}px`,
+            paddingBottom: descenderPadPx > 0 ? `${descenderPadPx}px` : undefined,
             overflow: 'visible',
           }}
         >
@@ -2037,9 +2043,10 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     ? getTextboxInnerPaddingPt(annot.style, annot.type === 'callout')
     : 0;
   const hasNegPad = boxPadPt < 0;
+  const isTrimmedBox = isTypewriter || isUnifiedBox;
   const disableClipForBleed = isTypewriter || hasNegPad;
-  let twTopTrimPx = 0;
-  let twDescenderPadPx = 0;
+  let topTrimPx = 0;
+  let descenderPadPx = 0;
   if (isTypewriter) {
     const baseMetricPt = isSup || isSub ? Math.max(2, resolvedBasePt * 0.72) : resolvedBasePt;
     let firstPt = baseMetricPt;
@@ -2083,10 +2090,13 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         }
       }
     }
-    twTopTrimPx =
+    topTrimPx =
       getTypewriterTopTrimPt(firstPt, lh, firstFam, firstWeight, firstStyle) * effScale * scale;
-    twDescenderPadPx =
+    descenderPadPx =
       getTypewriterDescenderBufferPt(lastPt, lh, lastFam, lastWeight, lastStyle) * effScale * scale;
+  } else if (isUnifiedBox) {
+    topTrimPx = getTextboxTopTrimPt(annot.style) * scale;
+    descenderPadPx = getTextboxDescenderBufferPt(annot.style) * scale;
   }
   const noWrapLine = isFormRichText ? !multiline : resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder =
@@ -2394,17 +2404,17 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
         maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
         height: useFlexVerticalAlign ? undefined : '100%',
-        flex: isTypewriter && vAlign === 'top' ? '1 0 auto' : undefined,
+        flex: isTrimmedBox && vAlign === 'top' ? '1 0 auto' : undefined,
         minHeight:
-          !isTypewriter && useFlexVerticalAlign && vAlign === 'top'
+          !isTrimmedBox && useFlexVerticalAlign && vAlign === 'top'
             ? '100%'
-            : `${effFontPx * lh + twDescenderPadPx}px`,
-        marginTop: isTypewriter
-          ? `-${twTopTrimPx}px`
+            : `${effFontPx * lh + descenderPadPx}px`,
+        marginTop: isTrimmedBox
+          ? `-${topTrimPx}px`
           : useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom')
           ? 'auto'
           : 0,
-        marginBottom: isTypewriter
+        marginBottom: isTrimmedBox
           ? 0
           : useFlexVerticalAlign && vAlign === 'middle'
           ? 'auto'
@@ -2421,8 +2431,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         paddingTop: isFormRichText ? `${formPadY}px` : 0,
         paddingBottom: isFormRichText
           ? `${formPadY}px`
-          : isTypewriter
-          ? `${twDescenderPadPx}px`
+          : isTrimmedBox
+          ? `${descenderPadPx}px`
           : 0,
         fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
         fontSize: `${effFontPx}px`,
@@ -2489,15 +2499,15 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         color: '#94A3B8',
         opacity: 0.75,
         whiteSpace: 'pre',
-        overflow: disableClipForBleed ? 'visible' : 'hidden',
+        overflow: disableClipForBleed || isUnifiedBox ? 'visible' : 'hidden',
       }}
     >
-      {isTypewriter ? (
+      {isTrimmedBox ? (
         <div style={{ display: 'flex', flexDirection: 'column', overflow: 'visible' }}>
           <div
             style={{
-              marginTop: `-${twTopTrimPx}px`,
-              paddingBottom: twDescenderPadPx > 0 ? `${twDescenderPadPx}px` : undefined,
+              marginTop: `-${topTrimPx}px`,
+              paddingBottom: descenderPadPx > 0 ? `${descenderPadPx}px` : undefined,
             }}
           >
             {placeholderText}
@@ -2538,6 +2548,8 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             ? 'hidden'
             : scrollOverflow.x
             ? 'auto'
+            : isUnifiedBox
+            ? 'visible'
             : 'hidden',
           overflowY: disableClipForBleed
             ? 'visible'
@@ -2545,17 +2557,21 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             ? 'hidden'
             : scrollOverflow.y
             ? 'auto'
+            : isUnifiedBox
+            ? 'visible'
             : 'hidden',
           cursor: 'text',
         }}
       >
         {placeholderOverlay}
-        {isTypewriter ? (
+        {isTrimmedBox ? (
           <div
             style={{
               display: 'flex',
               flexDirection: 'column',
               width: '100%',
+              minWidth: isUnifiedBox ? 0 : undefined,
+              maxWidth: isUnifiedBox ? '100%' : undefined,
               flex: vAlign === 'top' ? '1 0 auto' : undefined,
               marginTop: vAlign === 'middle' || vAlign === 'bottom' ? 'auto' : 0,
               marginBottom: vAlign === 'middle' ? 'auto' : 0,
