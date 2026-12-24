@@ -240,8 +240,9 @@ const NumericPresetOverrideInput: React.FC<{
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(min, Math.min(max, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
-      onChange(rounded);
-      setDraft(formatTrimmedNumber(rounded));
+      const normalized = rounded === 0 ? 0 : rounded;
+      onChange(normalized);
+      setDraft(formatTrimmedNumber(normalized));
     } else {
       setDraft(formatTrimmedNumber(safeValue));
     }
@@ -813,7 +814,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <NumericPresetOverrideInput
             value={currentPad}
-            min={0}
+            min={-12}
             max={72}
             unit="pt"
             presets={PADDING_PT_PRESET_OPTIONS}
