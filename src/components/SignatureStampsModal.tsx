@@ -48,6 +48,7 @@ import {
   stampColorToRgba,
 } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
+import { InlineEditableNumber } from './InlineEditableNumber';
 import { MsPaintColorPicker } from './MsPaintColorPicker';
 import { OVERLAY_TIER_Z, OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
@@ -2286,9 +2287,21 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                       }
                       className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
                     />
-                    <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                      {Math.round((editingStamp.textOpacity ?? 1) * 100)}%
-                    </span>
+                    <InlineEditableNumber
+                      value={Math.round((editingStamp.textOpacity ?? 1) * 100)}
+                      min={0}
+                      max={100}
+                      decimals={0}
+                      suffix="%"
+                      ariaLabel="Symbol Opacity (%)"
+                      onChange={(pct) =>
+                        setEditingStamp({
+                          ...editingStamp,
+                          textOpacity: Math.round(pct) / 100,
+                        })
+                      }
+                      className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                    />
                   </div>
                 </div>
               )}
@@ -2374,14 +2387,28 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         }}
                         className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                       />
-                      <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                        {Math.round(
+                      <InlineEditableNumber
+                        value={Math.round(
                           ((editingStamp.borderColor ?? editingStamp.color) === 'transparent'
                             ? 0
                             : editingStamp.borderOpacity ?? 1) * 100
                         )}
-                        %
-                      </span>
+                        min={0}
+                        max={100}
+                        decimals={0}
+                        suffix="%"
+                        disabled={(editingStamp.borderColor ?? editingStamp.color) === 'transparent'}
+                        ariaLabel="Border Opacity (%)"
+                        onChange={(pct) => {
+                          const val = Math.round(pct) / 100;
+                          setEditingStamp({
+                            ...editingStamp,
+                            borderOpacity: val,
+                            ...(val <= 0 ? { snapBorders: false } : {}),
+                          });
+                        }}
+                        className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                      />
                     </div>
                   </div>
 
@@ -2424,14 +2451,26 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         }
                         className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                       />
-                      <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                        {Math.round(
+                      <InlineEditableNumber
+                        value={Math.round(
                           ((editingStamp.fillColor ?? 'transparent') === 'transparent'
                             ? 0
                             : editingStamp.fillOpacity ?? 1) * 100
                         )}
-                        %
-                      </span>
+                        min={0}
+                        max={100}
+                        decimals={0}
+                        suffix="%"
+                        disabled={(editingStamp.fillColor ?? 'transparent') === 'transparent'}
+                        ariaLabel="Fill Opacity (%)"
+                        onChange={(pct) =>
+                          setEditingStamp({
+                            ...editingStamp,
+                            fillOpacity: Math.round(pct) / 100,
+                          })
+                        }
+                        className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                      />
                     </div>
                   </div>
 
@@ -2468,9 +2507,21 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         }
                         className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
                       />
-                      <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                        {Math.round((editingStamp.textOpacity ?? 1) * 100)}%
-                      </span>
+                      <InlineEditableNumber
+                        value={Math.round((editingStamp.textOpacity ?? 1) * 100)}
+                        min={0}
+                        max={100}
+                        decimals={0}
+                        suffix="%"
+                        ariaLabel="Text Opacity (%)"
+                        onChange={(pct) =>
+                          setEditingStamp({
+                            ...editingStamp,
+                            textOpacity: Math.round(pct) / 100,
+                          })
+                        }
+                        className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                      />
                     </div>
                   </div>
                 </div>
@@ -2994,9 +3045,16 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         onChange={(e) => setSymOpacity(parseFloat(e.target.value))}
                         className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
                       />
-                      <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                        {Math.round(symOpacity * 100)}%
-                      </span>
+                      <InlineEditableNumber
+                        value={Math.round(symOpacity * 100)}
+                        min={0}
+                        max={100}
+                        decimals={0}
+                        suffix="%"
+                        ariaLabel="Symbol Opacity (%)"
+                        onChange={(pct) => setSymOpacity(Math.round(pct) / 100)}
+                        className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                      />
                     </div>
                   </div>
 
@@ -3141,12 +3199,25 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                           }}
                           className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                         />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                          {Math.round(
+                        <InlineEditableNumber
+                          value={Math.round(
                             (newStampBorderColor === 'transparent' ? 0 : newStampBorderOpacity) * 100
                           )}
-                          %
-                        </span>
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          disabled={newStampBorderColor === 'transparent'}
+                          ariaLabel="Border Opacity (%)"
+                          onChange={(pct) => {
+                            const val = Math.round(pct) / 100;
+                            setNewStampBorderOpacity(val);
+                            if (val <= 0) {
+                              setNewStampSnapBorders(false);
+                            }
+                          }}
+                          className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                        />
                       </div>
                     </div>
 
@@ -3179,12 +3250,19 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                           onChange={(e) => setNewStampFillOpacity(parseFloat(e.target.value))}
                           className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                         />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                          {Math.round(
+                        <InlineEditableNumber
+                          value={Math.round(
                             (newStampFillColor === 'transparent' ? 0 : newStampFillOpacity) * 100
                           )}
-                          %
-                        </span>
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          disabled={newStampFillColor === 'transparent'}
+                          ariaLabel="Fill Opacity (%)"
+                          onChange={(pct) => setNewStampFillOpacity(Math.round(pct) / 100)}
+                          className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                        />
                       </div>
                     </div>
 
@@ -3210,9 +3288,16 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                           onChange={(e) => setNewStampTextOpacity(parseFloat(e.target.value))}
                           className="flex-1 accent-blue-600 h-1.5 cursor-pointer"
                         />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                          {Math.round(newStampTextOpacity * 100)}%
-                        </span>
+                        <InlineEditableNumber
+                          value={Math.round(newStampTextOpacity * 100)}
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          ariaLabel="Text Opacity (%)"
+                          onChange={(pct) => setNewStampTextOpacity(Math.round(pct) / 100)}
+                          className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                        />
                       </div>
                     </div>
                   </div>
@@ -4006,9 +4091,15 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                         onChange={(e) => setPicSensitivity(Number(e.target.value))}
                         className="flex-1 accent-blue-600"
                       />
-                      <span className="font-mono text-xs font-semibold text-blue-700 w-8 text-right tabular-nums">
-                        {picSensitivity}
-                      </span>
+                      <InlineEditableNumber
+                        value={picSensitivity}
+                        min={0}
+                        max={100}
+                        decimals={0}
+                        ariaLabel="Cleanup Sensitivity"
+                        onChange={(v) => setPicSensitivity(v)}
+                        className="font-mono text-xs font-semibold text-blue-700 w-8 text-right tabular-nums"
+                      />
                       <button
                         type="button"
                         onClick={() => setPicSensitivity(50)}

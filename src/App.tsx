@@ -220,6 +220,7 @@ import {
   DEFAULT_STYLE,
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
+  LOCKED_TYPEWRITER_PRESET,
   filterStylePatchForType,
   getLockedPresetForTool,
   getPresetTargetBucketTool,
@@ -1074,9 +1075,75 @@ export default function App() {
   const lockedToolRef = useRef<ToolId | null>(lockedTool);
   lockedToolRef.current = lockedTool;
   const [lastCreationTool, setLastCreationTool] = useState<ToolId | null>(null);
-  const [toolStyles, setToolStyles] = useState<ToolStyleMap>(() =>
-    loadToolStyles(INITIAL_TOOL_STYLES)
-  );
+  const TYPEWRITER_IDLE_RESET_MS = 5 * 60 * 1000;
+  const buildTypewriterStylePatchForPreset = (
+    presetId: string,
+    presetsMap: ToolPresetsMap
+  ): Partial<AnnotationStyle> => {
+    const list = getPresetsForTool('typewriter', presetsMap);
+    const preset =
+      list.find((p) => p.id === presetId) ??
+      list.find((p) => p.id === LOCKED_TYPEWRITER_PRESET.id) ??
+      LOCKED_TYPEWRITER_PRESET;
+    const baselineDefault: AnnotationStyle = {
+      ...DEFAULT_STYLE,
+      ...(INITIAL_TOOL_STYLES.typewriter || {}),
+    };
+    const resolvedStrokeColor =
+      preset.borderColor ?? preset.overrideValues?.strokeColor ?? baselineDefault.strokeColor;
+    const resolvedFillColor =
+      preset.fillColor ?? preset.overrideValues?.fillColor ?? baselineDefault.fillColor;
+    const resolvedBorderOpacity =
+      preset.borderOpacity ??
+      preset.overrideValues?.borderOpacity ??
+      baselineDefault.borderOpacity;
+    const resolvedFillOpacity =
+      preset.fillOpacity ??
+      preset.overrideValues?.fillOpacity ??
+      (resolvedFillColor === 'transparent' ? 0 : baselineDefault.fillOpacity);
+    const patch: Partial<AnnotationStyle> = {
+      strokeColor: resolvedStrokeColor,
+      fillColor: resolvedFillColor,
+      borderOpacity: resolvedBorderOpacity,
+      fillOpacity: resolvedFillOpacity,
+      textColor:
+        preset.textColor ??
+        preset.overrideValues?.textColor ??
+        baselineDefault.textColor ??
+        DEFAULT_STYLE.textColor,
+      textOpacity:
+        preset.textOpacity ??
+        preset.overrideValues?.textOpacity ??
+        baselineDefault.textOpacity ??
+        1,
+      textHighlightColor: 'transparent',
+      autoShrink: baselineDefault.autoShrink ?? true,
+    };
+    if (preset.saveMoreOptions) {
+      preset.overrideKeys.forEach((key) => {
+        const val = preset.overrideValues[key];
+        if (val !== undefined) {
+          (patch as Record<string, unknown>)[key] = val;
+        }
+      });
+    }
+    return filterStylePatchForType('typewriter', patch);
+  };
+
+  const [toolStyles, setToolStyles] = useState<ToolStyleMap>(() => {
+    const loaded = loadToolStyles(INITIAL_TOOL_STYLES);
+    const twLockedPatch = buildTypewriterStylePatchForPreset(
+      LOCKED_TYPEWRITER_PRESET.id,
+      DEFAULT_TOOL_PRESETS
+    );
+    return {
+      ...loaded,
+      typewriter: {
+        ...(loaded.typewriter || INITIAL_TOOL_STYLES.typewriter || DEFAULT_STYLE),
+        ...twLockedPatch,
+      },
+    };
+  });
   const defaultDistanceStyleRef = useRef<AnnotationStyle>(
     toolStyles.distance || INITIAL_TOOL_STYLES.distance || DEFAULT_STYLE
   );
@@ -1431,8 +1498,145 @@ export default function App() {
   const [toolPresets, setToolPresets] = useState<ToolPresetsMap>(() =>
     loadToolPresets(DEFAULT_TOOL_PRESETS)
   );
+  const toolPresetsRef = useRef<ToolPresetsMap>(toolPresets);
+  toolPresetsRef.current = toolPresets;
   const [toolActivePresets, setToolActivePresets] = useState<ToolActivePresetMap>(() =>
     loadToolActivePresets()
+  );
+  const toolActivePresetsRef = useRef<ToolActivePresetMap>(toolActivePresets);
+  toolActivePresetsRef.current = toolActivePresets;
+
+  // Per-tab Typewriter preset & temporary color/highlight session state
+  const typewriterTabSessionRef = useRef<
+    Record<
+      string,
+      {
+        presetId: string;
+        lastActivityAt: number | null;
+        tempOverrides: Partial<Pick<AnnotationStyle, 'textColor' | 'textHighlightColor'>>;
+      }
+    >
+  >({});
+  const isAutoPostDropHandRef = useRef<boolean>(false);
+
+  const getTypewriterSessionTabKey = useCallback(
+    (tabId?: string | null) => tabId || activeDocTabIdRef.current || '__default__',
+    []
+  );
+
+  const applyTypewriterPresetAndTempToStyles = useCallback(
+    (
+      presetId: string,
+      tempOverrides?: Partial<Pick<AnnotationStyle, 'textColor' | 'textHighlightColor'>>
+    ) => {
+      const basePatch = buildTypewriterStylePatchForPreset(presetId, toolPresetsRef.current);
+      const mergedPatch: Partial<AnnotationStyle> = {
+        ...basePatch,
+        ...(tempOverrides || {}),
+      };
+      const keys = Object.keys(mergedPatch) as Array<keyof AnnotationStyle>;
+      if (keys.length === 0) return;
+      const baselineDefault: AnnotationStyle = {
+        ...DEFAULT_STYLE,
+        ...(INITIAL_TOOL_STYLES.typewriter || {}),
+      };
+      setToolStyles((prev) => {
+        const cur = prev.typewriter || baselineDefault;
+        const hasDiff = keys.some((k) => cur[k] !== mergedPatch[k]);
+        if (!hasDiff) return prev;
+        return {
+          ...prev,
+          typewriter: {
+            ...cur,
+            ...mergedPatch,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const applyTypewriterSessionToWorkspace = useCallback(
+    (tabId: string) => {
+      const session = typewriterTabSessionRef.current[tabId];
+      const list = getPresetsForTool('typewriter', toolPresetsRef.current);
+      const resolvedPresetId =
+        session && list.some((p) => p.id === session.presetId)
+          ? session.presetId
+          : LOCKED_TYPEWRITER_PRESET.id;
+      const resolvedTemp = session ? session.tempOverrides : {};
+      setToolActivePresets((prev) =>
+        prev.typewriter === resolvedPresetId ? prev : { ...prev, typewriter: resolvedPresetId }
+      );
+      applyTypewriterPresetAndTempToStyles(resolvedPresetId, resolvedTemp);
+    },
+    [applyTypewriterPresetAndTempToStyles]
+  );
+
+  const resetTypewriterToLockedPreset = useCallback(
+    (tabId?: string | null) => {
+      const tabKey = getTypewriterSessionTabKey(tabId);
+      typewriterTabSessionRef.current[tabKey] = {
+        presetId: LOCKED_TYPEWRITER_PRESET.id,
+        lastActivityAt: null,
+        tempOverrides: {},
+      };
+      isAutoPostDropHandRef.current = false;
+      setToolActivePresets((prev) =>
+        prev.typewriter === LOCKED_TYPEWRITER_PRESET.id
+          ? prev
+          : { ...prev, typewriter: LOCKED_TYPEWRITER_PRESET.id }
+      );
+      applyTypewriterPresetAndTempToStyles(LOCKED_TYPEWRITER_PRESET.id);
+    },
+    [getTypewriterSessionTabKey, applyTypewriterPresetAndTempToStyles]
+  );
+
+  const touchTypewriterActivity = useCallback(
+    (
+      tabId?: string | null,
+      updates?: {
+        presetId?: string;
+        clearTemp?: boolean;
+        tempPatch?: Partial<Pick<AnnotationStyle, 'textColor' | 'textHighlightColor'>>;
+      }
+    ) => {
+      const tabKey = getTypewriterSessionTabKey(tabId);
+      const existing = typewriterTabSessionRef.current[tabKey] || {
+        presetId: toolActivePresetsRef.current.typewriter || LOCKED_TYPEWRITER_PRESET.id,
+        lastActivityAt: null,
+        tempOverrides: {},
+      };
+      const nextPresetId = updates?.presetId ?? existing.presetId;
+      const nextTempOverrides = updates?.clearTemp
+        ? {}
+        : {
+            ...existing.tempOverrides,
+            ...(updates?.tempPatch || {}),
+          };
+      typewriterTabSessionRef.current[tabKey] = {
+        presetId: nextPresetId,
+        lastActivityAt: Date.now(),
+        tempOverrides: nextTempOverrides,
+      };
+    },
+    [getTypewriterSessionTabKey]
+  );
+
+  const maybeResetTypewriterIfIdle = useCallback(
+    (tabId?: string | null) => {
+      if (lockedToolRef.current === 'typewriter') return;
+      const tabKey = getTypewriterSessionTabKey(tabId);
+      const session = typewriterTabSessionRef.current[tabKey];
+      if (
+        session &&
+        session.lastActivityAt !== null &&
+        Date.now() - session.lastActivityAt >= TYPEWRITER_IDLE_RESET_MS
+      ) {
+        resetTypewriterToLockedPreset(tabKey);
+      }
+    },
+    [getTypewriterSessionTabKey, resetTypewriterToLockedPreset]
   );
   const [toolCapLinkSettings, setToolCapLinkSettings] = useState<ToolCapLinkSettingsMap>(() =>
     loadToolCapLinkSettings(INITIAL_TOOL_CAP_LINK_SETTINGS)
@@ -2030,15 +2234,29 @@ export default function App() {
 
     const syncToolStyles = () => {
       const loadedStyles = loadToolStyles(INITIAL_TOOL_STYLES);
+      const tabKey = activeDocTabIdRef.current || '__default__';
+      const twSession = typewriterTabSessionRef.current[tabKey];
+      const twPresetId = twSession?.presetId || LOCKED_TYPEWRITER_PRESET.id;
+      const twSessionPatch = {
+        ...buildTypewriterStylePatchForPreset(twPresetId, toolPresetsRef.current),
+        ...(twSession?.tempOverrides || {}),
+      };
+      const normalizedStyles: ToolStyleMap = {
+        ...loadedStyles,
+        typewriter: {
+          ...(loadedStyles.typewriter || INITIAL_TOOL_STYLES.typewriter || DEFAULT_STYLE),
+          ...twSessionPatch,
+        },
+      };
       defaultDistanceStyleRef.current =
-        loadedStyles.distance || INITIAL_TOOL_STYLES.distance || DEFAULT_STYLE;
+        normalizedStyles.distance || INITIAL_TOOL_STYLES.distance || DEFAULT_STYLE;
       if (viewModeRef.current === 'blueprint') {
         setToolStyles({
-          ...loadedStyles,
+          ...normalizedStyles,
           distance: loadBlueprintDistanceToolStyle(defaultDistanceStyleRef.current),
         });
       } else {
-        setToolStyles(loadedStyles);
+        setToolStyles(normalizedStyles);
       }
     };
 
@@ -2100,7 +2318,11 @@ export default function App() {
         setToolPresets(loadToolPresets(DEFAULT_TOOL_PRESETS));
       }
       if (syncAll || key === 'hezpdf.toolActivePresets.v1') {
-        setToolActivePresets(loadToolActivePresets());
+        const syncedActivePresets = loadToolActivePresets();
+        setToolActivePresets((prev) => ({
+          ...syncedActivePresets,
+          ...(prev.typewriter ? { typewriter: prev.typewriter } : {}),
+        }));
       }
       if (syncAll || key === 'hezpdf.toolCapLinkSettings.v1') {
         setToolCapLinkSettings(loadToolCapLinkSettings(INITIAL_TOOL_CAP_LINK_SETTINGS));
@@ -3615,6 +3837,22 @@ export default function App() {
     setActivePageQueueId,
     presetScopeTool: annotationActionsDelegatesRef.current?.presetScopeTool ?? null,
     activePresetId: annotationActionsDelegatesRef.current?.activePresetId ?? null,
+    onTypewriterPlaced: () => {
+      touchTypewriterActivity();
+    },
+    onTypewriterAutoPostDrop: () => {
+      isAutoPostDropHandRef.current = true;
+    },
+    onTypewriterTempStyleChange: (tempPatch) => {
+      const cleaned: Partial<Pick<AnnotationStyle, 'textColor' | 'textHighlightColor'>> = {};
+      if (tempPatch.textColor !== undefined) cleaned.textColor = tempPatch.textColor;
+      if (tempPatch.textHighlightColor !== undefined) {
+        cleaned.textHighlightColor = tempPatch.textHighlightColor;
+      }
+      if (Object.keys(cleaned).length > 0) {
+        touchTypewriterActivity(undefined, { tempPatch: cleaned });
+      }
+    },
   };
 
   const {
@@ -3980,6 +4218,7 @@ export default function App() {
       viewHistoryRestoreNonceRef.current += 1;
       isRestoringViewRef.current = false;
       syncActiveTabViewHistoryState(tab.id);
+      applyTypewriterSessionToWorkspace(tab.id);
       setTabModeMenu(null);
       localPanByPageRef.current = {};
       setLocalPanByPage({});
@@ -4153,6 +4392,7 @@ export default function App() {
       clearJumpExpandTimers,
       clearViewHistoryTimers,
       syncActiveTabViewHistoryState,
+      applyTypewriterSessionToWorkspace,
       loadMeasureBundleForMode,
       setAnnotations,
       setUndoStack,
@@ -7796,6 +8036,7 @@ export default function App() {
     viewHistoryRestoreNonceRef.current += 1;
     isRestoringViewRef.current = false;
     syncActiveTabViewHistoryState(null);
+    resetTypewriterToLockedPreset('__default__');
     pendingScrollRestoreRef.current = null;
     setActiveDocTabId(null);
     setOriginalRawPdfBytes(null);
@@ -7832,6 +8073,7 @@ export default function App() {
   }, [
     clearViewHistoryTimers,
     syncActiveTabViewHistoryState,
+    resetTypewriterToLockedPreset,
     setAnnotations,
     setUndoStack,
     setRedoStack,
@@ -13727,6 +13969,11 @@ export default function App() {
       ) {
         return;
       }
+      if (tool !== 'typewriter') {
+        resetTypewriterToLockedPreset();
+      } else if (activeTool !== 'typewriter') {
+        maybeResetTypewriterIfIdle();
+      }
       setPendingCursorPaste(null);
       const keepTab = Boolean(options?.keepCurrentTab);
 
@@ -13835,6 +14082,9 @@ export default function App() {
           if (!keepTab) dismissContextualTab();
           return;
         }
+        if (tool === 'typewriter') {
+          resetTypewriterToLockedPreset();
+        }
         typewriterFromSavedTextRef.current = false;
         if (activeEmptyTypewriter) {
           const deadId = activeEmptyTypewriter.id;
@@ -13924,8 +14174,10 @@ export default function App() {
       discardEmptyTypewriter,
       dismissContextualTab,
       maybeAutoUnlockNonFormMarkups,
+      maybeResetTypewriterIfIdle,
       pendingTypewriterText,
       recordHistory,
+      resetTypewriterToLockedPreset,
       savedTextWidget.isDetached,
       savedTextPins.detached,
       savedTextPins.docked,
@@ -13937,6 +14189,7 @@ export default function App() {
 
   const handleSelectColumnMode = useCallback(
     (mode: ColumnSelectMode) => {
+      resetTypewriterToLockedPreset();
       setPendingCursorPaste(null);
       if (activeEmptyTypewriter) {
         discardEmptyTypewriter(activeEmptyTypewriter.id);
@@ -13959,6 +14212,7 @@ export default function App() {
       activeEmptyTypewriter,
       discardEmptyTypewriter,
       dismissContextualTab,
+      resetTypewriterToLockedPreset,
       setActiveTab,
       setSelectedAnnotationIds,
     ]
@@ -13994,6 +14248,7 @@ export default function App() {
   }, [activeDocTabId, pdfDocRevision]);
 
   const handleCloseSavedTextWidget = useCallback(() => {
+    resetTypewriterToLockedPreset();
     setSavedTextWidget((prev) => ({
       ...prev,
       open: false,
@@ -14013,7 +14268,13 @@ export default function App() {
     setActiveTool('hand');
     setSelectedAnnotationIds([]);
     dismissContextualTab();
-  }, [activeEmptyTypewriter, discardEmptyTypewriter, dismissContextualTab, setSelectedAnnotationIds]);
+  }, [
+    activeEmptyTypewriter,
+    discardEmptyTypewriter,
+    dismissContextualTab,
+    resetTypewriterToLockedPreset,
+    setSelectedAnnotationIds,
+  ]);
 
   const handleToggleSavedTextWidget = useCallback(
     (anchorRect: { left: number; top: number }) => {
@@ -14022,6 +14283,7 @@ export default function App() {
         handleCloseSavedTextWidget();
         return;
       }
+      maybeResetTypewriterIfIdle();
       setSavedTextWidget((prev) => ({
         ...prev,
         open: true,
@@ -14040,7 +14302,13 @@ export default function App() {
         setSelectedAnnotationIds([]);
       }
     },
-    [savedTextWidget.open, activeTool, activeEmptyTypewriter, handleCloseSavedTextWidget]
+    [
+      savedTextWidget.open,
+      activeTool,
+      activeEmptyTypewriter,
+      handleCloseSavedTextWidget,
+      maybeResetTypewriterIfIdle,
+    ]
   );
 
   const handleSelectSavedText = useCallback(
@@ -14063,6 +14331,7 @@ export default function App() {
         }
         return;
       }
+      maybeResetTypewriterIfIdle();
       typewriterFromSavedTextRef.current = true;
       setSelectedSavedChunk(selection);
       setPendingTypewriterText(selection.text);
@@ -14082,6 +14351,7 @@ export default function App() {
       commitAnnotationsEdit,
       getNonContextualFallbackTab,
       maybeAutoUnlockNonFormMarkups,
+      maybeResetTypewriterIfIdle,
       setActiveTab,
       setSelectedAnnotationIds,
       showToast,
@@ -14133,6 +14403,13 @@ export default function App() {
         tool !== 'annot-select'
       ) {
         return;
+      }
+      if (tool === 'typewriter') {
+        if (lockedToolRef.current !== 'typewriter') {
+          maybeResetTypewriterIfIdle();
+        }
+      } else if (tool !== null) {
+        resetTypewriterToLockedPreset();
       }
       setPendingCursorPaste(null);
       const keepTab = Boolean(options?.keepCurrentTab);
@@ -14194,6 +14471,8 @@ export default function App() {
       discardEmptyTypewriter,
       dismissContextualTab,
       maybeAutoUnlockNonFormMarkups,
+      maybeResetTypewriterIfIdle,
+      resetTypewriterToLockedPreset,
       savedTextWidget.isDetached,
       savedTextPins.detached,
       savedTextPins.docked,
@@ -14203,6 +14482,7 @@ export default function App() {
 
   const handleSelectSignature = useCallback(
     (sig: PredefinedStamp) => {
+      resetTypewriterToLockedPreset();
       setPendingCursorPaste(null);
       typewriterFromSavedTextRef.current = false;
       setPendingTypewriterText(null);
@@ -14215,11 +14495,17 @@ export default function App() {
       setSelectedAnnotationIds([]);
       dismissContextualTab();
     },
-    [dismissContextualTab, maybeAutoUnlockNonFormMarkups, setSelectedAnnotationIds]
+    [
+      dismissContextualTab,
+      maybeAutoUnlockNonFormMarkups,
+      resetTypewriterToLockedPreset,
+      setSelectedAnnotationIds,
+    ]
   );
 
   const handleSelectStamp = useCallback(
     (stamp: PredefinedStamp, options?: { lock?: boolean; keepCurrentTab?: boolean }) => {
+      resetTypewriterToLockedPreset();
       setPendingCursorPaste(null);
       typewriterFromSavedTextRef.current = false;
       setPendingTypewriterText(null);
@@ -14235,7 +14521,13 @@ export default function App() {
         dismissContextualTab();
       }
     },
-    [dismissContextualTab, lockStampsByDefault, maybeAutoUnlockNonFormMarkups, setSelectedAnnotationIds]
+    [
+      dismissContextualTab,
+      lockStampsByDefault,
+      maybeAutoUnlockNonFormMarkups,
+      resetTypewriterToLockedPreset,
+      setSelectedAnnotationIds,
+    ]
   );
 
   const handleToggleStampLock = useCallback(
@@ -14450,6 +14742,9 @@ export default function App() {
           patch.textColor = resolvedTextColor;
         }
         patch.textOpacity = preset.textOpacity ?? preset.overrideValues?.textOpacity ?? 1;
+        if (presetScopeTool === 'typewriter') {
+          patch.textHighlightColor = 'transparent';
+        }
       }
 
       if (preset.saveMoreOptions) {
@@ -14466,6 +14761,9 @@ export default function App() {
           ...prev,
           [presetScopeTool]: presetId,
         }));
+        if (presetScopeTool === 'typewriter') {
+          touchTypewriterActivity(undefined, { presetId, clearTemp: true });
+        }
       }
 
       handleUpdateStyle(patch, { fromPreset: true });
@@ -14476,6 +14774,7 @@ export default function App() {
       presetScopeTool,
       selectedAnnotations,
       handleUpdateStyle,
+      touchTypewriterActivity,
     ]
   );
 
@@ -14538,6 +14837,7 @@ export default function App() {
           preset.overrideValues?.textOpacity ??
           baselineDefault.textOpacity ??
           1;
+        patch.textHighlightColor = 'transparent';
       }
       if (preset.saveMoreOptions) {
         preset.overrideKeys.forEach((key) => {
@@ -14584,9 +14884,20 @@ export default function App() {
     if (prevTool !== activeTool || prevFormMode !== isFormModeNow) {
       prevActiveToolRef.current = activeTool;
       prevIsFormModeRef.current = isFormModeNow;
-      handleRevertToolStyleToActivePreset(prevTool);
+      if (prevTool === 'typewriter') {
+        if (prevFormMode !== isFormModeNow) {
+          isAutoPostDropHandRef.current = false;
+          resetTypewriterToLockedPreset();
+        } else if (activeTool === 'hand' && isAutoPostDropHandRef.current) {
+          // Automatic post-drop drop back to 'hand' keeps Typewriter preset & temp colors active
+          isAutoPostDropHandRef.current = false;
+        }
+      } else {
+        isAutoPostDropHandRef.current = false;
+        handleRevertToolStyleToActivePreset(prevTool);
+      }
     }
-  }, [activeTool, isFormModeNow, handleRevertToolStyleToActivePreset]);
+  }, [activeTool, isFormModeNow, handleRevertToolStyleToActivePreset, resetTypewriterToLockedPreset]);
 
   const [pendingFormRecRun, setPendingFormRecRun] = useState<{
     request?: FormRecognitionRequest;
@@ -15670,6 +15981,9 @@ export default function App() {
             dismissContextualTab();
           }
         } else if (lockedTool !== null || activeTool !== 'hand') {
+          if (lockedTool === 'typewriter' || activeTool === 'typewriter') {
+            resetTypewriterToLockedPreset();
+          }
           setPendingTypewriterText(null);
           setLockedTool(null);
           setActiveTool('hand');
@@ -15985,6 +16299,7 @@ export default function App() {
     selectedSavedChunk,
     handleClearSavedText,
     handleCloseSavedTextWidget,
+    resetTypewriterToLockedPreset,
     formFieldPropsAnnotId,
     adjustSnapModalState.open,
     borderlessOversizeModalTool,

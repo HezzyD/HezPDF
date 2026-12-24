@@ -212,6 +212,7 @@ export interface AnnotationStyle {
   highlightTextOpacity?: number;
   strokeWidth: number;
   lineStyle?: LineStyle;
+  paddingPt?: number;
   formBorderStyle?: FormBorderStyle;
   lineStartCap?: LineCapStyle;
   lineEndCap?: LineCapStyle;
@@ -240,6 +241,7 @@ export interface AnnotationStyle {
   listType?: TextListType;
   autoGrowRight?: boolean;
   autoGrowDown?: boolean;
+  autoShrink?: boolean;
 }
 
 export type FormCheckMarkStyle = 'check' | 'cross' | 'circle' | 'square' | 'diamond' | 'star';

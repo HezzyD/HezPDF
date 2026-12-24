@@ -723,10 +723,10 @@ html.dark .group:hover .group-hover\:text-slate-600:not([data-pdf-paper="true"])
    4. Form Inputs, Selects & Textareas Inside UI Chrome
    -------------------------------------------------------------------------- */
 
-html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not(.ribbon-seamless-input):not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark select:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark textarea:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]),
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not(.ribbon-seamless-input),
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) select,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) textarea {
   background-color: #1F1F1F;

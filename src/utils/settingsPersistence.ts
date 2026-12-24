@@ -940,11 +940,15 @@ export function loadToolActivePresets(): ToolActivePresetMap {
   ensureV4DefaultsMigration();
   const saved = safeReadJson<ToolActivePresetMap>(KEYS.toolActivePresets);
   if (!saved || typeof saved !== 'object') return {};
-  return { ...saved };
+  const result: ToolActivePresetMap = { ...saved };
+  delete result.typewriter;
+  return result;
 }
 
 export function saveToolActivePresets(activePresets: ToolActivePresetMap): void {
-  safeWriteJson(KEYS.toolActivePresets, activePresets);
+  const toPersist: ToolActivePresetMap = { ...activePresets };
+  delete toPersist.typewriter;
+  safeWriteJson(KEYS.toolActivePresets, toPersist);
 }
 
 function sanitizeCapLinkEntry(

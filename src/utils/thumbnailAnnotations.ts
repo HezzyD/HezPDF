@@ -23,7 +23,13 @@ import { getAnnotationRuns } from './richText';
 import { computeFormFieldFontSizePt, resolveCanvasFontFamily, wrapTextToWidthPt } from './formFieldFit';
 import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayout';
 import { computeTextboxBoxMetrics, resolveRotatedBoxGeometry } from './textboxLayout';
-import { computeTypewriterFitScale, resolveTypewriterLocalSizePt } from './typewriterLayout';
+import {
+  computeTypewriterFitScale,
+  getTypewriterBorderPt,
+  getTypewriterPaddingPt,
+  isTypewriterAutoShrinkEnabled,
+  resolveTypewriterLocalSizePt,
+} from './typewriterLayout';
 import { loadTempFormFieldColor } from './settingsPersistence';
 
 /**
@@ -70,6 +76,7 @@ export function computePageAnnotationsSignature(
       img: a.imageDataUrl ? `${a.imageDataUrl.length}:${a.imageDataUrl.slice(-24)}` : null,
       ap: a.appearancePdfBase64 ? a.appearancePdfBase64.length : null,
       twFit: Boolean(a.typewriterShrinkToFit),
+      twAutoShrink: a.type === 'typewriter' ? isTypewriterAutoShrinkEnabled(a) : null,
       du: a.distanceUnit ?? null,
       ds: a.distanceScale ?? null,
       ms: a.measureSettings ?? null,
@@ -342,7 +349,8 @@ function drawTextLinesOnCanvas(
   scale: number,
   fitScale: number,
   customFontSizePt?: number,
-  verticalPaddingPx?: number
+  verticalPaddingPx?: number,
+  options?: { disableWrap?: boolean; noClip?: boolean }
 ): void {
   const runs = getAnnotationRuns(annot);
   const fullText = runs.map((r) => r.text).join('');
@@ -362,9 +370,11 @@ function drawTextLinesOnCanvas(
   if (textOpacity <= 0) return;
 
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(leftPx, topPx, widthPx, Math.max(4, heightPx));
-  ctx.clip();
+  if (!options?.noClip) {
+    ctx.beginPath();
+    ctx.rect(leftPx, topPx, widthPx, Math.max(4, heightPx));
+    ctx.clip();
+  }
 
   ctx.font = `${fontStyle} ${fontWeight} ${fontSizePx}px ${fontFam}`;
   ctx.fillStyle = textColor;
@@ -374,10 +384,12 @@ function drawTextLinesOnCanvas(
   const align = annot.style.textAlign || 'left';
   ctx.textAlign = align === 'center' ? 'center' : align === 'right' ? 'right' : 'left';
 
-  const wrappedLines = wrapTextToWidthPt(fullText, availW, fontSizePx, (str, sz) => {
-    ctx.font = `${fontStyle} ${fontWeight} ${sz}px ${fontFam}`;
-    return ctx.measureText(str).width;
-  });
+  const wrappedLines = options?.disableWrap
+    ? fullText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+    : wrapTextToWidthPt(fullText, availW, fontSizePx, (str, sz) => {
+        ctx.font = `${fontStyle} ${fontWeight} ${sz}px ${fontFam}`;
+        return ctx.measureText(str).width;
+      });
 
   const drawX =
     align === 'center'
@@ -386,10 +398,19 @@ function drawTextLinesOnCanvas(
       ? leftPx + widthPx - paddingPx
       : leftPx + paddingPx;
   const vPadPx = verticalPaddingPx ?? paddingPx;
-  let curY = topPx + vPadPx;
+  const vAlign = annot.style.verticalAlign || 'top';
+  const totalTextH = wrappedLines.length * lineStepPx;
+  const innerH = Math.max(0, heightPx - vPadPx * 2);
+  const vShiftPx =
+    vAlign === 'middle'
+      ? Math.max(0, (innerH - totalTextH) / 2)
+      : vAlign === 'bottom'
+      ? Math.max(0, innerH - totalTextH)
+      : 0;
+  let curY = topPx + vPadPx + vShiftPx;
 
   for (const line of wrappedLines) {
-    if (curY > topPx + heightPx) break;
+    if (!options?.noClip && curY > topPx + heightPx) break;
     if (line) {
       ctx.fillText(line, drawX, curY);
     }
@@ -792,7 +813,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         -localH / 2,
         localW,
         localH,
-        boxM.innerPaddingPt * scale,
+        boxM.chromePt * scale,
         scale,
         1
       );
@@ -802,6 +823,9 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
 
     if (annot.type === 'typewriter') {
       const twLocal = resolveTypewriterLocalSizePt(annot, safeBaseW, safeBaseH);
+      const twAutoShrink = isTypewriterAutoShrinkEnabled(annot);
+      const twBorderPt = getTypewriterBorderPt(annot.style);
+      const twPadPt = getTypewriterPaddingPt(annot.style);
       const fitScale = computeTypewriterFitScale(annot, twLocal.localWidthPt, twLocal.localHeightPt);
       const localW = Math.max(4, twLocal.localWidthPt * scale);
       const localH = Math.max(4, twLocal.localHeightPt * scale);
@@ -822,12 +846,17 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         ctx.fillRect(-localW / 2, -localH / 2, localW, localH);
       }
       if (hasBorder) {
-        const bPx = Math.max(0.5, (annot.style.strokeWidth ?? 1.5) * scale);
+        const bPx = Math.max(0.5, twBorderPt * scale);
         ctx.strokeStyle = stroke;
         ctx.lineWidth = bPx;
         ctx.setLineDash(parseDashArray(getStrokeDashArray(annot.style.lineStyle, bPx)));
         ctx.globalAlpha = Math.max(0, Math.min(1, borderOp));
-        ctx.strokeRect(-localW / 2, -localH / 2, localW, localH);
+        ctx.strokeRect(
+          -localW / 2 + bPx / 2,
+          -localH / 2 + bPx / 2,
+          Math.max(1, localW - bPx),
+          Math.max(1, localH - bPx)
+        );
       }
       ctx.globalAlpha = 1;
       drawTextLinesOnCanvas(
@@ -837,9 +866,12 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         -localH / 2,
         localW,
         localH,
-        2 * scale,
+        (twBorderPt + twPadPt) * scale,
         scale,
-        fitScale
+        fitScale,
+        undefined,
+        (twBorderPt + twPadPt) * scale,
+        { disableWrap: true, noClip: !twAutoShrink }
       );
       ctx.restore();
       continue;

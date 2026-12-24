@@ -26,6 +26,7 @@ import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
+  getTypewriterPaddingPt,
   normalizeTypewriterRotationDeg,
 } from './typewriterLayout';
 import type { UniversalTextItem } from './pageDataHub';
@@ -396,10 +397,19 @@ export function getBorderBoxCenterInsetPt(
   const strokeColor = style?.strokeColor;
   const borderOp = style?.borderOpacity ?? 1;
   const strokeWidth = style?.strokeWidth ?? 0;
-  if (!strokeColor || strokeColor === 'transparent' || borderOp <= 0 || strokeWidth <= 0) {
+  if (
+    !strokeColor ||
+    strokeColor === 'transparent' ||
+    strokeColor === 'none' ||
+    borderOp <= 0 ||
+    strokeWidth <= 0
+  ) {
     return 0;
   }
-  const effBwPt = Math.max(1 / Math.max(0.1, scale), strokeWidth);
+  const effBwPt =
+    tool === 'textbox'
+      ? Math.max(0.25, strokeWidth)
+      : Math.max(1 / Math.max(0.1, scale), strokeWidth);
   return effBwPt / 2;
 }
 
@@ -3942,6 +3952,7 @@ export function solveTextAnnotationMoveSnap(params: {
   baselineOffsetPtOverride?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify';
   borderPt?: number;
+  padPt?: number;
   pageWidthPt: number;
   pageHeightPt: number;
   scale: number;
@@ -3972,6 +3983,7 @@ export function solveTextAnnotationMoveSnap(params: {
     baselineOffsetPtOverride,
     textAlign = 'left',
     borderPt = 0,
+    padPt = 0,
     pageWidthPt,
     pageHeightPt,
     scale,
@@ -4005,10 +4017,21 @@ export function solveTextAnnotationMoveSnap(params: {
   );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
   const useTextEdges = useBaseline || useBelowText || useTopOfText;
+  const safeBorderPt = Math.max(0, borderPt);
+  const safePadPt = Math.max(0, padPt);
   const baselineOffsetPt =
     baselineOffsetPtOverride !== undefined
       ? baselineOffsetPtOverride
-      : getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
+      : safeBorderPt +
+        safePadPt +
+        getTypewriterBaselineOffsetPt(
+          fontSizePt,
+          lineHeight,
+          fontFamily,
+          fontWeight === 'bold' ? 'bold' : 'normal',
+          fontStyle === 'italic' ? 'italic' : 'normal'
+        ) +
+        spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
   const twOffsets = snapOffsetSettings.typewriter || DEFAULT_SNAP_OFFSET_SETTINGS.typewriter;
   const autoVectorOffsetPt = getFontDescentPt(fontSizePt, fontFamily, fontWeight, fontStyle) / 3;
@@ -4124,7 +4147,7 @@ export function solveTextAnnotationMoveSnap(params: {
       const tabXPt = lineStartPt + tabOffsetPt;
       const minCenterClearancePt = Math.max(6, fontSizePt * 0.5);
       const tabValid = tabOffsetPt > 0 && tabXPt <= lineMidPt - minCenterClearancePt;
-      const textEdgeInsetPt = 2 + Math.max(0, borderPt);
+      const textEdgeInsetPt = safePadPt + safeBorderPt;
 
       let bestAnchorSnap: {
         dist: number;
@@ -4453,6 +4476,7 @@ export function solveSmartTypewriterSnap(params: {
   defaultTextAlign?: 'left' | 'center' | 'right';
   strokeWidth?: number;
   borderPt?: number;
+  padSidePt?: number;
   targets: PageSnapTargets;
   useBaseline: boolean;
   useBelowText: boolean;
@@ -4485,6 +4509,7 @@ export function solveSmartTypewriterSnap(params: {
     defaultTextAlign = 'left',
     strokeWidth = 1,
     borderPt = 0,
+    padSidePt: padSidePtParam,
     targets,
     useBaseline,
     useBelowText,
@@ -4498,13 +4523,27 @@ export function solveSmartTypewriterSnap(params: {
     visibleBoundsPt,
   } = params;
 
+  const boxBorderPt = Math.max(0, borderPt);
+  const padSidePt = Math.max(0, padSidePtParam ?? (boxBorderPt > 0 ? 2 : 0));
+  const padXPt = padSidePt * 2;
+
   const lineThresholdPt = resolveEffectiveSnapThresholdPt(
     proximity.lineSnapRadiusPx,
     scale,
     MAX_LINE_SNAP_PAPER_PT
   );
   const lineExtensionReachPt = proximity.lineExtensionReachPt;
-  const baselineOffsetPt = getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
+  const baselineOffsetPt =
+    boxBorderPt +
+    padSidePt +
+    getTypewriterBaselineOffsetPt(
+      fontSizePt,
+      lineHeight,
+      fontFamily,
+      fontWeight === 'bold' ? 'bold' : 'normal',
+      fontStyle === 'italic' ? 'italic' : 'normal'
+    ) +
+    spaceBefore;
   const singleLineHeightPt = Math.max(4, fontSizePt) * Math.max(0.8, lineHeight || 1);
   const twOffsets = snapOffsetSettings.typewriter || DEFAULT_SNAP_OFFSET_SETTINGS.typewriter;
   const autoVectorOffsetPt = getFontDescentPt(fontSizePt, fontFamily, fontWeight, fontStyle) / 3;
@@ -4551,11 +4590,10 @@ export function solveSmartTypewriterSnap(params: {
           wordSpacing,
         }
       );
-      const boxBorderPt = Math.max(0, borderPt);
-      const padXPt = 4;
       const caretBufferPt = Math.max(8, fontSizePt * 0.55);
+      const minFloorW = hasCustomText ? 4 : 24;
       const sampleW = Math.max(
-        24,
+        minFloorW,
         Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
       );
       const maxSymW = Math.max(8, Math.min(anchorXPt, pageWidthPt - anchorXPt) * 2);
@@ -4716,9 +4754,6 @@ export function solveSmartTypewriterSnap(params: {
   let snapped = false;
   const guides: SnapGuideLine[] = [];
 
-  const boxBorderPt = Math.max(0, borderPt);
-  const padSidePt = 2;
-  const padXPt = padSidePt * 2;
   const textEdgeInsetPt = padSidePt + boxBorderPt;
   const caretBufferPt = Math.max(8, fontSizePt * 0.55);
   const initialMeasuredW = measureTypewriterTextWidthPt(
@@ -4733,8 +4768,9 @@ export function solveSmartTypewriterSnap(params: {
       wordSpacing,
     }
   );
+  const minFloorW = hasCustomText ? 4 : 24;
   const initialSampleW = Math.max(
-    24,
+    minFloorW,
     Math.ceil(initialMeasuredW) + padXPt + boxBorderPt * 2 + caretBufferPt
   );
   const unsnappedLeftBoxPt =
@@ -5135,7 +5171,7 @@ export function solveSmartTypewriterSnap(params: {
     }
   );
   const sampleW = Math.max(
-    24,
+    minFloorW,
     Math.ceil(measuredPreviewW) + padXPt + boxBorderPt * 2 + caretBufferPt
   );
   let boxLeftPt = anchorXPt;
@@ -7167,9 +7203,18 @@ export function augmentSnapTargetsWithAnnotations(
       const fontSizePt = (annot.style?.fontSize || 12) * twFitScale;
       const twBorderPt =
         annot.type === 'typewriter' ? getTypewriterBorderPt(annot.style) : 0;
+      const twPadPt =
+        annot.type === 'typewriter' ? getTypewriterPaddingPt(annot.style) : 0;
       const baselineOffsetPt =
         twBorderPt +
-        getTypewriterBaselineOffsetPt(fontSizePt, annot.style?.lineHeight) +
+        twPadPt +
+        getTypewriterBaselineOffsetPt(
+          fontSizePt,
+          annot.style?.lineHeight,
+          annot.style?.fontFamily,
+          annot.style?.fontWeight,
+          annot.style?.fontStyle
+        ) +
         (annot.style?.spaceBefore ?? 0) * twFitScale;
       const baselineYPt = yPt + baselineOffsetPt;
       const ascenderYPt = annot.type === 'textbox' ? vY : yPt;
@@ -7181,10 +7226,9 @@ export function augmentSnapTargetsWithAnnotations(
       // For placed typewriter boxes, align left and right snap edges to actual rendered text bounds
       if (annot.type === 'typewriter' && (annot.text || '').length > 0) {
         const align = annot.style?.textAlign || annot.textAlign || 'left';
-        const padLeftPt =
-          twBorderPt +
-          (align === 'center' || align === 'right' ? 0 : 2) +
-          (annot.style?.textIndentLevel ?? 0) * 14 * twFitScale;
+        const sideInsetPt = twBorderPt + twPadPt;
+        const indentPt = (annot.style?.textIndentLevel ?? 0) * 14 * twFitScale;
+        const padLeftPt = sideInsetPt + indentPt;
         const measuredW = measureTypewriterTextWidthPt(
           annot.text || '',
           fontSizePt,
@@ -7203,17 +7247,18 @@ export function augmentSnapTargetsWithAnnotations(
                 : undefined,
           }
         );
-        const clampedTextW = Math.min(Math.max(4, measuredW), Math.max(4, wPt - padLeftPt));
+        const innerAvailW = Math.max(4, wPt - sideInsetPt * 2 - indentPt);
+        const clampedTextW = Math.min(Math.max(4, measuredW), innerAvailW);
         if (align === 'center') {
           const midPt = xPt + wPt / 2;
-          effLeftPt = Math.max(xPt, midPt - clampedTextW / 2);
-          effRightPt = Math.min(xPt + wPt, midPt + clampedTextW / 2);
+          effLeftPt = Math.max(xPt + sideInsetPt, midPt - clampedTextW / 2);
+          effRightPt = Math.min(xPt + wPt - sideInsetPt, midPt + clampedTextW / 2);
         } else if (align === 'right') {
-          effRightPt = xPt + wPt;
-          effLeftPt = Math.max(xPt, effRightPt - clampedTextW);
+          effRightPt = Math.max(xPt + sideInsetPt, xPt + wPt - sideInsetPt);
+          effLeftPt = Math.max(xPt + sideInsetPt, effRightPt - clampedTextW);
         } else {
-          effLeftPt = Math.min(xPt + wPt, xPt + padLeftPt);
-          effRightPt = Math.min(xPt + wPt, effLeftPt + clampedTextW);
+          effLeftPt = Math.min(xPt + wPt - sideInsetPt, xPt + padLeftPt);
+          effRightPt = Math.min(xPt + wPt - sideInsetPt, effLeftPt + clampedTextW);
         }
       }
 
