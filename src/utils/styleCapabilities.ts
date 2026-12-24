@@ -853,6 +853,144 @@ export function getPresetsForTool(
   return list;
 }
 
+function normalizePresetColorToken(color?: string): string {
+  const c = (color || '').trim().toLowerCase();
+  if (!c || c === 'none' || c === 'transparent') return 'transparent';
+  return c;
+}
+
+function isPresetNumberClose(a: number | undefined, b: number | undefined, fallback: number): boolean {
+  return Math.abs((a ?? fallback) - (b ?? fallback)) < 0.02;
+}
+
+/**
+ * Compares an annotation's effective style against a FormatPreset (border/fill/text colors &
+ * opacities, plus any `overrideValues` when `preset.saveMoreOptions` is enabled).
+ */
+export function doesAnnotationMatchPreset(
+  annot: Pick<PdfAnnotation, 'type' | 'style'>,
+  preset: FormatPreset
+): boolean {
+  const style = annot.style;
+  const type = annot.type;
+
+  // Border color & opacity
+  if (isStylePropertyValidForType(type, 'strokeColor')) {
+    const aBorderCol = normalizePresetColorToken(style.strokeColor);
+    const pBorderCol = normalizePresetColorToken(preset.borderColor);
+    const aBorderOp = style.borderOpacity ?? (aBorderCol === 'transparent' ? 0 : 1);
+    const pBorderOp = preset.borderOpacity ?? (pBorderCol === 'transparent' ? 0 : 1);
+    const aBorderInvisible = aBorderCol === 'transparent' || aBorderOp <= 0.005;
+    const pBorderInvisible = pBorderCol === 'transparent' || pBorderOp <= 0.005;
+    if (aBorderInvisible !== pBorderInvisible) return false;
+    if (!aBorderInvisible) {
+      if (aBorderCol !== pBorderCol) return false;
+      if (Math.abs(aBorderOp - pBorderOp) >= 0.02) return false;
+    }
+  }
+
+  // Fill color & opacity
+  if (isStylePropertyValidForType(type, 'fillColor')) {
+    const aFillCol = normalizePresetColorToken(style.fillColor);
+    const pFillCol = normalizePresetColorToken(preset.fillColor);
+    const aFillOp = style.fillOpacity ?? (aFillCol === 'transparent' ? 0 : 1);
+    const pFillOp = preset.fillOpacity ?? (pFillCol === 'transparent' ? 0 : 1);
+    const aFillInvisible = aFillCol === 'transparent' || aFillOp <= 0.005;
+    const pFillInvisible = pFillCol === 'transparent' || pFillOp <= 0.005;
+    if (aFillInvisible !== pFillInvisible) return false;
+    if (!aFillInvisible) {
+      if (aFillCol !== pFillCol) return false;
+      if (Math.abs(aFillOp - pFillOp) >= 0.02) return false;
+    }
+  }
+
+  // Highlight text opacity
+  if (type === 'highlight' || type === 'area-highlight') {
+    const pHlTextOp = preset.highlightTextOpacity ?? preset.overrideValues?.highlightTextOpacity;
+    if (pHlTextOp !== undefined && !isPresetNumberClose(style.highlightTextOpacity, pHlTextOp, 0)) {
+      return false;
+    }
+  }
+
+  // Text / mark color & opacity
+  if (isTextOrMarkColorCapable(type)) {
+    const pTextColRaw = preset.textColor ?? preset.overrideValues?.textColor;
+    if (pTextColRaw !== undefined) {
+      const aTextCol = normalizePresetColorToken(style.textColor || '#0F172A');
+      const pTextCol = normalizePresetColorToken(pTextColRaw);
+      if (aTextCol !== pTextCol) return false;
+    }
+    const pTextOp = preset.textOpacity ?? preset.overrideValues?.textOpacity;
+    if (pTextOp !== undefined && !isPresetNumberClose(style.textOpacity, pTextOp, 1)) {
+      return false;
+    }
+    // Typewriter presets clear textHighlightColor unless explicitly overridden
+    if (type === 'typewriter') {
+      const hasExplicitHlOverride =
+        preset.saveMoreOptions &&
+        preset.overrideKeys.includes('textHighlightColor') &&
+        preset.overrideValues.textHighlightColor !== undefined;
+      const expectedHl = normalizePresetColorToken(
+        hasExplicitHlOverride ? preset.overrideValues.textHighlightColor : 'transparent'
+      );
+      const actualHl = normalizePresetColorToken(style.textHighlightColor);
+      if (actualHl !== expectedHl) return false;
+    }
+  }
+
+  // Additional saved override keys when saveMoreOptions is active
+  if (preset.saveMoreOptions) {
+    for (const key of preset.overrideKeys) {
+      if (
+        key === 'strokeColor' ||
+        key === 'fillColor' ||
+        key === 'borderOpacity' ||
+        key === 'fillOpacity' ||
+        key === 'highlightTextOpacity' ||
+        key === 'textColor' ||
+        key === 'textOpacity'
+      ) {
+        continue;
+      }
+      const pVal = preset.overrideValues[key];
+      if (pVal === undefined) continue;
+      if (!isStylePropertyValidForType(type, key)) continue;
+      const aVal = style[key];
+      if (key === 'textHighlightColor') {
+        if (normalizePresetColorToken(aVal as string | undefined) !== normalizePresetColorToken(pVal as string)) {
+          return false;
+        }
+      } else if (key === 'autoShrink') {
+        if ((aVal ?? true) !== Boolean(pVal)) return false;
+      } else if (typeof pVal === 'number') {
+        if (typeof aVal !== 'number' || Math.abs(aVal - pVal) >= 0.02) return false;
+      } else if (typeof pVal === 'boolean') {
+        if (Boolean(aVal) !== pVal) return false;
+      } else {
+        if (aVal !== pVal) return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Resolves the preset ID for an existing annotation:
+ * returns `annot.presetId` if it still exists in `presets`, otherwise falls back to
+ * matching `annot.style` against `presets` for older or imported annotations.
+ */
+export function resolveAnnotationPresetId(
+  annot: Pick<PdfAnnotation, 'type' | 'style' | 'presetId'>,
+  presets: FormatPreset[]
+): string | null {
+  if (annot.presetId && presets.some((p) => p.id === annot.presetId)) {
+    return annot.presetId;
+  }
+  const matched = presets.find((p) => doesAnnotationMatchPreset(annot, p));
+  return matched ? matched.id : null;
+}
+
 export const FONT_FAMILY_OPTIONS: Array<{ label: string; value: string }> = [
   { label: 'Helvetica', value: STANDARD_PDF_FONT_HELVETICA },
   { label: 'Times New Roman', value: STANDARD_PDF_FONT_TIMES },

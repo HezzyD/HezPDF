@@ -442,18 +442,6 @@ export function getTypewriterScaledOuterHeightPt(
   return Math.max(4, contentH * fitScale + padPt * 2 + borderPt * 2);
 }
 
-function getMaxTypewriterFontPt(annot: PdfAnnotation): number {
-  const baseFontPt = Math.max(4, annot.style.fontSize || 12);
-  let maxPt = baseFontPt;
-  for (const run of getAnnotationRuns(annot)) {
-    const sz = run.style?.fontSize;
-    if (typeof sz === 'number' && Number.isFinite(sz) && sz > maxPt) {
-      maxPt = sz;
-    }
-  }
-  return maxPt;
-}
-
 export function getTypewriterBaselineOffsetFromTopPt(
   annot: PdfAnnotation,
   fitScale = 1
@@ -742,8 +730,6 @@ export function computeTypewriterTypingPatch(
   const borderPt = getTypewriterBorderPt(nextAnnot.style);
   const padPt = getTypewriterPaddingPt(nextAnnot.style);
   const padXPt = padPt * 2;
-  const effFontPt = getMaxTypewriterFontPt(nextAnnot) * activeScale;
-  const caretBufferPt = Math.max(8, effFontPt * 0.55);
 
   const prevContent = measureTypewriterContentAtScale1Pt(prevAnnot);
   const nextContent = measureTypewriterContentAtScale1Pt(nextAnnot);
@@ -751,10 +737,15 @@ export function computeTypewriterTypingPatch(
   const prevIsEmpty = isTypewriterEmptyOrPhantomNewline(prevAnnot.text);
   const nextIsEmpty = isTypewriterEmptyOrPhantomNewline(nextAnnot.text);
 
-  const prevTightWPt = prevContent.contentW * activeScale + padXPt + borderPt * 2;
+  const prevTightWPt = Math.max(
+    6,
+    borderPt * 2 + 4,
+    borderPt * 2 + padXPt + 4,
+    prevContent.contentW * activeScale + padXPt + borderPt * 2 + 0.5
+  );
   const prevNeededWPt = prevIsEmpty
     ? measurePlaceholderFloorWidthPt(prevAnnot) * activeScale
-    : prevTightWPt + caretBufferPt;
+    : prevTightWPt;
   const nextTightWPt = Math.max(
     6,
     borderPt * 2 + 4,
@@ -763,7 +754,7 @@ export function computeTypewriterTypingPatch(
   );
   const nextNeededWPt = nextIsEmpty
     ? measurePlaceholderFloorWidthPt(nextAnnot) * activeScale
-    : nextTightWPt + caretBufferPt;
+    : nextTightWPt;
 
   const hasManualExtraW =
     !prevIsEmpty && curWPt > prevNeededWPt + 4 && !prevAnnot.typewriterShrinkToFit;
@@ -860,8 +851,6 @@ export function computeTypewriterBlurTrimPatch(
   const borderPt = getTypewriterBorderPt(annot.style);
   const padPt = getTypewriterPaddingPt(annot.style);
   const padXPt = padPt * 2;
-  const effFontPt = getMaxTypewriterFontPt(annot);
-  const caretBufferPt = Math.max(8, effFontPt * 0.55);
   const content = measureTypewriterContentAtScale1Pt(annot);
 
   const tightWPt = Math.max(
@@ -870,12 +859,14 @@ export function computeTypewriterBlurTrimPatch(
     borderPt * 2 + padXPt + 4,
     content.contentW + padXPt + borderPt * 2 + 0.5
   );
-  const liveEditWPt = tightWPt + caretBufferPt;
+  const placeholderWPt = measurePlaceholderFloorWidthPt(annot);
 
   const tightHPt = Math.max(6, content.contentH + padPt * 2 + borderPt * 2);
 
-  // Only trim width when it sits in the live-editing caret buffer zone (never shrink manually widened boxes)
-  const shouldTrimW = curWPt > tightWPt + 0.5 && curWPt <= liveEditWPt + 2.5;
+  // Trim minor residual excess or leftover placeholder width for short text without shrinking manually widened boxes
+  const shouldTrimW =
+    curWPt > tightWPt + 0.5 &&
+    (curWPt <= tightWPt + 4 || Math.abs(curWPt - placeholderWPt) <= 3);
   const shouldTrimH = curHPt > tightHPt + 0.5 && curHPt <= tightHPt + 4;
   if (!shouldTrimW && !shouldTrimH) return null;
 
@@ -1127,6 +1118,18 @@ const STYLE_KEYS_AFFECTING_TW_LAYOUT = new Set<string>([
   'listType',
 ]);
 
+const CHROME_ONLY_TW_STYLE_KEYS = new Set<string>([
+  'paddingPt',
+  'fillColor',
+  'fillOpacity',
+  'strokeColor',
+  'strokeWidth',
+  'borderOpacity',
+  'lineStyle',
+  'opacity',
+  'blendMode',
+]);
+
 export function applyTypewriterLayoutAfterStyleChange(
   prevAnnot: PdfAnnotation,
   nextAnnot: PdfAnnotation,
@@ -1134,12 +1137,20 @@ export function applyTypewriterLayoutAfterStyleChange(
   changedStyleKeys: string[]
 ): PdfAnnotation {
   if (nextAnnot.type !== 'typewriter') return nextAnnot;
+  const prevBorderPt = getTypewriterBorderPt(prevAnnot.style);
+  const prevPadPt = getTypewriterPaddingPt(prevAnnot.style);
+  const nextBorderPt = getTypewriterBorderPt(nextAnnot.style);
+  const nextPadPt = getTypewriterPaddingPt(nextAnnot.style);
+  const deltaChrome = nextBorderPt + nextPadPt - (prevBorderPt + prevPadPt);
+
   const chromeFlipped =
     !prevAnnot.typewriterShrinkToFit &&
     hasTypewriterBoxBackgroundOrBorder(prevAnnot.style) !==
       hasTypewriterBoxBackgroundOrBorder(nextAnnot.style);
   const affectsLayout =
-    chromeFlipped || changedStyleKeys.some((k) => STYLE_KEYS_AFFECTING_TW_LAYOUT.has(k));
+    chromeFlipped ||
+    Math.abs(deltaChrome) >= 1e-4 ||
+    changedStyleKeys.some((k) => STYLE_KEYS_AFFECTING_TW_LAYOUT.has(k));
   if (!affectsLayout) return nextAnnot;
 
   const frame = viewportBoxToLocalFrame(
@@ -1151,13 +1162,65 @@ export function applyTypewriterLayoutAfterStyleChange(
 
   const prevFitScale = computeTypewriterFitScale(prevAnnot, prevWPt, prevHPt);
   const prevBaselineY = prevYPt + getTypewriterBaselineOffsetFromTopPt(prevAnnot, prevFitScale);
+  const align = nextAnnot.style.textAlign || nextAnnot.textAlign || 'left';
+
+  // When ONLY box chrome changes (padding, border, fill), adjust box edges symmetrically by
+  // deltaChrome so the text remains completely stationary and custom/auto-shrunk dimensions are preserved.
+  const isChromeOnlyChange =
+    changedStyleKeys.length > 0 && changedStyleKeys.every((k) => CHROME_ONLY_TW_STYLE_KEYS.has(k));
+  if (isChromeOnlyChange) {
+    if (Math.abs(deltaChrome) < 1e-4) {
+      return nextAnnot;
+    }
+    const minLocalW = Math.max(4, nextBorderPt * 2 + 2);
+    const minLocalH = Math.max(4, nextBorderPt * 2 + 2);
+    const targetWPt = Math.max(minLocalW, prevWPt + deltaChrome * 2);
+    const targetHPt = Math.max(minLocalH, prevHPt + deltaChrome * 2);
+
+    let nextXPt = prevXPt;
+    let clampedWPt = targetWPt;
+    if (align === 'center') {
+      const centerPt = prevXPt + prevWPt / 2;
+      clampedWPt = Math.min(localPageW, targetWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, centerPt - clampedWPt / 2));
+    } else if (align === 'right') {
+      const targetRightPt = prevXPt + prevWPt + deltaChrome;
+      clampedWPt = Math.min(Math.max(minLocalW, targetRightPt), targetWPt);
+      nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, targetRightPt - clampedWPt));
+    } else {
+      nextXPt = Math.max(0, Math.min(localPageW - minLocalW, prevXPt - deltaChrome));
+      clampedWPt = Math.min(localPageW - nextXPt, targetWPt);
+    }
+
+    const clampedHPt = Math.min(localPageH, targetHPt);
+    const vAlign = nextAnnot.style.verticalAlign || 'top';
+    const nextBaselineOff = getTypewriterBaselineOffsetFromTopPt(nextAnnot, prevFitScale);
+    const idealTopPt =
+      vAlign === 'middle' || vAlign === 'bottom'
+        ? prevYPt - (clampedHPt - prevHPt) / 2
+        : prevBaselineY - nextBaselineOff;
+    const nextTopPt = Math.max(0, Math.min(localPageH - clampedHPt, idealTopPt));
+
+    const vp = localFrameBoxToViewport(frame, nextXPt, nextTopPt, clampedWPt, clampedHPt);
+    if (nextAnnot.horizontalCenterLocked) {
+      vp.xPt = Math.max(0, (pw - vp.wPt) / 2);
+    }
+
+    return {
+      ...nextAnnot,
+      x: Math.max(0, vp.xPt / pw),
+      y: Math.max(0, vp.yPt / ph),
+      width: Math.max(0.002, Math.min(1, vp.wPt / pw)),
+      height: Math.max(0.002, Math.min(1, vp.hPt / ph)),
+    };
+  }
 
   const resetShrinkAnnot: PdfAnnotation = {
     ...nextAnnot,
     typewriterShrinkToFit: false,
   };
-  const borderPt = getTypewriterBorderPt(resetShrinkAnnot.style);
-  const padPt = getTypewriterPaddingPt(resetShrinkAnnot.style);
+  const borderPt = nextBorderPt;
+  const padPt = nextPadPt;
   const padXPt = padPt * 2;
   const content = measureTypewriterContentAtScale1Pt(resetShrinkAnnot);
   const isEmpty = isTypewriterEmptyOrPhantomNewline(resetShrinkAnnot.text);
@@ -1172,7 +1235,6 @@ export function applyTypewriterLayoutAfterStyleChange(
       );
   const targetHPt = Math.max(6, content.contentH + padPt * 2 + borderPt * 2);
 
-  const align = resetShrinkAnnot.style.textAlign || resetShrinkAnnot.textAlign || 'left';
   let nextXPt = prevXPt;
   let clampedWPt = targetWPt;
 
@@ -1181,11 +1243,12 @@ export function applyTypewriterLayoutAfterStyleChange(
     clampedWPt = Math.min(localPageW, targetWPt);
     nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, centerPt - clampedWPt / 2));
   } else if (align === 'right') {
-    const rightPt = prevXPt + prevWPt;
-    clampedWPt = Math.min(rightPt, targetWPt);
-    nextXPt = Math.max(0, rightPt - clampedWPt);
+    const targetRightPt = prevXPt + prevWPt + deltaChrome;
+    clampedWPt = Math.min(Math.max(6, targetRightPt), targetWPt);
+    nextXPt = Math.max(0, Math.min(localPageW - clampedWPt, targetRightPt - clampedWPt));
   } else {
-    clampedWPt = Math.min(localPageW - prevXPt, targetWPt);
+    nextXPt = Math.max(0, Math.min(localPageW - 6, prevXPt - deltaChrome));
+    clampedWPt = Math.min(localPageW - nextXPt, targetWPt);
   }
 
   const nextBaselineOff = getTypewriterBaselineOffsetFromTopPt(resetShrinkAnnot, 1);

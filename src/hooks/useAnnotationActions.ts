@@ -54,17 +54,21 @@ import {
   DEFAULT_STYLE,
   alignAnnotations,
   applyTextCase,
+  doesAnnotationMatchPreset,
   filterStylePatchForType,
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getLockedPresetForTool,
   getPresetTargetBucketTool,
+  getPresetsForTool,
   isFormFieldType,
   isTextCapableToolOrType,
   toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
 import {
   applyTextboxAutoGrow,
+  applyTextboxChromeDeltaAfterStyleChange,
+  isTextboxChromeOnlyStyleChange,
   shouldStyleChangeTriggerTextboxAutoGrow,
 } from '../utils/textboxLayout';
 import {
@@ -151,6 +155,8 @@ export interface AnnotationActionsDelegates {
   setActivePageQueueId: React.Dispatch<React.SetStateAction<string | null>>;
   presetScopeTool: ToolId | null;
   activePresetId: string | null;
+  toolPresets?: ToolPresetsMap;
+  getCreationPresetIdForTool?: (tool: ToolId) => string | null;
   onTypewriterPlaced?: () => void;
   onTypewriterAutoPostDrop?: () => void;
   onTypewriterTempStyleChange?: (patch: Partial<AnnotationStyle>) => void;
@@ -1500,7 +1506,22 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         onAutoUnlockOtherMarkupsForTool?.(annot.type);
       }
       recordHistory();
-      setAnnotations((prev) => [...prev, annot]);
+      let annotToAdd = annot;
+      if (annotToAdd.presetId === undefined) {
+        const annotToolKey = toolKeyForAnnotation(annotToAdd);
+        const creationPresetId = delegatesRef.current?.getCreationPresetIdForTool?.(annotToolKey) ?? null;
+        if (creationPresetId) {
+          const toolPresetList = getPresetsForTool(
+            annotToolKey,
+            delegatesRef.current?.toolPresets || {}
+          );
+          const creationPreset = toolPresetList.find((p) => p.id === creationPresetId);
+          if (creationPreset && doesAnnotationMatchPreset(annotToAdd, creationPreset)) {
+            annotToAdd = { ...annotToAdd, presetId: creationPreset.id };
+          }
+        }
+      }
+      setAnnotations((prev) => [...prev, annotToAdd]);
       if (annot.type === 'typewriter') {
         delegatesRef.current?.onTypewriterPlaced?.();
       }
@@ -1917,7 +1938,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   const handleUpdateStyle = useCallback(
     (
       patch: Partial<AnnotationStyle>,
-      options?: { fromPreset?: boolean; skipHistory?: boolean; skipPresetSync?: boolean }
+      options?: {
+        fromPreset?: boolean;
+        presetId?: string | null;
+        skipHistory?: boolean;
+        skipPresetSync?: boolean;
+      }
     ) => {
       const enrichTypewriterBorder = (
         baseStyle: AnnotationStyle,
@@ -1980,6 +2006,75 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             }
             if (Object.keys(validPatch).length === 0) return a;
 
+            const resolveUpdatedPresetId = (
+              prevAnnot: PdfAnnotation,
+              updatedStyle: AnnotationStyle,
+              appliedPatch: Partial<AnnotationStyle>
+            ): string | undefined => {
+              if (options?.fromPreset && options.presetId !== undefined) {
+                return options.presetId || undefined;
+              }
+              if (!prevAnnot.presetId) return undefined;
+              const presetList = getPresetsForTool(
+                toolKey,
+                delegatesRef.current?.toolPresets || {}
+              );
+              const matchedPreset = presetList.find((p) => p.id === prevAnnot.presetId);
+              if (!matchedPreset) return undefined;
+
+              const activeSyncId = delegatesRef.current?.activePresetId ?? null;
+              const isSyncUpdatingThisPreset = Boolean(
+                !options?.fromPreset &&
+                  !options?.skipPresetSync &&
+                  !matchedPreset.isLocked &&
+                  matchedPreset.saveMoreOptions &&
+                  matchedPreset.allowMainTabSync &&
+                  activeSyncId === matchedPreset.id
+              );
+
+              let effectivePreset = matchedPreset;
+              if (isSyncUpdatingThisPreset) {
+                const nextOverrideValues = { ...matchedPreset.overrideValues };
+                let nextBorder = matchedPreset.borderColor;
+                let nextFill = matchedPreset.fillColor;
+                let nextBorderOp = matchedPreset.borderOpacity;
+                let nextFillOp = matchedPreset.fillOpacity;
+                let nextHlTextOp = matchedPreset.highlightTextOpacity;
+                let nextTextColor = matchedPreset.textColor;
+                let nextTextOp = matchedPreset.textOpacity;
+                (Object.keys(appliedPatch) as StyleOverrideKey[]).forEach((key) => {
+                  if (appliedPatch[key] !== undefined && matchedPreset.overrideKeys.includes(key)) {
+                    (nextOverrideValues as Record<string, unknown>)[key] = appliedPatch[key];
+                    if (key === 'strokeColor') nextBorder = String(appliedPatch[key]);
+                    if (key === 'fillColor') nextFill = String(appliedPatch[key]);
+                    if (key === 'borderOpacity') nextBorderOp = Number(appliedPatch[key]);
+                    if (key === 'fillOpacity') nextFillOp = Number(appliedPatch[key]);
+                    if (key === 'highlightTextOpacity') nextHlTextOp = Number(appliedPatch[key]);
+                    if (key === 'textColor') nextTextColor = String(appliedPatch[key]);
+                    if (key === 'textOpacity') nextTextOp = Number(appliedPatch[key]);
+                  }
+                });
+                effectivePreset = {
+                  ...matchedPreset,
+                  borderColor: nextBorder,
+                  fillColor: nextFill,
+                  borderOpacity: nextBorderOp,
+                  fillOpacity: nextFillOp,
+                  highlightTextOpacity: nextHlTextOp,
+                  textColor: nextTextColor,
+                  textOpacity: nextTextOp,
+                  overrideValues: nextOverrideValues,
+                };
+              }
+
+              return doesAnnotationMatchPreset(
+                { type: prevAnnot.type, style: updatedStyle },
+                effectivePreset
+              )
+                ? prevAnnot.presetId
+                : undefined;
+            };
+
             if (
               singleRichSel &&
               singleRichSel.annotId === a.id &&
@@ -1988,9 +2083,11 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               const { inlinePatch, boxPatch } = splitStylePatchByScope(validPatch);
               let nextAnnot: PdfAnnotation = a;
               if (Object.keys(boxPatch).length > 0) {
+                const nextBoxStyle = { ...nextAnnot.style, ...boxPatch };
                 nextAnnot = {
                   ...nextAnnot,
-                  style: { ...nextAnnot.style, ...boxPatch },
+                  style: nextBoxStyle,
+                  presetId: resolveUpdatedPresetId(a, nextBoxStyle, boxPatch),
                 };
                 if (a.type === 'typewriter' && boxPatch.textAlign !== undefined) {
                   nextAnnot.textAlign = boxPatch.textAlign;
@@ -2040,12 +2137,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                   Object.keys(validPatch)
                 );
               }
-              if (!shouldStyleChangeTriggerTextboxAutoGrow(Object.keys(validPatch))) {
-                return nextAnnot;
+              const validKeys = Object.keys(validPatch);
+              const chromeAdjusted = applyTextboxChromeDeltaAfterStyleChange(
+                a,
+                nextAnnot,
+                pageDimensions[nextAnnot.pageNumber]
+              );
+              if (
+                isTextboxChromeOnlyStyleChange(validKeys) ||
+                !shouldStyleChangeTriggerTextboxAutoGrow(validKeys)
+              ) {
+                return chromeAdjusted;
               }
               return applyTextboxAutoGrow(
-                nextAnnot,
-                pageDimensions[nextAnnot.pageNumber],
+                chromeAdjusted,
+                pageDimensions[chromeAdjusted.pageNumber],
                 Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
               );
             }
@@ -2101,6 +2207,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             const nextAnnot: PdfAnnotation = {
               ...a,
               style: nextStyle,
+              presetId: resolveUpdatedPresetId(a, nextStyle, validPatch),
               ...(nextFormField !== a.formField ? { formField: nextFormField } : {}),
               runs: hasStyledRuns ? nextRuns : undefined,
             };
@@ -2144,12 +2251,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 width: autoW,
               };
             }
-            if (!shouldStyleChangeTriggerTextboxAutoGrow(Object.keys(validPatch))) {
-              return nextAnnot;
+            const validKeys = Object.keys(validPatch);
+            const chromeAdjusted = applyTextboxChromeDeltaAfterStyleChange(
+              a,
+              nextAnnot,
+              pageDimensions[nextAnnot.pageNumber]
+            );
+            if (
+              isTextboxChromeOnlyStyleChange(validKeys) ||
+              !shouldStyleChangeTriggerTextboxAutoGrow(validKeys)
+            ) {
+              return chromeAdjusted;
             }
             return applyTextboxAutoGrow(
-              nextAnnot,
-              pageDimensions[nextAnnot.pageNumber],
+              chromeAdjusted,
+              pageDimensions[chromeAdjusted.pageNumber],
               Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
             );
           })
