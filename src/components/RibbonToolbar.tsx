@@ -210,6 +210,17 @@ import {
   getKnownPageSizePt,
   resizeSingleLineBoxAroundBaselinePt,
 } from '../utils/formFieldFit';
+import {
+  computeTypewriterFitScale,
+  hasTypewriterBoxBackgroundOrBorder,
+  isTypewriterAutoShrinkEnabled,
+  resolveTypewriterLocalSizePt,
+} from '../utils/typewriterLayout';
+import {
+  TEXTBOX_INNER_PADDING_PT,
+  hasTextboxBoxBackgroundOrBorder,
+} from '../utils/textboxLayout';
+import { formatTrimmedNumber } from './InlineEditableNumber';
 import { ModeToolStack } from './ModeToolStack';
 
 /**
@@ -1377,8 +1388,28 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [casePos, setCasePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [lineWidthOpen, setLineWidthOpen] = useState(false);
   const [lineWidthPos, setLineWidthPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [lineWidthDraft, setLineWidthDraft] = useState<string>('2');
+  const [lineWidthFocused, setLineWidthFocused] = useState(false);
   const [lineStyleOpen, setLineStyleOpen] = useState(false);
   const [lineStylePos, setLineStylePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [twPadOpen, setTwPadOpen] = useState(false);
+  const [twPadPos, setTwPadPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [twPadDraft, setTwPadDraft] = useState<string>('2');
+  const [twPadFocused, setTwPadFocused] = useState(false);
+  const [fontSizeOpen, setFontSizeOpen] = useState(false);
+  const [fontSizePos, setFontSizePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [fontSizeDraft, setFontSizeDraft] = useState<string>('12');
+  const [fontSizeFocused, setFontSizeFocused] = useState(false);
+  const [lineSpacingDraft, setLineSpacingDraft] = useState<string>('1');
+  const [lineSpacingFocused, setLineSpacingFocused] = useState(false);
+  const [measureFontOpen, setMeasureFontOpen] = useState(false);
+  const [measureFontPos, setMeasureFontPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [measureFontDraft, setMeasureFontDraft] = useState<string>('12');
+  const [measureFontFocused, setMeasureFontFocused] = useState(false);
+  const [measureAdvFontOpen, setMeasureAdvFontOpen] = useState(false);
+  const [measureAdvFontPos, setMeasureAdvFontPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [measureAdvFontDraft, setMeasureAdvFontDraft] = useState<string>('12');
+  const [measureAdvFontFocused, setMeasureAdvFontFocused] = useState(false);
   const [startCapOpen, setStartCapOpen] = useState(false);
   const [startCapPos, setStartCapPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [endCapOpen, setEndCapOpen] = useState(false);
@@ -1485,9 +1516,29 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const caseRef = useRef<HTMLDivElement | null>(null);
   const caseMenuRef = useRef<HTMLDivElement | null>(null);
   const lineWidthRef = useRef<HTMLDivElement | null>(null);
+  const lineWidthInputRef = useRef<HTMLInputElement | null>(null);
+  const lineWidthCancelBlurRef = useRef(false);
   const lineWidthMenuRef = useRef<HTMLDivElement | null>(null);
   const lineStyleRef = useRef<HTMLDivElement | null>(null);
   const lineStyleMenuRef = useRef<HTMLDivElement | null>(null);
+  const twPadRef = useRef<HTMLDivElement | null>(null);
+  const twPadInputRef = useRef<HTMLInputElement | null>(null);
+  const twPadCancelBlurRef = useRef(false);
+  const twPadMenuRef = useRef<HTMLDivElement | null>(null);
+  const fontSizeRef = useRef<HTMLDivElement | null>(null);
+  const fontSizeInputRef = useRef<HTMLInputElement | null>(null);
+  const fontSizeCancelBlurRef = useRef(false);
+  const fontSizeMenuRef = useRef<HTMLDivElement | null>(null);
+  const lineSpacingInputRef = useRef<HTMLInputElement | null>(null);
+  const lineSpacingCancelBlurRef = useRef(false);
+  const measureFontRef = useRef<HTMLDivElement | null>(null);
+  const measureFontInputRef = useRef<HTMLInputElement | null>(null);
+  const measureFontCancelBlurRef = useRef(false);
+  const measureFontMenuRef = useRef<HTMLDivElement | null>(null);
+  const measureAdvFontRef = useRef<HTMLDivElement | null>(null);
+  const measureAdvFontInputRef = useRef<HTMLInputElement | null>(null);
+  const measureAdvFontCancelBlurRef = useRef(false);
+  const measureAdvFontMenuRef = useRef<HTMLDivElement | null>(null);
   const startCapRef = useRef<HTMLDivElement | null>(null);
   const startCapMenuRef = useRef<HTMLDivElement | null>(null);
   const endCapRef = useRef<HTMLDivElement | null>(null);
@@ -1714,6 +1765,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     caseOpen ||
     lineWidthOpen ||
     lineStyleOpen ||
+    twPadOpen ||
+    fontSizeOpen ||
+    measureFontOpen ||
+    measureAdvFontOpen ||
     startCapOpen ||
     endCapOpen ||
     moreAlignOpen ||
@@ -1881,6 +1936,34 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setLineStyleOpen(false);
       }
       if (
+        twPadOpen &&
+        !twPadRef.current?.contains(target) &&
+        !twPadMenuRef.current?.contains(target)
+      ) {
+        setTwPadOpen(false);
+      }
+      if (
+        fontSizeOpen &&
+        !fontSizeRef.current?.contains(target) &&
+        !fontSizeMenuRef.current?.contains(target)
+      ) {
+        setFontSizeOpen(false);
+      }
+      if (
+        measureFontOpen &&
+        !measureFontRef.current?.contains(target) &&
+        !measureFontMenuRef.current?.contains(target)
+      ) {
+        setMeasureFontOpen(false);
+      }
+      if (
+        measureAdvFontOpen &&
+        !measureAdvFontRef.current?.contains(target) &&
+        !measureAdvFontMenuRef.current?.contains(target)
+      ) {
+        setMeasureAdvFontOpen(false);
+      }
+      if (
         startCapOpen &&
         !startCapRef.current?.contains(target) &&
         !startCapMenuRef.current?.contains(target)
@@ -1904,6 +1987,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       if (
         measureAdvOpen &&
         !measureAdvMenuRef.current?.contains(target) &&
+        !measureAdvFontMenuRef.current?.contains(target) &&
         !target.closest('[data-measure-adv-trigger="true"]')
       ) {
         setMeasureAdvOpen(false);
@@ -1981,6 +2065,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setCaseOpen(false);
         setLineWidthOpen(false);
         setLineStyleOpen(false);
+        setTwPadOpen(false);
+        setFontSizeOpen(false);
+        setMeasureFontOpen(false);
+        setMeasureAdvFontOpen(false);
         setStartCapOpen(false);
         setEndCapOpen(false);
         setMoreAlignOpen(false);
@@ -2024,6 +2112,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     caseOpen,
     lineWidthOpen,
     lineStyleOpen,
+    twPadOpen,
+    fontSizeOpen,
+    measureFontOpen,
+    measureAdvFontOpen,
     startCapOpen,
     endCapOpen,
     moreAlignOpen,
@@ -2055,6 +2147,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setFormFormatOpen(false);
     setFormCalcOpen(false);
     setFormButtonOpen(false);
+    setTwPadOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
     } else {
@@ -2645,8 +2738,165 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     };
   })();
 
+  const selectedTypewriterAnnots = selectedAnnotations.filter((a) => a.type === 'typewriter');
+  const isTypewriterTarget =
+    !isOnlyFormTextField &&
+    (selectedAnnotations.length > 0
+      ? selectedTypewriterAnnots.length === selectedAnnotations.length
+      : formatTool === 'typewriter');
+  const isTypewriterAutoShrinkOn =
+    isTypewriterTarget &&
+    (selectedTypewriterAnnots.length > 0
+      ? selectedTypewriterAnnots.every((a) => isTypewriterAutoShrinkEnabled(a))
+      : effectiveStyle.autoShrink !== false);
+  const typewriterShrinkReadout = (() => {
+    if (!isTypewriterTarget || !isTypewriterAutoShrinkOn || selectedTypewriterAnnots.length === 0) {
+      return null;
+    }
+    const primary = selectedTypewriterAnnots[0];
+    const pSize = getKnownPageSizePt(primary.pageNumber);
+    const twLocal = resolveTypewriterLocalSizePt(primary, pSize.width, pSize.height);
+    const fitScale = computeTypewriterFitScale(primary, twLocal.localWidthPt, twLocal.localHeightPt);
+    if (fitScale >= 0.995) return null;
+    const basePt = primary.style.fontSize || 12;
+    const renderedPt = Math.round(basePt * fitScale * 10) / 10;
+    return {
+      renderedPt,
+      basePt: Math.round(basePt * 10) / 10,
+    };
+  })();
+  const selectedBoxPaddingAnnots = selectedAnnotations.filter(
+    (a) => a.type === 'typewriter' || a.type === 'textbox' || a.type === 'callout'
+  );
+  const isBoxPaddingTarget =
+    !isOnlyFormTextField &&
+    (selectedAnnotations.length > 0
+      ? selectedBoxPaddingAnnots.length === selectedAnnotations.length
+      : formatTool === 'typewriter' || formatTool === 'textbox' || formatTool === 'callout');
+  const boxPadHasBorderOrFill =
+    isBoxPaddingTarget &&
+    (selectedBoxPaddingAnnots.length > 0
+      ? selectedBoxPaddingAnnots.some((a) =>
+          a.type === 'typewriter'
+            ? hasTypewriterBoxBackgroundOrBorder(a.style)
+            : hasTextboxBoxBackgroundOrBorder(a.style, a.type === 'callout')
+        )
+      : formatTool === 'typewriter'
+      ? hasTypewriterBoxBackgroundOrBorder(effectiveStyle)
+      : hasTextboxBoxBackgroundOrBorder(effectiveStyle, formatTool === 'callout'));
+  const twEffectivePaddingPt = (() => {
+    const primary = selectedBoxPaddingAnnots[0];
+    const fallbackPt =
+      primary && (primary.type === 'textbox' || primary.type === 'callout')
+        ? TEXTBOX_INNER_PADDING_PT
+        : 2;
+    const raw = primary ? primary.style.paddingPt ?? fallbackPt : effectiveStyle.paddingPt ?? 2;
+    const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : fallbackPt));
+    return Math.round(clamped * 1000) / 1000;
+  })();
+  const formatTwPaddingPt = (v: number): string => {
+    const clamped = Math.max(0, Math.min(72, Number.isFinite(v) ? v : 2));
+    return String(Math.round(clamped * 1000) / 1000);
+  };
+  useEffect(() => {
+    if (!twPadFocused) {
+      setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+    }
+  }, [twEffectivePaddingPt, twPadFocused]);
+  useEffect(() => {
+    if (!boxPadHasBorderOrFill && twPadOpen) {
+      setTwPadOpen(false);
+    }
+  }, [boxPadHasBorderOrFill, twPadOpen]);
+  const commitTwPaddingDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(0, Math.min(72, parsed));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onUpdateStyle({ paddingPt: rounded });
+      setTwPadDraft(String(rounded));
+    } else {
+      setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+    }
+  };
+
+  const effectiveStrokeWidthPt = (() => {
+    const raw = effectiveStyle.strokeWidth ?? 2;
+    const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : 2));
+    return Math.round(clamped * 1000) / 1000;
+  })();
+  useEffect(() => {
+    if (!lineWidthFocused) {
+      setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+    }
+  }, [effectiveStrokeWidthPt, lineWidthFocused]);
+  const commitLineWidthDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(0.1, Math.min(72, parsed));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onUpdateStyle({ strokeWidth: rounded });
+      setLineWidthDraft(formatTrimmedNumber(rounded));
+    } else {
+      setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+    }
+  };
+
+  const effectiveLineSpacingVal = (() => {
+    const raw = effectiveStyle.lineHeight ?? 1;
+    const clamped = Math.max(1, Math.min(5, Number.isFinite(raw) ? raw : 1));
+    return Math.round(clamped * 1000) / 1000;
+  })();
+  useEffect(() => {
+    if (!lineSpacingFocused) {
+      setLineSpacingDraft(formatTrimmedNumber(effectiveLineSpacingVal));
+    }
+  }, [effectiveLineSpacingVal, lineSpacingFocused]);
+  const commitLineSpacingDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*x$/i, '').trim();
+    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(1, Math.min(5, parsed));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onUpdateStyle({ lineHeight: rounded });
+      setLineSpacingDraft(formatTrimmedNumber(rounded));
+    } else {
+      setLineSpacingDraft(formatTrimmedNumber(effectiveLineSpacingVal));
+    }
+  };
+
+  const effectiveMeasureFontSizePt = (() => {
+    const raw = effectiveMeasureSettings.fontSize ?? 12;
+    const clamped = Math.max(4, Math.min(200, Number.isFinite(raw) ? raw : 12));
+    return Math.round(clamped * 1000) / 1000;
+  })();
+  useEffect(() => {
+    if (!measureFontFocused) {
+      setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+    }
+  }, [effectiveMeasureFontSizePt, measureFontFocused]);
+  useEffect(() => {
+    if (!measureAdvFontFocused) {
+      setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+    }
+  }, [effectiveMeasureFontSizePt, measureAdvFontFocused]);
+  const commitMeasureFontSizeDraft = (raw: string, setDraft: (s: string) => void) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(4, Math.min(200, parsed));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onMeasureSettingsChange({ fontSize: rounded });
+      setDraft(formatTrimmedNumber(rounded));
+    } else {
+      setDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+    }
+  };
+
   const applyBaselineAnchoredAutoMaxFontSize = (nextMaxPt: number) => {
-    const clampedMax = Math.max(4, Math.min(72, Math.round(nextMaxPt * 10) / 10));
+    const clampedMax = Math.max(4, Math.min(72, Math.round(nextMaxPt * 1000) / 1000));
     if (selectedFormTextAnnots.length === 0) {
       applyRibbonStylePatch({ fontSize: clampedMax }, { shrinkToFit: true });
       return;
@@ -3425,9 +3675,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const isMixedFontSize = richTextMixedKeys.includes('fontSize');
   const currentFontSizeVal = isMixedFontSize
     ? ''
-    : Math.round((effectiveStyle.fontSize || 12) * 100) / 100;
-  const hasExactFontSizeOption =
-    !isMixedFontSize && FONT_SIZE_OPTIONS.includes(currentFontSizeVal as number);
+    : Math.round((effectiveStyle.fontSize || 12) * 1000) / 1000;
 
   const normalizedFontFamily = normalizeToStandardPdfFontFamily(effectiveStyle.fontFamily);
   const activeFontLabel = isMixedFontFamily
@@ -6711,33 +6959,115 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     formatDisabled ? 'opacity-40 pointer-events-none' : ''
                   }`}
                 >
-                  <div className="flex flex-col justify-center gap-1 w-[98px]">
-                    {/* Line Thickness / Width selector */}
+                  <div
+                    className={`flex flex-col justify-center w-[98px] ${
+                      isBoxPaddingTarget ? 'gap-[2px]' : 'gap-1'
+                    }`}
+                  >
+                    {/* Line Thickness / Width editable combobox */}
                     {(!ctx.hasContext || ctx.showLineWidth) && (
-                      <div ref={lineWidthRef} className="relative w-full">
-                        <button
-                          type="button"
-                          disabled={formatDisabled || !ctx.showLineWidth}
-                          onClick={(e) => {
-                            setLineWidthPos(computeFixedPos(e.currentTarget, 150));
-                            setLineWidthOpen((v) => !v);
+                      <div
+                        ref={lineWidthRef}
+                        className="relative w-full"
+                        title="Line Thickness / Border Width (click to type or choose a preset)"
+                      >
+                        <div
+                          onMouseDown={(e) => {
+                            if (formatDisabled || !ctx.showLineWidth) return;
+                            const target = e.target as HTMLElement;
+                            if (target.closest('button') || target === lineWidthInputRef.current) return;
+                            e.preventDefault();
+                            lineWidthInputRef.current?.focus();
                           }}
-                          title="Line Thickness / Border Width"
-                          className="flex items-center justify-between gap-2 w-full h-[24px] px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-800 disabled:opacity-40"
+                          className={`flex items-center justify-between w-full rounded border border-slate-300 bg-white text-slate-800 ${
+                            isBoxPaddingTarget
+                              ? 'gap-1 h-[17px] px-1.5 text-[10px]'
+                              : 'gap-2 h-[24px] px-2 text-[11px]'
+                          } ${
+                            formatDisabled || !ctx.showLineWidth
+                              ? 'opacity-40 cursor-not-allowed'
+                              : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+                          }`}
                         >
-                          <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="flex items-center gap-1.5 min-w-0 flex-1">
                             <span
-                              className="w-5 bg-slate-800 rounded-full shrink-0"
+                              className={`${isBoxPaddingTarget ? 'w-4' : 'w-5'} bg-current rounded-full shrink-0 pointer-events-none`}
                               style={{
-                                height: `${Math.max(1, Math.min(5, effectiveStyle.strokeWidth || 2))}px`,
+                                height: `${Math.max(1, Math.min(isBoxPaddingTarget ? 4 : 5, effectiveStrokeWidthPt))}px`,
                               }}
                             />
-                            <span className="font-mono tabular-nums">
-                              {effectiveStyle.strokeWidth || 2}pt
-                            </span>
+                            <input
+                              ref={lineWidthInputRef}
+                              type="text"
+                              inputMode="decimal"
+                              disabled={formatDisabled || !ctx.showLineWidth}
+                              value={
+                                lineWidthFocused
+                                  ? lineWidthDraft
+                                  : `${formatTrimmedNumber(effectiveStrokeWidthPt)}pt`
+                              }
+                              onFocus={(e) => {
+                                const inputEl = e.currentTarget;
+                                lineWidthCancelBlurRef.current = false;
+                                setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                setLineWidthFocused(true);
+                                window.requestAnimationFrame(() => {
+                                  if (document.activeElement === inputEl) {
+                                    inputEl.select();
+                                  }
+                                });
+                              }}
+                              onChange={(e) => setLineWidthDraft(e.target.value)}
+                              onBlur={() => {
+                                setLineWidthFocused(false);
+                                if (lineWidthCancelBlurRef.current) {
+                                  lineWidthCancelBlurRef.current = false;
+                                  setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                  return;
+                                }
+                                commitLineWidthDraft(lineWidthDraft);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  lineWidthCancelBlurRef.current = false;
+                                  commitLineWidthDraft(lineWidthDraft);
+                                  setLineWidthOpen(false);
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  lineWidthCancelBlurRef.current = true;
+                                  setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                  setLineWidthOpen(false);
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                              aria-label="Line Thickness (pt)"
+                              className={`ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums leading-none text-slate-800 disabled:cursor-not-allowed ${
+                                isBoxPaddingTarget ? 'text-[10px]' : 'text-[11px]'
+                              }`}
+                            />
                           </span>
-                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
-                        </button>
+                          <button
+                            type="button"
+                            disabled={formatDisabled || !ctx.showLineWidth}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => {
+                              setLineWidthPos(
+                                computeFixedPos(lineWidthRef.current || e.currentTarget, 150)
+                              );
+                              setLineWidthOpen((v) => !v);
+                            }}
+                            aria-label="Line Thickness presets"
+                            className="p-0 bg-transparent border-0 flex items-center justify-center text-slate-400 hover:text-slate-600 disabled:pointer-events-none shrink-0"
+                          >
+                            <ChevronDown
+                              className={`${isBoxPaddingTarget ? 'w-2.5 h-2.5' : 'w-3 h-3'}`}
+                            />
+                          </button>
+                        </div>
 
                         <OverlayPortal id="ribbon-line-width-menu" open={lineWidthOpen}>
                           {({ zIndex, bringToFront }) => (
@@ -6753,12 +7083,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               <button
                                 key={w}
                                 type="button"
+                                onMouseDown={(e) => e.preventDefault()}
                                 onClick={() => {
+                                  lineWidthCancelBlurRef.current = true;
                                   onUpdateStyle({ strokeWidth: w });
+                                  setLineWidthDraft(formatTrimmedNumber(w));
                                   setLineWidthOpen(false);
+                                  lineWidthInputRef.current?.blur();
                                 }}
                                 className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                  effectiveStyle.strokeWidth === w
+                                  Math.abs(effectiveStrokeWidthPt - w) < 0.0005
                                     ? 'bg-blue-50 text-blue-700 font-semibold'
                                     : 'text-slate-700'
                                 }`}
@@ -6789,9 +7123,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             setLineStyleOpen((v) => !v);
                           }}
                           title="Line Style (Solid, Dashed, Dotted)"
-                          className="flex items-center justify-between gap-1.5 w-full h-[24px] px-2 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] text-slate-800 disabled:opacity-40"
+                          className={`flex items-center justify-between w-full rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 disabled:opacity-40 ${
+                            isBoxPaddingTarget
+                              ? 'gap-1 h-[17px] px-1.5 text-[10px]'
+                              : 'gap-1.5 h-[24px] px-2 text-[11px]'
+                          }`}
                         >
-                          <svg width="32" height="8" viewBox="0 0 32 8" className="shrink-0">
+                          <svg
+                            width={isBoxPaddingTarget ? '26' : '32'}
+                            height={isBoxPaddingTarget ? '6' : '8'}
+                            viewBox="0 0 32 8"
+                            className="shrink-0"
+                          >
                             <line
                               x1="0"
                               y1="4"
@@ -6802,10 +7145,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               strokeDasharray={getStrokeDashArray(effectiveStyle.lineStyle, 2)}
                             />
                           </svg>
-                          <span className="capitalize truncate text-[10px]">
+                          <span className="capitalize truncate text-[10px] leading-none">
                             {effectiveStyle.lineStyle || 'solid'}
                           </span>
-                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                          <ChevronDown
+                            className={`${isBoxPaddingTarget ? 'w-2.5 h-2.5' : 'w-3 h-3'} text-slate-400 shrink-0`}
+                          />
                         </button>
 
                         <OverlayPortal id="ribbon-line-style-menu" open={lineStyleOpen}>
@@ -6847,6 +7192,176 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               </button>
                             ))}
                           </div>
+                          )}
+                        </OverlayPortal>
+                      </div>
+                    )}
+
+                    {/* Box Padding editable combobox (3rd row in 3-stack for Typewriter, Textbox & Callout) */}
+                    {isBoxPaddingTarget && (
+                      <div
+                        ref={twPadRef}
+                        className="relative w-full"
+                        title={
+                          boxPadHasBorderOrFill
+                            ? 'Box Padding — space between text and its border or background fill (click to type or choose a preset)'
+                            : 'Box Padding — space between text and border/fill. Add a border or background fill to adjust.'
+                        }
+                      >
+                        <div
+                          onMouseDown={(e) => {
+                            if (formatDisabled || !boxPadHasBorderOrFill) return;
+                            const target = e.target as HTMLElement;
+                            if (target.closest('button') || target === twPadInputRef.current) return;
+                            e.preventDefault();
+                            twPadInputRef.current?.focus();
+                          }}
+                          className={`flex items-center justify-between w-full gap-1 h-[17px] px-1.5 rounded border border-slate-300 bg-white text-[10px] text-slate-800 ${
+                            !boxPadHasBorderOrFill || formatDisabled
+                              ? 'opacity-40 cursor-not-allowed'
+                              : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <svg
+                              width="16"
+                              height="10"
+                              viewBox="0 0 16 10"
+                              className="w-4 h-[10px] text-slate-800 shrink-0 pointer-events-none"
+                              aria-hidden="true"
+                            >
+                              <rect
+                                x="0.75"
+                                y="0.75"
+                                width="14.5"
+                                height="8.5"
+                                rx="1"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1"
+                              />
+                              <rect
+                                x="3.5"
+                                y="3.25"
+                                width="9"
+                                height="3.5"
+                                rx="0.5"
+                                fill="currentColor"
+                                opacity="0.45"
+                              />
+                            </svg>
+                            <input
+                              ref={twPadInputRef}
+                              type="text"
+                              inputMode="decimal"
+                              disabled={formatDisabled || !boxPadHasBorderOrFill}
+                              value={
+                                twPadFocused
+                                  ? twPadDraft
+                                  : `${formatTwPaddingPt(twEffectivePaddingPt)}pt`
+                              }
+                              onFocus={(e) => {
+                                const inputEl = e.currentTarget;
+                                twPadCancelBlurRef.current = false;
+                                setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                setTwPadFocused(true);
+                                window.requestAnimationFrame(() => {
+                                  if (document.activeElement === inputEl) {
+                                    inputEl.select();
+                                  }
+                                });
+                              }}
+                              onChange={(e) => setTwPadDraft(e.target.value)}
+                              onBlur={() => {
+                                setTwPadFocused(false);
+                                if (twPadCancelBlurRef.current) {
+                                  twPadCancelBlurRef.current = false;
+                                  setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                  return;
+                                }
+                                commitTwPaddingDraft(twPadDraft);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  twPadCancelBlurRef.current = false;
+                                  commitTwPaddingDraft(twPadDraft);
+                                  setTwPadOpen(false);
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  twPadCancelBlurRef.current = true;
+                                  setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                  setTwPadOpen(false);
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                              aria-label="Box Padding (pt)"
+                              className="ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums text-[10px] leading-none text-slate-800 disabled:cursor-not-allowed"
+                            />
+                          </span>
+                          <button
+                            type="button"
+                            disabled={formatDisabled || !boxPadHasBorderOrFill}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => {
+                              if (!boxPadHasBorderOrFill) return;
+                              setTwPadPos(
+                                computeFixedPos(twPadRef.current || e.currentTarget, 160)
+                              );
+                              setTwPadOpen((v) => !v);
+                            }}
+                            className="p-0 bg-transparent border-0 flex items-center justify-center text-slate-400 hover:text-slate-600 disabled:pointer-events-none shrink-0"
+                            aria-label="Box Padding presets"
+                          >
+                            <ChevronDown className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+
+                        <OverlayPortal id="ribbon-tw-padding-menu" open={twPadOpen && boxPadHasBorderOrFill}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={twPadMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: twPadPos.top, left: twPadPos.left, zIndex }}
+                              className="fixed min-w-[156px] bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                            >
+                              <div className="px-2.5 pt-1 pb-1.5 mb-1 border-b border-slate-100 select-none pointer-events-none">
+                                <div className="text-[11px] font-semibold text-slate-800 leading-tight">
+                                  Box Padding
+                                </div>
+                                <div className="text-[10px] text-slate-500 leading-snug mt-0.5">
+                                  Space between text and border or fill
+                                </div>
+                              </div>
+                              {[0, 2, 4, 6, 8].map((padOpt) => (
+                                <button
+                                  key={padOpt}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    twPadCancelBlurRef.current = true;
+                                    onUpdateStyle({ paddingPt: padOpt });
+                                    setTwPadDraft(String(padOpt));
+                                    setTwPadOpen(false);
+                                    twPadInputRef.current?.blur();
+                                  }}
+                                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                    Math.abs(twEffectivePaddingPt - padOpt) < 0.0005
+                                      ? 'bg-blue-50 text-blue-700 font-semibold'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  <span className="font-mono tabular-nums text-[11px]">
+                                    {padOpt}pt
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
                           )}
                         </OverlayPortal>
                       </div>
@@ -7360,7 +7875,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </OverlayPortal>
                       </div>
 
-                      {/* Font Size: ALargeSmall icon + point-size dropdown + dedicated Auto (Shrink-to-Fit) toggle & live readout for form fields */}
+                      {/* Font Size: ALargeSmall icon + seamless typable point-size combobox + dedicated Auto (Shrink-to-Fit) toggle & live readout for form fields */}
                       {isAutoFontSize && autoFontMetrics?.isExistingSelection && autoFontMetrics.isMultiline ? (
                         <div
                           title="Multiline Auto (0 Tf) is capped at 12 pt in Chrome and Foxit"
@@ -7369,112 +7884,248 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <ALargeSmall className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <span>Max {autoFontMetrics.derivedMaxPt}pt</span>
                         </div>
-                      ) : (
-                        <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
-                          <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          {isAutoFontSize && (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) && (
-                            <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-400 shrink-0">
-                              Max
-                            </span>
-                          )}
-                          {(() => {
-                            const isAutoSingleLineEdit =
-                              isAutoFontSize &&
-                              (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) &&
-                              !autoFontMetrics?.isMultiline;
-                            const autoDisplayMaxVal = autoFontMetrics
-                              ? autoFontMetrics.isMixedDerivedMax
-                                ? ''
-                                : String(autoFontMetrics.derivedMaxPt)
-                              : '11';
-                            const selectVal = isAutoSingleLineEdit
-                              ? autoDisplayMaxVal
-                              : isAutoFontSize
-                              ? 'auto'
-                              : currentFontSizeVal;
-                            const hasExactAutoMaxOption =
-                              Boolean(autoDisplayMaxVal) &&
-                              FONT_SIZE_OPTIONS.some((sz) => String(sz) === autoDisplayMaxVal);
-                            return (
-                              <select
-                                aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
-                                title={
-                                  isAutoSingleLineEdit
-                                    ? autoFontMetrics?.isExistingSelection
-                                      ? 'Max Font Size (pt) — adjusts field height around the writing line while keeping Auto (0 Tf) enabled'
-                                      : 'Target Max Font Size (pt) — sizes newly clicked Auto text fields to this max height'
-                                    : isAutoFontSize
-                                    ? 'Auto Font Size active (select a point size to switch to fixed size)'
-                                    : 'Font Size (pt)'
-                                }
-                                disabled={formatDisabled}
-                                value={selectVal}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  if (!raw) return;
-                                  if (raw === 'auto') {
-                                    const nextTarget =
-                                      autoFontMetrics?.derivedMaxPt ??
-                                      (effectiveStyle.fontSize && effectiveStyle.fontSize > 0
-                                        ? effectiveStyle.fontSize
-                                        : 11);
-                                    applyRibbonStylePatch(
-                                      { fontSize: nextTarget },
-                                      { shrinkToFit: true }
-                                    );
-                                  } else {
-                                    const nextSz = Number(raw);
-                                    if (Number.isFinite(nextSz) && nextSz > 0) {
-                                      if (isAutoSingleLineEdit) {
-                                        applyBaselineAnchoredAutoMaxFontSize(nextSz);
-                                      } else {
-                                        applyRibbonStylePatch(
-                                          { fontSize: nextSz },
-                                          isOnlyFormTextField ? { shrinkToFit: false } : undefined
-                                        );
-                                      }
-                                    }
-                                  }
-                                  e.currentTarget.blur();
-                                  onRestoreRichTextFocus?.();
-                                }}
-                                className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
-                              >
-                                {(isAutoSingleLineEdit ? autoFontMetrics?.isMixedDerivedMax : isMixedFontSize) && (
-                                  <option value="" disabled>
-                                    Mixed
-                                  </option>
-                                )}
-                                {isOnlyFormTextField && !isAutoSingleLineEdit && (
-                                  <option value="auto">Auto</option>
-                                )}
-                                {isAutoSingleLineEdit &&
-                                  !autoFontMetrics?.isMixedDerivedMax &&
-                                  !hasExactAutoMaxOption &&
-                                  Number(autoDisplayMaxVal) > 0 && (
-                                    <option value={autoDisplayMaxVal}>
-                                      {autoDisplayMaxVal} pt
-                                    </option>
-                                  )}
-                                {!isAutoSingleLineEdit &&
-                                  !isMixedFontSize &&
-                                  !isAutoFontSize &&
-                                  !hasExactFontSizeOption &&
-                                  Number(currentFontSizeVal) > 0 && (
-                                    <option value={currentFontSizeVal}>
-                                      {currentFontSizeVal} pt
-                                    </option>
-                                  )}
-                                {FONT_SIZE_OPTIONS.map((sz) => (
-                                  <option key={sz} value={sz}>
-                                    {sz} pt
-                                  </option>
-                                ))}
-                              </select>
+                      ) : (() => {
+                        const isAutoSingleLineEdit =
+                          isAutoFontSize &&
+                          (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) &&
+                          !autoFontMetrics?.isMultiline;
+                        const autoDisplayMaxNum = autoFontMetrics
+                          ? autoFontMetrics.isMixedDerivedMax
+                            ? null
+                            : autoFontMetrics.derivedMaxPt
+                          : 11;
+                        const isFontSizeMixed = isAutoSingleLineEdit
+                          ? Boolean(autoFontMetrics?.isMixedDerivedMax)
+                          : isMixedFontSize;
+                        const activeNumericFontPt: number | null = isFontSizeMixed
+                          ? null
+                          : isAutoSingleLineEdit
+                          ? autoDisplayMaxNum
+                          : isAutoFontSize
+                          ? null
+                          : Number(currentFontSizeVal) || 12;
+                        const fontSizeDisplayText = isFontSizeMixed
+                          ? 'Mixed'
+                          : isAutoFontSize && !isAutoSingleLineEdit
+                          ? 'Auto'
+                          : `${formatTrimmedNumber(activeNumericFontPt ?? 12)}pt`;
+
+                        const applyNumericFontSize = (nextSz: number) => {
+                          const clamped = Math.max(4, Math.min(200, nextSz));
+                          const rounded = Math.round(clamped * 1000) / 1000;
+                          if (isAutoSingleLineEdit) {
+                            applyBaselineAnchoredAutoMaxFontSize(rounded);
+                          } else if (
+                            isTypewriterTarget ||
+                            selectedTypewriterAnnots.length > 0
+                          ) {
+                            applyRibbonStylePatch(
+                              { fontSize: rounded, autoShrink: false },
+                              isOnlyFormTextField ? { shrinkToFit: false } : undefined
                             );
-                          })()}
-                        </div>
-                      )}
+                          } else {
+                            applyRibbonStylePatch(
+                              { fontSize: rounded },
+                              isOnlyFormTextField ? { shrinkToFit: false } : undefined
+                            );
+                          }
+                        };
+
+                        const commitFontSizeDraft = (raw: string): boolean => {
+                          const trimmed = raw.trim();
+                          if (!trimmed) return false;
+                          if (trimmed.toLowerCase() === 'auto') {
+                            if (isOnlyFormTextField && !isAutoSingleLineEdit && !isAutoFontSize) {
+                              const nextTarget =
+                                autoFontMetrics?.derivedMaxPt ??
+                                (effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+                                  ? effectiveStyle.fontSize
+                                  : 11);
+                              applyRibbonStylePatch(
+                                { fontSize: nextTarget },
+                                { shrinkToFit: true }
+                              );
+                              return true;
+                            }
+                            return false;
+                          }
+                          const cleaned = trimmed.replace(/\s*pt$/i, '').trim();
+                          const parsed = cleaned === '' ? NaN : Number(cleaned);
+                          if (Number.isFinite(parsed) && parsed > 0) {
+                            applyNumericFontSize(parsed);
+                            return true;
+                          }
+                          return false;
+                        };
+
+                        return (
+                          <div ref={fontSizeRef} className="relative">
+                            <div
+                              onMouseDown={(e) => {
+                                if (formatDisabled) return;
+                                const target = e.target as HTMLElement;
+                                if (target.closest('button') || target === fontSizeInputRef.current) return;
+                                e.preventDefault();
+                                fontSizeInputRef.current?.focus();
+                              }}
+                              title={
+                                isAutoSingleLineEdit
+                                  ? autoFontMetrics?.isExistingSelection
+                                    ? 'Max Font Size (pt) — adjusts field height around the writing line while keeping Auto (0 Tf) enabled'
+                                    : 'Target Max Font Size (pt) — sizes newly clicked Auto text fields to this max height'
+                                  : isAutoFontSize
+                                  ? 'Auto Font Size active (type or select a point size to switch to fixed size)'
+                                  : 'Font Size (pt) — click to type or choose a preset'
+                              }
+                              className={`flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px] ${
+                                formatDisabled
+                                  ? 'opacity-40 cursor-not-allowed'
+                                  : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+                              }`}
+                            >
+                              <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
+                              {isAutoFontSize && (selectedFormTextFieldsOnly || isToolDefaultAutoTextField) && (
+                                <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-400 shrink-0 select-none">
+                                  Max
+                                </span>
+                              )}
+                              <input
+                                ref={fontSizeInputRef}
+                                type="text"
+                                inputMode="decimal"
+                                aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
+                                disabled={formatDisabled}
+                                placeholder={isFontSizeMixed ? 'Mixed' : undefined}
+                                value={fontSizeFocused ? fontSizeDraft : fontSizeDisplayText}
+                                onFocus={(e) => {
+                                  const inputEl = e.currentTarget;
+                                  fontSizeCancelBlurRef.current = false;
+                                  const initialDraft = isFontSizeMixed
+                                    ? ''
+                                    : isAutoFontSize && !isAutoSingleLineEdit
+                                    ? 'Auto'
+                                    : formatTrimmedNumber(activeNumericFontPt ?? 12);
+                                  setFontSizeDraft(initialDraft);
+                                  setFontSizeFocused(true);
+                                  window.requestAnimationFrame(() => {
+                                    if (document.activeElement === inputEl) {
+                                      inputEl.select();
+                                    }
+                                  });
+                                }}
+                                onChange={(e) => setFontSizeDraft(e.target.value)}
+                                onBlur={() => {
+                                  setFontSizeFocused(false);
+                                  if (fontSizeCancelBlurRef.current) {
+                                    fontSizeCancelBlurRef.current = false;
+                                    return;
+                                  }
+                                  commitFontSizeDraft(fontSizeDraft);
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    fontSizeCancelBlurRef.current = true;
+                                    commitFontSizeDraft(fontSizeDraft);
+                                    setFontSizeOpen(false);
+                                    (e.currentTarget as HTMLInputElement).blur();
+                                    onRestoreRichTextFocus?.();
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    fontSizeCancelBlurRef.current = true;
+                                    setFontSizeOpen(false);
+                                    (e.currentTarget as HTMLInputElement).blur();
+                                    onRestoreRichTextFocus?.();
+                                  }
+                                }}
+                                className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 placeholder:text-slate-500 disabled:cursor-not-allowed"
+                              />
+                              <button
+                                type="button"
+                                disabled={formatDisabled}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={(e) => {
+                                  setFontSizePos(
+                                    computeFixedPos(fontSizeRef.current || e.currentTarget, 112)
+                                  );
+                                  setFontSizeOpen((v) => !v);
+                                }}
+                                aria-label="Font Size presets"
+                                className="p-0 bg-transparent border-0 flex items-center justify-center text-slate-400 hover:text-slate-600 disabled:pointer-events-none shrink-0"
+                              >
+                                <ChevronDown className="w-3 h-3" />
+                              </button>
+                            </div>
+
+                            <OverlayPortal id="ribbon-font-size-menu" open={fontSizeOpen}>
+                              {({ zIndex, bringToFront }) => (
+                                <div
+                                  ref={fontSizeMenuRef}
+                                  data-ribbon-popover="true"
+                                  onMouseDownCapture={handleToolbarMouseDownCapture}
+                                  onPointerDownCapture={bringToFront}
+                                  style={{ top: fontSizePos.top, left: fontSizePos.left, zIndex }}
+                                  className="fixed w-28 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                                >
+                                  {isOnlyFormTextField && !isAutoSingleLineEdit && (
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
+                                        fontSizeCancelBlurRef.current = true;
+                                        const nextTarget =
+                                          autoFontMetrics?.derivedMaxPt ??
+                                          (effectiveStyle.fontSize && effectiveStyle.fontSize > 0
+                                            ? effectiveStyle.fontSize
+                                            : 11);
+                                        applyRibbonStylePatch(
+                                          { fontSize: nextTarget },
+                                          { shrinkToFit: true }
+                                        );
+                                        setFontSizeOpen(false);
+                                        fontSizeInputRef.current?.blur();
+                                        onRestoreRichTextFocus?.();
+                                      }}
+                                      className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                        isAutoFontSize
+                                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                                          : 'text-slate-700'
+                                      }`}
+                                    >
+                                      Auto
+                                    </button>
+                                  )}
+                                  {FONT_SIZE_OPTIONS.map((sz) => (
+                                    <button
+                                      key={sz}
+                                      type="button"
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
+                                        fontSizeCancelBlurRef.current = true;
+                                        applyNumericFontSize(sz);
+                                        setFontSizeDraft(formatTrimmedNumber(sz));
+                                        setFontSizeOpen(false);
+                                        fontSizeInputRef.current?.blur();
+                                        onRestoreRichTextFocus?.();
+                                      }}
+                                      className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
+                                        activeNumericFontPt !== null &&
+                                        Math.abs(activeNumericFontPt - sz) < 0.0005
+                                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                                          : 'text-slate-700'
+                                      }`}
+                                    >
+                                      {sz} pt
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </OverlayPortal>
+                          </div>
+                        );
+                      })()}
 
                       {isOnlyFormTextField && (
                         <button
@@ -7541,6 +8192,39 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           autoFontMetrics.currentRenderedPt < autoFontMetrics.derivedMaxPt - 0.05
                             ? `Cur ${autoFontMetrics.currentRenderedPt}pt`
                             : `${autoFontMetrics.currentRenderedPt}pt`}
+                        </span>
+                      )}
+
+                      {isTypewriterTarget && (
+                        <button
+                          type="button"
+                          disabled={formatDisabled}
+                          aria-pressed={isTypewriterAutoShrinkOn}
+                          title={
+                            isTypewriterAutoShrinkOn
+                              ? 'Auto Shrink is ON — resizing smaller shrinks text to fit. Click to turn OFF and restore full font size without clipping.'
+                              : 'Enable Auto Shrink — automatically scales text down when resized smaller than natural text size'
+                          }
+                          onClick={() => {
+                            applyRibbonStylePatch({ autoShrink: !isTypewriterAutoShrinkOn });
+                            onRestoreRichTextFocus?.();
+                          }}
+                          className={`h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors shrink-0 whitespace-nowrap ${
+                            isTypewriterAutoShrinkOn
+                              ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
+                              : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
+                          }`}
+                        >
+                          Auto Shrink
+                        </button>
+                      )}
+
+                      {typewriterShrinkReadout && (
+                        <span
+                          title={`Live shrunk font size: ${typewriterShrinkReadout.renderedPt} pt (Base ${typewriterShrinkReadout.basePt} pt)`}
+                          className="h-[24px] inline-flex items-center px-1.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono tabular-nums text-slate-600 shrink-0 select-none"
+                        >
+                          {typewriterShrinkReadout.renderedPt}pt
                         </span>
                       )}
                     </div>
@@ -7860,7 +8544,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       <button
                                         key={hex}
                                         type="button"
-                                        onClick={() => onUpdateStyle({ textHighlightColor: hex })}
+                                        onClick={() =>
+                                          applyRibbonStylePatch(
+                                            { textHighlightColor: hex },
+                                            undefined,
+                                            { skipPresetSync: true }
+                                          )
+                                        }
                                         title={hex === 'transparent' ? 'No Highlight' : hex}
                                         style={{
                                           backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
@@ -7885,9 +8575,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         : '#FFED00'
                                     }
                                     onChange={(e) =>
-                                      onUpdateStyle({
-                                        textHighlightColor: e.target.value.toUpperCase(),
-                                      })
+                                      applyRibbonStylePatch(
+                                        {
+                                          textHighlightColor: e.target.value.toUpperCase(),
+                                        },
+                                        undefined,
+                                        { skipPresetSync: true }
+                                      )
                                     }
                                     className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
                                   />
@@ -7898,7 +8592,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             {/* Compact helper note for temporary color & Color Studio spotlight */}
                             {!activeFillFormField && !colorPresetsDisabled && (
                               <div className="pt-2 border-t border-slate-100 text-[10px] leading-snug text-slate-500">
-                                Temporary color (resets after drop). Save permanently in Color Studio —{' '}
+                                Temporary color (resets when switching tools). Save permanently in Color Studio —{' '}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -8007,8 +8701,74 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 style={{ top: spacingPos.top, left: spacingPos.left, zIndex }}
                                 className="fixed w-52 bg-white border border-slate-200 rounded-md shadow-xl p-2.5 space-y-2 text-xs"
                               >
-                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                                Line Spacing
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                                  Line Spacing
+                                </div>
+                                <div
+                                  onMouseDown={(e) => {
+                                    if (e.target === lineSpacingInputRef.current) return;
+                                    e.preventDefault();
+                                    lineSpacingInputRef.current?.focus();
+                                  }}
+                                  title="Custom Line Spacing (1–5x, up to 3 decimal places)"
+                                  className="flex items-center h-[20px] w-[58px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 cursor-text"
+                                >
+                                  <input
+                                    ref={lineSpacingInputRef}
+                                    type="text"
+                                    inputMode="decimal"
+                                    aria-label="Line Spacing"
+                                    value={
+                                      lineSpacingFocused
+                                        ? lineSpacingDraft
+                                        : `${formatTrimmedNumber(effectiveLineSpacingVal)}x`
+                                    }
+                                    onFocus={(e) => {
+                                      const inputEl = e.currentTarget;
+                                      lineSpacingCancelBlurRef.current = false;
+                                      setLineSpacingDraft(
+                                        formatTrimmedNumber(effectiveLineSpacingVal)
+                                      );
+                                      setLineSpacingFocused(true);
+                                      window.requestAnimationFrame(() => {
+                                        if (document.activeElement === inputEl) {
+                                          inputEl.select();
+                                        }
+                                      });
+                                    }}
+                                    onChange={(e) => setLineSpacingDraft(e.target.value)}
+                                    onBlur={() => {
+                                      setLineSpacingFocused(false);
+                                      if (lineSpacingCancelBlurRef.current) {
+                                        lineSpacingCancelBlurRef.current = false;
+                                        setLineSpacingDraft(
+                                          formatTrimmedNumber(effectiveLineSpacingVal)
+                                        );
+                                        return;
+                                      }
+                                      commitLineSpacingDraft(lineSpacingDraft);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        lineSpacingCancelBlurRef.current = false;
+                                        commitLineSpacingDraft(lineSpacingDraft);
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        lineSpacingCancelBlurRef.current = true;
+                                        setLineSpacingDraft(
+                                          formatTrimmedNumber(effectiveLineSpacingVal)
+                                        );
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      }
+                                    }}
+                                    className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right font-mono tabular-nums text-[11px] leading-none text-slate-800"
+                                  />
+                                </div>
                               </div>
                               <div className="grid grid-cols-3 gap-1">
                                 {[1.0, 1.15, 1.25, 1.5, 2.0, 2.5].map((lh) => (
@@ -8017,7 +8777,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     type="button"
                                     onClick={() => onUpdateStyle({ lineHeight: lh })}
                                     className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
-                                      (effectiveStyle.lineHeight ?? 1) === lh
+                                      Math.abs(effectiveLineSpacingVal - lh) < 0.0005
                                         ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                                     }`}
@@ -8367,22 +9127,118 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </select>
                       )}
 
-                      <div className="flex items-center gap-1 bg-white border border-slate-300 rounded px-1.5 h-[24px]">
-                        <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <select
-                          aria-label="Measurement Text Size"
-                          value={effectiveMeasureSettings.fontSize || 12}
-                          onChange={(e) =>
-                            onMeasureSettingsChange({ fontSize: Number(e.target.value) })
-                          }
-                          className="text-[11px] font-mono tabular-nums bg-transparent text-slate-900 focus:outline-none cursor-pointer"
+                      <div ref={measureFontRef} className="relative">
+                        <div
+                          onMouseDown={(e) => {
+                            const target = e.target as HTMLElement;
+                            if (target.closest('button') || target === measureFontInputRef.current) return;
+                            e.preventDefault();
+                            measureFontInputRef.current?.focus();
+                          }}
+                          title="Measurement Text Size (pt) — click to type or choose a preset"
+                          className="flex items-center gap-1 bg-white border border-slate-300 hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white rounded px-1.5 h-[24px] cursor-text"
                         >
-                          {FONT_SIZE_OPTIONS.map((sz) => (
-                            <option key={sz} value={sz}>
-                              {sz} pt
-                            </option>
-                          ))}
-                        </select>
+                          <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
+                          <input
+                            ref={measureFontInputRef}
+                            type="text"
+                            inputMode="decimal"
+                            aria-label="Measurement Text Size"
+                            value={
+                              measureFontFocused
+                                ? measureFontDraft
+                                : `${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt`
+                            }
+                            onFocus={(e) => {
+                              const inputEl = e.currentTarget;
+                              measureFontCancelBlurRef.current = false;
+                              setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                              setMeasureFontFocused(true);
+                              window.requestAnimationFrame(() => {
+                                if (document.activeElement === inputEl) {
+                                  inputEl.select();
+                                }
+                              });
+                            }}
+                            onChange={(e) => setMeasureFontDraft(e.target.value)}
+                            onBlur={() => {
+                              setMeasureFontFocused(false);
+                              if (measureFontCancelBlurRef.current) {
+                                measureFontCancelBlurRef.current = false;
+                                setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                                return;
+                              }
+                              commitMeasureFontSizeDraft(measureFontDraft, setMeasureFontDraft);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                measureFontCancelBlurRef.current = false;
+                                commitMeasureFontSizeDraft(measureFontDraft, setMeasureFontDraft);
+                                setMeasureFontOpen(false);
+                                (e.currentTarget as HTMLInputElement).blur();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                measureFontCancelBlurRef.current = true;
+                                setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                                setMeasureFontOpen(false);
+                                (e.currentTarget as HTMLInputElement).blur();
+                              }
+                            }}
+                            className="ribbon-seamless-input w-[44px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => {
+                              setMeasureFontPos(
+                                computeFixedPos(measureFontRef.current || e.currentTarget, 112)
+                              );
+                              setMeasureFontOpen((v) => !v);
+                            }}
+                            aria-label="Measurement Text Size presets"
+                            className="p-0 bg-transparent border-0 flex items-center justify-center text-slate-400 hover:text-slate-600 shrink-0"
+                          >
+                            <ChevronDown className="w-3 h-3" />
+                          </button>
+                        </div>
+
+                        <OverlayPortal id="ribbon-measure-font-size-menu" open={measureFontOpen}>
+                          {({ zIndex, bringToFront }) => (
+                            <div
+                              ref={measureFontMenuRef}
+                              data-ribbon-popover="true"
+                              onMouseDownCapture={handleToolbarMouseDownCapture}
+                              onPointerDownCapture={bringToFront}
+                              style={{ top: measureFontPos.top, left: measureFontPos.left, zIndex }}
+                              className="fixed w-28 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                            >
+                              {FONT_SIZE_OPTIONS.map((sz) => (
+                                <button
+                                  key={sz}
+                                  type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => {
+                                    measureFontCancelBlurRef.current = true;
+                                    onMeasureSettingsChange({ fontSize: sz });
+                                    setMeasureFontDraft(formatTrimmedNumber(sz));
+                                    setMeasureFontOpen(false);
+                                    measureFontInputRef.current?.blur();
+                                  }}
+                                  className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
+                                    Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
+                                      ? 'bg-blue-50 text-blue-700 font-semibold'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  {sz} pt
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </OverlayPortal>
                       </div>
                     </div>
 
@@ -11130,20 +11986,121 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-slate-700">
                 {!effectiveMeasureSettings.scaleWithZoom
-                  ? `Text Size (${effectiveMeasureSettings.fontSize || 12}pt @ ${Math.round(scale * 100)}%):`
+                  ? `Text Size (${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt @ ${Math.round(scale * 100)}%):`
                   : 'Text Size:'}
               </span>
-              <select
-                value={effectiveMeasureSettings.fontSize || 12}
-                onChange={(e) => onMeasureSettingsChange({ fontSize: Number(e.target.value) })}
-                className="px-2 py-1 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded text-slate-800"
-              >
-                {FONT_SIZE_OPTIONS.map((sz) => (
-                  <option key={sz} value={sz}>
-                    {sz} pt
-                  </option>
-                ))}
-              </select>
+              <div ref={measureAdvFontRef} className="relative">
+                <div
+                  onMouseDown={(e) => {
+                    const target = e.target as HTMLElement;
+                    if (target.closest('button') || target === measureAdvFontInputRef.current) return;
+                    e.preventDefault();
+                    measureAdvFontInputRef.current?.focus();
+                  }}
+                  title="Measurement Text Size (pt) — click to type or choose a preset"
+                  className="flex items-center gap-1 px-2 py-1 bg-slate-50 border border-slate-300 hover:bg-white focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white rounded cursor-text"
+                >
+                  <input
+                    ref={measureAdvFontInputRef}
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Measurement Text Size"
+                    value={
+                      measureAdvFontFocused
+                        ? measureAdvFontDraft
+                        : `${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt`
+                    }
+                    onFocus={(e) => {
+                      const inputEl = e.currentTarget;
+                      measureAdvFontCancelBlurRef.current = false;
+                      setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                      setMeasureAdvFontFocused(true);
+                      window.requestAnimationFrame(() => {
+                        if (document.activeElement === inputEl) {
+                          inputEl.select();
+                        }
+                      });
+                    }}
+                    onChange={(e) => setMeasureAdvFontDraft(e.target.value)}
+                    onBlur={() => {
+                      setMeasureAdvFontFocused(false);
+                      if (measureAdvFontCancelBlurRef.current) {
+                        measureAdvFontCancelBlurRef.current = false;
+                        setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                        return;
+                      }
+                      commitMeasureFontSizeDraft(measureAdvFontDraft, setMeasureAdvFontDraft);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        measureAdvFontCancelBlurRef.current = false;
+                        commitMeasureFontSizeDraft(measureAdvFontDraft, setMeasureAdvFontDraft);
+                        setMeasureAdvFontOpen(false);
+                        (e.currentTarget as HTMLInputElement).blur();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        measureAdvFontCancelBlurRef.current = true;
+                        setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                        setMeasureAdvFontOpen(false);
+                        (e.currentTarget as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-xs font-mono tabular-nums leading-none text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      setMeasureAdvFontPos(
+                        computeFixedPos(measureAdvFontRef.current || e.currentTarget, 112)
+                      );
+                      setMeasureAdvFontOpen((v) => !v);
+                    }}
+                    aria-label="Measurement Text Size presets"
+                    className="p-0 bg-transparent border-0 flex items-center justify-center text-slate-400 hover:text-slate-600 shrink-0"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                </div>
+
+                <OverlayPortal id="ribbon-measure-adv-font-size-menu" open={measureAdvFontOpen}>
+                  {({ zIndex, bringToFront }) => (
+                    <div
+                      ref={measureAdvFontMenuRef}
+                      data-ribbon-popover="true"
+                      onMouseDownCapture={handleToolbarMouseDownCapture}
+                      onPointerDownCapture={bringToFront}
+                      style={{ top: measureAdvFontPos.top, left: measureAdvFontPos.left, zIndex }}
+                      className="fixed w-28 max-h-64 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                    >
+                      {FONT_SIZE_OPTIONS.map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            measureAdvFontCancelBlurRef.current = true;
+                            onMeasureSettingsChange({ fontSize: sz });
+                            setMeasureAdvFontDraft(formatTrimmedNumber(sz));
+                            setMeasureAdvFontOpen(false);
+                            measureAdvFontInputRef.current?.blur();
+                          }}
+                          className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
+                            Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
+                              ? 'bg-blue-50 text-blue-700 font-semibold'
+                              : 'text-slate-700'
+                          }`}
+                        >
+                          {sz} pt
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </OverlayPortal>
+              </div>
             </div>
             <div className="grid grid-cols-2 gap-1.5">
               <button

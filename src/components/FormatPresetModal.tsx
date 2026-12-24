@@ -40,6 +40,7 @@ import {
   normalizeToStandardPdfFontFamily,
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
+import { InlineEditableNumber, formatTrimmedNumber } from './InlineEditableNumber';
 import { OverlayPortal } from '../utils/uiStacking';
 import { useDraggableModalWindow } from '../hooks/useDraggableModalWindow';
 import { ModalResizeHandles } from '../hooks/useModalResize';
@@ -193,6 +194,156 @@ const SWATCH_GRID = [
   '#FCE7F3',
   '#E2E8F0',
 ];
+
+const PADDING_PT_PRESET_OPTIONS = [0, 2, 4, 6, 8];
+const LINE_HEIGHT_PRESET_OPTIONS = [1, 1.15, 1.25, 1.5, 1.75, 2, 2.5];
+
+const NumericPresetOverrideInput: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  unit: 'pt' | 'x';
+  presets: number[];
+  zeroLabel?: string;
+  ariaLabel: string;
+  title?: string;
+  onChange: (nextVal: number) => void;
+}> = ({ value, min, max, unit, presets, zeroLabel, ariaLabel, title, onChange }) => {
+  const safeValue = Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min;
+  const [draft, setDraft] = useState<string>(() => formatTrimmedNumber(safeValue));
+  const [focused, setFocused] = useState(false);
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const cancelBlurRef = useRef(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(formatTrimmedNumber(safeValue));
+    }
+  }, [safeValue, focused]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (!wrapRef.current?.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocDown);
+    return () => window.removeEventListener('mousedown', onDocDown);
+  }, [open]);
+
+  const commit = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*(?:pt|x)$/i, '').trim();
+    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(min, Math.min(max, parsed));
+      const rounded = Math.round(clamped * 1000) / 1000;
+      onChange(rounded);
+      setDraft(formatTrimmedNumber(rounded));
+    } else {
+      setDraft(formatTrimmedNumber(safeValue));
+    }
+  };
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex items-center">
+      <div
+        onMouseDown={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest('button') || target === inputRef.current) return;
+          e.preventDefault();
+          inputRef.current?.focus();
+        }}
+        title={title || `${ariaLabel} (click to type or choose a preset)`}
+        className="flex items-center justify-between h-[22px] w-[82px] gap-1 px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text"
+      >
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="decimal"
+          value={focused ? draft : `${formatTrimmedNumber(safeValue)}${unit}`}
+          onFocus={(e) => {
+            const inputEl = e.currentTarget;
+            cancelBlurRef.current = false;
+            setDraft(formatTrimmedNumber(safeValue));
+            setFocused(true);
+            window.requestAnimationFrame(() => {
+              if (document.activeElement === inputEl) {
+                inputEl.select();
+              }
+            });
+          }}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            setFocused(false);
+            if (cancelBlurRef.current) {
+              cancelBlurRef.current = false;
+              setDraft(formatTrimmedNumber(safeValue));
+              return;
+            }
+            commit(draft);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelBlurRef.current = false;
+              commit(draft);
+              setOpen(false);
+              (e.currentTarget as HTMLInputElement).blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelBlurRef.current = true;
+              setDraft(formatTrimmedNumber(safeValue));
+              setOpen(false);
+              (e.currentTarget as HTMLInputElement).blur();
+            }
+          }}
+          className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right text-[11px] font-mono tabular-nums leading-none text-slate-800"
+          aria-label={ariaLabel}
+        />
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setOpen((v) => !v)}
+          className="p-0 bg-transparent border-0 text-slate-400 hover:text-slate-700 flex items-center shrink-0"
+          title={`${ariaLabel} presets`}
+          aria-label={`${ariaLabel} presets`}
+        >
+          <ChevronDown className="w-3 h-3" />
+        </button>
+      </div>
+      {open && (
+        <div className="absolute right-0 top-full mt-0.5 z-50 min-w-[92px] max-h-56 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg py-0.5">
+          {presets.map((opt) => (
+            <button
+              key={opt}
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                cancelBlurRef.current = true;
+                onChange(opt);
+                setDraft(formatTrimmedNumber(opt));
+                setOpen(false);
+                inputRef.current?.blur();
+              }}
+              className={`w-full px-2 py-1 text-left text-[11px] font-mono tabular-nums whitespace-nowrap hover:bg-blue-50 hover:text-blue-700 ${
+                Math.abs(safeValue - opt) < 0.0005
+                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                  : 'text-slate-700'
+              }`}
+            >
+              {opt === 0 && zeroLabel ? zeroLabel : `${opt}${unit}`}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   presets,
@@ -386,7 +537,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
-      onApplyColorsToCurrent(applyPatch);
+      if (selectedPreset.id === activePresetId) {
+        onApplyColorsToCurrent(applyPatch);
+      }
     } else if (colorTab === 'fill') {
       if (!allowFill) return;
       const nextFillOp =
@@ -405,7 +558,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
-      onApplyColorsToCurrent({ fillColor: normalized, fillOpacity: nextFillOp });
+      if (selectedPreset.id === activePresetId) {
+        onApplyColorsToCurrent({ fillColor: normalized, fillOpacity: nextFillOp });
+      }
     } else {
       if (!showTextColor || normalized === 'transparent') return;
       const nextTextOp =
@@ -423,7 +578,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         );
       }
       onUpdatePreset(selectedPreset.id, presetPatch);
-      onApplyColorsToCurrent({ textColor: normalized, textOpacity: nextTextOp });
+      if (selectedPreset.id === activePresetId) {
+        onApplyColorsToCurrent({ textColor: normalized, textOpacity: nextTextOp });
+      }
     }
     if (normalized !== 'transparent') {
       setHexDraft(normalized);
@@ -527,7 +684,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       : [...selectedPreset.overrideKeys, key];
     const nextValues = { ...selectedPreset.overrideValues };
     if (!exists && nextValues[key] === undefined) {
-      const fallback = (currentStyle[key] ?? DEFAULT_STYLE[key]) as AnnotationStyle[typeof key];
+      const fallback = (
+        key === 'autoShrink'
+          ? currentStyle.autoShrink ?? true
+          : currentStyle[key] ?? DEFAULT_STYLE[key]
+      ) as AnnotationStyle[typeof key];
       (nextValues as Record<string, unknown>)[key] = fallback;
     }
     onUpdatePreset(selectedPreset.id, {
@@ -605,27 +766,34 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               onChange={(e) => setOverrideValue(key, Number(e.target.value))}
               className="w-20 accent-blue-600"
             />
-            <span className="text-[11px] font-mono tabular-nums w-9 text-right">
-              {Math.round(Number(val ?? defaultOp) * 100)}%
-            </span>
+            <InlineEditableNumber
+              value={Math.round(Number(val ?? defaultOp) * 100)}
+              min={0}
+              max={100}
+              decimals={0}
+              suffix="%"
+              ariaLabel={`${key} (%)`}
+              onChange={(pct) => setOverrideValue(key, Math.round(pct) / 100)}
+              className="text-[11px] font-mono tabular-nums w-9 text-right"
+            />
           </div>
         );
       }
-      case 'strokeWidth':
+      case 'strokeWidth': {
+        const currentSw = Number.isFinite(Number(val)) ? Number(val) : isFormTool ? 1 : 2;
         return (
-          <select
-            value={Number(val ?? (isFormTool ? 1 : 2))}
-            onChange={(e) => setOverrideValue('strokeWidth', Number(e.target.value))}
-            className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
-          >
-            {isFormTool && <option value={0}>0 pt (None)</option>}
-            {LINE_THICKNESS_OPTIONS.map((w) => (
-              <option key={w} value={w}>
-                {w} pt
-              </option>
-            ))}
-          </select>
+          <NumericPresetOverrideInput
+            value={currentSw}
+            min={isFormTool ? 0 : 0.1}
+            max={72}
+            unit="pt"
+            presets={isFormTool ? [0, ...LINE_THICKNESS_OPTIONS] : LINE_THICKNESS_OPTIONS}
+            zeroLabel={isFormTool ? '0pt (None)' : undefined}
+            ariaLabel="Line Thickness (pt)"
+            onChange={(nextVal) => setOverrideValue('strokeWidth', nextVal)}
+          />
         );
+      }
       case 'lineStyle':
         return (
           <select
@@ -640,6 +808,20 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             ))}
           </select>
         );
+      case 'paddingPt': {
+        const currentPad = Number.isFinite(Number(val)) ? Number(val) : 2;
+        return (
+          <NumericPresetOverrideInput
+            value={currentPad}
+            min={0}
+            max={72}
+            unit="pt"
+            presets={PADDING_PT_PRESET_OPTIONS}
+            ariaLabel="Box Padding (pt)"
+            onChange={(nextVal) => setOverrideValue('paddingPt', nextVal)}
+          />
+        );
+      }
       case 'formBorderStyle':
         return (
           <select
@@ -695,20 +877,20 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             ))}
           </select>
         );
-      case 'fontSize':
+      case 'fontSize': {
+        const currentFs = Number.isFinite(Number(val)) && Number(val) > 0 ? Number(val) : 12;
         return (
-          <select
-            value={Number(val ?? 12)}
-            onChange={(e) => setOverrideValue('fontSize', Number(e.target.value))}
-            className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
-          >
-            {FONT_SIZE_OPTIONS.map((s) => (
-              <option key={s} value={s}>
-                {s} pt
-              </option>
-            ))}
-          </select>
+          <NumericPresetOverrideInput
+            value={currentFs}
+            min={4}
+            max={200}
+            unit="pt"
+            presets={FONT_SIZE_OPTIONS}
+            ariaLabel="Font Size (pt)"
+            onChange={(nextVal) => setOverrideValue('fontSize', nextVal)}
+          />
         );
+      }
       case 'fontWeight':
         return (
           <button
@@ -828,20 +1010,20 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             <option value="number">Numbered</option>
           </select>
         );
-      case 'lineHeight':
+      case 'lineHeight': {
+        const currentLh = Number.isFinite(Number(val)) && Number(val) >= 1 ? Number(val) : 1;
         return (
-          <select
-            value={Number(val ?? 1)}
-            onChange={(e) => setOverrideValue('lineHeight', Number(e.target.value))}
-            className="px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
-          >
-            {[1, 1.15, 1.25, 1.5, 1.75, 2, 2.5].map((lh) => (
-              <option key={lh} value={lh}>
-                {lh}x
-              </option>
-            ))}
-          </select>
+          <NumericPresetOverrideInput
+            value={currentLh}
+            min={1}
+            max={5}
+            unit="x"
+            presets={LINE_HEIGHT_PRESET_OPTIONS}
+            ariaLabel="Line Spacing"
+            onChange={(nextVal) => setOverrideValue('lineHeight', nextVal)}
+          />
         );
+      }
       case 'textIndentLevel':
         return (
           <input
@@ -854,6 +1036,22 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             className="w-14 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
           />
         );
+      case 'autoShrink': {
+        const isOn = val !== false;
+        return (
+          <button
+            type="button"
+            onClick={() => setOverrideValue('autoShrink', !isOn)}
+            className={`px-2 py-0.5 text-[11px] rounded border ${
+              isOn
+                ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                : 'bg-white border-slate-300 text-slate-600'
+            }`}
+          >
+            {isOn ? 'On' : 'Off'}
+          </button>
+        );
+      }
       case 'autoGrowRight':
       case 'autoGrowDown':
         return (
@@ -1338,10 +1536,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                                 );
                               }
                               onUpdatePreset(selectedPreset.id, presetPatch);
-                              onApplyColorsToCurrent({
-                                fillOpacity: 1,
-                                highlightTextOpacity: 0,
-                              });
+                              if (selectedPreset.id === activePresetId) {
+                                onApplyColorsToCurrent({
+                                  fillOpacity: 1,
+                                  highlightTextOpacity: 0,
+                                });
+                              }
                             }}
                             className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors"
                           >
@@ -1383,9 +1583,30 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                           <span>Background Opacity</span>
-                          <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                            {Math.round(selectedPresetFillOpacity * 100)}%
-                          </span>
+                          <InlineEditableNumber
+                            value={Math.round(selectedPresetFillOpacity * 100)}
+                            min={0}
+                            max={100}
+                            decimals={0}
+                            suffix="%"
+                            ariaLabel="Background Opacity (%)"
+                            onChange={(pct) => {
+                              const v = Math.round(pct) / 100;
+                              const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
+                              if (!selectedPreset.isCustomName) {
+                                presetPatch.name = generatePresetAutoName(
+                                  selectedPreset.borderColor,
+                                  selectedPreset.fillColor,
+                                  v
+                                );
+                              }
+                              onUpdatePreset(selectedPreset.id, presetPatch);
+                              if (selectedPreset.id === activePresetId) {
+                                onApplyColorsToCurrent({ fillOpacity: v });
+                              }
+                            }}
+                            className="font-mono tabular-nums text-slate-900 font-semibold w-10 text-right"
+                          />
                         </div>
                         <input
                           type="range"
@@ -1405,7 +1626,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                               );
                             }
                             onUpdatePreset(selectedPreset.id, presetPatch);
-                            onApplyColorsToCurrent({ fillOpacity: v });
+                            if (selectedPreset.id === activePresetId) {
+                              onApplyColorsToCurrent({ fillOpacity: v });
+                            }
                           }}
                           className="w-full accent-blue-600 h-1.5 cursor-pointer"
                         />
@@ -1418,9 +1641,22 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                           <span>Text Overlay Opacity</span>
-                          <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                            {Math.round(selectedPresetHighlightTextOpacity * 100)}%
-                          </span>
+                          <InlineEditableNumber
+                            value={Math.round(selectedPresetHighlightTextOpacity * 100)}
+                            min={0}
+                            max={100}
+                            decimals={0}
+                            suffix="%"
+                            ariaLabel="Text Overlay Opacity (%)"
+                            onChange={(pct) => {
+                              const v = Math.round(pct) / 100;
+                              onUpdatePreset(selectedPreset.id, { highlightTextOpacity: v });
+                              if (selectedPreset.id === activePresetId) {
+                                onApplyColorsToCurrent({ highlightTextOpacity: v });
+                              }
+                            }}
+                            className="font-mono tabular-nums text-slate-900 font-semibold w-10 text-right"
+                          />
                         </div>
                         <input
                           type="range"
@@ -1432,7 +1668,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           onChange={(e) => {
                             const v = Number(e.target.value);
                             onUpdatePreset(selectedPreset.id, { highlightTextOpacity: v });
-                            onApplyColorsToCurrent({ highlightTextOpacity: v });
+                            if (selectedPreset.id === activePresetId) {
+                              onApplyColorsToCurrent({ highlightTextOpacity: v });
+                            }
                           }}
                           className="w-full accent-blue-600 h-1.5 cursor-pointer"
                         />
@@ -1449,9 +1687,22 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>Border Opacity</span>
-                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                          {Math.round((selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1) * 100)}%
-                        </span>
+                        <InlineEditableNumber
+                          value={Math.round((selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1) * 100)}
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          ariaLabel="Border Opacity (%)"
+                          onChange={(pct) => {
+                            const v = Math.round(pct) / 100;
+                            onUpdatePreset(selectedPreset.id, { borderOpacity: v });
+                            if (selectedPreset.id === activePresetId) {
+                              onApplyColorsToCurrent({ borderOpacity: v });
+                            }
+                          }}
+                          className="font-mono tabular-nums text-slate-900 font-semibold w-10 text-right"
+                        />
                       </div>
                       <input
                         type="range"
@@ -1463,7 +1714,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                         onChange={(e) => {
                           const v = Number(e.target.value);
                           onUpdatePreset(selectedPreset.id, { borderOpacity: v });
-                          onApplyColorsToCurrent({ borderOpacity: v });
+                          if (selectedPreset.id === activePresetId) {
+                            onApplyColorsToCurrent({ borderOpacity: v });
+                          }
                         }}
                         className="w-full accent-blue-600 h-1.5 cursor-pointer"
                       />
@@ -1474,9 +1727,31 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>Fill Opacity</span>
-                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                          {Math.round((selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1) * 100)}%
-                        </span>
+                        <InlineEditableNumber
+                          value={Math.round((selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1) * 100)}
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          ariaLabel="Fill Opacity (%)"
+                          onChange={(pct) => {
+                            const v = Math.round(pct) / 100;
+                            const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
+                            if (!selectedPreset.isCustomName) {
+                              presetPatch.name = generatePresetAutoName(
+                                selectedPreset.borderColor,
+                                selectedPreset.fillColor,
+                                v,
+                                showTextColor ? selectedPresetTextColor : undefined
+                              );
+                            }
+                            onUpdatePreset(selectedPreset.id, presetPatch);
+                            if (selectedPreset.id === activePresetId) {
+                              onApplyColorsToCurrent({ fillOpacity: v });
+                            }
+                          }}
+                          className="font-mono tabular-nums text-slate-900 font-semibold w-10 text-right"
+                        />
                       </div>
                       <input
                         type="range"
@@ -1497,7 +1772,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             );
                           }
                           onUpdatePreset(selectedPreset.id, presetPatch);
-                          onApplyColorsToCurrent({ fillOpacity: v });
+                          if (selectedPreset.id === activePresetId) {
+                            onApplyColorsToCurrent({ fillOpacity: v });
+                          }
                         }}
                         className="w-full accent-blue-600 h-1.5 cursor-pointer"
                       />
@@ -1508,9 +1785,22 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>{isFormCheckOrRadioTool ? 'Mark Opacity' : 'Text Opacity'}</span>
-                        <span className="font-mono tabular-nums text-slate-900 font-semibold">
-                          {Math.round(selectedPresetTextOpacity * 100)}%
-                        </span>
+                        <InlineEditableNumber
+                          value={Math.round(selectedPresetTextOpacity * 100)}
+                          min={0}
+                          max={100}
+                          decimals={0}
+                          suffix="%"
+                          ariaLabel={isFormCheckOrRadioTool ? 'Mark Opacity (%)' : 'Text Opacity (%)'}
+                          onChange={(pct) => {
+                            const v = Math.round(pct) / 100;
+                            onUpdatePreset(selectedPreset.id, { textOpacity: v });
+                            if (selectedPreset.id === activePresetId) {
+                              onApplyColorsToCurrent({ textOpacity: v });
+                            }
+                          }}
+                          className="font-mono tabular-nums text-slate-900 font-semibold w-10 text-right"
+                        />
                       </div>
                       <input
                         type="range"
@@ -1522,7 +1812,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                         onChange={(e) => {
                           const v = Number(e.target.value);
                           onUpdatePreset(selectedPreset.id, { textOpacity: v });
-                          onApplyColorsToCurrent({ textOpacity: v });
+                          if (selectedPreset.id === activePresetId) {
+                            onApplyColorsToCurrent({ textOpacity: v });
+                          }
                         }}
                         className="w-full accent-blue-600 h-1.5 cursor-pointer"
                       />

@@ -74,6 +74,8 @@ import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
+  getTypewriterPaddingPt,
+  isTypewriterAutoShrinkEnabled,
 } from './typewriterLayout';
 import { getPdfDashArray } from './styleCapabilities';
 import { mergeAnnotFlags, mergeFieldFlags } from './formFieldFlags';
@@ -2374,11 +2376,13 @@ export async function applyFlattenedAnnotationsToDoc(
 
         const twBorderPt =
           hasStroke && borderOp > 0 && strokeWidth > 0 ? getTypewriterBorderPt(annot.style) : 0;
-        const padX = twBorderPt + 2;
-        const padY = twBorderPt;
+        const twPadPt = getTypewriterPaddingPt(annot.style);
+        const padX = twBorderPt + twPadPt;
+        const padY = twBorderPt + twPadPt;
         const outerSpanW = ccwDeg === 90 || ccwDeg === 270 ? h : w;
         const outerSpanH = ccwDeg === 90 || ccwDeg === 270 ? w : h;
 
+        const twAutoShrink = isTypewriterAutoShrinkEnabled(annot);
         const fitScale = computeTypewriterFitScale(annot, outerSpanW, outerSpanH);
         const effFontSize = fontSize * fitScale;
         const rawRuns = getAnnotationRuns(annot);
@@ -2530,9 +2534,10 @@ export async function applyFlattenedAnnotationsToDoc(
           totalLinesH + preparedLines.length * (spaceBeforePt + spaceAfterPt);
         const maxLineW = preparedLines.reduce((acc, l) => Math.max(acc, l.totalLineW), 0);
 
-        const drawnSpanH = !annot.typewriterShrinkToFit
-          ? Math.max(4, outerSpanH, totalBlockH + twBorderPt * 2)
-          : Math.max(4, outerSpanH);
+        const drawnSpanH =
+          twAutoShrink && !annot.typewriterShrinkToFit
+            ? Math.max(4, outerSpanH, totalBlockH + padY * 2)
+            : Math.max(4, outerSpanH);
 
         if ((hasStroke && borderOp > 0 && strokeWidth > 0) || (hasFill && fillOp > 0)) {
           let rectX = x;
@@ -2555,22 +2560,24 @@ export async function applyFlattenedAnnotationsToDoc(
             rectW = drawnSpanH;
             rectH = Math.max(8, outerSpanW);
           }
+          const twBorderInset =
+            twBorderPt > 0 ? Math.min(twBorderPt / 2, Math.min(rectW, rectH) / 4) : 0;
           page.drawRectangle({
-            x: rectX,
-            y: rectY,
-            width: rectW,
-            height: rectH,
+            x: rectX + twBorderInset,
+            y: rectY + twBorderInset,
+            width: Math.max(2, rectW - twBorderInset * 2),
+            height: Math.max(2, rectH - twBorderInset * 2),
             color: hasFill && fillOp > 0 ? fillColor : undefined,
             opacity: hasFill && fillOp > 0 ? fillOp : undefined,
-            borderColor: hasStroke && borderOp > 0 && strokeWidth > 0 ? strokeColor : undefined,
-            borderWidth: hasStroke && borderOp > 0 ? Math.max(0.75, strokeWidth * 0.75) : 0,
+            borderColor: twBorderPt > 0 ? strokeColor : undefined,
+            borderWidth: twBorderPt > 0 ? twBorderPt : 0,
             borderDashArray,
-            borderOpacity: hasStroke ? borderOp : 0,
+            borderOpacity: twBorderPt > 0 ? borderOp : 0,
           });
         }
 
         const innerW = Math.max(2, outerSpanW - padX * 2);
-        const innerH = Math.max(effFontSize, drawnSpanH - padY * 2);
+        const innerH = Math.max(0, drawnSpanH - padY * 2);
         const vShiftPt =
           vAlign === 'middle'
             ? Math.max(0, (innerH - totalBlockH) / 2)
@@ -2873,6 +2880,7 @@ export async function applyFlattenedAnnotationsToDoc(
 
         const minFloorFontPt = Math.min(3, Math.max(4, baseFontSize));
         if (
+          twAutoShrink &&
           annot.typewriterShrinkToFit &&
           effFontSize <= minFloorFontPt + 0.05 &&
           (indentPt + maxLineW > innerW + 1 || totalBlockH > outerSpanH - padY * 2 + 1)
@@ -2881,7 +2889,7 @@ export async function applyFlattenedAnnotationsToDoc(
             'min-font-floor',
             `Typewriter hit minimum ${minFloorFontPt}pt font floor on page ${rawAnnot.pageNumber}; all text was exported without truncation.`
           );
-        } else if (!annot.typewriterShrinkToFit && indentPt + maxLineW > innerW + 1) {
+        } else if (twAutoShrink && !annot.typewriterShrinkToFit && indentPt + maxLineW > innerW + 1) {
           recordTwLayoutWarning(
             'box-overflow',
             `Typewriter text exceeded its box width on page ${rawAnnot.pageNumber}; all text was exported without truncation.`
@@ -2941,7 +2949,7 @@ export async function applyFlattenedAnnotationsToDoc(
           page.drawLine({
             start: { x: x + w / 2, y: bottomY + h / 2 },
             end: { x: px, y: py },
-            thickness: Math.max(1, strokeWidth),
+            thickness: Math.max(0.25, strokeWidth),
             dashArray: borderDashArray,
             color: strokeColor,
             opacity: borderOp,

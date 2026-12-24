@@ -128,6 +128,7 @@ import { getOcrModelConfig, inspectOcrAssetCache } from '../utils/ocrModelConfig
 import { buildNormalizedOcrTextLayout } from '../utils/ocrTextLayout';
 import { formatPageGroupRanges } from '../utils/pageGroups';
 import { computeScaledDistanceLabel, parsePageRange } from '../utils/pdfOperations';
+import { InlineEditableNumber } from './InlineEditableNumber';
 import {
   SETTINGS_SEARCH_CATALOG,
   searchCommands,
@@ -5782,14 +5783,32 @@ export const SnapSettingsModal: React.FC<{
                           </button>
                         </div>
                       </div>
-                      <span className="text-xs font-mono font-semibold tabular-nums text-blue-700 shrink-0">
-                        {formatTargetLabel(targetMb)}
-                        {isAutoRam && (
+                      {isAutoRam ? (
+                        <span className="text-xs font-mono font-semibold tabular-nums text-blue-700 shrink-0">
+                          {formatTargetLabel(targetMb)}
                           <span className="ml-1 text-[10px] font-sans font-medium text-slate-500">
                             (Auto)
                           </span>
-                        )}
-                      </span>
+                        </span>
+                      ) : (
+                        <InlineEditableNumber
+                          value={targetMb}
+                          min={256}
+                          max={3072}
+                          decimals={0}
+                          formatDisplay={formatTargetLabel}
+                          ariaLabel="Total Tab RAM Target (MB)"
+                          title="Click to type RAM target in MB (256–3072)"
+                          onChange={(nextMb) => {
+                            onChangeGeneralSettings?.({
+                              ...generalSettings,
+                              ramBudgetMode: 'manual',
+                              pageCacheBudgetMb: nextMb,
+                            });
+                          }}
+                          className="text-xs font-mono font-semibold tabular-nums text-blue-700 shrink-0 w-16 text-right"
+                        />
+                      )}
                     </div>
                     <p className="text-[11px] text-slate-500 leading-snug">
                       {isAutoRam
@@ -6978,9 +6997,20 @@ export const SnapSettingsModal: React.FC<{
                     }}
                     className="w-28 accent-blue-600 cursor-pointer disabled:opacity-45"
                   />
-                  <span className="w-11 text-right text-xs font-mono font-semibold tabular-nums text-slate-800">
-                    {uiSnapSettings.uiSnapRadiusPx} px
-                  </span>
+                  <InlineEditableNumber
+                    value={uiSnapSettings.uiSnapRadiusPx}
+                    min={4}
+                    max={24}
+                    decimals={0}
+                    suffix=" px"
+                    disabled={!uiSnapSettings.uiSnapEnabled}
+                    ariaLabel="UI Snap Distance (px)"
+                    onChange={(nextPx) => {
+                      const updated = saveUiSnapSettings({ uiSnapRadiusPx: nextPx });
+                      setUiSnapSettings(updated);
+                    }}
+                    className="w-11 text-right text-xs font-mono font-semibold tabular-nums text-slate-800"
+                  />
                 </div>
               </div>
             </div>
@@ -13606,9 +13636,17 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     onChange={(e) => setBorderOpacity(parseFloat(e.target.value))}
                     className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                   />
-                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                    {Math.round((strokeColor === 'transparent' ? 0 : borderOpacity) * 100)}%
-                  </span>
+                  <InlineEditableNumber
+                    value={Math.round((strokeColor === 'transparent' ? 0 : borderOpacity) * 100)}
+                    min={0}
+                    max={100}
+                    decimals={0}
+                    suffix="%"
+                    disabled={strokeColor === 'transparent'}
+                    ariaLabel="Border Opacity (%)"
+                    onChange={(pct) => setBorderOpacity(Math.round(pct) / 100)}
+                    className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                  />
                 </div>
               </div>
 
@@ -13639,9 +13677,17 @@ export const FormFieldPropertiesModal: React.FC<FormFieldPropertiesModalProps> =
                     onChange={(e) => setFillOpacity(parseFloat(e.target.value))}
                     className="flex-1 accent-blue-600 h-1.5 cursor-pointer disabled:opacity-40"
                   />
-                  <span className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right">
-                    {Math.round((fillColor === 'transparent' ? 0 : fillOpacity) * 100)}%
-                  </span>
+                  <InlineEditableNumber
+                    value={Math.round((fillColor === 'transparent' ? 0 : fillOpacity) * 100)}
+                    min={0}
+                    max={100}
+                    decimals={0}
+                    suffix="%"
+                    disabled={fillColor === 'transparent'}
+                    ariaLabel="Fill Opacity (%)"
+                    onChange={(pct) => setFillOpacity(Math.round(pct) / 100)}
+                    className="text-[11px] font-mono tabular-nums text-slate-800 w-10 text-right"
+                  />
                 </div>
               </div>
             </div>

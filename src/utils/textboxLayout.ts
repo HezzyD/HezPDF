@@ -34,10 +34,40 @@ export function normalizeAngleDeg(deg: number): number {
 
 export function getTextboxBorderPt(style: AnnotationStyle): number {
   const hasBorder =
-    Boolean(style.strokeColor && style.strokeColor !== 'transparent') &&
+    Boolean(
+      style.strokeColor &&
+        style.strokeColor !== 'transparent' &&
+        style.strokeColor !== 'none'
+    ) &&
     (style.borderOpacity ?? 1) > 0 &&
     (style.strokeWidth ?? 0) > 0;
-  return hasBorder ? Math.max(1, style.strokeWidth ?? 1.5) : 0;
+  return hasBorder ? Math.max(0.25, style.strokeWidth ?? 1.5) : 0;
+}
+
+export function hasTextboxBoxBackgroundOrBorder(
+  style: AnnotationStyle,
+  isCallout = false
+): boolean {
+  const hasBorder = getTextboxBorderPt(style) > 0;
+  const fillOp = style.fillOpacity ?? (isCallout ? 0.95 : 1);
+  const hasFill =
+    Boolean(
+      style.fillColor && style.fillColor !== 'transparent' && style.fillColor !== 'none'
+    ) && fillOp > 0;
+  return hasBorder || hasFill;
+}
+
+export function getTextboxInnerPaddingPt(
+  style: AnnotationStyle,
+  isCallout = false
+): number {
+  if (!hasTextboxBoxBackgroundOrBorder(style, isCallout)) return 0;
+  const raw = style.paddingPt ?? TEXTBOX_INNER_PADDING_PT;
+  const clamped = Math.max(
+    0,
+    Math.min(72, Number.isFinite(raw) ? raw : TEXTBOX_INNER_PADDING_PT)
+  );
+  return Math.round(clamped * 1000) / 1000;
 }
 
 export function resolveTextboxLineHeight(style: AnnotationStyle): number {
@@ -76,7 +106,7 @@ export function computeTextboxBoxMetrics(
 ): TextboxBoxMetrics {
   const style = annot.style;
   const borderPt = getTextboxBorderPt(style);
-  const innerPaddingPt = TEXTBOX_INNER_PADDING_PT;
+  const innerPaddingPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const chromePt = innerPaddingPt + borderPt;
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
   const spaceBeforePt = style.spaceBefore ?? 0;
@@ -234,7 +264,7 @@ function populateMeasureDom(
 ): void {
   const style = annot.style;
   const borderPt = getTextboxBorderPt(style);
-  const padPt = TEXTBOX_INNER_PADDING_PT;
+  const padPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
   const spaceBeforePt = style.spaceBefore ?? 0;
   const spaceAfterPt = style.spaceAfter ?? 0;
@@ -363,11 +393,12 @@ function measureUnwrappedContentWidthCanvas(annot: PdfAnnotation): number {
   }
 
   const borderPt = getTextboxBorderPt(style);
+  const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
   const indentPt = (style.textIndentLevel ?? 0) * TEXTBOX_INDENT_STEP_PT;
   return (
     maxLineW +
     indentPt +
-    TEXTBOX_INNER_PADDING_PT * 2 +
+    innerPadPt * 2 +
     borderPt * 2 +
     0.5 +
     Math.max(8, baseFontPt * 0.65)
@@ -409,7 +440,8 @@ function measureUnwrappedOuterWidthPt(annot: PdfAnnotation): number {
       }
       if (lineW > maxLineScaledW) maxLineScaledW = lineW;
     }
-    const minFromScaled = maxLineScaledW + indentPt + TEXTBOX_INNER_PADDING_PT * 2 + borderPt * 2;
+    const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
+    const minFromScaled = maxLineScaledW + indentPt + innerPadPt * 2 + borderPt * 2;
     if (minFromScaled > domOuterW) {
       domOuterW = minFromScaled;
     }
@@ -431,7 +463,8 @@ export function measureTextboxTextBlockHeightPt(
   const lh = resolveTextboxLineHeight(style);
   const baseStrutPt = resolveTextboxEffectiveFontSizePt(style.fontSize, style.textScript);
   const borderPt = getTextboxBorderPt(style);
-  const chromePt = TEXTBOX_INNER_PADDING_PT + borderPt;
+  const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
+  const chromePt = innerPadPt + borderPt;
   const spaceBeforePt = style.spaceBefore ?? 0;
   const spaceAfterPt = style.spaceAfter ?? 0;
   const allowWrap =
@@ -470,9 +503,10 @@ function measureWrappedOuterHeightPt(
   const host = getSharedMeasureHost();
   if (!host) {
     const lineCount = Math.max(1, (annot.text || '').split('\n').length);
+    const innerPadPt = getTextboxInnerPaddingPt(style, annot.type === 'callout');
     return (
       lineCount * (baseStrutPt * lh + spaceBeforePt + spaceAfterPt) +
-      TEXTBOX_INNER_PADDING_PT * 2 +
+      innerPadPt * 2 +
       borderPt * 2 +
       bottomBufferPt
     );
@@ -535,8 +569,12 @@ const STYLE_KEYS_AFFECTING_TEXTBOX_AUTOGROW = new Set<string>([
   'spaceBefore',
   'spaceAfter',
   'textIndentLevel',
+  'strokeColor',
   'strokeWidth',
   'borderOpacity',
+  'fillColor',
+  'fillOpacity',
+  'paddingPt',
   'listType',
   'autoGrowRight',
   'autoGrowDown',

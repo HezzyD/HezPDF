@@ -70,6 +70,9 @@ import {
 import {
   applyTypewriterLayoutAfterStyleChange,
   applyTypewriterTextLayout,
+  getTypewriterScaledOuterHeightPt,
+  measureTypewriterNaturalOuterWidthPt,
+  resolveTypewriterLocalSizePt,
 } from '../utils/typewriterLayout';
 import { invalidateDocSnapTargets } from '../utils/snapTargetQueue';
 import { pageRenderCache } from '../utils/pageRenderCache';
@@ -148,6 +151,9 @@ export interface AnnotationActionsDelegates {
   setActivePageQueueId: React.Dispatch<React.SetStateAction<string | null>>;
   presetScopeTool: ToolId | null;
   activePresetId: string | null;
+  onTypewriterPlaced?: () => void;
+  onTypewriterAutoPostDrop?: () => void;
+  onTypewriterTempStyleChange?: (patch: Partial<AnnotationStyle>) => void;
 }
 
 export interface UseAnnotationActionsParams {
@@ -1495,10 +1501,16 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
       recordHistory();
       setAnnotations((prev) => [...prev, annot]);
+      if (annot.type === 'typewriter') {
+        delegatesRef.current?.onTypewriterPlaced?.();
+      }
       setActiveTab('format');
       if (isCreationToolId(activeTool)) {
         setLastCreationTool(activeTool);
         if (lockedTool !== activeTool) {
+          if (activeTool === 'typewriter') {
+            delegatesRef.current?.onTypewriterAutoPostDrop?.();
+          }
           setActiveTool('hand');
         }
       }
@@ -2002,6 +2014,25 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                 };
               }
               if (a.type === 'typewriter') {
+                if (boxPatch.autoShrink === false) {
+                  nextAnnot = { ...nextAnnot, typewriterShrinkToFit: false };
+                } else if (boxPatch.autoShrink === true) {
+                  const pDim = pageDimensions[nextAnnot.pageNumber];
+                  if (pDim && pDim.width > 0 && pDim.height > 0) {
+                    const { localWidthPt, localHeightPt } = resolveTypewriterLocalSizePt(
+                      nextAnnot,
+                      pDim.width,
+                      pDim.height
+                    );
+                    const natural1W = measureTypewriterNaturalOuterWidthPt(nextAnnot);
+                    const natural1H = getTypewriterScaledOuterHeightPt(nextAnnot, 1);
+                    nextAnnot = {
+                      ...nextAnnot,
+                      typewriterShrinkToFit:
+                        localWidthPt < natural1W - 0.5 || localHeightPt < natural1H - 0.5,
+                    };
+                  }
+                }
                 return applyTypewriterLayoutAfterStyleChange(
                   a,
                   nextAnnot,
@@ -2077,6 +2108,22 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               nextAnnot.textAlign = validPatch.textAlign;
             }
             if (a.type === 'typewriter') {
+              if (validPatch.autoShrink === false) {
+                nextAnnot.typewriterShrinkToFit = false;
+              } else if (validPatch.autoShrink === true) {
+                const pDim = pageDimensions[nextAnnot.pageNumber];
+                if (pDim && pDim.width > 0 && pDim.height > 0) {
+                  const { localWidthPt, localHeightPt } = resolveTypewriterLocalSizePt(
+                    nextAnnot,
+                    pDim.width,
+                    pDim.height
+                  );
+                  const natural1W = measureTypewriterNaturalOuterWidthPt(nextAnnot);
+                  const natural1H = getTypewriterScaledOuterHeightPt(nextAnnot, 1);
+                  nextAnnot.typewriterShrinkToFit =
+                    localWidthPt < natural1W - 0.5 || localHeightPt < natural1H - 0.5;
+                }
+              }
               return applyTypewriterLayoutAfterStyleChange(
                 a,
                 nextAnnot,
@@ -2109,9 +2156,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         );
 
         if (!singleRichSel) {
+          const updatedKeys = new Set(selectedItems.map(toolKeyForAnnotation));
           setToolStyles((prev) => {
             const next = { ...prev };
-            const updatedKeys = new Set(selectedItems.map(toolKeyForAnnotation));
             updatedKeys.forEach((key) => {
               const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, key);
               const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
@@ -2125,9 +2172,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               if (Object.keys(validPatch).length === 0) return;
               next[key] = { ...base, ...validPatch };
             });
-            persistToolStylesForMode(next);
+            if (!options?.skipPresetSync) {
+              persistToolStylesForMode(next);
+            }
             return next;
           });
+          if (options?.skipPresetSync && updatedKeys.has('typewriter')) {
+            const twTempPatch: Partial<AnnotationStyle> = {};
+            if (patch.textColor !== undefined) twTempPatch.textColor = patch.textColor;
+            if (patch.textHighlightColor !== undefined) {
+              twTempPatch.textHighlightColor = patch.textHighlightColor;
+            }
+            if (Object.keys(twTempPatch).length > 0) {
+              delegatesRef.current?.onTypewriterTempStyleChange?.(twTempPatch);
+            }
+          }
         }
       } else {
         const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, activeTool);
@@ -2142,9 +2201,21 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           }
           if (Object.keys(validPatch).length === 0) return prev;
           const next = { ...prev, [activeTool]: { ...base, ...validPatch } };
-          persistToolStylesForMode(next);
+          if (!options?.skipPresetSync) {
+            persistToolStylesForMode(next);
+          }
           return next;
         });
+        if (options?.skipPresetSync && activeTool === 'typewriter') {
+          const twTempPatch: Partial<AnnotationStyle> = {};
+          if (patch.textColor !== undefined) twTempPatch.textColor = patch.textColor;
+          if (patch.textHighlightColor !== undefined) {
+            twTempPatch.textHighlightColor = patch.textHighlightColor;
+          }
+          if (Object.keys(twTempPatch).length > 0) {
+            delegatesRef.current?.onTypewriterTempStyleChange?.(twTempPatch);
+          }
+        }
       }
 
       // Preset Override Sync Rule:

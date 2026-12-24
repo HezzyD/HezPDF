@@ -40,6 +40,7 @@ export const DEFAULT_STYLE: AnnotationStyle = {
   highlightTextOpacity: 0,
   strokeWidth: 2,
   lineStyle: 'solid',
+  paddingPt: 2,
   lineStartCap: 'none',
   lineEndCap: 'none',
   lineStartCapAlign: undefined,
@@ -170,8 +171,10 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     textOpacity: 1,
     strokeWidth: 1,
     lineStyle: 'solid',
+    paddingPt: 2,
     fontSize: 12,
     baselinePaddingPct: 1,
+    autoShrink: true,
   },
   textbox: {
     ...DEFAULT_STYLE,
@@ -183,6 +186,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     textColor: '#0F172A',
     textOpacity: 1,
     strokeWidth: 2,
+    paddingPt: 2,
     fontSize: 12,
   },
   callout: {
@@ -195,6 +199,7 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     textColor: '#0F172A',
     textOpacity: 1,
     strokeWidth: 2,
+    paddingPt: 2,
     fontSize: 12,
   },
   checkmark: {
@@ -318,7 +323,7 @@ export const LOCKED_TYPEWRITER_PRESET: FormatPreset = {
   isLocked: true,
   saveMoreOptions: true,
   allowMainTabSync: false,
-  overrideKeys: ['strokeColor', 'fillColor', 'textColor', 'borderOpacity', 'fillOpacity', 'textOpacity'],
+  overrideKeys: ['strokeColor', 'fillColor', 'textColor', 'borderOpacity', 'fillOpacity', 'textOpacity', 'autoShrink'],
   overrideValues: {
     strokeColor: 'transparent',
     fillColor: 'transparent',
@@ -326,6 +331,7 @@ export const LOCKED_TYPEWRITER_PRESET: FormatPreset = {
     borderOpacity: 0,
     fillOpacity: 0,
     textOpacity: 1,
+    autoShrink: true,
   },
 };
 
@@ -1105,6 +1111,10 @@ export function isStylePropertyValidForType(
     case 'autoGrowDown':
       return type === 'textbox';
 
+    case 'paddingPt':
+      return type === 'typewriter' || type === 'textbox' || type === 'callout';
+
+    case 'autoShrink':
     case 'baselinePaddingPct':
       return type === 'typewriter';
 
@@ -1140,6 +1150,7 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'highlightTextOpacity', label: 'Highlight Text Overlay Opacity (%)', category: 'Appearance' },
   { key: 'strokeWidth', label: 'Line Thickness (pt)', category: 'Line & Caps' },
   { key: 'lineStyle', label: 'Line Style (Solid/Dashed/Dotted)', category: 'Line & Caps' },
+  { key: 'paddingPt', label: 'Box Padding (pt)', category: 'Line & Caps' },
   { key: 'formBorderStyle', label: 'Form Border Style (Solid/Dashed/Beveled/Inset/Underline)', category: 'Line & Caps' },
   { key: 'lineStartCap', label: 'Start Line Cap', category: 'Line & Caps' },
   { key: 'lineStartCapAlign', label: 'Start Cap Alignment (Center / Edge)', category: 'Line & Caps' },
@@ -1147,6 +1158,7 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'lineEndCapAlign', label: 'End Cap Alignment (Center / Edge)', category: 'Line & Caps' },
   { key: 'fontFamily', label: 'Font Family', category: 'Typography' },
   { key: 'fontSize', label: 'Font Size (pt)', category: 'Typography' },
+  { key: 'autoShrink', label: 'Auto Shrink to Fit', category: 'Typography' },
   { key: 'fontWeight', label: 'Bold', category: 'Typography' },
   { key: 'fontStyle', label: 'Italic', category: 'Typography' },
   { key: 'underline', label: 'Underline', category: 'Typography' },

@@ -285,6 +285,7 @@ import {
   type TextboxPrintMarginBump,
 } from '../utils/textboxLayout';
 import {
+  computeTypewriterBlurTrimPatch,
   computeTypewriterFitBoxPatch,
   computeTypewriterFitScale,
   computeTypewriterInitialHeightPt,
@@ -292,6 +293,8 @@ import {
   computeTypewriterTypingPatch,
   getTypewriterBorderPt,
   getTypewriterDescenderBufferPt,
+  getTypewriterPaddingPt,
+  isTypewriterAutoShrinkEnabled,
   isTypewriterEmptyOrPhantomNewline,
   measureTypewriterContentAtScale1Pt,
   normalizeTypewriterRotationDeg,
@@ -1184,7 +1187,9 @@ const RichTextInlineDisplay: React.FC<{
   const spaceBeforePx = isFormRichText ? 0 : (annot.style.spaceBefore ?? 0) * effScale * scale;
   const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
 
-  const useFlexVerticalAlign = isUnifiedBox || isFormRichText;
+  const isTypewriter = annot.type === 'typewriter';
+  const twAutoShrink = isTypewriter ? isTypewriterAutoShrinkEnabled(annot) : true;
+  const useFlexVerticalAlign = isUnifiedBox || isFormRichText || isTypewriter;
   const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
   const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
@@ -1304,10 +1309,16 @@ const RichTextInlineDisplay: React.FC<{
         style={{
           display: 'flex',
           flexDirection: 'column',
+          flex: isTypewriter ? '1 1 auto' : undefined,
           width: '100%',
           minWidth: 0,
-          height: '100%',
-          overflow: isFormRichText ? 'hidden' : undefined,
+          height: isTypewriter ? undefined : '100%',
+          minHeight: isTypewriter ? 0 : undefined,
+          overflow: isFormRichText
+            ? 'hidden'
+            : isTypewriter && !twAutoShrink
+            ? 'visible'
+            : undefined,
         }}
       >
         {blockContent}
@@ -1796,9 +1807,18 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
   const spaceBeforePx = isFormRichText ? 0 : (annot.style.spaceBefore ?? 0) * effScale * scale;
   const spaceAfterPx = isFormRichText ? 0 : (annot.style.spaceAfter ?? 0) * effScale * scale;
   const isTypewriter = annot.type === 'typewriter';
-  const twDescenderPadPx = isTypewriter
-    ? getTypewriterDescenderBufferPt((annot.style.fontSize || 12) * effScale, lh) * scale
-    : 0;
+  const useFlexVerticalAlign = isUnifiedBox || isFormRichText || isTypewriter;
+  const twAutoShrink = isTypewriter ? isTypewriterAutoShrinkEnabled(annot) : true;
+  const twDescenderPadPx =
+    isTypewriter && vAlign === 'top'
+      ? getTypewriterDescenderBufferPt(
+          (annot.style.fontSize || 12) * effScale,
+          lh,
+          annot.style.fontFamily,
+          annot.style.fontWeight,
+          annot.style.fontStyle
+        ) * scale
+      : 0;
   const noWrapLine = isFormRichText ? !multiline : resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder =
     !isFormRichText &&
@@ -2033,16 +2053,16 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         width: '100%',
         minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
         maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
-        height: isUnifiedBox || isFormRichText ? undefined : '100%',
+        height: useFlexVerticalAlign ? undefined : '100%',
         minHeight:
-          (isUnifiedBox || isFormRichText) && vAlign === 'top'
+          useFlexVerticalAlign && vAlign === 'top'
             ? '100%'
             : `${effFontPx * lh + twDescenderPadPx}px`,
         marginTop:
-          (isUnifiedBox || isFormRichText) && (vAlign === 'middle' || vAlign === 'bottom')
+          useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom')
             ? 'auto'
             : 0,
-        marginBottom: (isUnifiedBox || isFormRichText) && vAlign === 'middle' ? 'auto' : 0,
+        marginBottom: useFlexVerticalAlign && vAlign === 'middle' ? 'auto' : 0,
         boxSizing: 'border-box',
         border: 'none',
         outline: 'none',
@@ -2055,7 +2075,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         paddingTop: isFormRichText ? `${formPadY}px` : 0,
         paddingBottom: isFormRichText
           ? `${formPadY}px`
-          : isTypewriter
+          : isTypewriter && vAlign === 'top'
           ? `${twDescenderPadPx}px`
           : 0,
         fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
@@ -2069,10 +2089,12 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
         overflowWrap: noWrapLine ? 'normal' : 'break-word',
         wordBreak: noWrapLine ? 'normal' : 'break-word',
-        overflow: isTypewriter ? 'hidden' : undefined,
+        overflow: isTypewriter ? (twAutoShrink ? 'hidden' : 'visible') : undefined,
         overflowX:
           isTypewriter
-            ? 'hidden'
+            ? twAutoShrink
+              ? 'hidden'
+              : 'visible'
             : !isUnifiedBox && !isFormRichText
             ? scrollOverflow.x
               ? 'auto'
@@ -2080,7 +2102,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
             : undefined,
         overflowY:
           isTypewriter
-            ? 'hidden'
+            ? twAutoShrink
+              ? 'hidden'
+              : 'visible'
             : !isUnifiedBox && !isFormRichText
             ? scrollOverflow.y
               ? 'auto'
@@ -2106,9 +2130,9 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         display: 'flex',
         flexDirection: 'column',
         justifyContent:
-          isUnifiedBox && vAlign === 'middle'
+          useFlexVerticalAlign && vAlign === 'middle'
             ? 'center'
-            : isUnifiedBox && vAlign === 'bottom'
+            : useFlexVerticalAlign && vAlign === 'bottom'
             ? 'flex-end'
             : 'flex-start',
         paddingLeft: `${indentPx}px`,
@@ -2130,7 +2154,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     </div>
   ) : null;
 
-  if (isUnifiedBox || isFormRichText) {
+  if (useFlexVerticalAlign) {
     return (
       <div
         ref={scrollWrapRef}
@@ -2146,20 +2170,28 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
           position: 'relative',
           display: 'flex',
           flexDirection: 'column',
+          flex: isTypewriter ? '1 1 auto' : undefined,
           width: '100%',
-          height: '100%',
-          overflowX:
-            isFormRichText && annot.formField?.scrollLongText === false
+          height: isTypewriter ? undefined : '100%',
+          minHeight: isTypewriter ? 0 : undefined,
+          overflowX: isTypewriter
+            ? twAutoShrink
               ? 'hidden'
-              : scrollOverflow.x
-              ? 'auto'
-              : 'hidden',
-          overflowY:
-            isFormRichText && annot.formField?.scrollLongText === false
+              : 'visible'
+            : isFormRichText && annot.formField?.scrollLongText === false
+            ? 'hidden'
+            : scrollOverflow.x
+            ? 'auto'
+            : 'hidden',
+          overflowY: isTypewriter
+            ? twAutoShrink
               ? 'hidden'
-              : scrollOverflow.y
-              ? 'auto'
-              : 'hidden',
+              : 'visible'
+            : isFormRichText && annot.formField?.scrollLongText === false
+            ? 'hidden'
+            : scrollOverflow.y
+            ? 'auto'
+            : 'hidden',
           cursor: 'text',
         }}
       >
@@ -6552,11 +6584,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [clearDragArmTimer]);
   const textEditHistoryRecordedRef = useRef<string | null>(null);
+  const typewriterEditedInSessionRef = useRef<string | null>(null);
+  const prevEditingAnnotIdRef = useRef<string | null>(null);
 
   const pageAnnotations = useMemo(
     () => annotations.filter((a) => a.pageNumber === pageNumber),
     [annotations, pageNumber]
   );
+  const pageAnnotationsRef = useRef<PdfAnnotation[]>(pageAnnotations);
+  pageAnnotationsRef.current = pageAnnotations;
 
   const prevAnnotCountForMarginRef = useRef<number>(pageAnnotations.length);
   useEffect(() => {
@@ -7141,6 +7177,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const lastFittedEditAnnotIdRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const prevEditingId = prevEditingAnnotIdRef.current;
+    prevEditingAnnotIdRef.current = editingAnnotId;
+    if (
+      prevEditingId &&
+      prevEditingId !== editingAnnotId &&
+      typewriterEditedInSessionRef.current === prevEditingId
+    ) {
+      typewriterEditedInSessionRef.current = null;
+      const prevAnnot = pageAnnotationsRef.current.find((a) => a.id === prevEditingId);
+      if (prevAnnot && prevAnnot.type === 'typewriter' && baseSize.width > 0 && baseSize.height > 0) {
+        const trimPatch = computeTypewriterBlurTrimPatch(prevAnnot, baseSize.width, baseSize.height);
+        if (trimPatch) {
+          onUpdateAnnotation(prevAnnot.id, trimPatch, { skipHistory: true });
+        }
+      }
+    }
     if (!editingAnnotId) {
       textEditHistoryRecordedRef.current = null;
       lastFittedEditAnnotIdRef.current = null;
@@ -12242,6 +12294,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           : 'left',
       strokeWidth: activeStyle.strokeWidth,
       borderPt: getTypewriterBorderPt(activeStyle),
+      padSidePt: getTypewriterPaddingPt(activeStyle),
       targets: effectiveTargets,
       useBaseline: cfg.snapBaseline,
       useBelowText: cfg.snapBelowText,
@@ -13081,6 +13134,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 item.style.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
               textAlign: item.style.textAlign || item.textAlign || 'left',
               borderPt: getTypewriterBorderPt(item.style),
+              padPt: getTypewriterPaddingPt(item.style),
               pageWidthPt: baseSize.width,
               pageHeightPt: baseSize.height,
               scale,
@@ -14092,6 +14146,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   primary.style.baselinePaddingPct ?? DEFAULT_TYPEWRITER_BASELINE_PAD_PCT,
                 textAlign: primary.style.textAlign || primary.textAlign || 'left',
                 borderPt: getTypewriterBorderPt(primary.style),
+                padPt: getTypewriterPaddingPt(primary.style),
                 pageWidthPt: baseSize.width,
                 pageHeightPt: baseSize.height,
                 scale,
@@ -14497,14 +14552,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         });
         setSnapGuides(ptSnap.guides);
 
+        const minResizePt =
+          primary.type === 'textbox' || primary.type === 'callout'
+            ? TEXTBOX_MIN_SIZE_PT
+            : 8;
         let left = ox1;
         let right = ox2;
         let top = oy1;
         let bottom = oy2;
-        if (handle.includes('w')) left = Math.min(ox2 - 8, ptSnap.xPt - borderInsetPt);
-        if (handle.includes('e')) right = Math.max(ox1 + 8, ptSnap.xPt + borderInsetPt);
-        if (handle.includes('n')) top = Math.min(oy2 - 8, ptSnap.yPt - borderInsetPt);
-        if (handle.includes('s')) bottom = Math.max(oy1 + 8, ptSnap.yPt + borderInsetPt);
+        if (handle.includes('w')) left = Math.min(ox2 - minResizePt, ptSnap.xPt - borderInsetPt);
+        if (handle.includes('e')) right = Math.max(ox1 + minResizePt, ptSnap.xPt + borderInsetPt);
+        if (handle.includes('n')) top = Math.min(oy2 - minResizePt, ptSnap.yPt - borderInsetPt);
+        if (handle.includes('s')) bottom = Math.max(oy1 + minResizePt, ptSnap.yPt + borderInsetPt);
 
         updateMarginSnapInteractionState(
           ptSnap.guides,
@@ -14512,8 +14571,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           e.ctrlKey
         );
 
-        let wPt = Math.max(8, right - left);
-        let hPt = Math.max(8, bottom - top);
+        let wPt = Math.max(minResizePt, right - left);
+        let hPt = Math.max(minResizePt, bottom - top);
 
         const isCornerHandle =
           handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se';
@@ -14534,8 +14593,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           let side = isCornerHandle ? Math.max(wPt, hPt) : isHorzEdge ? wPt : hPt;
           const maxWAvail = handle.includes('w') ? right : baseSize.width - left;
           const maxHAvail = handle.includes('n') ? bottom : baseSize.height - top;
-          const maxSideAvail = Math.max(8, Math.min(maxWAvail, maxHAvail));
-          side = Math.max(8, Math.min(side, maxSideAvail));
+          const maxSideAvail = Math.max(minResizePt, Math.min(maxWAvail, maxHAvail));
+          side = Math.max(minResizePt, Math.min(side, maxSideAvail));
           if (isCornerHandle) {
             if (handle.includes('w')) left = right - side;
             if (handle.includes('n')) top = bottom - side;
@@ -16184,6 +16243,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             : 'left',
         strokeWidth: activeStyle.strokeWidth,
         borderPt: getTypewriterBorderPt(activeStyle),
+        padSidePt: getTypewriterPaddingPt(activeStyle),
         targets: effectiveTargets,
         useBaseline: cfg.snapBaseline,
         useBelowText: cfg.snapBelowText,
@@ -16221,7 +16281,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         createdAt: Date.now(),
       });
       onConsumePendingTypewriterText();
-      onRevertToolStyleToActivePreset?.('typewriter');
+      typewriterEditedInSessionRef.current = id;
       onSelectAnnotations([id]);
       setEditingAnnotId(id);
       return;
@@ -18962,7 +19022,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   transformOrigin: 'center center',
                   border:
                     boxM.borderPt > 0
-                      ? `${Math.max(1, boxM.borderPt * scale)}px ${
+                      ? `${boxM.borderPt * scale}px ${
                           annot.style.lineStyle === 'dashed'
                             ? 'dashed'
                             : annot.style.lineStyle === 'dotted'
@@ -19189,12 +19249,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const twLocal = isTypewriter
           ? resolveTypewriterLocalSizePt(annot, baseSize.width, baseSize.height)
           : null;
+        const twAutoShrink = isTypewriter ? isTypewriterAutoShrinkEnabled(annot) : false;
         const typewriterFitScale =
           isTypewriter && twLocal
             ? computeTypewriterFitScale(annot, twLocal.localWidthPt, twLocal.localHeightPt)
             : 1;
         const useAutoLegacyTypewriterHeight =
-          isTypewriter && !annot.typewriterShrinkToFit && !isEditing;
+          isTypewriter && twAutoShrink && !annot.typewriterShrinkToFit && !isEditing;
 
         const isAppearanceStamp =
           (annot.type === 'image-stamp' || annot.type === 'signature') &&
@@ -19233,8 +19294,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             ? Math.max(12, wRaw)
             : h;
         const twEditingMinHPx =
-          isTypewriter && isEditing && !annot.typewriterShrinkToFit && twRotDeg === 0
+          isTypewriter && isEditing && twAutoShrink && !annot.typewriterShrinkToFit && twRotDeg === 0
             ? (measureTypewriterContentAtScale1Pt(annot).contentH +
+                getTypewriterPaddingPt(annot.style) * 2 +
                 getTypewriterBorderPt(annot.style) * 2) *
               scale
             : divMinOrFixedH;
@@ -19703,6 +19765,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
             style={{
               boxSizing: 'border-box',
+              display: isTypewriter ? 'flex' : undefined,
+              flexDirection: isTypewriter ? 'column' : undefined,
               left: `${divLeft}px`,
               top: `${divTop}px`,
               width: `${divWidth}px`,
@@ -19727,7 +19791,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               transformOrigin: divTransformOrigin,
               border:
                 isTypewriter && hasBorder
-                  ? `${Math.max(1, (annot.style.strokeWidth ?? 1.5) * scale)}px ${
+                  ? `${getTypewriterBorderPt(annot.style) * scale}px ${
                       annot.style.lineStyle === 'dashed'
                         ? 'dashed'
                         : annot.style.lineStyle === 'dotted'
@@ -19737,7 +19801,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : undefined,
               backgroundColor:
                 isTypewriter && hasFill ? toRgba(annot.style.fillColor, fillOp) : undefined,
-              padding: isTypewriter ? `0 ${2 * scale}px` : undefined,
+              padding: isTypewriter
+                ? `${getTypewriterPaddingPt(annot.style) * scale}px`
+                : undefined,
               cursor: bypassHit
                 ? undefined
                 : isLockedFormField
@@ -19752,7 +19818,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 ? 'text'
                 : 'move',
               ...formFieldStyleOverrides,
-              ...(isEditableDropdownPopoverOpen ? { overflow: 'visible' } : {}),
+              ...(isEditableDropdownPopoverOpen || (isTypewriter && !twAutoShrink)
+                ? { overflow: 'visible' }
+                : {}),
               justifyContent: formJustifyContent ?? formFieldStyleOverrides.justifyContent,
             }}
             onPointerEnter={() => {
@@ -19860,6 +19928,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     baseSize.width,
                     baseSize.height
                   );
+                  typewriterEditedInSessionRef.current = annot.id;
                   if (textEditHistoryRecordedRef.current !== annot.id) {
                     onBeginAnnotationEdit?.();
                     textEditHistoryRecordedRef.current = annot.id;
@@ -19877,6 +19946,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 onExit={() => {
                   if (textEditHistoryRecordedRef.current === annot.id) {
                     textEditHistoryRecordedRef.current = null;
+                  }
+                  if (typewriterEditedInSessionRef.current === annot.id) {
+                    typewriterEditedInSessionRef.current = null;
+                    const latestAnnot =
+                      pageAnnotationsRef.current.find((a) => a.id === annot.id) || annot;
+                    const trimPatch = computeTypewriterBlurTrimPatch(
+                      latestAnnot,
+                      baseSize.width,
+                      baseSize.height
+                    );
+                    if (trimPatch) {
+                      onUpdateAnnotation(annot.id, trimPatch, { skipHistory: true });
+                    }
                   }
                   setEditingAnnotId((cur) => (cur === annot.id ? null : cur));
                 }}
@@ -22427,7 +22509,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             }
 
             if (drawDraft.tool === 'textbox' || drawDraft.tool === 'callout') {
-              const boxSw = Math.max(1, (activeStyle.strokeWidth ?? 1.5) * scale);
+              const boxSw = Math.max(0.25, activeStyle.strokeWidth ?? 1.5) * scale;
               const hasBoxBorder =
                 stroke !== 'none' && borderOp > 0 && (activeStyle.strokeWidth ?? 0) > 0;
               const boxFillOp =
@@ -23093,7 +23175,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const indentPx = (activeStyle.textIndentLevel ?? 0) * 14 * scale;
         const spaceBeforePx = (activeStyle.spaceBefore ?? 0) * scale;
         const spaceAfterPx = (activeStyle.spaceAfter ?? 0) * scale;
-        const horizPadPx = 2 * scale;
+        const padPx = getTypewriterPaddingPt(activeStyle) * scale;
         const hasCharScale = Boolean(activeStyle.charScaleX && activeStyle.charScaleX !== 100);
         const textLines = (typewriterPreview.placeholderText || '').split('\n');
 
@@ -23106,7 +23188,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               top: `${typewriterPreview.boxTopPt * scale}px`,
               width: `${typewriterPreview.boxWidthPt * scale}px`,
               border: hasBorder
-                ? `${Math.max(1, (activeStyle.strokeWidth ?? 1.5) * scale)}px ${
+                ? `${getTypewriterBorderPt(activeStyle) * scale}px ${
                     activeStyle.lineStyle === 'dashed'
                       ? 'dashed'
                       : activeStyle.lineStyle === 'dotted'
@@ -23119,10 +23201,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               backgroundColor: hasFill
                 ? twToRgba(activeStyle.fillColor, fillOp)
                 : 'rgba(239, 246, 255, 0.35)',
-              paddingLeft: `${horizPadPx + indentPx}px`,
-              paddingRight: `${horizPadPx}px`,
-              paddingTop: 0,
-              paddingBottom: 0,
+              paddingLeft: `${padPx + indentPx}px`,
+              paddingRight: `${padPx}px`,
+              paddingTop: `${padPx}px`,
+              paddingBottom: `${padPx}px`,
               fontFamily: resolveCanvasFontFamily(activeStyle.fontFamily),
               fontSize: `${effFontPx}px`,
               fontWeight: activeStyle.fontWeight || 'normal',
@@ -23613,7 +23695,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   height: `${aabbH}px`,
                 }}
               >
-                {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
+                {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[])
+                  .filter((dir) => {
+                    if ((dir === 'n' || dir === 's') && aabbW < 24) return false;
+                    if ((dir === 'e' || dir === 'w') && aabbH < 24) return false;
+                    return true;
+                  })
+                  .map((dir) => {
                   const posStyle: React.CSSProperties = {};
                   if (dir.includes('n')) posStyle.top = '-5px';
                   else if (dir.includes('s')) posStyle.bottom = '-5px';
