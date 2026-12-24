@@ -293,9 +293,11 @@ import {
   computeTypewriterInitialHeightPt,
   computeTypewriterResizePatch,
   computeTypewriterTypingPatch,
+  getTypewriterBaselineOffsetFromTopPt,
   getTypewriterBorderPt,
   getTypewriterDescenderBufferPt,
   getTypewriterPaddingPt,
+  getTypewriterTopTrimPt,
   isTypewriterAutoShrinkEnabled,
   isTypewriterEmptyOrPhantomNewline,
   measureTypewriterContentAtScale1Pt,
@@ -1200,44 +1202,56 @@ const RichTextInlineDisplay: React.FC<{
   const formPadX = isFormRichText ? Math.max(0.5, 2 * scale) : 0;
   const formPadY = isFormRichText && multiline ? Math.max(0.5, 1.5 * scale) : 0;
 
-  const blockContent = (
-    <div
-      onPointerDown={selectableText ? () => onTextSelectPointerDown?.() : undefined}
-      style={{
-        display: 'block',
-        width: '100%',
-        minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
-        maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
-        boxSizing: 'border-box',
-        margin: 0,
-        marginTop:
-          useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom') ? 'auto' : undefined,
-        marginBottom: useFlexVerticalAlign && vAlign === 'middle' ? 'auto' : undefined,
-        textAlign: baseAlign,
-        fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
-        fontSize: `${effFontPx}px`,
-        fontWeight: annot.style.fontWeight || 'normal',
-        fontStyle: annot.style.fontStyle || 'normal',
-        lineHeight: lh,
-        paddingLeft: isFormRichText ? `${formPadX}px` : `${indentPx}px`,
-        paddingRight: isFormRichText ? `${formPadX}px` : 0,
-        paddingTop: isFormRichText ? `${formPadY}px` : 0,
-        paddingBottom: isFormRichText ? `${formPadY}px` : 0,
-        whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
-        overflowWrap: noWrapLine ? 'normal' : 'break-word',
-        wordBreak: noWrapLine ? 'normal' : 'break-word',
-        tabSize: 4,
-        ...(selectableText
-          ? {
-              pointerEvents: 'auto' as const,
-              cursor: 'text',
-              userSelect: 'text' as const,
-              WebkitUserSelect: 'text' as const,
-            }
-          : {}),
-      }}
-    >
-      {runLines.map((line, lIdx) => (
+  let twTopTrimPx = 0;
+  let twDescenderPadPx = 0;
+  if (isTypewriter) {
+    const baseMetricPt =
+      isBaseSup || isBaseSub ? Math.max(2, resolvedBasePt * 0.72) : resolvedBasePt;
+    let firstPt = baseMetricPt;
+    let firstFam = annot.style.fontFamily;
+    let firstWeight = annot.style.fontWeight;
+    let firstStyle = annot.style.fontStyle;
+    let lastPt = baseMetricPt;
+    let lastFam = annot.style.fontFamily;
+    let lastWeight = annot.style.fontWeight;
+    let lastStyle = annot.style.fontStyle;
+    if (!isEmptyTypewriter && runLines.length > 0) {
+      for (const seg of runLines[0]) {
+        const eff = { ...annot.style, ...(seg.style || {}) };
+        const segBase = eff.fontSize || 12;
+        const segSz =
+          eff.textScript === 'superscript' || eff.textScript === 'subscript'
+            ? Math.max(2, segBase * 0.72)
+            : segBase;
+        if (segSz > firstPt) {
+          firstPt = segSz;
+          firstFam = eff.fontFamily;
+          firstWeight = eff.fontWeight;
+          firstStyle = eff.fontStyle;
+        }
+      }
+      for (const seg of runLines[runLines.length - 1]) {
+        const eff = { ...annot.style, ...(seg.style || {}) };
+        const segBase = eff.fontSize || 12;
+        const segSz =
+          eff.textScript === 'superscript' || eff.textScript === 'subscript'
+            ? Math.max(2, segBase * 0.72)
+            : segBase;
+        if (segSz > lastPt) {
+          lastPt = segSz;
+          lastFam = eff.fontFamily;
+          lastWeight = eff.fontWeight;
+          lastStyle = eff.fontStyle;
+        }
+      }
+    }
+    twTopTrimPx =
+      getTypewriterTopTrimPt(firstPt, lh, firstFam, firstWeight, firstStyle) * effScale * scale;
+    twDescenderPadPx =
+      getTypewriterDescenderBufferPt(lastPt, lh, lastFam, lastWeight, lastStyle) * effScale * scale;
+  }
+
+  const lineNodes = runLines.map((line, lIdx) => (
         <div
           key={lIdx}
           style={{
@@ -1306,7 +1320,60 @@ const RichTextInlineDisplay: React.FC<{
             })
           )}
         </div>
-      ))}
+      ));
+
+  const blockContent = (
+    <div
+      onPointerDown={selectableText ? () => onTextSelectPointerDown?.() : undefined}
+      style={{
+        display: isTypewriter ? 'flex' : 'block',
+        flexDirection: isTypewriter ? 'column' : undefined,
+        overflow: isTypewriter ? 'visible' : undefined,
+        width: '100%',
+        minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
+        maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
+        boxSizing: 'border-box',
+        margin: 0,
+        marginTop:
+          useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom') ? 'auto' : undefined,
+        marginBottom: useFlexVerticalAlign && vAlign === 'middle' ? 'auto' : undefined,
+        textAlign: baseAlign,
+        fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
+        fontSize: `${effFontPx}px`,
+        fontWeight: annot.style.fontWeight || 'normal',
+        fontStyle: annot.style.fontStyle || 'normal',
+        lineHeight: lh,
+        paddingLeft: isFormRichText ? `${formPadX}px` : `${indentPx}px`,
+        paddingRight: isFormRichText ? `${formPadX}px` : 0,
+        paddingTop: isFormRichText ? `${formPadY}px` : 0,
+        paddingBottom: isFormRichText ? `${formPadY}px` : 0,
+        whiteSpace: noWrapLine ? 'pre' : 'pre-wrap',
+        overflowWrap: noWrapLine ? 'normal' : 'break-word',
+        wordBreak: noWrapLine ? 'normal' : 'break-word',
+        tabSize: 4,
+        ...(selectableText
+          ? {
+              pointerEvents: 'auto' as const,
+              cursor: 'text',
+              userSelect: 'text' as const,
+              WebkitUserSelect: 'text' as const,
+            }
+          : {}),
+      }}
+    >
+      {isTypewriter ? (
+        <div
+          style={{
+            marginTop: `-${twTopTrimPx}px`,
+            paddingBottom: twDescenderPadPx > 0 ? `${twDescenderPadPx}px` : undefined,
+            overflow: 'visible',
+          }}
+        >
+          {lineNodes}
+        </div>
+      ) : (
+        lineNodes
+      )}
     </div>
   );
 
@@ -1971,16 +2038,56 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     : 0;
   const hasNegPad = boxPadPt < 0;
   const disableClipForBleed = isTypewriter || hasNegPad;
-  const twDescenderPadPx =
-    isTypewriter && vAlign === 'top'
-      ? getTypewriterDescenderBufferPt(
-          (annot.style.fontSize || 12) * effScale,
-          lh,
-          annot.style.fontFamily,
-          annot.style.fontWeight,
-          annot.style.fontStyle
-        ) * scale
-      : 0;
+  let twTopTrimPx = 0;
+  let twDescenderPadPx = 0;
+  if (isTypewriter) {
+    const baseMetricPt = isSup || isSub ? Math.max(2, resolvedBasePt * 0.72) : resolvedBasePt;
+    let firstPt = baseMetricPt;
+    let firstFam = annot.style.fontFamily;
+    let firstWeight = annot.style.fontWeight;
+    let firstStyle = annot.style.fontStyle;
+    let lastPt = baseMetricPt;
+    let lastFam = annot.style.fontFamily;
+    let lastWeight = annot.style.fontWeight;
+    let lastStyle = annot.style.fontStyle;
+    if (!isTypewriterEmptyOrPhantomNewline(annot.text)) {
+      const edLines = splitRunsIntoLines(getAnnotationRuns(annot));
+      if (edLines.length > 0) {
+        for (const seg of edLines[0]) {
+          const eff = { ...annot.style, ...(seg.style || {}) };
+          const segBase = eff.fontSize || 12;
+          const segSz =
+            eff.textScript === 'superscript' || eff.textScript === 'subscript'
+              ? Math.max(2, segBase * 0.72)
+              : segBase;
+          if (segSz > firstPt) {
+            firstPt = segSz;
+            firstFam = eff.fontFamily;
+            firstWeight = eff.fontWeight;
+            firstStyle = eff.fontStyle;
+          }
+        }
+        for (const seg of edLines[edLines.length - 1]) {
+          const eff = { ...annot.style, ...(seg.style || {}) };
+          const segBase = eff.fontSize || 12;
+          const segSz =
+            eff.textScript === 'superscript' || eff.textScript === 'subscript'
+              ? Math.max(2, segBase * 0.72)
+              : segBase;
+          if (segSz > lastPt) {
+            lastPt = segSz;
+            lastFam = eff.fontFamily;
+            lastWeight = eff.fontWeight;
+            lastStyle = eff.fontStyle;
+          }
+        }
+      }
+    }
+    twTopTrimPx =
+      getTypewriterTopTrimPt(firstPt, lh, firstFam, firstWeight, firstStyle) * effScale * scale;
+    twDescenderPadPx =
+      getTypewriterDescenderBufferPt(lastPt, lh, lastFam, lastWeight, lastStyle) * effScale * scale;
+  }
   const noWrapLine = isFormRichText ? !multiline : resolveTextboxNoWrap(annot, forceWrap);
   const showPlaceholder =
     !isFormRichText &&
@@ -2287,15 +2394,21 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         minWidth: isUnifiedBox || isFormRichText ? 0 : undefined,
         maxWidth: isUnifiedBox || isFormRichText ? '100%' : undefined,
         height: useFlexVerticalAlign ? undefined : '100%',
+        flex: isTypewriter && vAlign === 'top' ? '1 0 auto' : undefined,
         minHeight:
-          useFlexVerticalAlign && vAlign === 'top'
+          !isTypewriter && useFlexVerticalAlign && vAlign === 'top'
             ? '100%'
             : `${effFontPx * lh + twDescenderPadPx}px`,
-        marginTop:
-          useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom')
-            ? 'auto'
-            : 0,
-        marginBottom: useFlexVerticalAlign && vAlign === 'middle' ? 'auto' : 0,
+        marginTop: isTypewriter
+          ? `-${twTopTrimPx}px`
+          : useFlexVerticalAlign && (vAlign === 'middle' || vAlign === 'bottom')
+          ? 'auto'
+          : 0,
+        marginBottom: isTypewriter
+          ? 0
+          : useFlexVerticalAlign && vAlign === 'middle'
+          ? 'auto'
+          : 0,
         boxSizing: 'border-box',
         border: 'none',
         outline: 'none',
@@ -2308,7 +2421,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         paddingTop: isFormRichText ? `${formPadY}px` : 0,
         paddingBottom: isFormRichText
           ? `${formPadY}px`
-          : isTypewriter && vAlign === 'top'
+          : isTypewriter
           ? `${twDescenderPadPx}px`
           : 0,
         fontFamily: resolveCanvasFontFamily(annot.style.fontFamily),
@@ -2379,7 +2492,20 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         overflow: disableClipForBleed ? 'visible' : 'hidden',
       }}
     >
-      {placeholderText}
+      {isTypewriter ? (
+        <div style={{ display: 'flex', flexDirection: 'column', overflow: 'visible' }}>
+          <div
+            style={{
+              marginTop: `-${twTopTrimPx}px`,
+              paddingBottom: twDescenderPadPx > 0 ? `${twDescenderPadPx}px` : undefined,
+            }}
+          >
+            {placeholderText}
+          </div>
+        </div>
+      ) : (
+        placeholderText
+      )}
     </div>
   ) : null;
 
@@ -2424,7 +2550,23 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
         }}
       >
         {placeholderOverlay}
-        {editableEl}
+        {isTypewriter ? (
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              width: '100%',
+              flex: vAlign === 'top' ? '1 0 auto' : undefined,
+              marginTop: vAlign === 'middle' || vAlign === 'bottom' ? 'auto' : 0,
+              marginBottom: vAlign === 'middle' ? 'auto' : 0,
+              overflow: 'visible',
+            }}
+          >
+            {editableEl}
+          </div>
+        ) : (
+          editableEl
+        )}
       </div>
     );
   }
@@ -13587,7 +13729,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               const borderPt = getTypewriterBorderPt(item.style);
               const twMarginInsetPt = Math.max(0, borderPt) / 2;
               const baselineYPt =
-                candYPt + getTypewriterBaselineOffsetPt(fontSizePt, lineHeight) + spaceBefore;
+                candYPt + getTypewriterBaselineOffsetFromTopPt(item, moveFitScale);
 
               horizontalEdges.push({
                 posPt: baselineYPt,
@@ -23445,6 +23587,26 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const spaceAfterPx = (activeStyle.spaceAfter ?? 0) * scale;
         const padPx = getTypewriterPaddingPt(activeStyle) * scale;
         const hasNegPreviewPad = padPx < 0;
+        const previewMetricPt =
+          isSup || isSub
+            ? Math.max(2, (activeStyle.fontSize || 12) * 0.72)
+            : Math.max(4, activeStyle.fontSize || 12);
+        const previewTopTrimPx =
+          getTypewriterTopTrimPt(
+            previewMetricPt,
+            lh,
+            activeStyle.fontFamily,
+            activeStyle.fontWeight,
+            activeStyle.fontStyle
+          ) * scale;
+        const previewDescenderPadPx =
+          getTypewriterDescenderBufferPt(
+            previewMetricPt,
+            lh,
+            activeStyle.fontFamily,
+            activeStyle.fontWeight,
+            activeStyle.fontStyle
+          ) * scale;
         const hasCharScale = Boolean(activeStyle.charScaleX && activeStyle.charScaleX !== 100);
         const textLines = (typewriterPreview.placeholderText || '').split('\n');
 
@@ -23496,8 +23658,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             className="absolute pointer-events-none whitespace-pre box-border"
             style={{
               zIndex: BASE_TIER_Z.CANVAS.GHOST_PREVIEW,
-              display: hasNegPreviewPad ? 'flex' : undefined,
-              flexDirection: hasNegPreviewPad ? 'column' : undefined,
+              display: 'flex',
+              flexDirection: 'column',
               overflow: 'visible',
               left: `${typewriterPreview.boxLeftPt * scale}px`,
               top: `${typewriterPreview.boxTopPt * scale}px`,
@@ -23529,18 +23691,25 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               tabSize: 4,
             }}
           >
-            {hasNegPreviewPad ? (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'visible',
+                margin: hasNegPreviewPad ? `${padPx}px` : undefined,
+                paddingLeft: hasNegPreviewPad && indentPx > 0 ? `${indentPx}px` : undefined,
+              }}
+            >
               <div
                 style={{
-                  margin: `${padPx}px`,
-                  paddingLeft: indentPx > 0 ? `${indentPx}px` : undefined,
+                  marginTop: `-${previewTopTrimPx}px`,
+                  paddingBottom: previewDescenderPadPx > 0 ? `${previewDescenderPadPx}px` : undefined,
+                  overflow: 'visible',
                 }}
               >
                 {previewLineNodes}
               </div>
-            ) : (
-              previewLineNodes
-            )}
+            </div>
           </div>
         );
       })()}

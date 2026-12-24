@@ -74,7 +74,9 @@ import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
   getTypewriterBorderPt,
+  getTypewriterDescenderBufferPt,
   getTypewriterPaddingPt,
+  getTypewriterTopTrimPt,
   isTypewriterAutoShrinkEnabled,
 } from './typewriterLayout';
 import { getPdfDashArray } from './styleCapabilities';
@@ -2414,6 +2416,10 @@ export async function applyFlattenedAnnotationsToDoc(
           totalLineW: number;
           lineH: number;
           baselineOff: number;
+          lineMaxBasePt: number;
+          lineFontFam?: string;
+          lineFontWeight?: 'normal' | 'bold';
+          lineFontStyle?: 'normal' | 'italic';
         }
 
         const buildTypewriterLineSegs = (
@@ -2422,6 +2428,7 @@ export async function applyFlattenedAnnotationsToDoc(
           const segs: PreparedTabSubSeg[] = [];
           let relX = 0;
           let lineMaxMetricPt = effFontSize;
+          let lineMaxBasePt = fontSize;
           let lineFontFam = annot.style.fontFamily;
           let lineFontWeight = annot.style.fontWeight;
           let lineFontStyle = annot.style.fontStyle;
@@ -2433,7 +2440,8 @@ export async function applyFlattenedAnnotationsToDoc(
               segStyle.fontWeight,
               segStyle.fontStyle
             );
-            const segBaseSize = (segStyle.fontSize || 12) * fitScale;
+            const segBaseUnscaled = segStyle.fontSize || 12;
+            const segBaseSize = segBaseUnscaled * fitScale;
             const segSupOrSub =
               segStyle.textScript === 'superscript' || segStyle.textScript === 'subscript';
             const segSize = segSupOrSub ? Math.max(2, segBaseSize * 0.72) : segBaseSize;
@@ -2441,6 +2449,7 @@ export async function applyFlattenedAnnotationsToDoc(
             if (!safeTxt) continue;
             if (segSize > lineMaxMetricPt) {
               lineMaxMetricPt = segSize;
+              lineMaxBasePt = segSupOrSub ? Math.max(2, segBaseUnscaled * 0.72) : segBaseUnscaled;
               lineFontFam = segStyle.fontFamily;
               lineFontWeight = segStyle.fontWeight;
               lineFontStyle = segStyle.fontStyle;
@@ -2525,13 +2534,54 @@ export async function applyFlattenedAnnotationsToDoc(
               lineFontWeight,
               lineFontStyle
             ),
+            lineMaxBasePt,
+            lineFontFam,
+            lineFontWeight,
+            lineFontStyle,
           };
         };
 
         const preparedLines = runLines.map(buildTypewriterLineSegs);
+        const firstPrepLine = preparedLines[0];
+        const lastPrepLine = preparedLines[preparedLines.length - 1];
+        const topTrimPt = firstPrepLine
+          ? getTypewriterTopTrimPt(
+              firstPrepLine.lineMaxBasePt,
+              lhRatio,
+              firstPrepLine.lineFontFam,
+              firstPrepLine.lineFontWeight,
+              firstPrepLine.lineFontStyle
+            ) * fitScale
+          : getTypewriterTopTrimPt(
+              fontSize,
+              lhRatio,
+              annot.style.fontFamily,
+              annot.style.fontWeight,
+              annot.style.fontStyle
+            ) * fitScale;
+        const descenderPadPt = lastPrepLine
+          ? getTypewriterDescenderBufferPt(
+              lastPrepLine.lineMaxBasePt,
+              lhRatio,
+              lastPrepLine.lineFontFam,
+              lastPrepLine.lineFontWeight,
+              lastPrepLine.lineFontStyle
+            ) * fitScale
+          : getTypewriterDescenderBufferPt(
+              fontSize,
+              lhRatio,
+              annot.style.fontFamily,
+              annot.style.fontWeight,
+              annot.style.fontStyle
+            ) * fitScale;
         const totalLinesH = preparedLines.reduce((acc, l) => acc + l.lineH, 0);
-        const totalBlockH =
-          totalLinesH + preparedLines.length * (spaceBeforePt + spaceAfterPt);
+        const totalBlockH = Math.max(
+          0,
+          totalLinesH +
+            preparedLines.length * (spaceBeforePt + spaceAfterPt) +
+            descenderPadPt -
+            topTrimPt
+        );
         const maxLineW = preparedLines.reduce((acc, l) => Math.max(acc, l.totalLineW), 0);
 
         const drawnSpanH =
@@ -2586,7 +2636,7 @@ export async function applyFlattenedAnnotationsToDoc(
             : 0;
 
         let anyPageOverflow = false;
-        let cursorFromTop = padY + vShiftPt;
+        let cursorFromTop = padY + vShiftPt - topTrimPt;
 
         if (ccwDeg === 0) {
           for (const prepLine of preparedLines) {
