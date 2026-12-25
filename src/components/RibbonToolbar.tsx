@@ -164,6 +164,7 @@ import {
   LINE_CAP_OPTIONS,
   LINE_STYLE_OPTIONS,
   LINE_THICKNESS_OPTIONS,
+  PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
   QUICK_HIGHLIGHT_COLORS,
   QUICK_TEXT_COLORS,
   formatToolOrTypeLabel,
@@ -278,7 +279,8 @@ interface RibbonToolbarProps {
   presets: FormatPreset[];
   activePresetId: string | null;
   onSelectPreset: (presetId: string) => void;
-  onOpenPresetModal: (initialSection?: 'border' | 'fill' | 'text') => void;
+  onUpdateActivePreset?: (presetId: string) => void;
+  onOpenPresetModal: (initialSection?: 'border' | 'fill' | 'text', initialPresetId?: string) => void;
   onAlignSelected: (op: AlignOperation) => void;
   treatAlignAsIndividuals: boolean;
   onToggleTreatAsIndividuals: () => void;
@@ -1102,6 +1104,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   presets,
   activePresetId,
   onSelectPreset,
+  onUpdateActivePreset,
   onOpenPresetModal,
   onAlignSelected,
   treatAlignAsIndividuals,
@@ -1242,81 +1245,39 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [nudgeStepDraft, setNudgeStepDraft] = useState<string>(() => String(nudgeStepPt));
   const [nudgeInputFocused, setNudgeInputFocused] = useState(false);
   const nudgeSelectOnMouseUpRef = useRef(false);
-  const [presetStudioSpotlightRect, setPresetStudioSpotlightRect] = useState<{
-    left: number;
-    top: number;
-    width: number;
-    height: number;
+  const [presetContextMenu, setPresetContextMenu] = useState<{
+    presetId: string;
+    presetName: string;
+    x: number;
+    y: number;
   } | null>(null);
-
-  const triggerPresetStudioSpotlight = useCallback(() => {
-    const el = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
-    if (!el) return;
-    const r = el.getBoundingClientRect();
-    setPresetStudioSpotlightRect({
-      left: r.left,
-      top: r.top,
-      width: r.width,
-      height: r.height,
-    });
-  }, []);
+  const presetContextMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!presetStudioSpotlightRect) return;
-    const targetEl = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
-    if (!targetEl) {
-      setPresetStudioSpotlightRect(null);
-      return;
-    }
-
-    const updateRect = () => {
-      const el = document.querySelector<HTMLElement>('[data-preset-studio-button="true"]');
-      if (!el) {
-        setPresetStudioSpotlightRect(null);
-        return;
-      }
-      const r = el.getBoundingClientRect();
-      setPresetStudioSpotlightRect({
-        left: r.left,
-        top: r.top,
-        width: r.width,
-        height: r.height,
-      });
+    if (!presetContextMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (presetContextMenuRef.current?.contains(e.target as Node)) return;
+      setPresetContextMenu(null);
     };
-
-    const dismiss = () => {
-      setPresetStudioSpotlightRect(null);
-    };
-
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        dismiss();
+        e.preventDefault();
+        e.stopPropagation();
+        setPresetContextMenu(null);
       }
     };
-
-    let armed = false;
-    const rafId = window.requestAnimationFrame(() => {
-      armed = true;
-    });
-    const handleGlobalPointerDown = () => {
-      if (!armed) return;
-      dismiss();
-    };
-
-    targetEl.addEventListener('click', dismiss, { capture: true });
-    window.addEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
-    window.addEventListener('resize', updateRect);
-    window.addEventListener('scroll', updateRect, { capture: true });
-    window.addEventListener('keydown', handleKeyDown, { capture: true });
+    const dismiss = () => setPresetContextMenu(null);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('blur', dismiss);
     return () => {
-      window.cancelAnimationFrame(rafId);
-      targetEl.removeEventListener('click', dismiss, { capture: true });
-      window.removeEventListener('pointerdown', handleGlobalPointerDown, { capture: true });
-      window.removeEventListener('resize', updateRect);
-      window.removeEventListener('scroll', updateRect, { capture: true });
-      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+      window.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('blur', dismiss);
     };
-  }, [Boolean(presetStudioSpotlightRect)]);
+  }, [Boolean(presetContextMenu)]);
 
   const parseNudgeStepInput = useCallback((raw: string): number | null => {
     const trimmed = raw.trim();
@@ -6620,19 +6581,42 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   <div className="grid grid-rows-2 grid-flow-col gap-1 h-[62px] content-center">
                     {presets.map((preset) => {
                       const isActive = activePresetId === preset.id;
+                      const hasExtraOverrides =
+                        !preset.isLocked &&
+                        preset.saveMoreOptions &&
+                        preset.overrideKeys.some(
+                          (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+                        );
                       return (
                         <button
                           key={preset.id}
                           type="button"
                           disabled={colorPresetsDisabled}
                           onClick={() => onSelectPreset(preset.id)}
+                          onDoubleClick={(e) => {
+                            if (colorPresetsDisabled) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onOpenPresetModal(undefined, preset.id);
+                          }}
+                          onContextMenu={(e) => {
+                            if (colorPresetsDisabled) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setPresetContextMenu({
+                              presetId: preset.id,
+                              presetName: preset.name,
+                              x: e.clientX,
+                              y: e.clientY,
+                            });
+                          }}
                           title={`${preset.name}${
                             preset.isLocked
                               ? ' (Locked Default)'
-                              : preset.saveMoreOptions
+                              : hasExtraOverrides
                               ? ' (Includes saved tool options)'
                               : ''
-                          }`}
+                          } — Double-click or right-click to edit`}
                           className={`relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
                             isActive && !colorPresetsDisabled
                               ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/40'
@@ -6648,7 +6632,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               <Lock className="w-2 h-2" />
                             </span>
                           )}
-                          {!preset.isLocked && preset.saveMoreOptions && (
+                          {hasExtraOverrides && (
                             <span
                               title="Custom tool settings attached to this preset"
                               className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs"
@@ -6674,32 +6658,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <span className="text-[9px] font-medium leading-none">Colors</span>
                   </button>
 
-                  {/* Compact Preset Ribbon Sync Status Indicator */}
+                  {/* Explicit "Update Preset" Button — shown ONLY for unlocked presets with extra format overrides */}
                   {(() => {
+                    if (!activePresetId || colorPresetsDisabled) return null;
                     const activePreset = presets.find((p) => p.id === activePresetId) ?? null;
-                    if (!activePreset || colorPresetsDisabled) return null;
-                    const isRibbonSyncOn =
-                      !activePreset.isLocked &&
-                      Boolean(activePreset.saveMoreOptions && activePreset.allowMainTabSync);
-                    const badgeLabel = isRibbonSyncOn
-                      ? 'Ribbon Sync ON'
-                      : activePreset.isLocked
-                      ? 'Preset Locked'
-                      : 'Temp Ribbon Edits';
-                    const badgeTitle = isRibbonSyncOn
-                      ? 'Ribbon edits automatically save to this preset'
-                      : 'Ribbon tweaks are temporary and revert after placement';
+                    if (!activePreset || activePreset.isLocked || !activePreset.saveMoreOptions) {
+                      return null;
+                    }
+                    const hasExtraOverrides = activePreset.overrideKeys.some(
+                      (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+                    );
+                    if (!hasExtraOverrides) return null;
                     return (
-                      <span
-                        title={badgeTitle}
-                        className={`flex items-center justify-center text-center px-1.5 py-1 rounded border text-[9px] font-medium leading-tight w-[54px] h-[62px] select-none shrink-0 ${
-                          isRibbonSyncOn
-                            ? 'bg-blue-50/90 border-blue-200 text-blue-700'
-                            : 'bg-slate-100/90 border-slate-200 text-slate-500'
-                        }`}
+                      <button
+                        type="button"
+                        onClick={() => onUpdateActivePreset?.(activePreset.id)}
+                        title={`Save current colors and overridden format settings to "${activePreset.name}"`}
+                        className="flex flex-col items-center justify-center gap-0.5 px-1.5 min-w-[46px] h-[62px] rounded border border-blue-300 bg-blue-50/90 hover:bg-blue-100 hover:border-blue-400 text-blue-700 transition-colors shrink-0 text-center"
                       >
-                        {badgeLabel}
-                      </span>
+                        <Save className="w-3.5 h-3.5 shrink-0" />
+                        <span className="text-[9px] font-semibold leading-[1.1]">
+                          Update
+                          <br />
+                          Preset
+                        </span>
+                      </button>
                     );
                   })()}
                 </div>
@@ -8591,23 +8574,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 </div>
                               )}
                             </div>
-
-                            {/* Compact helper note for temporary color & Color Studio spotlight */}
-                            {!activeFillFormField && !colorPresetsDisabled && (
-                              <div className="pt-2 border-t border-slate-100 text-[10px] leading-snug text-slate-500">
-                                Temporary color (resets when switching tools). Save permanently in Color Studio —{' '}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setTextColorOpen(false);
-                                    triggerPresetStudioSpotlight();
-                                  }}
-                                  className="text-blue-600 hover:text-blue-700 font-semibold underline underline-offset-2 cursor-pointer"
-                                >
-                                  Show me where
-                                </button>
-                              </div>
-                            )}
                           </div>
                           )}
                         </OverlayPortal>
@@ -12800,69 +12766,41 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         }}
       </OverlayPortal>
 
-      {/* Persistent "Show me where" Spotlight & Callout for [data-preset-studio-button="true"] */}
-      {presetStudioSpotlightRect && (
-        <OverlayPortal id="preset-studio-spotlight">
-          {({ zIndex: spotZ }) => {
-            const pad = 4;
-            const ringLeft = presetStudioSpotlightRect.left - pad;
-            const ringTop = presetStudioSpotlightRect.top - pad;
-            const ringWidth = presetStudioSpotlightRect.width + pad * 2;
-            const ringHeight = presetStudioSpotlightRect.height + pad * 2;
-            const centerX =
-              presetStudioSpotlightRect.left + presetStudioSpotlightRect.width / 2;
-            const calloutWidth = 284;
-            const calloutLeft = Math.max(
-              8,
-              Math.min(
-                Math.round(centerX - calloutWidth / 2),
-                (typeof window !== 'undefined' ? window.innerWidth : 1280) - calloutWidth - 8
-              )
-            );
-            const arrowOffsetX = Math.max(
-              14,
-              Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
-            );
-            const calloutTop = ringTop + ringHeight + 8;
-
-            return (
-              <div
-                style={{ zIndex: Math.max(spotZ, OVERLAY_TIER_Z.TOAST) }}
-                className="fixed inset-0 pointer-events-none select-none"
+      {/* Compact Right-Click Context Menu for Ribbon Preset Tiles */}
+      <OverlayPortal id="ribbon-preset-context-menu" open={Boolean(presetContextMenu)}>
+        {({ zIndex: ctxZ }) => {
+          if (!presetContextMenu) return null;
+          const menuW = 152;
+          const menuH = 38;
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+          const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+          const left = Math.max(8, Math.min(presetContextMenu.x, vw - menuW - 8));
+          const top = Math.max(8, Math.min(presetContextMenu.y, vh - menuH - 8));
+          return (
+            <div
+              ref={presetContextMenuRef}
+              role="menu"
+              aria-label={`Preset actions for ${presetContextMenu.presetName}`}
+              style={{ left, top, zIndex: ctxZ }}
+              className="fixed min-w-[144px] py-1 bg-white border border-slate-200 rounded-md shadow-lg"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetId = presetContextMenu.presetId;
+                  setPresetContextMenu(null);
+                  onOpenPresetModal(undefined, targetId);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 transition-colors"
               >
-                {/* Pulsing Blue Spotlight Ring */}
-                <div
-                  style={{
-                    left: ringLeft,
-                    top: ringTop,
-                    width: ringWidth,
-                    height: ringHeight,
-                  }}
-                  className="fixed rounded-md ring-2 ring-blue-500 border-2 border-blue-600 shadow-[0_0_0_4px_rgba(37,99,235,0.28),0_0_18px_rgba(37,99,235,0.65)] animate-pulse"
-                />
-
-                {/* Floating Arrow Callout */}
-                <div
-                  style={{
-                    left: calloutLeft,
-                    top: calloutTop,
-                    width: calloutWidth,
-                  }}
-                  className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
-                >
-                  <span
-                    style={{ left: arrowOffsetX - 6 }}
-                    className="absolute -top-1.5 w-3 h-3 rotate-45 bg-blue-600 border-l border-t border-blue-400"
-                  />
-                  <span className="relative z-10">
-                    Click here to open Color Studio and save colors to a preset
-                  </span>
-                </div>
-              </div>
-            );
-          }}
-        </OverlayPortal>
-      )}
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Preset</span>
+              </button>
+            </div>
+          );
+        }}
+      </OverlayPortal>
     </div>
   );
 };

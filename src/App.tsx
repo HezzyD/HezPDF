@@ -221,7 +221,9 @@ import {
   DEFAULT_TOOL_PRESETS,
   INITIAL_TOOL_STYLES,
   LOCKED_TYPEWRITER_PRESET,
+  PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
   filterStylePatchForType,
+  generatePresetAutoName,
   getLockedPresetForTool,
   getPresetTargetBucketTool,
   formatToolOrTypeLabel,
@@ -635,6 +637,9 @@ export default function App() {
   );
   const [presetModalInitialSection, setPresetModalInitialSection] = useState<
     'border' | 'fill' | 'text' | undefined
+  >(undefined);
+  const [presetModalInitialPresetRequest, setPresetModalInitialPresetRequest] = useState<
+    { id: string; nonce: number } | undefined
   >(undefined);
 
   const capListModalTool = activeTabUi.capListModalTool;
@@ -14776,6 +14781,7 @@ export default function App() {
 
       if (preset.saveMoreOptions) {
         preset.overrideKeys.forEach((key) => {
+          if (PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(key)) return;
           const val = preset.overrideValues[key];
           if (val !== undefined) {
             (patch as Record<string, unknown>)[key] = val;
@@ -14868,6 +14874,7 @@ export default function App() {
       }
       if (preset.saveMoreOptions) {
         preset.overrideKeys.forEach((key) => {
+          if (PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(key)) return;
           const val = preset.overrideValues[key];
           if (val !== undefined) {
             (patch as Record<string, unknown>)[key] = val;
@@ -14962,6 +14969,100 @@ export default function App() {
       });
     },
     [presetScopeTool]
+  );
+
+  const handleUpdateActivePresetFromCurrent = useCallback(
+    (presetId: string) => {
+      if (!presetScopeTool) return;
+      if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
+      const bucket = getPresetTargetBucketTool(presetScopeTool);
+      const existing = activePresets.find((p) => p.id === presetId);
+      if (!existing || existing.isLocked || !existing.saveMoreOptions) return;
+
+      const cleanOverrideKeys = existing.overrideKeys.filter(
+        (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+      );
+      if (cleanOverrideKeys.length === 0) return;
+
+      const curStyle = selectedAnnotations[0]?.style || activeStyle;
+      const allowBorderForTool =
+        presetScopeTool !== 'area-highlight' && presetScopeTool !== 'highlight';
+      const isInkSelection =
+        selectedAnnotations.length > 0 && selectedAnnotations.every((a) => a.type === 'ink');
+      const allowFillForTool =
+        !isInkSelection &&
+        (presetScopeTool as string) !== 'ink' &&
+        presetScopeTool !== 'line' &&
+        presetScopeTool !== 'arrow' &&
+        presetScopeTool !== 'distance' &&
+        presetScopeTool !== 'checkmark' &&
+        presetScopeTool !== 'stamp';
+      const showTextColorForTool = isTextOrMarkColorCapable(presetScopeTool);
+      const isHighlightForTool =
+        presetScopeTool === 'highlight' || presetScopeTool === 'area-highlight';
+
+      const nextBorder = allowBorderForTool
+        ? curStyle.strokeColor || existing.borderColor
+        : existing.borderColor;
+      const nextBorderOp = allowBorderForTool
+        ? curStyle.borderOpacity ?? (nextBorder === 'transparent' ? 0 : 1)
+        : existing.borderOpacity;
+      const nextFill = allowFillForTool
+        ? curStyle.fillColor || existing.fillColor
+        : existing.fillColor;
+      const nextFillOp = allowFillForTool
+        ? curStyle.fillOpacity ?? (nextFill === 'transparent' ? 0 : 1)
+        : existing.fillOpacity;
+      const nextTextColor = showTextColorForTool
+        ? curStyle.textColor || existing.textColor || '#0F172A'
+        : existing.textColor;
+      const nextTextOp = showTextColorForTool
+        ? curStyle.textOpacity ?? existing.textOpacity ?? 1
+        : existing.textOpacity;
+      const nextHighlightTextOp = isHighlightForTool
+        ? curStyle.highlightTextOpacity ?? existing.highlightTextOpacity ?? 0
+        : existing.highlightTextOpacity;
+
+      const nextOverrideValues: Partial<AnnotationStyle> = {};
+      cleanOverrideKeys.forEach((key) => {
+        const val =
+          key === 'autoShrink'
+            ? curStyle.autoShrink ?? true
+            : curStyle[key] ?? DEFAULT_STYLE[key];
+        (nextOverrideValues as Record<string, unknown>)[key] = val;
+      });
+
+      const nextName = existing.isCustomName
+        ? existing.name
+        : generatePresetAutoName(
+            nextBorder,
+            nextFill,
+            nextFillOp,
+            showTextColorForTool ? nextTextColor : undefined
+          );
+
+      const patch: Partial<FormatPreset> = {
+        name: nextName,
+        borderColor: nextBorder,
+        fillColor: nextFill,
+        borderOpacity: nextBorderOp,
+        fillOpacity: nextFillOp,
+        ...(isHighlightForTool ? { highlightTextOpacity: nextHighlightTextOp } : {}),
+        ...(showTextColorForTool ? { textColor: nextTextColor, textOpacity: nextTextOp } : {}),
+        overrideKeys: cleanOverrideKeys,
+        overrideValues: nextOverrideValues,
+      };
+
+      setToolPresets((prevMap) => {
+        const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
+        return {
+          ...prevMap,
+          [bucket]: list.map((p) => (p.id === presetId && !p.isLocked ? { ...p, ...patch } : p)),
+        };
+      });
+      showToast(`Updated preset "${nextName}"`);
+    },
+    [presetScopeTool, activePresets, selectedAnnotations, activeStyle, showToast]
   );
 
   const handleAddPreset = useCallback(
@@ -20365,9 +20466,13 @@ export default function App() {
         presets={activePresets}
         activePresetId={displayedPresetId}
         onSelectPreset={handleSelectPreset}
-        onOpenPresetModal={(initialSection) => {
+        onUpdateActivePreset={handleUpdateActivePresetFromCurrent}
+        onOpenPresetModal={(initialSection, initialPresetId) => {
           if (isSignatureFormatContext) return;
           setPresetModalInitialSection(initialSection);
+          setPresetModalInitialPresetRequest(
+            initialPresetId ? { id: initialPresetId, nonce: Date.now() } : undefined
+          );
           setPresetModalOpen(true);
         }}
         onAlignSelected={handleAlignSelected}
@@ -22956,10 +23061,14 @@ export default function App() {
           key={`format-preset-${activeUiTabKey}`}
           presets={activePresets}
           activePresetId={displayedPresetId}
+          initialPresetRequest={presetModalInitialPresetRequest}
+          hasSelection={selectedAnnotations.length > 0}
           activeTool={presetScopeTool}
           initialSection={presetModalInitialSection}
           allowBorder={presetScopeTool !== 'area-highlight' && presetScopeTool !== 'highlight'}
           allowFill={
+            !(selectedAnnotations.length > 0 && selectedAnnotations.every((a) => a.type === 'ink')) &&
+            (presetScopeTool as string | null) !== 'ink' &&
             presetScopeTool !== 'line' &&
             presetScopeTool !== 'arrow' &&
             presetScopeTool !== 'distance' &&
@@ -22972,10 +23081,13 @@ export default function App() {
           onUpdatePreset={handleUpdatePreset}
           onAddPreset={handleAddPreset}
           onDeletePreset={handleDeletePreset}
-          onApplyColorsToCurrent={(patch) => handleUpdateStyle(patch, { fromPreset: true })}
+          onApplyColorsToCurrent={(patch) =>
+            handleUpdateStyle(patch, { fromPreset: true, presetId: displayedPresetId ?? undefined })
+          }
           onClose={() => {
             setPresetModalOpen(false);
             setPresetModalInitialSection(undefined);
+            setPresetModalInitialPresetRequest(undefined);
           }}
         />
       )}

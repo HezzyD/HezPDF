@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
@@ -32,6 +32,7 @@ import {
   LINE_CAP_OPTIONS,
   LINE_STYLE_OPTIONS,
   LINE_THICKNESS_OPTIONS,
+  PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getAvailableStyleDescriptorsForTool,
@@ -49,6 +50,8 @@ import { UiSnapTouchSeams } from './UiSnapSeamOverlay';
 interface FormatPresetModalProps {
   presets: FormatPreset[];
   activePresetId: string | null;
+  initialPresetRequest?: { id: string; nonce: number };
+  hasSelection?: boolean;
   activeTool: ToolId | null;
   initialSection?: 'border' | 'fill' | 'text';
   allowBorder?: boolean;
@@ -207,15 +210,35 @@ const NumericPresetOverrideInput: React.FC<{
   zeroLabel?: string;
   ariaLabel: string;
   title?: string;
+  disabled?: boolean;
   onChange: (nextVal: number) => void;
-}> = ({ value, min, max, unit, presets, zeroLabel, ariaLabel, title, onChange }) => {
+}> = ({
+  value,
+  min,
+  max,
+  unit,
+  presets,
+  zeroLabel,
+  ariaLabel,
+  title,
+  disabled = false,
+  onChange,
+}) => {
   const safeValue = Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min;
   const [draft, setDraft] = useState<string>(() => formatTrimmedNumber(safeValue));
   const [focused, setFocused] = useState(false);
   const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{
+    left: number;
+    top: number;
+    minWidth: number;
+    maxHeight: number;
+  } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const cancelBlurRef = useRef(false);
+  const dropdownPortalId = `numeric-override-dropdown-${useId()}`;
 
   useEffect(() => {
     if (!focused) {
@@ -224,17 +247,75 @@ const NumericPresetOverrideInput: React.FC<{
   }, [safeValue, focused]);
 
   useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+    }
+  }, [disabled, open]);
+
+  const updateMenuPos = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const estimatedHeight = Math.min(224, presets.length * 24 + 8);
+    const spaceBelow = window.innerHeight - rect.bottom - 8;
+    const spaceAbove = rect.top - 8;
+    const openUpward = spaceBelow < Math.min(estimatedHeight, 140) && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(
+      80,
+      Math.min(224, Math.floor(openUpward ? spaceAbove : spaceBelow))
+    );
+    const minWidth = Math.max(92, Math.round(rect.width));
+    const left = Math.max(8, Math.min(rect.right - minWidth, window.innerWidth - minWidth - 8));
+    const top = openUpward
+      ? Math.max(8, rect.top - Math.min(estimatedHeight, maxHeight) - 2)
+      : rect.bottom + 2;
+    setMenuPos({ left, top, minWidth, maxHeight });
+  }, [presets.length]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    updateMenuPos();
+  }, [open, updateMenuPos]);
+
+  useEffect(() => {
     if (!open) return;
     const onDocDown = (e: MouseEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (wrapRef.current?.contains(target) || dropdownRef.current?.contains(target)) {
+        return;
+      }
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
       }
     };
-    window.addEventListener('mousedown', onDocDown);
-    return () => window.removeEventListener('mousedown', onDocDown);
-  }, [open]);
+    const onScrollOrResize = (e: Event) => {
+      if (dropdownRef.current && e.target instanceof Node && dropdownRef.current.contains(e.target)) {
+        return;
+      }
+      updateMenuPos();
+    };
+    window.addEventListener('mousedown', onDocDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [open, updateMenuPos]);
 
   const commit = (raw: string) => {
+    if (disabled) return;
     const cleaned = raw.trim().replace(/\s*(?:pt|x)$/i, '').trim();
     const parsed = cleaned === '' ? NaN : Number(cleaned);
     if (Number.isFinite(parsed)) {
@@ -252,20 +333,27 @@ const NumericPresetOverrideInput: React.FC<{
     <div ref={wrapRef} className="relative inline-flex items-center">
       <div
         onMouseDown={(e) => {
+          if (disabled) return;
           const target = e.target as HTMLElement;
           if (target.closest('button') || target === inputRef.current) return;
           e.preventDefault();
           inputRef.current?.focus();
         }}
         title={title || `${ariaLabel} (click to type or choose a preset)`}
-        className="flex items-center justify-between h-[22px] w-[82px] gap-1 px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text"
+        className={`flex items-center justify-between h-[22px] w-[82px] gap-1 px-1.5 rounded border border-slate-300 bg-white ${
+          disabled
+            ? 'opacity-60 cursor-not-allowed'
+            : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+        }`}
       >
         <input
           ref={inputRef}
           type="text"
           inputMode="decimal"
+          disabled={disabled}
           value={focused ? draft : `${formatTrimmedNumber(safeValue)}${unit}`}
           onFocus={(e) => {
+            if (disabled) return;
             const inputEl = e.currentTarget;
             cancelBlurRef.current = false;
             setDraft(formatTrimmedNumber(safeValue));
@@ -303,52 +391,173 @@ const NumericPresetOverrideInput: React.FC<{
               (e.currentTarget as HTMLInputElement).blur();
             }
           }}
-          className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right text-[11px] font-mono tabular-nums leading-none text-slate-800"
+          className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right text-[11px] font-mono tabular-nums leading-none text-slate-800 disabled:cursor-not-allowed"
           aria-label={ariaLabel}
         />
         <button
           type="button"
+          disabled={disabled}
           onMouseDown={(e) => e.preventDefault()}
-          onClick={() => setOpen((v) => !v)}
-          className="p-0 bg-transparent border-0 text-slate-400 hover:text-slate-700 flex items-center shrink-0"
+          onClick={() => {
+            if (disabled) return;
+            setOpen((v) => !v);
+          }}
+          className="p-0 bg-transparent border-0 text-slate-400 hover:text-slate-700 flex items-center shrink-0 disabled:cursor-not-allowed"
           title={`${ariaLabel} presets`}
           aria-label={`${ariaLabel} presets`}
         >
           <ChevronDown className="w-3 h-3" />
         </button>
       </div>
-      {open && (
-        <div className="absolute right-0 top-full mt-0.5 z-50 min-w-[92px] max-h-56 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg py-0.5">
-          {presets.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                cancelBlurRef.current = true;
-                onChange(opt);
-                setDraft(formatTrimmedNumber(opt));
-                setOpen(false);
-                inputRef.current?.blur();
+      <OverlayPortal id={dropdownPortalId} open={open && Boolean(menuPos) && !disabled}>
+        {({ zIndex: dropdownZ }) =>
+          menuPos ? (
+            <div
+              ref={dropdownRef}
+              style={{
+                left: menuPos.left,
+                top: menuPos.top,
+                minWidth: menuPos.minWidth,
+                maxHeight: menuPos.maxHeight,
+                zIndex: dropdownZ,
               }}
-              className={`w-full px-2 py-1 text-left text-[11px] font-mono tabular-nums whitespace-nowrap hover:bg-blue-50 hover:text-blue-700 ${
-                Math.abs(safeValue - opt) < 0.0005
-                  ? 'bg-blue-50 text-blue-700 font-semibold'
-                  : 'text-slate-700'
-              }`}
+              className="fixed overflow-y-auto bg-white border border-slate-200 rounded-md shadow-lg py-0.5"
             >
-              {opt === 0 && zeroLabel ? zeroLabel : `${opt}${unit}`}
-            </button>
-          ))}
-        </div>
-      )}
+              {presets.map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    cancelBlurRef.current = true;
+                    onChange(opt);
+                    setDraft(formatTrimmedNumber(opt));
+                    setOpen(false);
+                    inputRef.current?.blur();
+                  }}
+                  className={`w-full px-2 py-1 text-left text-[11px] font-mono tabular-nums whitespace-nowrap hover:bg-blue-50 hover:text-blue-700 ${
+                    Math.abs(safeValue - opt) < 0.0005
+                      ? 'bg-blue-50 text-blue-700 font-semibold'
+                      : 'text-slate-700'
+                  }`}
+                >
+                  {opt === 0 && zeroLabel ? zeroLabel : `${opt}${unit}`}
+                </button>
+              ))}
+            </div>
+          ) : null
+        }
+      </OverlayPortal>
     </div>
+  );
+};
+
+const SpacingNumberInput: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  ariaLabel: string;
+  disabled?: boolean;
+  onChange: (nextVal: number) => void;
+}> = ({ value, min, max, step = 0.5, ariaLabel, disabled = false, onChange }) => {
+  const safeValue = Number.isFinite(value) ? clamp(value, min, max) : 0;
+  const [draft, setDraft] = useState<string>(() => formatTrimmedNumber(safeValue));
+  const [focused, setFocused] = useState(false);
+  const cancelBlurRef = useRef(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(formatTrimmedNumber(safeValue));
+    }
+  }, [safeValue, focused]);
+
+  const commit = (raw: string) => {
+    if (disabled) return;
+    const trimmed = raw.trim();
+    const parsed = trimmed === '' || trimmed === '-' || trimmed === '.' || trimmed === '-.' ? NaN : Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      const clamped = clamp(Math.round(parsed * 1000) / 1000, min, max);
+      const normalized = Object.is(clamped, -0) ? 0 : clamped;
+      onChange(normalized);
+      setDraft(formatTrimmedNumber(normalized));
+    } else {
+      setDraft(formatTrimmedNumber(safeValue));
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      disabled={disabled}
+      value={focused ? draft : formatTrimmedNumber(safeValue)}
+      onFocus={(e) => {
+        if (disabled) return;
+        cancelBlurRef.current = false;
+        setDraft(formatTrimmedNumber(safeValue));
+        setFocused(true);
+        const el = e.currentTarget;
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === el) el.select();
+        });
+      }}
+      onChange={(e) => {
+        if (disabled) return;
+        const raw = e.target.value;
+        if (!/^-?\d*\.?\d*$/.test(raw.trim())) return;
+        setDraft(raw);
+        const trimmed = raw.trim();
+        if (trimmed !== '' && trimmed !== '-' && trimmed !== '.' && trimmed !== '-.') {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+            onChange(Object.is(parsed, -0) ? 0 : parsed);
+          }
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        if (cancelBlurRef.current) {
+          cancelBlurRef.current = false;
+          setDraft(formatTrimmedNumber(safeValue));
+          return;
+        }
+        commit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (disabled) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelBlurRef.current = false;
+          commit(draft);
+          (e.currentTarget as HTMLInputElement).blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelBlurRef.current = true;
+          setDraft(formatTrimmedNumber(safeValue));
+          (e.currentTarget as HTMLInputElement).blur();
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const delta = e.key === 'ArrowUp' ? step : -step;
+          const next = clamp(Math.round((safeValue + delta) * 1000) / 1000, min, max);
+          const normalized = Object.is(next, -0) ? 0 : next;
+          onChange(normalized);
+          setDraft(formatTrimmedNumber(normalized));
+        }
+      }}
+      className="w-16 px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+    />
   );
 };
 
 export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   presets,
   activePresetId,
+  initialPresetRequest,
+  hasSelection = false,
   activeTool,
   initialSection,
   allowBorder = true,
@@ -369,11 +578,15 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     allowTextColor ?? Boolean(activeTool && isTextOrMarkColorCapable(activeTool));
   const isHighlightTool = activeTool === 'highlight' || activeTool === 'area-highlight';
 
-  const [editingPresetId, setEditingPresetId] = useState<string>(
-    activePresetId && presets.some((p) => p.id === activePresetId)
-      ? activePresetId
-      : presets[0]?.id || ''
-  );
+  const [editingPresetId, setEditingPresetId] = useState<string>(() => {
+    if (initialPresetRequest?.id && presets.some((p) => p.id === initialPresetRequest.id)) {
+      return initialPresetRequest.id;
+    }
+    if (activePresetId && presets.some((p) => p.id === activePresetId)) {
+      return activePresetId;
+    }
+    return presets[0]?.id || '';
+  });
   const [colorTab, setColorTab] = useState<'border' | 'fill' | 'text'>(() => {
     if (initialSection === 'border' && allowBorder) return 'border';
     if (initialSection === 'fill' && allowFill) return 'fill';
@@ -382,6 +595,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   });
   const [expandedOverrides, setExpandedOverrides] = useState<boolean>(false);
   const [advancedBlendingOpen, setAdvancedBlendingOpen] = useState<boolean>(false);
+  const isTopmostRef = useRef<boolean>(true);
 
   const {
     panelRef: modalPanelRef,
@@ -393,11 +607,46 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   } = useDraggableModalWindow({
     id: 'format-preset-modal',
     open: true,
-    defaultSize: { width: expandedOverrides ? 896 : 448, height: 540 },
-    minWidth: expandedOverrides ? 640 : 340,
+    defaultSize: { width: expandedOverrides && !isHighlightTool ? 896 : 448, height: 540 },
+    minWidth: expandedOverrides && !isHighlightTool ? 640 : 340,
     minHeight: 320,
     persistAnchor: false,
   });
+
+  useEffect(() => {
+    if (initialPresetRequest?.id && presets.some((p) => p.id === initialPresetRequest.id)) {
+      setEditingPresetId(initialPresetRequest.id);
+    }
+  }, [initialPresetRequest, presets]);
+
+  const prevActiveToolRef = useRef<ToolId | null>(activeTool);
+  const prevActivePresetIdRef = useRef<string | null>(activePresetId);
+  useEffect(() => {
+    const toolChanged = prevActiveToolRef.current !== activeTool;
+    const activePresetChanged = prevActivePresetIdRef.current !== activePresetId;
+    prevActiveToolRef.current = activeTool;
+    prevActivePresetIdRef.current = activePresetId;
+
+    if (toolChanged) {
+      const nextId =
+        activePresetId && presets.some((p) => p.id === activePresetId)
+          ? activePresetId
+          : presets[0]?.id || '';
+      setEditingPresetId(nextId);
+      return;
+    }
+    if (activePresetChanged && activePresetId && presets.some((p) => p.id === activePresetId)) {
+      setEditingPresetId(activePresetId);
+      return;
+    }
+    if (!presets.some((p) => p.id === editingPresetId)) {
+      const fallback =
+        activePresetId && presets.some((p) => p.id === activePresetId)
+          ? activePresetId
+          : presets[0]?.id || '';
+      if (fallback) setEditingPresetId(fallback);
+    }
+  }, [activeTool, activePresetId, presets, editingPresetId]);
 
   useEffect(() => {
     if (initialSection === 'border' && allowBorder) {
@@ -423,10 +672,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   const isLockedPreset = Boolean(selectedPreset?.isLocked);
 
   useEffect(() => {
-    if (isLockedPreset && expandedOverrides) {
+    if ((isLockedPreset || isHighlightTool) && expandedOverrides) {
       setExpandedOverrides(false);
     }
-  }, [isLockedPreset, expandedOverrides]);
+  }, [isLockedPreset, isHighlightTool, expandedOverrides]);
 
   const selectedPresetTextColor =
     selectedPreset?.textColor ||
@@ -500,13 +749,42 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     currentStyle.textColor,
   ]);
 
+  const cleanupEmptyOverridesIfNeeded = useCallback(() => {
+    if (!selectedPreset || selectedPreset.isLocked || !selectedPreset.saveMoreOptions) return;
+    const validNonColorKeys = selectedPreset.overrideKeys.filter(
+      (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+    );
+    if (validNonColorKeys.length === 0) {
+      onUpdatePreset(selectedPreset.id, {
+        saveMoreOptions: false,
+        overrideKeys: [],
+      });
+    }
+  }, [selectedPreset, onUpdatePreset]);
+
+  const handleCloseModal = useCallback(() => {
+    cleanupEmptyOverridesIfNeeded();
+    onClose();
+  }, [cleanupEmptyOverridesIfNeeded, onClose]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented) return;
+      if (!isTopmostRef.current) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+          activeEl.blur();
+          return;
+        }
+      }
+      handleCloseModal();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [handleCloseModal]);
 
   if (!selectedPreset) return null;
 
@@ -676,21 +954,43 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
     setEditingPresetId(newId);
   };
 
-  const toolDescriptors = getAvailableStyleDescriptorsForTool(activeTool);
+  const toolDescriptors = getAvailableStyleDescriptorsForTool(activeTool).filter(
+    (d) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(d.key)
+  );
+  const visibleDescriptorKeySet = new Set<StyleOverrideKey>(toolDescriptors.map((d) => d.key));
+  const checkedVisibleOverrideKeys = selectedPreset.overrideKeys.filter(
+    (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k) && visibleDescriptorKeySet.has(k)
+  );
+  const allVisibleOverridesChecked =
+    toolDescriptors.length > 0 && checkedVisibleOverrideKeys.length === toolDescriptors.length;
+
+  const getCurrentOverrideFallback = (key: StyleOverrideKey) =>
+    (key === 'autoShrink'
+      ? currentStyle.autoShrink ?? true
+      : currentStyle[key] ?? DEFAULT_STYLE[key]) as AnnotationStyle[typeof key];
 
   const toggleOverrideKey = (key: StyleOverrideKey) => {
-    const exists = selectedPreset.overrideKeys.includes(key);
+    if (isLockedPreset) return;
+    if (PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(key)) return;
+    const cleanExistingKeys = selectedPreset.overrideKeys.filter(
+      (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+    );
+    const exists = cleanExistingKeys.includes(key);
     const nextKeys = exists
-      ? selectedPreset.overrideKeys.filter((k) => k !== key)
-      : [...selectedPreset.overrideKeys, key];
+      ? cleanExistingKeys.filter((k) => k !== key)
+      : [...cleanExistingKeys, key];
     const nextValues = { ...selectedPreset.overrideValues };
     if (!exists && nextValues[key] === undefined) {
-      const fallback = (
-        key === 'autoShrink'
-          ? currentStyle.autoShrink ?? true
-          : currentStyle[key] ?? DEFAULT_STYLE[key]
-      ) as AnnotationStyle[typeof key];
-      (nextValues as Record<string, unknown>)[key] = fallback;
+      (nextValues as Record<string, unknown>)[key] = getCurrentOverrideFallback(key);
+    }
+    if (exists && nextKeys.length === 0) {
+      onUpdatePreset(selectedPreset.id, {
+        saveMoreOptions: false,
+        overrideKeys: [],
+        overrideValues: nextValues,
+      });
+      setExpandedOverrides(false);
+      return;
     }
     onUpdatePreset(selectedPreset.id, {
       overrideKeys: nextKeys,
@@ -702,9 +1002,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   };
 
   const setOverrideValue = <K extends StyleOverrideKey>(key: K, val: AnnotationStyle[K]) => {
-    const nextKeys = selectedPreset.overrideKeys.includes(key)
-      ? selectedPreset.overrideKeys
-      : [...selectedPreset.overrideKeys, key];
+    if (isLockedPreset) return;
+    if (PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(key)) return;
+    const cleanExistingKeys = selectedPreset.overrideKeys.filter(
+      (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k)
+    );
+    const nextKeys = cleanExistingKeys.includes(key)
+      ? cleanExistingKeys
+      : [...cleanExistingKeys, key];
     onUpdatePreset(selectedPreset.id, {
       overrideKeys: nextKeys,
       overrideValues: {
@@ -720,61 +1025,54 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   const renderOverrideControl = (key: StyleOverrideKey) => {
     const val = selectedPreset.overrideValues[key] ?? currentStyle[key] ?? DEFAULT_STYLE[key];
     switch (key) {
-      case 'strokeColor':
-      case 'fillColor':
-      case 'textColor':
       case 'textHighlightColor': {
-        const strVal = String(val || '#2563EB');
-        const allowNone = key === 'fillColor' || key === 'textHighlightColor';
+        const strVal = String(val || 'transparent');
         return (
           <div className="flex items-center gap-1.5">
             <input
               type="color"
+              disabled={isLockedPreset}
               value={strVal === 'transparent' ? '#FFFFFF' : strVal}
-              onChange={(e) => setOverrideValue(key, e.target.value.toUpperCase())}
-              className="w-6 h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+              onChange={(e) => setOverrideValue('textHighlightColor', e.target.value.toUpperCase())}
+              className="w-6 h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white disabled:opacity-60 disabled:cursor-not-allowed"
             />
-            {allowNone && (
-              <button
-                type="button"
-                onClick={() => setOverrideValue(key, 'transparent')}
-                className={`px-1.5 py-0.5 text-[10px] rounded border ${
-                  strVal === 'transparent'
-                    ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
-                    : 'bg-white border-slate-300 text-slate-600'
-                }`}
-              >
-                None
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={isLockedPreset}
+              onClick={() => setOverrideValue('textHighlightColor', 'transparent')}
+              className={`px-1.5 py-0.5 text-[10px] rounded border disabled:opacity-60 disabled:cursor-not-allowed ${
+                strVal === 'transparent'
+                  ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
+                  : 'bg-white border-slate-300 text-slate-600'
+              }`}
+            >
+              None
+            </button>
           </div>
         );
       }
-      case 'opacity':
-      case 'borderOpacity':
-      case 'fillOpacity':
-      case 'highlightTextOpacity':
-      case 'textOpacity': {
-        const defaultOp = key === 'highlightTextOpacity' ? 0 : 1;
+      case 'opacity': {
         return (
           <div className="flex items-center gap-1.5">
             <input
               type="range"
+              disabled={isLockedPreset}
               min={0}
               max={1}
               step={0.05}
-              value={Number(val ?? defaultOp)}
-              onChange={(e) => setOverrideValue(key, Number(e.target.value))}
+              value={Number(val ?? 1)}
+              onChange={(e) => setOverrideValue('opacity', Number(e.target.value))}
               className="w-20 accent-blue-600"
             />
             <InlineEditableNumber
-              value={Math.round(Number(val ?? defaultOp) * 100)}
+              value={Math.round(Number(val ?? 1) * 100)}
               min={0}
               max={100}
               decimals={0}
               suffix="%"
-              ariaLabel={`${key} (%)`}
-              onChange={(pct) => setOverrideValue(key, Math.round(pct) / 100)}
+              disabled={isLockedPreset}
+              ariaLabel="Opacity (%)"
+              onChange={(pct) => setOverrideValue('opacity', Math.round(pct) / 100)}
               className="text-[11px] font-mono tabular-nums w-9 text-right"
             />
           </div>
@@ -791,6 +1089,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             presets={isFormTool ? [0, ...LINE_THICKNESS_OPTIONS] : LINE_THICKNESS_OPTIONS}
             zeroLabel={isFormTool ? '0pt (None)' : undefined}
             ariaLabel="Line Thickness (pt)"
+            disabled={isLockedPreset}
             onChange={(nextVal) => setOverrideValue('strokeWidth', nextVal)}
           />
         );
@@ -798,9 +1097,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'lineStyle':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as LineStyle) || 'solid'}
             onChange={(e) => setOverrideValue('lineStyle', e.target.value as LineStyle)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {LINE_STYLE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -819,6 +1119,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             unit="pt"
             presets={PADDING_PT_PRESET_OPTIONS}
             ariaLabel="Box Padding (pt)"
+            disabled={isLockedPreset}
             onChange={(nextVal) => setOverrideValue('paddingPt', nextVal)}
           />
         );
@@ -826,9 +1127,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'formBorderStyle':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as FormBorderStyle) || 'solid'}
             onChange={(e) => setOverrideValue('formBorderStyle', e.target.value as FormBorderStyle)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="solid">Solid</option>
             <option value="dashed">Dashed</option>
@@ -841,9 +1143,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'lineEndCap':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as LineCapStyle) || 'none'}
             onChange={(e) => setOverrideValue(key, e.target.value as LineCapStyle)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {LINE_CAP_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -856,9 +1159,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'lineEndCapAlign':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as LineCapAlign) || 'center'}
             onChange={(e) => setOverrideValue(key, e.target.value as LineCapAlign)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="center">Center</option>
             <option value="edge">Right Edge</option>
@@ -867,9 +1171,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'fontFamily':
         return (
           <select
+            disabled={isLockedPreset}
             value={normalizeToStandardPdfFontFamily(String(val || ''))}
             onChange={(e) => setOverrideValue('fontFamily', e.target.value)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded max-w-[130px]"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded max-w-[130px] disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {FONT_FAMILY_OPTIONS.map((f) => (
               <option key={f.label} value={f.value}>
@@ -888,6 +1193,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             unit="pt"
             presets={FONT_SIZE_OPTIONS}
             ariaLabel="Font Size (pt)"
+            disabled={isLockedPreset}
             onChange={(nextVal) => setOverrideValue('fontSize', nextVal)}
           />
         );
@@ -896,8 +1202,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <button
             type="button"
+            disabled={isLockedPreset}
             onClick={() => setOverrideValue('fontWeight', val === 'bold' ? 'normal' : 'bold')}
-            className={`px-2 py-0.5 text-[11px] rounded border font-bold ${
+            className={`px-2 py-0.5 text-[11px] rounded border font-bold disabled:opacity-60 disabled:cursor-not-allowed ${
               val === 'bold'
                 ? 'bg-blue-50 border-blue-500 text-blue-700'
                 : 'bg-white border-slate-300 text-slate-600'
@@ -910,8 +1217,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <button
             type="button"
+            disabled={isLockedPreset}
             onClick={() => setOverrideValue('fontStyle', val === 'italic' ? 'normal' : 'italic')}
-            className={`px-2 py-0.5 text-[11px] rounded border italic ${
+            className={`px-2 py-0.5 text-[11px] rounded border italic disabled:opacity-60 disabled:cursor-not-allowed ${
               val === 'italic'
                 ? 'bg-blue-50 border-blue-500 text-blue-700'
                 : 'bg-white border-slate-300 text-slate-600'
@@ -925,8 +1233,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <button
             type="button"
+            disabled={isLockedPreset}
             onClick={() => setOverrideValue(key, !val)}
-            className={`px-2 py-0.5 text-[11px] rounded border ${
+            className={`px-2 py-0.5 text-[11px] rounded border disabled:opacity-60 disabled:cursor-not-allowed ${
               val
                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                 : 'bg-white border-slate-300 text-slate-600'
@@ -938,9 +1247,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'textScript':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as TextScriptMode) || 'normal'}
             onChange={(e) => setOverrideValue('textScript', e.target.value as TextScriptMode)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="normal">Normal</option>
             <option value="superscript">Superscript</option>
@@ -951,12 +1261,13 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <input
             type="number"
+            disabled={isLockedPreset}
             min={50}
             max={200}
             step={5}
             value={Number(val ?? 100)}
             onChange={(e) => setOverrideValue('charScaleX', clamp(Number(e.target.value) || 100, 50, 200))}
-            className="w-16 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
+            className="w-16 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           />
         );
       case 'letterSpacing':
@@ -964,22 +1275,23 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'spaceBefore':
       case 'spaceAfter':
         return (
-          <input
-            type="number"
+          <SpacingNumberInput
+            value={Number(val ?? 0)}
             min={-2}
             max={36}
             step={0.5}
-            value={Number(val ?? 0)}
-            onChange={(e) => setOverrideValue(key, Number(e.target.value) || 0)}
-            className="w-16 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
+            ariaLabel={key}
+            disabled={isLockedPreset}
+            onChange={(nextVal) => setOverrideValue(key, nextVal)}
           />
         );
       case 'textAlign':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as TextAlignment) || 'left'}
             onChange={(e) => setOverrideValue('textAlign', e.target.value as TextAlignment)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="left">Left</option>
             <option value="center">Center</option>
@@ -990,9 +1302,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'verticalAlign':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as TextVerticalAlign) || 'top'}
             onChange={(e) => setOverrideValue('verticalAlign', e.target.value as TextVerticalAlign)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="top">Top</option>
             <option value="middle">Center</option>
@@ -1002,9 +1315,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
       case 'listType':
         return (
           <select
+            disabled={isLockedPreset}
             value={(val as TextListType) || 'none'}
             onChange={(e) => setOverrideValue('listType', e.target.value as TextListType)}
-            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded"
+            className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           >
             <option value="none">None</option>
             <option value="bullet">Bulleted</option>
@@ -1021,6 +1335,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             unit="x"
             presets={LINE_HEIGHT_PRESET_OPTIONS}
             ariaLabel="Line Spacing"
+            disabled={isLockedPreset}
             onChange={(nextVal) => setOverrideValue('lineHeight', nextVal)}
           />
         );
@@ -1029,12 +1344,13 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <input
             type="number"
+            disabled={isLockedPreset}
             min={0}
             max={6}
             step={1}
             value={Number(val ?? 0)}
             onChange={(e) => setOverrideValue('textIndentLevel', clamp(Number(e.target.value) || 0, 0, 6))}
-            className="w-14 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded"
+            className="w-14 px-1.5 py-0.5 text-[11px] font-mono bg-white border border-slate-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
           />
         );
       case 'autoShrink': {
@@ -1042,8 +1358,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <button
             type="button"
+            disabled={isLockedPreset}
             onClick={() => setOverrideValue('autoShrink', !isOn)}
-            className={`px-2 py-0.5 text-[11px] rounded border ${
+            className={`px-2 py-0.5 text-[11px] rounded border disabled:opacity-60 disabled:cursor-not-allowed ${
               isOn
                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                 : 'bg-white border-slate-300 text-slate-600'
@@ -1058,8 +1375,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         return (
           <button
             type="button"
+            disabled={isLockedPreset}
             onClick={() => setOverrideValue(key, !val)}
-            className={`px-2 py-0.5 text-[11px] rounded border ${
+            className={`px-2 py-0.5 text-[11px] rounded border disabled:opacity-60 disabled:cursor-not-allowed ${
               val
                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                 : 'bg-white border-slate-300 text-slate-600'
@@ -1074,14 +1392,18 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
   };
 
   const pureSatColor = `hsl(${hsl.h}, ${hsl.s}%, 50%)`;
+  const showOverridesDrawer = expandedOverrides && !isHighlightTool && !isLockedPreset;
 
   return (
     <OverlayPortal id="format-preset-modal">
-      {({ zIndex, bringToFront }) => (
+      {({ zIndex, bringToFront, isTopmost }) => {
+        isTopmostRef.current = isTopmost;
+        return (
         <div
           ref={modalPanelRef}
           role="dialog"
           aria-modal="false"
+          aria-label="Format Presets"
           data-overlay-floating="true"
           onPointerDownCapture={bringToFront}
           style={{ ...panelPositionStyle, zIndex }}
@@ -1090,7 +1412,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
         {/* Left / Primary Color & Presets Panel */}
         <div
           className={`flex flex-col min-h-0 ${
-            expandedOverrides ? 'w-[420px] max-w-[52%] border-r border-slate-200 shrink-0' : 'w-full flex-1'
+            showOverridesDrawer ? 'w-[420px] max-w-[52%] border-r border-slate-200 shrink-0' : 'w-full flex-1'
           }`}
         >
           <div
@@ -1103,10 +1425,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 {showTextColor ? 'Border, Fill & Text Color Studio' : 'Border, Fill & Preset Studio'}
               </h3>
             </div>
-            {!expandedOverrides && (
+            {!showOverridesDrawer && (
               <button
                 type="button"
-                onClick={onClose}
+                aria-label="Close"
+                onClick={handleCloseModal}
                 className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70"
               >
                 <X className="w-4 h-4" />
@@ -1133,11 +1456,18 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               <div className="flex flex-wrap gap-1.5">
                 {presets.map((p) => {
                   const isEditing = p.id === selectedPreset.id;
+                  const hasExtraOverrides =
+                    !p.isLocked &&
+                    p.saveMoreOptions &&
+                    p.overrideKeys.some((k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k));
                   return (
                     <div key={p.id} className="relative group">
                       <button
                         type="button"
                         onClick={() => {
+                          if (p.id !== selectedPreset.id) {
+                            cleanupEmptyOverridesIfNeeded();
+                          }
                           setEditingPresetId(p.id);
                           onSelectPreset(p.id);
                         }}
@@ -1157,7 +1487,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             <Lock className="w-2 h-2" />
                           </span>
                         ) : (
-                          p.saveMoreOptions && (
+                          hasExtraOverrides && (
                             <span
                               title="Has saved tool options"
                               className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs"
@@ -1389,13 +1719,15 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                   <button
                     key={hex}
                     type="button"
+                    disabled={isLockedPreset}
                     onClick={() => {
+                      if (isLockedPreset) return;
                       setHsl(hexToHsl(hex));
                       commitColor(hex);
                     }}
                     title={hex}
                     style={{ backgroundColor: hex }}
-                    className={`h-5 rounded border transition-transform hover:scale-105 ${
+                    className={`h-5 rounded border transition-transform hover:scale-105 disabled:cursor-not-allowed ${
                       activeColorValue.toUpperCase() === hex
                         ? 'ring-2 ring-blue-600 ring-offset-1 border-white'
                         : 'border-slate-300'
@@ -1420,9 +1752,11 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     <span>Hex</span>
                     <input
                       type="text"
+                      disabled={isLockedPreset}
                       value={hexDraft}
                       maxLength={7}
                       onChange={(e) => {
+                        if (isLockedPreset) return;
                         const raw = e.target.value;
                         setHexDraft(raw);
                         if (/^#[0-9a-fA-F]{6}$/.test(raw)) {
@@ -1430,7 +1764,15 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           commitColor(raw);
                         }
                       }}
-                      className="w-full px-2 py-1 text-xs font-mono uppercase bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                      onBlur={() => {
+                        const trimmed = hexDraft.trim();
+                        if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+                          setHexDraft(trimmed.toUpperCase());
+                        } else {
+                          setHexDraft(effectiveHex);
+                        }
+                      }}
+                      className="w-full px-2 py-1 text-xs font-mono uppercase bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500 disabled:cursor-not-allowed"
                     />
                   </label>
 
@@ -1442,10 +1784,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       <span>{channel}</span>
                       <input
                         type="number"
+                        disabled={isLockedPreset}
                         min={0}
                         max={255}
                         value={rgbDraft[channel]}
                         onChange={(e) => {
+                          if (isLockedPreset) return;
                           const nextRgb = { ...rgbDraft, [channel]: e.target.value };
                           setRgbDraft(nextRgb);
                           const r = parseInt(nextRgb.r, 10);
@@ -1457,7 +1801,16 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             commitColor(hex);
                           }
                         }}
-                        className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+                        onBlur={() => {
+                          const r = parseInt(rgbDraft.r, 10);
+                          const g = parseInt(rgbDraft.g, 10);
+                          const b = parseInt(rgbDraft.b, 10);
+                          if (![r, g, b].every((n) => !Number.isNaN(n) && n >= 0 && n <= 255)) {
+                            const t = hexToRgbTuple(effectiveHex);
+                            setRgbDraft({ r: String(t.r), g: String(t.g), b: String(t.b) });
+                          }
+                        }}
+                        className="w-full px-1.5 py-1 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:border-blue-500 disabled:cursor-not-allowed"
                       />
                     </label>
                   ))}
@@ -1466,8 +1819,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 {colorTab === 'border' && allowBorder && allowFill && (
                   <button
                     type="button"
+                    disabled={isLockedPreset}
                     onClick={() => commitColor('transparent')}
-                    className={`w-full py-1.5 text-xs font-medium rounded border transition-colors ${
+                    className={`w-full py-1.5 text-xs font-medium rounded border transition-colors disabled:cursor-not-allowed ${
                       isTransparent
                         ? 'bg-blue-50 border-blue-500 text-blue-700'
                         : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
@@ -1480,8 +1834,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 {colorTab === 'fill' && allowFill && !isHighlightTool && (
                   <button
                     type="button"
+                    disabled={isLockedPreset}
                     onClick={() => commitColor('transparent')}
-                    className={`w-full py-1.5 text-xs font-medium rounded border transition-colors ${
+                    className={`w-full py-1.5 text-xs font-medium rounded border transition-colors disabled:cursor-not-allowed ${
                       isTransparent
                         ? 'bg-blue-50 border-blue-500 text-blue-700'
                         : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
@@ -1492,13 +1847,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 )}
               </div>
 
-              {/* Opacity Sliders (Standard Tools) OR Collapsible Advanced Blending (Highlight Tools) */}
+              {/* Opacity Sliders (Standard Tools — scoped to active colorTab) OR Collapsible Advanced Blending (Highlight Tools) */}
               {isHighlightTool ? (
                 <div className="pt-2 border-t border-slate-200 space-y-2">
                   <button
                     type="button"
+                    disabled={isLockedPreset}
                     onClick={() => setAdvancedBlendingOpen((v) => !v)}
-                    className="w-full flex items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors"
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors disabled:cursor-not-allowed"
                   >
                     <span className="flex items-center gap-1.5">
                       {advancedBlendingOpen ? (
@@ -1524,7 +1880,9 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           </span>
                           <button
                             type="button"
+                            disabled={isLockedPreset}
                             onClick={() => {
+                              if (isLockedPreset) return;
                               const presetPatch: Partial<FormatPreset> = {
                                 fillOpacity: 1,
                                 highlightTextOpacity: 0,
@@ -1544,13 +1902,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                                 });
                               }
                             }}
-                            className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors"
+                            className="flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors disabled:cursor-not-allowed"
                           >
                             <RotateCcw className="w-2.5 h-2.5" />
                             <span>Reset (100% / 0%)</span>
                           </button>
                         </div>
                         <div
+                          data-pdf-paper="true"
                           className="relative h-10 rounded border border-slate-300 bg-white flex items-center justify-center overflow-hidden select-none"
                           style={{ isolation: 'isolate' }}
                         >
@@ -1590,8 +1949,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             max={100}
                             decimals={0}
                             suffix="%"
+                            disabled={isLockedPreset}
                             ariaLabel="Background Opacity (%)"
                             onChange={(pct) => {
+                              if (isLockedPreset) return;
                               const v = Math.round(pct) / 100;
                               const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
                               if (!selectedPreset.isCustomName) {
@@ -1611,12 +1972,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                         </div>
                         <input
                           type="range"
+                          disabled={isLockedPreset}
                           aria-label="Background Opacity"
                           min={0}
                           max={1}
                           step={0.05}
                           value={selectedPresetFillOpacity}
                           onChange={(e) => {
+                            if (isLockedPreset) return;
                             const v = Number(e.target.value);
                             const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
                             if (!selectedPreset.isCustomName) {
@@ -1631,7 +1994,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                               onApplyColorsToCurrent({ fillOpacity: v });
                             }
                           }}
-                          className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                          className="w-full accent-blue-600 h-1.5 cursor-pointer disabled:cursor-not-allowed"
                         />
                         <p className="text-[10px] text-slate-500 leading-snug">
                           Colors paper behind text while keeping black ink sharp.
@@ -1648,8 +2011,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             max={100}
                             decimals={0}
                             suffix="%"
+                            disabled={isLockedPreset}
                             ariaLabel="Text Overlay Opacity (%)"
                             onChange={(pct) => {
+                              if (isLockedPreset) return;
                               const v = Math.round(pct) / 100;
                               onUpdatePreset(selectedPreset.id, { highlightTextOpacity: v });
                               if (selectedPreset.id === activePresetId) {
@@ -1661,19 +2026,21 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                         </div>
                         <input
                           type="range"
+                          disabled={isLockedPreset}
                           aria-label="Text Overlay Opacity"
                           min={0}
                           max={1}
                           step={0.05}
                           value={selectedPresetHighlightTextOpacity}
                           onChange={(e) => {
+                            if (isLockedPreset) return;
                             const v = Number(e.target.value);
                             onUpdatePreset(selectedPreset.id, { highlightTextOpacity: v });
                             if (selectedPreset.id === activePresetId) {
                               onApplyColorsToCurrent({ highlightTextOpacity: v });
                             }
                           }}
-                          className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                          className="w-full accent-blue-600 h-1.5 cursor-pointer disabled:cursor-not-allowed"
                         />
                         <p className="text-[10px] text-slate-500 leading-snug">
                           Applies a translucent wash on top of text (0% = behind text only; increase to cover/tint text).
@@ -1684,7 +2051,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                 </div>
               ) : (
                 <div className="pt-2 border-t border-slate-200 space-y-2">
-                  {allowBorder && (
+                  {colorTab === 'border' && allowBorder && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>Border Opacity</span>
@@ -1694,8 +2061,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           max={100}
                           decimals={0}
                           suffix="%"
+                          disabled={isLockedPreset}
                           ariaLabel="Border Opacity (%)"
                           onChange={(pct) => {
+                            if (isLockedPreset) return;
                             const v = Math.round(pct) / 100;
                             onUpdatePreset(selectedPreset.id, { borderOpacity: v });
                             if (selectedPreset.id === activePresetId) {
@@ -1707,24 +2076,26 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       </div>
                       <input
                         type="range"
+                        disabled={isLockedPreset}
                         aria-label="Border Opacity"
                         min={0}
                         max={1}
                         step={0.05}
                         value={selectedPreset.borderOpacity ?? currentStyle.borderOpacity ?? 1}
                         onChange={(e) => {
+                          if (isLockedPreset) return;
                           const v = Number(e.target.value);
                           onUpdatePreset(selectedPreset.id, { borderOpacity: v });
                           if (selectedPreset.id === activePresetId) {
                             onApplyColorsToCurrent({ borderOpacity: v });
                           }
                         }}
-                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer disabled:cursor-not-allowed"
                       />
                     </div>
                   )}
 
-                  {allowFill && (
+                  {colorTab === 'fill' && allowFill && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>Fill Opacity</span>
@@ -1734,8 +2105,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           max={100}
                           decimals={0}
                           suffix="%"
+                          disabled={isLockedPreset}
                           ariaLabel="Fill Opacity (%)"
                           onChange={(pct) => {
+                            if (isLockedPreset) return;
                             const v = Math.round(pct) / 100;
                             const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
                             if (!selectedPreset.isCustomName) {
@@ -1756,12 +2129,14 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       </div>
                       <input
                         type="range"
+                        disabled={isLockedPreset}
                         aria-label="Fill Opacity"
                         min={0}
                         max={1}
                         step={0.05}
                         value={selectedPreset.fillOpacity ?? currentStyle.fillOpacity ?? 1}
                         onChange={(e) => {
+                          if (isLockedPreset) return;
                           const v = Number(e.target.value);
                           const presetPatch: Partial<FormatPreset> = { fillOpacity: v };
                           if (!selectedPreset.isCustomName) {
@@ -1777,12 +2152,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                             onApplyColorsToCurrent({ fillOpacity: v });
                           }
                         }}
-                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer disabled:cursor-not-allowed"
                       />
                     </div>
                   )}
 
-                  {showTextColor && (
+                  {colorTab === 'text' && showTextColor && (
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-700">
                         <span>{isFormCheckOrRadioTool ? 'Mark Opacity' : 'Text Opacity'}</span>
@@ -1792,8 +2167,10 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           max={100}
                           decimals={0}
                           suffix="%"
+                          disabled={isLockedPreset}
                           ariaLabel={isFormCheckOrRadioTool ? 'Mark Opacity (%)' : 'Text Opacity (%)'}
                           onChange={(pct) => {
+                            if (isLockedPreset) return;
                             const v = Math.round(pct) / 100;
                             onUpdatePreset(selectedPreset.id, { textOpacity: v });
                             if (selectedPreset.id === activePresetId) {
@@ -1805,19 +2182,21 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                       </div>
                       <input
                         type="range"
+                        disabled={isLockedPreset}
                         aria-label={isFormCheckOrRadioTool ? 'Mark Opacity' : 'Text Opacity'}
                         min={0}
                         max={1}
                         step={0.05}
                         value={selectedPresetTextOpacity}
                         onChange={(e) => {
+                          if (isLockedPreset) return;
                           const v = Number(e.target.value);
                           onUpdatePreset(selectedPreset.id, { textOpacity: v });
                           if (selectedPreset.id === activePresetId) {
                             onApplyColorsToCurrent({ textOpacity: v });
                           }
                         }}
-                        className="w-full accent-blue-600 h-1.5 cursor-pointer"
+                        className="w-full accent-blue-600 h-1.5 cursor-pointer disabled:cursor-not-allowed"
                       />
                     </div>
                   )}
@@ -1825,83 +2204,99 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               )}
             </div>
 
-            {/* Preset Override Mechanics Checkbox + Configure Button */}
-            <div
-              className={`pt-2 border-t border-slate-200 space-y-2 ${
-                isLockedPreset ? 'opacity-45 pointer-events-none' : ''
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    disabled={isLockedPreset}
-                    checked={selectedPreset.saveMoreOptions}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      onUpdatePreset(selectedPreset.id, { saveMoreOptions: checked });
-                      if (checked && selectedPreset.id === activePresetId) {
-                        const patch: Partial<AnnotationStyle> = {};
-                        selectedPreset.overrideKeys.forEach((k) => {
-                          const val = selectedPreset.overrideValues[k];
-                          if (val !== undefined) {
-                            (patch as Record<string, unknown>)[k] = val;
-                          }
-                        });
-                        if (Object.keys(patch).length > 0) {
-                          onApplyColorsToCurrent(patch);
+            {/* Preset Override Mechanics Checkbox + Configure Button (hidden for Highlight tools) */}
+            {!isHighlightTool && toolDescriptors.length > 0 && (
+              <div
+                className={`pt-2 border-t border-slate-200 space-y-2 ${
+                  isLockedPreset ? 'opacity-45 pointer-events-none' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={isLockedPreset}
+                      checked={selectedPreset.saveMoreOptions}
+                      onChange={(e) => {
+                        if (isLockedPreset) return;
+                        const checked = e.target.checked;
+                        if (checked) {
+                          const allKeys = toolDescriptors.map((d) => d.key);
+                          const nextValues: Partial<AnnotationStyle> = {};
+                          allKeys.forEach((k) => {
+                            (nextValues as Record<string, unknown>)[k] = getCurrentOverrideFallback(k);
+                          });
+                          onUpdatePreset(selectedPreset.id, {
+                            saveMoreOptions: true,
+                            overrideKeys: allKeys,
+                            overrideValues: nextValues,
+                          });
+                          setExpandedOverrides(true);
+                        } else {
+                          onUpdatePreset(selectedPreset.id, { saveMoreOptions: false });
+                          setExpandedOverrides(false);
                         }
-                      }
-                      if (!checked) setExpandedOverrides(false);
-                    }}
-                    className="w-4 h-4 accent-blue-600 rounded"
-                  />
-                  <span>Save more options to this preset</span>
-                </label>
+                      }}
+                      className="w-4 h-4 accent-blue-600 rounded"
+                    />
+                    <span>Save more options to this preset</span>
+                  </label>
 
-                <button
-                  type="button"
-                  disabled={isLockedPreset || !selectedPreset.saveMoreOptions}
-                  onClick={() => setExpandedOverrides((v) => !v)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap ${
-                    isLockedPreset || !selectedPreset.saveMoreOptions
-                      ? 'opacity-40 cursor-not-allowed bg-slate-100 border-slate-200 text-slate-400'
-                      : expandedOverrides
-                      ? 'bg-blue-600 border-blue-600 text-white'
-                      : 'bg-blue-50 border-blue-300 text-blue-700 hover:bg-blue-100'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span>{expandedOverrides ? 'Hide Options' : 'Preset Options...'}</span>
-                </button>
+                  <button
+                    type="button"
+                    disabled={isLockedPreset || !selectedPreset.saveMoreOptions}
+                    onClick={() => {
+                      if (expandedOverrides) {
+                        cleanupEmptyOverridesIfNeeded();
+                        setExpandedOverrides(false);
+                      } else {
+                        setExpandedOverrides(true);
+                      }
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap ${
+                      isLockedPreset || !selectedPreset.saveMoreOptions
+                        ? 'opacity-40 cursor-not-allowed bg-slate-100 border-slate-200 text-slate-400'
+                        : expandedOverrides
+                        ? 'bg-slate-200/80 border-slate-300 text-slate-800 hover:bg-slate-200'
+                        : 'bg-slate-100 border-slate-300 text-slate-700 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>{expandedOverrides ? 'Hide Options' : 'Preset Options...'}</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-snug">
+                  When checked, this preset can override tool format settings.
+                </p>
               </div>
-              <p className="text-[11px] text-slate-500 leading-snug">
-                When checked, this preset displays a sliders badge and can override tool-specific format settings.
-              </p>
-            </div>
+            )}
           </div>
 
-          <div className="shrink-0 flex items-center justify-between px-4 py-2.5 border-t border-slate-200 bg-slate-50">
+          <div className="shrink-0 flex items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-200 bg-slate-50">
+            {selectedPreset.id !== activePresetId ? (
+              <button
+                type="button"
+                onClick={() => onSelectPreset(selectedPreset.id)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded transition-colors"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{hasSelection ? 'Apply to Selection' : 'Set as Active'}</span>
+              </button>
+            ) : (
+              <span />
+            )}
             <button
               type="button"
-              onClick={() => onSelectPreset(selectedPreset.id)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded"
+              onClick={handleCloseModal}
+              className="px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 border border-blue-600 rounded transition-colors"
             >
-              <Check className="w-3.5 h-3.5" />
-              <span>Apply Preset</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded"
-            >
-              Done
+              Close
             </button>
           </div>
         </div>
 
         {/* Right / Expanded Preset Override Submenu */}
-        {expandedOverrides && (
+        {showOverridesDrawer && (
           <div className="flex-1 flex flex-col bg-slate-50/40 min-w-0 min-h-0">
             <div
               onPointerDown={handleHeaderPointerDown}
@@ -1917,46 +2312,80 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={onClose}
+                aria-label="Close"
+                onClick={handleCloseModal}
                 className="p-1 text-slate-500 hover:text-slate-900 rounded hover:bg-slate-200/70"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Allow main format tab sync toggle */}
-            <div className="shrink-0 px-4 py-2.5 bg-blue-50/60 border-b border-blue-200/80 flex items-center justify-between gap-3">
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={selectedPreset.allowMainTabSync}
-                  onChange={(e) =>
-                    onUpdatePreset(selectedPreset.id, { allowMainTabSync: e.target.checked })
-                  }
-                  className="w-4 h-4 accent-blue-600 rounded"
-                />
-                <span>Allow ribbon to edit & save these settings</span>
-              </label>
+            {/* Check All / Uncheck All & Capture Current bar */}
+            <div className="shrink-0 px-4 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
               <button
                 type="button"
+                disabled={isLockedPreset}
                 onClick={() => {
+                  if (isLockedPreset) return;
+                  if (allVisibleOverridesChecked) {
+                    onUpdatePreset(selectedPreset.id, {
+                      overrideKeys: [],
+                    });
+                  } else {
+                    const allKeys = toolDescriptors.map((d) => d.key);
+                    const nextValues: Partial<AnnotationStyle> = {
+                      ...selectedPreset.overrideValues,
+                    };
+                    PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.forEach((k) => {
+                      delete nextValues[k];
+                    });
+                    allKeys.forEach((k) => {
+                      if (nextValues[k] === undefined) {
+                        (nextValues as Record<string, unknown>)[k] = getCurrentOverrideFallback(k);
+                      }
+                    });
+                    onUpdatePreset(selectedPreset.id, {
+                      overrideKeys: allKeys,
+                      overrideValues: nextValues,
+                    });
+                  }
+                }}
+                className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 rounded text-slate-700 hover:bg-slate-100 whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {allVisibleOverridesChecked ? 'Uncheck All' : 'Check All'}
+              </button>
+              <button
+                type="button"
+                disabled={isLockedPreset}
+                onClick={() => {
+                  if (isLockedPreset) return;
                   const keys = toolDescriptors.map((d) => d.key);
                   const captured: Partial<AnnotationStyle> = {};
                   keys.forEach((k) => {
-                    (captured as Record<string, unknown>)[k] = currentStyle[k] ?? DEFAULT_STYLE[k];
+                    (captured as Record<string, unknown>)[k] = getCurrentOverrideFallback(k);
+                  });
+                  const cleanExistingKeys = selectedPreset.overrideKeys.filter(
+                    (k) => !PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.has(k) && visibleDescriptorKeySet.has(k)
+                  );
+                  const nextValues: Partial<AnnotationStyle> = {
+                    ...selectedPreset.overrideValues,
+                    ...captured,
+                  };
+                  PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS.forEach((k) => {
+                    delete nextValues[k];
                   });
                   onUpdatePreset(selectedPreset.id, {
-                    overrideKeys: Array.from(new Set([...selectedPreset.overrideKeys, ...keys])),
-                    overrideValues: { ...selectedPreset.overrideValues, ...captured },
+                    overrideKeys: cleanExistingKeys.length > 0 ? cleanExistingKeys : keys,
+                    overrideValues: nextValues,
                   });
                 }}
-                className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 rounded text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                className="px-2 py-1 text-[11px] font-medium bg-white border border-slate-300 rounded text-slate-700 hover:bg-slate-100 whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Capture Current
               </button>
             </div>
 
-            {/* List of all settings available for the active tool */}
+            {/* List of all non-color settings available for the active tool */}
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5">
               {toolDescriptors.map((desc) => {
                 const isChecked = selectedPreset.overrideKeys.includes(desc.key);
@@ -1972,6 +2401,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                     <label className="flex items-center gap-2 text-xs cursor-pointer flex-1 min-w-0">
                       <input
                         type="checkbox"
+                        disabled={isLockedPreset}
                         checked={isChecked}
                         onChange={() => toggleOverrideKey(desc.key)}
                         className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
@@ -1991,7 +2421,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             <div className="shrink-0 px-4 py-2 border-t border-slate-200 bg-white text-[11px] text-slate-500 flex items-center justify-between">
               <span>Unchecked settings inherit from the ribbon.</span>
               <span className="font-mono tabular-nums text-slate-700">
-                {selectedPreset.overrideKeys.length} overridden
+                {checkedVisibleOverrideKeys.length} overridden
               </span>
             </div>
           </div>
@@ -2003,7 +2433,8 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
           label="Resize Color & Preset Studio"
         />
         </div>
-      )}
+        );
+      }}
     </OverlayPortal>
   );
 };
