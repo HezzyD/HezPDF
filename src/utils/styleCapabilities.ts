@@ -1319,6 +1319,16 @@ export const ALL_STYLE_DESCRIPTORS: StyleSettingDescriptor[] = [
   { key: 'autoGrowDown', label: 'Auto Grow Height', category: 'Paragraph' },
 ];
 
+export const PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS: ReadonlySet<StyleOverrideKey> = new Set<StyleOverrideKey>([
+  'strokeColor',
+  'fillColor',
+  'textColor',
+  'borderOpacity',
+  'fillOpacity',
+  'textOpacity',
+  'highlightTextOpacity',
+]);
+
 export function getAvailableStyleDescriptorsForTool(tool: ToolId | null): StyleSettingDescriptor[] {
   if (!tool) return ALL_STYLE_DESCRIPTORS;
   return ALL_STYLE_DESCRIPTORS.filter((d) => isStylePropertyValidForType(tool, d.key));

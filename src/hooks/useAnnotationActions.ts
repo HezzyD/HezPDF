@@ -57,9 +57,6 @@ import {
   doesAnnotationMatchPreset,
   filterStylePatchForType,
   formatToolOrTypeLabel,
-  generatePresetAutoName,
-  getLockedPresetForTool,
-  getPresetTargetBucketTool,
   getPresetsForTool,
   isFormFieldType,
   isTextCapableToolOrType,
@@ -273,7 +270,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     activeStyle,
     setToolStyles,
     persistToolStylesForMode,
-    setToolPresets,
     toolCapLinkSettings,
     toolSnapSettings,
     treatAlignAsIndividuals,
@@ -2009,7 +2005,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             const resolveUpdatedPresetId = (
               prevAnnot: PdfAnnotation,
               updatedStyle: AnnotationStyle,
-              appliedPatch: Partial<AnnotationStyle>
+              _appliedPatch: Partial<AnnotationStyle>
             ): string | undefined => {
               if (options?.fromPreset && options.presetId !== undefined) {
                 return options.presetId || undefined;
@@ -2022,54 +2018,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
               const matchedPreset = presetList.find((p) => p.id === prevAnnot.presetId);
               if (!matchedPreset) return undefined;
 
-              const activeSyncId = delegatesRef.current?.activePresetId ?? null;
-              const isSyncUpdatingThisPreset = Boolean(
-                !options?.fromPreset &&
-                  !options?.skipPresetSync &&
-                  !matchedPreset.isLocked &&
-                  matchedPreset.saveMoreOptions &&
-                  matchedPreset.allowMainTabSync &&
-                  activeSyncId === matchedPreset.id
-              );
-
-              let effectivePreset = matchedPreset;
-              if (isSyncUpdatingThisPreset) {
-                const nextOverrideValues = { ...matchedPreset.overrideValues };
-                let nextBorder = matchedPreset.borderColor;
-                let nextFill = matchedPreset.fillColor;
-                let nextBorderOp = matchedPreset.borderOpacity;
-                let nextFillOp = matchedPreset.fillOpacity;
-                let nextHlTextOp = matchedPreset.highlightTextOpacity;
-                let nextTextColor = matchedPreset.textColor;
-                let nextTextOp = matchedPreset.textOpacity;
-                (Object.keys(appliedPatch) as StyleOverrideKey[]).forEach((key) => {
-                  if (appliedPatch[key] !== undefined && matchedPreset.overrideKeys.includes(key)) {
-                    (nextOverrideValues as Record<string, unknown>)[key] = appliedPatch[key];
-                    if (key === 'strokeColor') nextBorder = String(appliedPatch[key]);
-                    if (key === 'fillColor') nextFill = String(appliedPatch[key]);
-                    if (key === 'borderOpacity') nextBorderOp = Number(appliedPatch[key]);
-                    if (key === 'fillOpacity') nextFillOp = Number(appliedPatch[key]);
-                    if (key === 'highlightTextOpacity') nextHlTextOp = Number(appliedPatch[key]);
-                    if (key === 'textColor') nextTextColor = String(appliedPatch[key]);
-                    if (key === 'textOpacity') nextTextOp = Number(appliedPatch[key]);
-                  }
-                });
-                effectivePreset = {
-                  ...matchedPreset,
-                  borderColor: nextBorder,
-                  fillColor: nextFill,
-                  borderOpacity: nextBorderOp,
-                  fillOpacity: nextFillOp,
-                  highlightTextOpacity: nextHlTextOp,
-                  textColor: nextTextColor,
-                  textOpacity: nextTextOp,
-                  overrideValues: nextOverrideValues,
-                };
-              }
-
               return doesAnnotationMatchPreset(
                 { type: prevAnnot.type, style: updatedStyle },
-                effectivePreset
+                matchedPreset
               )
                 ? prevAnnot.presetId
                 : undefined;
@@ -2333,89 +2284,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           }
         }
       }
-
-      // Preset Override Sync Rule:
-      // If active preset has saveMoreOptions && allowMainTabSync ON, sync matching overridden keys back to the tool's preset bucket.
-      // Locked Preset 1 is never mutated.
-      const activePresetId = delegatesRef.current?.activePresetId ?? null;
-      const presetScopeTool = delegatesRef.current?.presetScopeTool ?? null;
-      if (
-        !options?.fromPreset &&
-        !options?.skipPresetSync &&
-        activePresetId &&
-        presetScopeTool &&
-        activePresetId !== getLockedPresetForTool(presetScopeTool)?.id
-      ) {
-        const bucket = getPresetTargetBucketTool(presetScopeTool);
-        setToolPresets((prevMap) => {
-          const list = prevMap[bucket] || [];
-          const idx = list.findIndex((p) => p.id === activePresetId);
-          if (idx === -1) return prevMap;
-          const preset = list[idx];
-          if (preset.isLocked || !preset.saveMoreOptions || !preset.allowMainTabSync) {
-            return prevMap;
-          }
-
-          let changed = false;
-          const nextOverrideValues = { ...preset.overrideValues };
-          let nextBorder = preset.borderColor;
-          let nextFill = preset.fillColor;
-          let nextBorderOp = preset.borderOpacity;
-          let nextFillOp = preset.fillOpacity;
-          let nextHighlightTextOp = preset.highlightTextOpacity;
-          let nextTextColor = preset.textColor;
-          let nextTextOp = preset.textOpacity;
-
-          (Object.keys(patch) as StyleOverrideKey[]).forEach((key) => {
-            if (patch[key] !== undefined && preset.overrideKeys.includes(key)) {
-              (nextOverrideValues as Record<string, unknown>)[key] = patch[key];
-              if (key === 'strokeColor') nextBorder = String(patch[key]);
-              if (key === 'fillColor') nextFill = String(patch[key]);
-              if (key === 'borderOpacity') nextBorderOp = Number(patch[key]);
-              if (key === 'fillOpacity') nextFillOp = Number(patch[key]);
-              if (key === 'highlightTextOpacity') nextHighlightTextOp = Number(patch[key]);
-              if (key === 'textColor') nextTextColor = String(patch[key]);
-              if (key === 'textOpacity') nextTextOp = Number(patch[key]);
-              changed = true;
-            }
-          });
-
-          if (!changed) return prevMap;
-          const bucketIsText = isTextCapableToolOrType(bucket);
-          const bucketIsHighlight = bucket === 'highlight' || bucket === 'area-highlight';
-          let nextName = preset.name;
-          if (
-            !preset.isCustomName &&
-            (nextBorder !== preset.borderColor ||
-              nextFill !== preset.fillColor ||
-              nextFillOp !== preset.fillOpacity ||
-              (bucketIsText && nextTextColor !== preset.textColor))
-          ) {
-            nextName = generatePresetAutoName(
-              nextBorder,
-              nextFill,
-              nextFillOp,
-              bucketIsText ? nextTextColor : undefined
-            );
-          }
-          const copy = [...list];
-          copy[idx] = {
-            ...preset,
-            name: nextName,
-            borderColor: nextBorder,
-            fillColor: nextFill,
-            borderOpacity: nextBorderOp,
-            fillOpacity: nextFillOp,
-            ...(bucketIsHighlight || nextHighlightTextOp !== undefined
-              ? { highlightTextOpacity: nextHighlightTextOp }
-              : {}),
-            ...(bucketIsText || nextTextColor !== undefined ? { textColor: nextTextColor } : {}),
-            ...(bucketIsText || nextTextOp !== undefined ? { textOpacity: nextTextOp } : {}),
-            overrideValues: nextOverrideValues,
-          };
-          return { ...prevMap, [bucket]: copy };
-        });
-      }
     },
     [
       selectedAnnotationIds,
@@ -2429,7 +2297,6 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setAnnotations,
       setToolStyles,
       persistToolStylesForMode,
-      setToolPresets,
     ]
   );
 
