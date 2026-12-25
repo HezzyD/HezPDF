@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Clipboard,
@@ -35,6 +35,7 @@ import {
   Wand2,
   FormInput,
   PenTool,
+  Pencil,
   Stamp,
   Copy,
   Palette,
@@ -223,12 +224,17 @@ import {
 } from '../utils/textboxLayout';
 import { formatTrimmedNumber } from './InlineEditableNumber';
 import { ModeToolStack } from './ModeToolStack';
+import {
+  MainRibbonItemId,
+  MainRibbonItemSize,
+  MainRibbonLayoutPrefs,
+  MainRibbonMode,
+  createDefaultMainRibbonLayoutPrefs,
+  packMainRibbonEntries,
+  resolveMainRibbonEntries,
+} from '../utils/ribbonConfig';
 
-/**
- * Feature flag: keep the main ribbon's large Pages + Queue split button in code
- * (handlers, refs, and markup intact) while hiding it in favor of the ribbon tab row controls.
- */
-const SHOW_MAIN_RIBBON_PAGES_BUTTON = false;
+const DEFAULT_FALLBACK_RIBBON_PREFS: MainRibbonLayoutPrefs = createDefaultMainRibbonLayoutPrefs();
 
 export function isCreationToolId(tool: ToolId): boolean {
   return (
@@ -346,7 +352,10 @@ interface RibbonToolbarProps {
   richTextMixedKeys?: Array<keyof AnnotationStyle>;
   onRestoreRichTextFocus?: () => void;
   pagesPanelOpen?: boolean;
-  onTogglePagesPanel?: (anchorRect: { left: number; top: number }) => void;
+  onTogglePagesPanel?: (
+    anchorRect: { left: number; top: number },
+    triggerSource?: 'tabrow-pages-pill' | 'ribbon-pages-btn'
+  ) => void;
   pageQueueModeActive?: boolean;
   pageQueueCount?: number;
   onTogglePageQueueMode?: () => void;
@@ -429,6 +438,8 @@ interface RibbonToolbarProps {
   onHideRibbon?: () => void;
   canEnterReadingMode?: boolean;
   onEnterReadingMode?: () => void;
+  mainRibbonLayoutPrefs?: MainRibbonLayoutPrefs;
+  onOpenCustomizeRibbon?: (mode?: MainRibbonMode) => void;
 }
 
 interface LargeButtonProps {
@@ -499,6 +510,8 @@ interface SmallButtonProps {
   disabled?: boolean;
   title?: string;
   searchTarget?: string;
+  fullWidth?: boolean;
+  dataAttrs?: Record<string, string | undefined>;
   onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
@@ -515,6 +528,8 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   disabled,
   title,
   searchTarget,
+  fullWidth,
+  dataAttrs,
   onMouseDown,
   onClick,
   onDoubleClick,
@@ -522,12 +537,15 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   <button
     type="button"
     data-search-target={searchTarget}
+    {...dataAttrs}
     disabled={disabled}
     title={title || label}
     onMouseDown={onMouseDown}
     onClick={onClick}
     onDoubleClick={onDoubleClick}
-    className={`relative flex items-center gap-1.5 px-2 h-[21px] rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+    className={`relative flex items-center gap-1.5 px-2 h-[21px] ${
+      fullWidth ? 'w-full' : ''
+    } rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
       disabled
         ? 'opacity-40 cursor-not-allowed text-slate-400'
         : dangerGlow
@@ -553,6 +571,77 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
       <Lock
         className="w-2.5 h-2.5 text-amber-600 ml-0.5 shrink-0"
         aria-label="Locked sticky mode"
+      />
+    )}
+  </button>
+);
+
+interface IconRibbonButtonProps {
+  icon: React.ReactNode;
+  label: string;
+  active?: boolean;
+  locked?: boolean;
+  dangerGlow?: boolean;
+  indicatorDot?: boolean;
+  indicatorDotColorClass?: string;
+  disabled?: boolean;
+  title?: string;
+  searchTarget?: string;
+  dataAttrs?: Record<string, string | undefined>;
+  onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onDoubleClick?: () => void;
+}
+
+const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
+  icon,
+  label,
+  active,
+  locked,
+  dangerGlow,
+  indicatorDot,
+  indicatorDotColorClass = 'bg-blue-600',
+  disabled,
+  title,
+  searchTarget,
+  dataAttrs,
+  onMouseDown,
+  onClick,
+  onDoubleClick,
+}) => (
+  <button
+    type="button"
+    data-search-target={searchTarget}
+    {...dataAttrs}
+    disabled={disabled}
+    title={title || label}
+    aria-label={label}
+    onMouseDown={onMouseDown}
+    onClick={onClick}
+    onDoubleClick={onDoubleClick}
+    className={`relative flex items-center justify-center w-[21px] h-[21px] rounded transition-colors select-none shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+      disabled
+        ? 'opacity-40 cursor-not-allowed text-slate-400'
+        : dangerGlow
+        ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_10px_rgba(220,38,38,0.75)] ring-1 ring-red-400/70 hover:bg-red-700'
+        : locked
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+        : active
+        ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+    }`}
+  >
+    <span className="flex items-center justify-center w-3.5 h-3.5">{icon}</span>
+    {indicatorDot && (
+      <span
+        aria-hidden="true"
+        className={`absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full ${indicatorDotColorClass} ring-1 ring-white pointer-events-none`}
+      />
+    )}
+    {locked && (
+      <span
+        aria-hidden="true"
+        className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 ring-1 ring-white pointer-events-none"
       />
     )}
   </button>
@@ -1239,6 +1328,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onHideRibbon,
   canEnterReadingMode = false,
   onEnterReadingMode,
+  mainRibbonLayoutPrefs = DEFAULT_FALLBACK_RIBBON_PREFS,
+  onOpenCustomizeRibbon,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -1252,6 +1343,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     y: number;
   } | null>(null);
   const presetContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const [homeContextMenu, setHomeContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const homeContextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const activeHomeMode: MainRibbonMode = isBlueprintMode ? 'blueprint' : 'default';
+  const activeHomeEntries = useMemo(
+    () => resolveMainRibbonEntries(mainRibbonLayoutPrefs, activeHomeMode, { showTagInput }),
+    [mainRibbonLayoutPrefs, activeHomeMode, showTagInput]
+  );
+  const hasQuickTagInHome = useMemo(
+    () => activeHomeEntries.some((entry) => entry.type === 'item' && entry.id === 'quick-tag'),
+    [activeHomeEntries]
+  );
+  const hasPagesPanelInHome = useMemo(
+    () => activeHomeEntries.some((entry) => entry.type === 'item' && entry.id === 'pages-panel'),
+    [activeHomeEntries]
+  );
+  const hasPageQueueInHome = useMemo(
+    () =>
+      activeHomeEntries.some(
+        (entry) =>
+          entry.type === 'item' &&
+          (entry.id === 'page-queue' || (entry.id === 'pages-panel' && entry.size === 'large'))
+      ),
+    [activeHomeEntries]
+  );
 
   useEffect(() => {
     if (!presetContextMenu) return;
@@ -1278,6 +1394,32 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       window.removeEventListener('blur', dismiss);
     };
   }, [Boolean(presetContextMenu)]);
+
+  useEffect(() => {
+    if (!homeContextMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (homeContextMenuRef.current?.contains(e.target as Node)) return;
+      setHomeContextMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setHomeContextMenu(null);
+      }
+    };
+    const dismiss = () => setHomeContextMenu(null);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('blur', dismiss);
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('blur', dismiss);
+    };
+  }, [Boolean(homeContextMenu)]);
 
   const parseNudgeStepInput = useCallback((raw: string): number | null => {
     const trimmed = raw.trim();
@@ -1597,6 +1739,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     activeTool,
     selectedAnnotations.length,
     showTagInput,
+    activeHomeEntries,
     presets.length,
     updateRibbonScrollArrows,
   ]);
@@ -1668,10 +1811,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   }, [quickTagSettings.fontSize, quickTagOpen]);
 
   useEffect(() => {
-    if (!showTagInput) {
+    if (!hasQuickTagInHome) {
       setQuickTagOpen(false);
     }
-  }, [showTagInput]);
+  }, [hasQuickTagInHome]);
 
   useLayoutEffect(() => {
     const measure = () => {
@@ -2129,9 +2272,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     skipNextSigDropCloseRef.current = true;
     const raf = window.requestAnimationFrame(() => {
       skipNextSigDropCloseRef.current = false;
-      const btn = sigWrapRef.current?.querySelector('button');
-      if (btn) {
-        setSigDropPos(computeFixedPos(btn as HTMLElement, 268));
+      const btn = sigWrapRef.current?.querySelector('button') as HTMLElement | null;
+      const btnRect = btn?.getBoundingClientRect();
+      if (btn && btnRect && btnRect.width > 0 && btnRect.height > 0) {
+        setSigDropPos(computeFixedPos(btn, 268));
       } else {
         setSigDropPos({ top: 108, left: 160 });
       }
@@ -2149,9 +2293,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     skipNextStampDropCloseRef.current = true;
     const raf = window.requestAnimationFrame(() => {
       skipNextStampDropCloseRef.current = false;
-      const btn = stampWrapRef.current?.querySelector('button');
-      if (btn) {
-        setStampDropPos(computeFixedPos(btn as HTMLElement, 268));
+      const btn = stampWrapRef.current?.querySelector('button') as HTMLElement | null;
+      const btnRect = btn?.getBoundingClientRect();
+      if (btn && btnRect && btnRect.width > 0 && btnRect.height > 0) {
+        setStampDropPos(computeFixedPos(btn, 268));
       } else {
         setStampDropPos({ top: 108, left: 160 });
       }
@@ -2909,6 +3054,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     <div
       ref={typewriterSplitRef}
       data-search-target="ribbon-typewriter"
+      data-saved-text-anchor-container="true"
       className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
         isReadOnly
           ? 'opacity-40 border-transparent text-slate-400'
@@ -3013,10 +3159,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   );
 
   const renderSignaturesDropdown = (
-    mode: 'large' | 'stack-2' | 'stack-3' = 'large',
+    mode: 'large' | 'stack-2' | 'stack-3' | 'icon' = 'large',
     isFormatTab = false
   ) => {
-    const stacked = mode !== 'large';
+    const isIcon = mode === 'icon';
+    const stacked = mode === 'stack-2' || mode === 'stack-3';
     const compact = mode === 'stack-3';
     const toggleSigDropdown = (anchorEl: HTMLElement) => {
       if (!sigDropOpen) {
@@ -3025,133 +3172,86 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       }
       setSigDropOpen((v) => !v);
     };
+    const sigTitle = isReadOnly
+      ? 'Disabled in Read-Only mode'
+      : activeSignature
+      ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+      : 'Signatures — Choose or manage signatures';
     return (
-    <div
-      ref={sigWrapRef}
-      data-search-target="ribbon-signatures"
-      className={`relative shrink-0 ${
-        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
-      }`}
-    >
-      {isFormatTab && !stacked ? (
-        <div
-          className={`relative flex flex-col w-[66px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
-            lockedTool === 'signature'
-              ? 'bg-blue-50 text-blue-700 border-amber-400'
-              : activeTool === 'signature' || sigDropOpen || formatTool === 'signature'
-              ? 'bg-blue-50 text-blue-700 border-blue-300'
-              : 'border-transparent text-slate-700 hover:border-slate-200'
-          }`}
-        >
+      <div
+        ref={sigWrapRef}
+        data-search-target="ribbon-signatures"
+        className={`relative shrink-0 ${
+          isIcon
+            ? 'w-[21px] h-[21px] flex'
+            : compact
+            ? 'h-[21px] w-full flex'
+            : stacked
+            ? 'flex-1 min-h-0 flex'
+            : ''
+        }`}
+      >
+        {isIcon ? (
           <button
             type="button"
-            title={
-              activeTool === 'signature'
-                ? 'Signatures — Click to turn off and return to Hand'
-                : activeSignature
-                ? `Signatures (${activeSignature.label}) — Click to choose or edit`
-                : 'Signatures — Choose or manage signatures'
-            }
+            disabled={isReadOnly}
+            title={sigTitle}
+            aria-label="Signatures"
             onClick={(e) => {
-              if (activeTool === 'signature') {
-                setSigDropOpen(false);
-                onSelectTool('signature', e.detail >= 2);
-                return;
-              }
+              if (isReadOnly) return;
               toggleSigDropdown(e.currentTarget);
             }}
-            className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
-              activeTool === 'signature' || lockedTool === 'signature'
-                ? 'bg-blue-50 text-blue-700'
-                : 'hover:bg-slate-100 hover:text-slate-950'
+            className={`relative w-[21px] h-[21px] flex items-center justify-center rounded transition-colors select-none focus-visible:outline-2 focus-visible:outline-blue-600 ${
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed text-slate-400'
+                : lockedTool === 'signature'
+                ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+                : activeTool === 'signature' || sigDropOpen
+                ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
             }`}
           >
-            {lockedTool === 'signature' && (
+            <PenTool className="w-3.5 h-3.5" />
+            {!isReadOnly && lockedTool === 'signature' && (
               <span
-                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
-                title="Locked in multi-use sticky mode"
-              >
-                <Lock className="w-2.5 h-2.5" />
-              </span>
+                aria-hidden="true"
+                className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 ring-1 ring-white pointer-events-none"
+              />
             )}
-            <PenTool className="w-[17px] h-[17px]" />
-            <span className="tracking-[-0.01em]">Signatures</span>
           </button>
-          <button
-            type="button"
-            title="Choose or manage signatures"
-            onClick={(e) => toggleSigDropdown(e.currentTarget)}
-            className={`h-[18px] w-full flex items-center justify-center gap-0.5 px-1 border-t text-[9.5px] font-semibold leading-none transition-colors ${
-              sigDropOpen
-                ? 'bg-blue-600 text-white border-blue-600'
-                : 'border-slate-200/80 bg-white/70 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+        ) : isFormatTab && !stacked ? (
+          <div
+            className={`relative flex flex-col w-[66px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
+              lockedTool === 'signature'
+                ? 'bg-blue-50 text-blue-700 border-amber-400'
+                : activeTool === 'signature' || sigDropOpen || formatTool === 'signature'
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'border-transparent text-slate-700 hover:border-slate-200'
             }`}
           >
-            <span>List</span>
-            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-          </button>
-        </div>
-      ) : (
-        <button
-          type="button"
-          disabled={isReadOnly}
-          title={
-            isReadOnly
-              ? 'Disabled in Read-Only mode'
-              : activeSignature
-              ? `Signatures (${activeSignature.label}) — Click to choose or edit`
-              : 'Signatures — Choose or manage signatures'
-          }
-          onClick={(e) => {
-            if (isReadOnly) return;
-            toggleSigDropdown(e.currentTarget);
-          }}
-          className={
-            stacked
-              ? `relative ${
-                  compact ? 'h-[20px]' : 'flex-1 min-h-0'
-                } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-                  isReadOnly
-                    ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
-                    : lockedTool === 'signature'
-                    ? 'bg-blue-50 text-blue-700 border-amber-400'
-                    : activeTool === 'signature' || sigDropOpen
-                    ? 'bg-blue-50 text-blue-700 border-blue-300'
-                    : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-                }`
-              : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
-                  isReadOnly
-                    ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
-                    : lockedTool === 'signature'
-                    ? 'bg-blue-50 text-blue-700 border-amber-400'
-                    : activeTool === 'signature' ||
-                      sigDropOpen ||
-                      (activeTab === 'format' && formatTool === 'signature')
-                    ? 'bg-blue-50 text-blue-700 border-blue-300'
-                    : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-                }`
-          }
-        >
-          {stacked ? (
-            <>
-              <span className="flex items-center gap-1.5 min-w-0">
-                <PenTool className="w-3.5 h-3.5 shrink-0" />
-                <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
-              </span>
-              <span className="flex items-center gap-0.5 shrink-0">
-                {lockedTool === 'signature' && (
-                  <span
-                    className="text-amber-600 pointer-events-none"
-                    title="Locked in multi-use sticky mode"
-                  >
-                    <Lock className="w-2.5 h-2.5" />
-                  </span>
-                )}
-                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-              </span>
-            </>
-          ) : (
-            <>
+            <button
+              type="button"
+              title={
+                activeTool === 'signature'
+                  ? 'Signatures — Click to turn off and return to Hand'
+                  : activeSignature
+                  ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+                  : 'Signatures — Choose or manage signatures'
+              }
+              onClick={(e) => {
+                if (activeTool === 'signature') {
+                  setSigDropOpen(false);
+                  onSelectTool('signature', e.detail >= 2);
+                  return;
+                }
+                toggleSigDropdown(e.currentTarget);
+              }}
+              className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
+                activeTool === 'signature' || lockedTool === 'signature'
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'hover:bg-slate-100 hover:text-slate-950'
+              }`}
+            >
               {lockedTool === 'signature' && (
                 <span
                   className="absolute top-1 right-1 text-amber-600 pointer-events-none"
@@ -3160,115 +3260,128 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   <Lock className="w-2.5 h-2.5" />
                 </span>
               )}
-              <span className="flex items-center justify-center w-5 h-5">
-                <PenTool className="w-[17px] h-[17px]" />
-              </span>
-              <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
-                <span>Signatures</span>
-                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-              </span>
-            </>
-          )}
-        </button>
-      )}
-
-      <OverlayPortal id="ribbon-signature-dropdown" open={sigDropOpen}>
-        {({ zIndex, bringToFront }) => (
-          <div
-            ref={sigMenuRef}
-            onPointerDownCapture={bringToFront}
-            style={{ top: sigDropPos.top, left: sigDropPos.left, zIndex }}
-            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
-          >
-            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Signatures
-              </span>
-              {activeSignature && (
-                <span className="text-[10px] text-slate-400">
-                  {Math.round(activeSignature.defaultWidthPt || 150)}×
-                  {Math.round(activeSignature.defaultHeightPt || 54)}pt
-                </span>
-              )}
-            </div>
-
-            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
-              {visibleSignatures.length === 0 ? (
-                <div className="px-3 py-3 text-xs text-slate-400 text-center">
-                  No visible signatures. Click Edit below to add or show signatures.
-                </div>
-              ) : (
-                visibleSignatures.map((s) => {
-                  const isSelected = activeSignature?.id === s.id && activeTool === 'signature';
-                  const isCurrent = activeSignature?.id === s.id;
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      title={s.label}
-                      onClick={() => {
-                        onSelectSignature(s);
-                        setSigDropOpen(false);
-                      }}
-                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
-                        isSelected
-                          ? 'bg-blue-50 text-blue-700 font-semibold'
-                          : isCurrent
-                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
-                          : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
-                        {s.imageDataUrl ? (
-                          <img
-                            src={s.imageDataUrl}
-                            alt={s.label}
-                            className="max-w-full max-h-full object-contain pointer-events-none"
-                          />
-                        ) : (
-                          <PenTool className="w-4 h-4 text-slate-400" />
-                        )}
-                      </div>
-                      <div className="flex-1 min-w-0 text-left">
-                        <div className="truncate font-medium">{s.label}</div>
-                        <div className="text-[10px] text-slate-400 truncate">Signature</div>
-                      </div>
-                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-
-            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setSigDropOpen(false);
-                  onOpenSignaturesModal();
-                }}
-                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
-              >
-                <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                <span>Edit Signatures...</span>
-              </button>
-            </div>
+              <PenTool className="w-[17px] h-[17px]" />
+              <span className="tracking-[-0.01em]">Signatures</span>
+            </button>
+            <button
+              type="button"
+              title="Choose or manage signatures"
+              onClick={(e) => toggleSigDropdown(e.currentTarget)}
+              className={`h-[18px] w-full flex items-center justify-center gap-0.5 px-1 border-t text-[9.5px] font-semibold leading-none transition-colors ${
+                sigDropOpen
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'border-slate-200/80 bg-white/70 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span>List</span>
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </button>
           </div>
+        ) : (
+          <button
+            type="button"
+            disabled={isReadOnly}
+            title={sigTitle}
+            onClick={(e) => {
+              if (isReadOnly) return;
+              toggleSigDropdown(e.currentTarget);
+            }}
+            className={
+              stacked
+                ? `relative ${
+                    compact ? 'h-[21px]' : 'flex-1 min-h-0'
+                  } w-full flex items-center justify-between gap-1.5 px-2 min-w-[96px] rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+                    isReadOnly
+                      ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                      : lockedTool === 'signature'
+                      ? 'bg-blue-50 text-blue-700 border-amber-400'
+                      : activeTool === 'signature' || sigDropOpen
+                      ? 'bg-blue-50 text-blue-700 border-blue-300'
+                      : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                  }`
+                : `relative flex flex-col items-center justify-center gap-0.5 px-2 py-1 min-w-[66px] h-[64px] rounded-md text-[11px] font-medium leading-[1.12] transition-colors select-none shrink-0 border ${
+                    isReadOnly
+                      ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                      : lockedTool === 'signature'
+                      ? 'bg-blue-50 text-blue-700 border-amber-400'
+                      : activeTool === 'signature' ||
+                        sigDropOpen ||
+                        (activeTab === 'format' && formatTool === 'signature')
+                      ? 'bg-blue-50 text-blue-700 border-blue-300'
+                      : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+                  }`
+            }
+          >
+            {stacked ? (
+              <>
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <PenTool className="w-3.5 h-3.5 shrink-0" />
+                  <span className="tracking-[-0.01em] whitespace-nowrap">Signatures</span>
+                </span>
+                <span className="flex items-center gap-0.5 shrink-0">
+                  {lockedTool === 'signature' && (
+                    <span
+                      className="text-amber-600 pointer-events-none"
+                      title="Locked in multi-use sticky mode"
+                    >
+                      <Lock className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+                  <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                </span>
+              </>
+            ) : (
+              <>
+                {lockedTool === 'signature' && (
+                  <span
+                    className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                    title="Locked in multi-use sticky mode"
+                  >
+                    <Lock className="w-2.5 h-2.5" />
+                  </span>
+                )}
+                <span className="flex items-center justify-center w-5 h-5">
+                  <PenTool className="w-[17px] h-[17px]" />
+                </span>
+                <span className="flex items-center gap-0.5 tracking-[-0.01em] whitespace-nowrap">
+                  <span>Signatures</span>
+                  <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                </span>
+              </>
+            )}
+          </button>
         )}
-      </OverlayPortal>
-    </div>
+      </div>
     );
   };
 
+  const stampLockTooltip =
+    'Click to place once · Double-click to lock for repeated placement';
+  const isStampDropdownFormatTab = activeTab === 'format' && formatTool === 'stamp';
+  const handleToggleStampLockFromMenu = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    clearStampCloseTimer();
+    const isStampLocked = lockedTool === 'stamp';
+    if (onToggleStampLock) {
+      onToggleStampLock({ keepCurrentTab: isStampDropdownFormatTab });
+    } else if (isStampLocked) {
+      onSelectTool('stamp', false);
+    } else {
+      const targetStamp = activeStamp || visibleStamps[0] || null;
+      if (targetStamp) {
+        onSelectStamp(targetStamp, { lock: true, keepCurrentTab: isStampDropdownFormatTab });
+      }
+    }
+  };
+
   const renderStampsDropdown = (
-    mode: 'large' | 'stack-2' | 'stack-3' = 'large',
+    mode: 'large' | 'stack-2' | 'stack-3' | 'icon' = 'large',
     isFormatTab = false
   ) => {
-    const stacked = mode !== 'large';
+    const isIcon = mode === 'icon';
+    const stacked = mode === 'stack-2' || mode === 'stack-3';
     const compact = mode === 'stack-3';
     const isStampLocked = lockedTool === 'stamp';
-    const stampLockTooltip =
-      'Click to place once · Double-click to lock for repeated placement';
     const openOrToggleStampDropdown = (anchorEl: HTMLElement) => {
       clearStampCloseTimer();
       if (!stampDropOpen) {
@@ -3287,351 +3400,184 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         onOpenStampsModal();
       }
     };
-    const handleToggleLockClick = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      clearStampCloseTimer();
-      if (onToggleStampLock) {
-        onToggleStampLock({ keepCurrentTab: isFormatTab });
-      } else if (isStampLocked) {
-        onSelectTool('stamp', false);
-      } else {
-        const targetStamp = activeStamp || visibleStamps[0] || null;
-        if (targetStamp) {
-          onSelectStamp(targetStamp, { lock: true, keepCurrentTab: isFormatTab });
-        }
-      }
-    };
+    const stampTitle = isReadOnly
+      ? 'Disabled in Read-Only mode'
+      : activeStamp
+      ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+      : `Stamps — ${stampLockTooltip}`;
 
     return (
-    <div
-      ref={stampWrapRef}
-      data-search-target="ribbon-stamps"
-      className={`relative shrink-0 ${
-        compact ? 'h-[20px] flex' : stacked ? 'flex-1 min-h-0 flex' : ''
-      }`}
-    >
-      {stacked ? (
-        <button
-          type="button"
-          disabled={isReadOnly}
-          title={
-            isReadOnly
-              ? 'Disabled in Read-Only mode'
-              : activeStamp
-              ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
-              : `Stamps — ${stampLockTooltip}`
-          }
-          onClick={(e) => {
-            if (isReadOnly) return;
-            if (e.detail >= 2) return;
-            openOrToggleStampDropdown(e.currentTarget);
-          }}
-          onDoubleClick={() => {
-            if (isReadOnly) return;
-            handleDoubleClickStampButton();
-          }}
-          className={`relative ${
-            compact ? 'h-[20px]' : 'h-full'
-          } w-full flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
-            isReadOnly
-              ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
-              : isStampLocked
-              ? 'bg-blue-50 text-blue-700 border-amber-400'
-              : activeTool === 'stamp' || stampDropOpen
-              ? 'bg-blue-50 text-blue-700 border-blue-300'
-              : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-          }`}
-        >
-          <span className="flex items-center gap-1.5 min-w-0">
-            <Stamp className="w-3.5 h-3.5 shrink-0" />
-            <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
-          </span>
-          <span className="flex items-center gap-0.5 shrink-0">
-            {!isReadOnly && isStampLocked && (
-              <span
-                className="text-amber-600 pointer-events-none"
-                title="Locked in multi-use sticky mode"
-              >
-                <Lock className="w-2.5 h-2.5" />
-              </span>
-            )}
-            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-          </span>
-        </button>
-      ) : (
-        <div
-          className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
-            isStampLocked
-              ? 'bg-blue-50 text-blue-700 border-amber-400'
-              : activeTool === 'stamp' ||
-                stampDropOpen ||
-                (activeTab === 'format' && formatTool === 'stamp')
-              ? 'bg-blue-50 text-blue-700 border-blue-300'
-              : 'border-transparent text-slate-700 hover:border-slate-200'
-          }`}
-        >
+      <div
+        ref={stampWrapRef}
+        data-search-target="ribbon-stamps"
+        className={`relative shrink-0 ${
+          isIcon
+            ? 'w-[21px] h-[21px] flex'
+            : compact
+            ? 'h-[21px] w-full flex'
+            : stacked
+            ? 'flex-1 min-h-0 flex'
+            : ''
+        }`}
+      >
+        {isIcon ? (
           <button
             type="button"
-            title={
-              isFormatTab && activeTool === 'stamp'
-                ? 'Stamps — Click to turn off and return to Hand · Double-click to lock'
-                : activeStamp
-                ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
-                : `Stamps — ${stampLockTooltip}`
-            }
+            disabled={isReadOnly}
+            title={stampTitle}
+            aria-label="Stamps"
             onClick={(e) => {
+              if (isReadOnly) return;
               if (e.detail >= 2) return;
-              if (isFormatTab && activeTool === 'stamp') {
-                clearStampCloseTimer();
-                setStampDropOpen(false);
-                onSelectTool('stamp', false);
-                return;
-              }
               openOrToggleStampDropdown(e.currentTarget);
             }}
-            onDoubleClick={handleDoubleClickStampButton}
-            className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
-              activeTool === 'stamp' || isStampLocked
-                ? 'bg-blue-50 text-blue-700'
-                : 'hover:bg-slate-100 hover:text-slate-950'
+            onDoubleClick={() => {
+              if (isReadOnly) return;
+              handleDoubleClickStampButton();
+            }}
+            className={`relative w-[21px] h-[21px] flex items-center justify-center rounded transition-colors select-none focus-visible:outline-2 focus-visible:outline-blue-600 ${
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed text-slate-400'
+                : isStampLocked
+                ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+                : activeTool === 'stamp' || stampDropOpen
+                ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
             }`}
           >
-            {isStampLocked && (
+            <Stamp className="w-3.5 h-3.5" />
+            {!isReadOnly && isStampLocked && (
               <span
-                className="absolute top-1 right-1 text-amber-600 pointer-events-none"
-                title="Locked in multi-use sticky mode"
-              >
-                <Lock className="w-2.5 h-2.5" />
-              </span>
+                aria-hidden="true"
+                className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 ring-1 ring-white pointer-events-none"
+              />
             )}
-            <Stamp className="w-[17px] h-[17px]" />
-            <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
           </button>
-          <div className="h-[18px] w-full flex border-t border-slate-200/80">
+        ) : stacked ? (
+          <button
+            type="button"
+            disabled={isReadOnly}
+            title={stampTitle}
+            onClick={(e) => {
+              if (isReadOnly) return;
+              if (e.detail >= 2) return;
+              openOrToggleStampDropdown(e.currentTarget);
+            }}
+            onDoubleClick={() => {
+              if (isReadOnly) return;
+              handleDoubleClickStampButton();
+            }}
+            className={`relative ${
+              compact ? 'h-[21px]' : 'h-full'
+            } w-full flex-1 min-w-0 flex items-center justify-between gap-1 px-2 rounded text-[11px] font-medium leading-none transition-colors select-none border ${
+              isReadOnly
+                ? 'opacity-40 cursor-not-allowed border-transparent text-slate-400'
+                : isStampLocked
+                ? 'bg-blue-50 text-blue-700 border-amber-400'
+                : activeTool === 'stamp' || stampDropOpen
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+            }`}
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              <Stamp className="w-3.5 h-3.5 shrink-0" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+            </span>
+            <span className="flex items-center gap-0.5 shrink-0">
+              {!isReadOnly && isStampLocked && (
+                <span
+                  className="text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+            </span>
+          </button>
+        ) : (
+          <div
+            className={`relative flex flex-col w-[64px] h-[64px] rounded-md overflow-hidden select-none shrink-0 border transition-colors ${
+              isReadOnly
+                ? 'opacity-40 border-transparent text-slate-400'
+                : isStampLocked
+                ? 'bg-blue-50 text-blue-700 border-amber-400'
+                : activeTool === 'stamp' ||
+                  stampDropOpen ||
+                  (activeTab === 'format' && formatTool === 'stamp')
+                ? 'bg-blue-50 text-blue-700 border-blue-300'
+                : 'border-transparent text-slate-700 hover:border-slate-200'
+            }`}
+          >
             <button
               type="button"
-              title="Choose or manage stamps"
-              onClick={(e) => openOrToggleStampDropdown(e.currentTarget)}
-              className={`flex-1 min-w-0 w-full h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
-                stampDropOpen
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-white/75 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-            </button>
-          </div>
-        </div>
-      )}
-
-      <OverlayPortal id="ribbon-stamp-dropdown" open={stampDropOpen}>
-        {({ zIndex, bringToFront }) => (
-          <div
-            ref={stampMenuRef}
-            onPointerDownCapture={bringToFront}
-            style={{ top: stampDropPos.top, left: stampDropPos.left, zIndex }}
-            className="fixed w-72 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
-          >
-            <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  Stamps
-                </span>
-                {activeStamp && (
-                  <span className="text-[10px] text-slate-400 truncate">
-                    {Math.round(activeStamp.defaultWidthPt || 120)}×
-                    {Math.round(activeStamp.defaultHeightPt || 30)}pt
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                title={stampLockTooltip}
-                aria-pressed={isStampLocked}
-                onClick={handleToggleLockClick}
-                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
-                  isStampLocked
-                    ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
-                    : lockStampsByDefault
-                    ? 'bg-amber-50/50 text-amber-700 border-amber-200 hover:bg-amber-100/70'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300'
-                }`}
-              >
-                {isStampLocked ? (
-                  <Lock className="w-2.5 h-2.5" />
-                ) : (
-                  <Unlock className="w-2.5 h-2.5" />
-                )}
-                <span>{isStampLocked ? 'Locked' : 'Lock'}</span>
-              </button>
-            </div>
-
-            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
-              {visibleStamps.length === 0 ? (
-                <div className="px-3 py-3 text-xs text-slate-400 text-center">
-                  No visible stamps. Click Edit below to add or show stamps.
-                </div>
-              ) : (
-                visibleStamps.map((s) => {
-                  const isSelected = activeStamp?.id === s.id && activeTool === 'stamp';
-                  const isCurrent = activeStamp?.id === s.id;
-                  const isRowLocked = isSelected && isStampLocked;
-                  const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
-                  const symSubtitle = symDef?.equivLabel
-                    ? `Symbol · ${symDef.equivLabel}${symDef.charCode ? ` '${symDef.charCode}'` : ''}`
-                    : 'Symbol Stamp';
-                  const btnTitle = `${
-                    symDef
-                      ? `${s.label} — ${symDef.equivLabel || 'Vector Symbol'}${
-                          symDef.charCode ? ` (Key '${symDef.charCode}')` : ''
-                        }`
-                      : s.label
-                  } · ${stampLockTooltip}`;
-                  return (
-                    <div
-                      key={s.id}
-                      className={`w-full rounded flex items-center gap-1 pr-1 transition-colors ${
-                        isRowLocked
-                          ? 'bg-amber-50/70 text-blue-700 font-semibold ring-1 ring-inset ring-amber-300'
-                          : isSelected
-                          ? 'bg-blue-50 text-blue-700 font-semibold'
-                          : isCurrent
-                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
-                          : 'text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        title={btnTitle}
-                        onClick={(e) => {
-                          clearStampCloseTimer();
-                          if (e.detail >= 2) {
-                            onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
-                            setStampDropOpen(false);
-                            return;
-                          }
-                          onSelectStamp(s, { keepCurrentTab: isFormatTab });
-                          stampCloseTimerRef.current = window.setTimeout(() => {
-                            stampCloseTimerRef.current = null;
-                            setStampDropOpen(false);
-                          }, 220);
-                        }}
-                        onDoubleClick={(e) => {
-                          e.preventDefault();
-                          clearStampCloseTimer();
-                          onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
-                          setStampDropOpen(false);
-                        }}
-                        className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2.5 text-xs text-left"
-                      >
-                        <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
-                          {(() => {
-                            if (symDef) {
-                              return (
-                                <StampSymbolSvg
-                                  symbol={symDef}
-                                  color={s.textColor || s.color || '#0F172A'}
-                                  opacity={s.textOpacity ?? 1}
-                                  className="w-5 h-5 block"
-                                />
-                              );
-                            }
-                            if (s.imageDataUrl) {
-                              return (
-                                <img
-                                  src={s.imageDataUrl}
-                                  alt={s.label}
-                                  className="max-w-full max-h-full object-contain pointer-events-none"
-                                />
-                              );
-                            }
-                            const bCol = s.borderColor ?? s.color ?? '#DC2626';
-                            const fCol = s.fillColor ?? 'transparent';
-                            const tCol = s.textColor ?? s.color ?? '#DC2626';
-                            const borderRgba = stampColorToRgba(bCol, s.borderOpacity ?? 1, '#DC2626');
-                            const fillRgba = stampColorToRgba(fCol, s.fillOpacity ?? 1, 'transparent');
-                            const textRgba = stampColorToRgba(tCol, s.textOpacity ?? 1, '#DC2626');
-                            return (
-                              <span
-                                style={{
-                                  color: textRgba,
-                                  borderColor: borderRgba,
-                                  borderWidth: bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
-                                  backgroundColor: fillRgba,
-                                }}
-                                className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
-                              >
-                                {s.text || s.label}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                        <div className="flex-1 min-w-0 text-left">
-                          <div className="truncate font-medium">{s.label}</div>
-                          <div className="text-[10px] text-slate-400 truncate">
-                            {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
-                          </div>
-                        </div>
-                        {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-                      </button>
-                      <button
-                        type="button"
-                        title={
-                          isRowLocked
-                            ? 'Locked — Click to unlock'
-                            : stampLockTooltip
-                        }
-                        aria-label={
-                          isRowLocked
-                            ? `Unlock ${s.label}`
-                            : `Lock ${s.label} for repeated placement`
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          clearStampCloseTimer();
-                          if (isRowLocked) {
-                            onSelectStamp(s, { lock: false, keepCurrentTab: isFormatTab });
-                          } else {
-                            onSelectStamp(s, { lock: true, keepCurrentTab: isFormatTab });
-                          }
-                          setStampDropOpen(false);
-                        }}
-                        className={`p-1.5 rounded border transition-colors shrink-0 ${
-                          isRowLocked
-                            ? 'bg-amber-100 text-amber-700 border-amber-400 hover:bg-amber-200/80'
-                            : 'border-transparent text-slate-400 hover:text-amber-700 hover:bg-amber-50 hover:border-amber-300'
-                        }`}
-                      >
-                        {isRowLocked ? (
-                          <Lock className="w-3 h-3" />
-                        ) : (
-                          <Unlock className="w-3 h-3" />
-                        )}
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
-              <button
-                type="button"
-                onClick={() => {
+              disabled={isReadOnly}
+              title={
+                isReadOnly
+                  ? 'Disabled in Read-Only mode'
+                  : isFormatTab && activeTool === 'stamp'
+                  ? 'Stamps — Click to turn off and return to Hand · Double-click to lock'
+                  : activeStamp
+                  ? `Stamps (${activeStamp.label}) — ${stampLockTooltip}`
+                  : `Stamps — ${stampLockTooltip}`
+              }
+              onClick={(e) => {
+                if (isReadOnly) return;
+                if (e.detail >= 2) return;
+                if (isFormatTab && activeTool === 'stamp') {
                   clearStampCloseTimer();
                   setStampDropOpen(false);
-                  onOpenStampsModal();
+                  onSelectTool('stamp', false);
+                  return;
+                }
+                openOrToggleStampDropdown(e.currentTarget);
+              }}
+              onDoubleClick={() => {
+                if (isReadOnly) return;
+                handleDoubleClickStampButton();
+              }}
+              className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium leading-none transition-colors ${
+                isReadOnly
+                  ? 'cursor-not-allowed text-slate-400'
+                  : activeTool === 'stamp' || isStampLocked
+                  ? 'bg-blue-50 text-blue-700'
+                  : 'hover:bg-slate-100 hover:text-slate-950'
+              }`}
+            >
+              {!isReadOnly && isStampLocked && (
+                <span
+                  className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+                  title="Locked in multi-use sticky mode"
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                </span>
+              )}
+              <Stamp className="w-[17px] h-[17px]" />
+              <span className="tracking-[-0.01em] whitespace-nowrap">Stamps</span>
+            </button>
+            <div className="h-[18px] w-full flex border-t border-slate-200/80">
+              <button
+                type="button"
+                disabled={isReadOnly}
+                title={isReadOnly ? 'Disabled in Read-Only mode' : 'Choose or manage stamps'}
+                onClick={(e) => {
+                  if (isReadOnly) return;
+                  openOrToggleStampDropdown(e.currentTarget);
                 }}
-                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+                className={`flex-1 min-w-0 w-full h-full flex items-center justify-center gap-0.5 px-1 text-[9.5px] font-semibold leading-none transition-colors ${
+                  isReadOnly
+                    ? 'cursor-not-allowed bg-slate-50/70 text-slate-400'
+                    : stampDropOpen
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white/75 text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                }`}
               >
-                <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                <span>Edit Stamps...</span>
+                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
               </button>
             </div>
           </div>
         )}
-      </OverlayPortal>
-    </div>
+      </div>
     );
   };
 
@@ -3758,78 +3704,766 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     </div>
   );
 
-  const renderSignaturesStampsTagBlock = () =>
-    showTagInput ? (
-      <div className="flex flex-col justify-center gap-0.5 h-[64px] shrink-0">
-        {renderSignaturesDropdown('stack-3')}
-        {renderStampsDropdown('stack-3')}
-        <div
-          ref={quickTagWrapRef}
-          className="w-0 min-w-full flex items-center gap-0.5 h-[20px]"
-        >
-          <input
-            type="text"
-            value={quickTagText}
-            onChange={(e) => setQuickTagText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                const created = onCreateQuickTag?.(quickTagText);
-                if (created) {
-                  setQuickTagText('');
-                }
-              } else if (e.key === 'Escape') {
-                e.currentTarget.blur();
-              }
-            }}
-            disabled={numPages === 0 || isReadOnly}
-            placeholder="Tag..."
-            title={
-              isReadOnly
-                ? 'Disabled in Read-Only mode'
-                : 'Type short tag text and press Enter to place centered at top of current page'
+  const renderQuickTagMedium = () => (
+    <div
+      ref={quickTagWrapRef}
+      className="min-w-[108px] w-full flex items-center gap-0.5 h-[21px]"
+    >
+      <input
+        type="text"
+        value={quickTagText}
+        onChange={(e) => setQuickTagText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            const created = onCreateQuickTag?.(quickTagText);
+            if (created) {
+              setQuickTagText('');
             }
-            aria-label="Quick tag input"
-            className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:cursor-not-allowed disabled:bg-slate-100"
+          } else if (e.key === 'Escape') {
+            e.currentTarget.blur();
+          }
+        }}
+        disabled={numPages === 0 || isReadOnly}
+        placeholder="Tag..."
+        title={
+          isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Type short tag text and press Enter to place centered at top of current page'
+        }
+        aria-label="Quick tag input"
+        className="w-0 min-w-0 flex-1 h-full px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-400/50 disabled:opacity-45 disabled:cursor-not-allowed disabled:bg-slate-100"
+      />
+      <button
+        ref={quickTagBtnRef}
+        type="button"
+        data-search-target="ribbon-quick-tag-settings"
+        disabled={isReadOnly}
+        onClick={() => {
+          if (isReadOnly) return;
+          if (!quickTagOpen && quickTagBtnRef.current) {
+            setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
+          }
+          setQuickTagOpen((v) => !v);
+        }}
+        title={
+          isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Quick Tag Settings (top margin, font size, color, background)'
+        }
+        aria-label="Quick Tag settings"
+        aria-expanded={quickTagOpen}
+        className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
+          isReadOnly
+            ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
+            : quickTagOpen
+            ? 'bg-blue-50 text-blue-700 border-blue-300'
+            : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
+        }`}
+      >
+        <SlidersHorizontal className="w-3 h-3" />
+      </button>
+    </div>
+  );
+
+  const packedHomeColumns = useMemo(
+    () =>
+      packMainRibbonEntries(activeHomeEntries, {
+        showFixForm: showFixFormInHomeTab,
+      }),
+    [activeHomeEntries, showFixFormInHomeTab]
+  );
+
+  const openPagesPanelFromRibbonEl = (el: HTMLElement | null) => {
+    const rect = el?.getBoundingClientRect();
+    const panelWidth = 312;
+    const left = rect
+      ? Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8))
+      : 24;
+    const top = rect
+      ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64))
+      : 120;
+    onTogglePagesPanel?.({ left, top }, 'ribbon-pages-btn');
+  };
+
+  const renderHomeRibbonItem = (id: MainRibbonItemId, size: MainRibbonItemSize): React.ReactNode => {
+    const iconCls = size === 'large' ? 'w-[18px] h-[18px]' : 'w-3.5 h-3.5';
+
+    // Helper for standard tool / action buttons across large, medium, and icon sizes
+    const renderStandardButton = (cfg: {
+      icon: React.ReactNode;
+      label: string;
+      largeLabel?: string;
+      searchTarget?: string;
+      title: string;
+      disabled?: boolean;
+      active?: boolean;
+      locked?: boolean;
+      dangerGlow?: boolean;
+      indicatorDot?: boolean;
+      indicatorDotTitle?: string;
+      indicatorDotColorClass?: string;
+      dataAttrs?: Record<string, string | undefined>;
+      onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+      onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+      onDoubleClick?: () => void;
+    }) => {
+      if (size === 'large') {
+        return (
+          <LargeRibbonButton
+            icon={cfg.icon}
+            label={cfg.largeLabel || cfg.label}
+            searchTarget={cfg.searchTarget}
+            title={cfg.title}
+            disabled={cfg.disabled}
+            active={cfg.active}
+            locked={cfg.locked}
+            onClick={cfg.onClick}
+            onDoubleClick={cfg.onDoubleClick}
           />
+        );
+      }
+      if (size === 'icon') {
+        return (
+          <IconRibbonButton
+            icon={cfg.icon}
+            label={cfg.label}
+            searchTarget={cfg.searchTarget}
+            title={cfg.title}
+            disabled={cfg.disabled}
+            active={cfg.active}
+            locked={cfg.locked}
+            dangerGlow={cfg.dangerGlow}
+            indicatorDot={cfg.indicatorDot}
+            indicatorDotColorClass={cfg.indicatorDotColorClass}
+            dataAttrs={cfg.dataAttrs}
+            onMouseDown={cfg.onMouseDown}
+            onClick={cfg.onClick}
+            onDoubleClick={cfg.onDoubleClick}
+          />
+        );
+      }
+      return (
+        <SmallRibbonButton
+          icon={cfg.icon}
+          label={cfg.label}
+          searchTarget={cfg.searchTarget}
+          title={cfg.title}
+          disabled={cfg.disabled}
+          active={cfg.active}
+          locked={cfg.locked}
+          dangerGlow={cfg.dangerGlow}
+          indicatorDot={cfg.indicatorDot}
+          indicatorDotTitle={cfg.indicatorDotTitle}
+          fullWidth
+          dataAttrs={cfg.dataAttrs}
+          onMouseDown={cfg.onMouseDown}
+          onClick={cfg.onClick}
+          onDoubleClick={cfg.onDoubleClick}
+        />
+      );
+    };
+
+    switch (id) {
+      case 'typewriter': {
+        if (size === 'large') {
+          return renderSplitTypewriterButton(false);
+        }
+        return renderStandardButton({
+          icon: <Keyboard className={iconCls} />,
+          label: 'Typewriter',
+          searchTarget: 'ribbon-typewriter',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Typewriter — Click to place once, double-click to lock',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'typewriter',
+          locked: !isReadOnly && lockedTool === 'typewriter',
+          onClick: (e) => onSelectTool('typewriter', e.detail >= 2),
+          onDoubleClick: () => onLockTool('typewriter'),
+        });
+      }
+
+      case 'signature': {
+        if (size === 'large') return renderSignaturesDropdown('large', false);
+        if (size === 'icon') return renderSignaturesDropdown('icon', false);
+        return renderSignaturesDropdown('stack-3', false);
+      }
+
+      case 'stamp': {
+        if (size === 'large') return renderStampsDropdown('large', false);
+        if (size === 'icon') return renderStampsDropdown('icon', false);
+        return renderStampsDropdown('stack-3', false);
+      }
+
+      case 'quick-tag': {
+        return renderQuickTagMedium();
+      }
+
+      case 'highlight':
+        return renderStandardButton({
+          icon: <Highlighter className={iconCls} />,
+          label: 'Text Highlight',
+          largeLabel: 'Highlight',
+          searchTarget: 'ribbon-text-highlight',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Text Highlight — Highlight selected text, or drag over text (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'highlight',
+          locked: !isReadOnly && lockedTool === 'highlight',
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: (e) => onSelectTool('highlight', e.detail >= 2),
+          onDoubleClick: () => onLockTool('highlight'),
+        });
+
+      case 'area-highlight':
+        return renderStandardButton({
+          icon: <SquareDashed className={iconCls} />,
+          label: 'Area Highlight',
+          largeLabel: 'Area HL',
+          searchTarget: 'ribbon-area-highlight',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Area Highlight — Box selected text, or drag translucent box (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'area-highlight',
+          locked: !isReadOnly && lockedTool === 'area-highlight',
+          onMouseDown: (e) => e.preventDefault(),
+          onClick: (e) => onSelectTool('area-highlight', e.detail >= 2),
+          onDoubleClick: () => onLockTool('area-highlight'),
+        });
+
+      case 'search-highlight':
+        return renderStandardButton({
+          icon: <SearchCheck className={iconCls} />,
+          label: 'Search & Highlight',
+          largeLabel: 'Search HL',
+          searchTarget: 'ribbon-search-highlight',
+          title: 'Search text and highlight matches (Ctrl+F)',
+          active: searchBarOpen,
+          onClick: onToggleSearchBar,
+        });
+
+      case 'rect':
+        return renderStandardButton({
+          icon: <Square className={iconCls} />,
+          label: 'Rectangle',
+          searchTarget: 'ribbon-rect',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Rectangle (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'rect',
+          locked: !isReadOnly && lockedTool === 'rect',
+          onClick: (e) => onSelectTool('rect', e.detail >= 2),
+          onDoubleClick: () => onLockTool('rect'),
+        });
+
+      case 'arrow':
+        return renderStandardButton({
+          icon: <ArrowUpRight className={iconCls} />,
+          label: 'Arrow',
+          searchTarget: 'ribbon-arrow',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Arrow (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'arrow',
+          locked: !isReadOnly && lockedTool === 'arrow',
+          onClick: (e) => onSelectTool('arrow', e.detail >= 2),
+          onDoubleClick: () => onLockTool('arrow'),
+        });
+
+      case 'line':
+        return renderStandardButton({
+          icon: <Minus className={iconCls} />,
+          label: 'Line',
+          searchTarget: 'ribbon-line',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Line (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'line',
+          locked: !isReadOnly && lockedTool === 'line',
+          onClick: (e) => onSelectTool('line', e.detail >= 2),
+          onDoubleClick: () => onLockTool('line'),
+        });
+
+      case 'oval':
+        return renderStandardButton({
+          icon: <Circle className={iconCls} />,
+          label: 'Oval',
+          searchTarget: 'ribbon-oval',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Oval / Ellipse (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'oval',
+          locked: !isReadOnly && lockedTool === 'oval',
+          onClick: (e) => onSelectTool('oval', e.detail >= 2),
+          onDoubleClick: () => onLockTool('oval'),
+        });
+
+      case 'cloud':
+        return renderStandardButton({
+          icon: <Cloud className={iconCls} />,
+          label: 'Cloud',
+          searchTarget: 'ribbon-cloud',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Revision Cloud (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'cloud',
+          locked: !isReadOnly && lockedTool === 'cloud',
+          onClick: (e) => onSelectTool('cloud', e.detail >= 2),
+          onDoubleClick: () => onLockTool('cloud'),
+        });
+
+      case 'callout':
+        return renderStandardButton({
+          icon: <MessageSquare className={iconCls} />,
+          label: 'Callout',
+          searchTarget: 'ribbon-callout',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Place Callout with Leader Arrow (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'callout',
+          locked: !isReadOnly && lockedTool === 'callout',
+          onClick: (e) => onSelectTool('callout', e.detail >= 2),
+          onDoubleClick: () => onLockTool('callout'),
+        });
+
+      case 'textbox':
+        return renderStandardButton({
+          icon: <TextCursorInput className={iconCls} />,
+          label: 'Textbox',
+          searchTarget: 'ribbon-textbox',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Draw Bordered Textbox (double-click to lock)',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'textbox',
+          locked: !isReadOnly && lockedTool === 'textbox',
+          onClick: (e) => onSelectTool('textbox', e.detail >= 2),
+          onDoubleClick: () => onLockTool('textbox'),
+        });
+
+      case 'fix-scan':
+        return renderStandardButton({
+          icon: <ScanText className={iconCls} />,
+          label: ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan',
+          searchTarget: 'ribbon-fix-scan',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Fix Scan — Run or revert orientation, deskew, and OCR on selected or all pages',
+          disabled: isReadOnly,
+          active: !isReadOnly && (ocrRunning || deskewRunning),
+          onClick: onOpenFixScanModal,
+        });
+
+      case 'distance':
+        return renderStandardButton({
+          icon: <Ruler className={iconCls} />,
+          label: 'Measure',
+          searchTarget: 'ribbon-measure',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Measure Tool — Click to place once, double-click to lock',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'distance',
+          locked: !isReadOnly && lockedTool === 'distance',
+          onClick: (e) => onSelectTool('distance', e.detail >= 2),
+          onDoubleClick: () => onLockTool('distance'),
+        });
+
+      case 'insert-pages':
+        return renderStandardButton({
+          icon: <FilePlus2 className={iconCls} />,
+          label: insertionMode ? 'Inserting' : 'Insert',
+          searchTarget: 'ribbon-insert-pages',
+          dangerGlow: !isReadOnly && insertionMode,
+          active: !isReadOnly && insertionMode,
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : insertionMode
+            ? 'Insertion Mode Active — Click to Import or Turn Off'
+            : 'Insert Blank Page or Merge PDF',
+          disabled: isBusy || isReadOnly,
+          onClick: () =>
+            insertionMode && onOpenInsertionModeModal
+              ? onOpenInsertionModeModal()
+              : onOpenInsertModal(),
+        });
+
+      case 'delete-pages':
+        return renderStandardButton({
+          icon: <Trash2 className={iconCls} />,
+          label: 'Delete',
+          searchTarget: 'ribbon-delete-pages',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Delete Pages from Document',
+          disabled: isBusy || isReadOnly,
+          onClick: onOpenDeleteModal,
+        });
+
+      case 'extract-pages':
+        return renderStandardButton({
+          icon: <FileOutput className={iconCls} />,
+          label: 'Extract',
+          searchTarget: 'ribbon-extract-pages',
+          title: 'Extract Pages as New PDF',
+          disabled: isBusy,
+          onClick: onOpenExtractModal,
+        });
+
+      case 'snapshot':
+        return renderStandardButton({
+          icon: <Camera className={iconCls} />,
+          label: 'Snapshot',
+          searchTarget: 'ribbon-snapshot',
+          title: 'Snapshot Tool — Drag region to capture 1:1 PNG (double-click to lock)',
+          active: activeTool === 'snapshot',
+          locked: lockedTool === 'snapshot',
+          onClick: (e) => onSelectTool('snapshot', e.detail >= 2),
+          onDoubleClick: () => onLockTool('snapshot'),
+        });
+
+      case 'clipboard':
+        return renderStandardButton({
+          icon: <Clipboard className={iconCls} />,
+          label: 'Clipboard',
+          searchTarget: 'ribbon-clipboard',
+          title: clipboard
+            ? 'Clipboard Controls — Has items (View history, copy, or paste)'
+            : 'Clipboard Controls — View history, copy, or paste items',
+          active: Boolean(clipboard),
+          indicatorDot: Boolean(clipboard),
+          indicatorDotTitle: 'Clipboard has items',
+          onClick: onOpenClipboardPopover,
+        });
+
+      case 'email-compress':
+        return renderStandardButton({
+          icon: <Mail className={iconCls} />,
+          label: 'Email PDF',
+          searchTarget: 'ribbon-email-compress',
+          title: 'Email & Compress PDF — Save, attach, compress, and copy or drag into email',
+          disabled: isBusy || numPages === 0,
+          onClick: () => onOpenEmailModal?.(),
+        });
+
+      case 'create-forms':
+        return renderStandardButton({
+          icon: <FormInput className={iconCls} />,
+          label: 'Create Forms',
+          searchTarget: 'ribbon-create-forms',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : isFormMode
+            ? 'Form Mode active — Switch to Form Fields tab'
+            : 'Enter Form Mode to create, move & configure interactive form fields',
+          active: !isReadOnly && isFormMode,
+          disabled: isBusy || isReadOnly,
+          onClick: () => onEnterFormMode?.(),
+        });
+
+      case 'fix-form': {
+        const fixFormDisabled = isBusy || isReadOnly;
+        const fixFormTitle = isReadOnly
+          ? 'Disabled in Read-Only mode'
+          : isFixFormApplied
+          ? 'Form layout adjusted — click to view changes or restore original'
+          : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form';
+        if (size === 'large') {
+          return (
+            <button
+              type="button"
+              data-search-target="ribbon-fix-form"
+              disabled={fixFormDisabled}
+              title={fixFormTitle}
+              onClick={() => {
+                if (fixFormDisabled) return;
+                onOpenFixFormModal?.();
+              }}
+              className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                fixFormDisabled
+                  ? 'opacity-40 cursor-not-allowed text-slate-400'
+                  : isFixFormApplied
+                  ? 'cursor-pointer bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
+                  : 'cursor-pointer text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+              }`}
+            >
+              {isFixFormApplied && !isReadOnly && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white pointer-events-none"
+                />
+              )}
+              <Wand2
+                className={`w-[18px] h-[18px] shrink-0 ${
+                  isFixFormApplied && !isReadOnly ? 'text-emerald-600' : ''
+                }`}
+              />
+              <span>Fix Form</span>
+            </button>
+          );
+        }
+        return renderStandardButton({
+          icon: (
+            <Wand2
+              className={`${iconCls} ${
+                isFixFormApplied && !isReadOnly ? 'text-emerald-600' : ''
+              }`}
+            />
+          ),
+          label: 'Fix Form',
+          searchTarget: 'ribbon-fix-form',
+          title: fixFormTitle,
+          disabled: fixFormDisabled,
+          active: !isReadOnly && isFixFormApplied,
+          indicatorDot: !isReadOnly && isFixFormApplied,
+          indicatorDotColorClass: 'bg-emerald-500',
+          indicatorDotTitle: 'Form layout adjusted',
+          onClick: () => {
+            if (fixFormDisabled) return;
+            onOpenFixFormModal?.();
+          },
+        });
+      }
+
+      case 'checkmark':
+        return renderStandardButton({
+          icon: <Check className={iconCls} />,
+          label: 'Checkmark',
+          searchTarget: 'ribbon-checkmark',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Checkmark Tool — Click to place once, double-click to lock',
+          disabled: isReadOnly,
+          active: !isReadOnly && activeTool === 'checkmark',
+          locked: !isReadOnly && lockedTool === 'checkmark',
+          onClick: (e) => onSelectTool('checkmark', e.detail >= 2),
+          onDoubleClick: () => onLockTool('checkmark'),
+        });
+
+      case 'ink': {
+        // Freehand ink drawing is not yet an active interactive ToolId in App tool state
+        const inkToolId = 'ink' as unknown as ToolId;
+        return renderStandardButton({
+          icon: <Pencil className={iconCls} />,
+          label: 'Pen Draw',
+          searchTarget: 'ribbon-ink',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Pen / Freehand Draw (not yet available for interactive drawing)',
+          disabled: true,
+          active: !isReadOnly && activeTool === inkToolId,
+          onClick: () => {},
+        });
+      }
+
+      case 'pages-panel': {
+        if (size === 'large') {
+          return (
+            <div
+              ref={pagesSplitRef}
+              data-pages-panel-trigger="true"
+              data-pages-panel-trigger-id="ribbon-pages-btn"
+              className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
+                numPages === 0
+                  ? 'border-transparent opacity-40 text-slate-400'
+                  : pagesPanelOpen
+                  ? 'bg-blue-50 text-blue-700 border-blue-300'
+                  : pageQueueModeActive && !isReadOnly
+                  ? 'border-red-300 text-slate-700'
+                  : 'border-transparent text-slate-700 hover:border-slate-200'
+              }`}
+            >
+              <button
+                type="button"
+                data-search-target="ribbon-pages-panel"
+                disabled={numPages === 0}
+                onClick={() => openPagesPanelFromRibbonEl(pagesSplitRef.current)}
+                title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
+                className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  numPages === 0
+                    ? 'cursor-not-allowed text-slate-400'
+                    : pagesPanelOpen
+                    ? 'bg-blue-50 text-blue-700'
+                    : 'hover:bg-slate-100 hover:text-slate-950'
+                }`}
+              >
+                <Layers className="w-[17px] h-[17px]" />
+                <span className="tracking-[-0.01em]">Pages</span>
+              </button>
+              <button
+                type="button"
+                data-page-queue-trigger="true"
+                data-search-target="ribbon-page-queue"
+                disabled={numPages === 0 || isReadOnly}
+                aria-pressed={pageQueueModeActive}
+                title={
+                  isReadOnly
+                    ? 'Disabled in Read-Only mode'
+                    : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
+                }
+                onClick={() => {
+                  if (isReadOnly) return;
+                  onTogglePageQueueMode?.();
+                }}
+                className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
+                  numPages === 0 || isReadOnly
+                    ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+                    : pageQueueModeActive
+                    ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
+                    : pagesPanelOpen
+                    ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
+                    : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                }`}
+              >
+                <span>Queue</span>
+                {!pageQueueModeActive && pageQueueCount > 0 && (
+                  <span
+                    title={`${pageQueueCount} saved page ${
+                      pageQueueCount === 1 ? 'queue' : 'queues'
+                    } on this PDF`}
+                    className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
+                  >
+                    {pageQueueCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          );
+        }
+        return renderStandardButton({
+          icon: <Layers className={iconCls} />,
+          label: 'Pages',
+          searchTarget: 'ribbon-pages-panel',
+          title: 'Open floating Pages panel to inspect, jump to, and reorder pages',
+          disabled: numPages === 0,
+          active: pagesPanelOpen,
+          dataAttrs: {
+            'data-pages-panel-trigger': 'true',
+            'data-pages-panel-trigger-id': 'ribbon-pages-btn',
+          },
+          onClick: (e) => openPagesPanelFromRibbonEl(e.currentTarget),
+        });
+      }
+
+      case 'page-queue':
+        return renderStandardButton({
+          icon: <ListOrdered className={iconCls} />,
+          label:
+            !pageQueueModeActive && pageQueueCount > 0 ? `Queue (${pageQueueCount})` : 'Queue',
+          searchTarget: 'ribbon-page-queue',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets',
+          disabled: numPages === 0 || isReadOnly,
+          active: !isReadOnly && pageQueueModeActive,
+          dangerGlow: !isReadOnly && pageQueueModeActive,
+          indicatorDot: !isReadOnly && !pageQueueModeActive && pageQueueCount > 0,
+          dataAttrs: {
+            'data-page-queue-trigger': 'true',
+          },
+          onClick: () => {
+            if (isReadOnly) return;
+            onTogglePageQueueMode?.();
+          },
+        });
+
+      case 'saved-text': {
+        const savedTitle = isReadOnly
+          ? 'Disabled in Read-Only mode'
+          : savedTextCount === 0
+          ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
+          : 'Open Saved Text presets dropdown (draggable widget)';
+        if (size === 'icon') {
+          return (
+            <IconRibbonButton
+              icon={<FileText className="w-3.5 h-3.5" />}
+              label={savedTextFullLabel}
+              searchTarget="ribbon-saved-text"
+              title={savedTitle}
+              disabled={isReadOnly}
+              active={!isReadOnly && savedTextWidgetOpen}
+              dataAttrs={{ 'data-saved-text-trigger': 'true' }}
+              onClick={(e) => {
+                if (isReadOnly) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                onToggleSavedTextWidget({
+                  left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
+                  top: rect.bottom + 4,
+                });
+              }}
+            />
+          );
+        }
+        return (
           <button
-            ref={quickTagBtnRef}
             type="button"
-            data-search-target="ribbon-quick-tag-settings"
             disabled={isReadOnly}
-            onClick={() => {
+            data-saved-text-trigger="true"
+            data-search-target="ribbon-saved-text"
+            title={savedTitle}
+            onClick={(e) => {
               if (isReadOnly) return;
-              if (!quickTagOpen && quickTagBtnRef.current) {
-                setQuickTagPos(computeFixedPos(quickTagBtnRef.current, 268));
-              }
-              setQuickTagOpen((v) => !v);
+              const rect = e.currentTarget.getBoundingClientRect();
+              onToggleSavedTextWidget({
+                left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
+                top: rect.bottom + 4,
+              });
             }}
-            title={
+            className={`relative flex items-center justify-between gap-1.5 px-2 h-[21px] w-full rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
               isReadOnly
-                ? 'Disabled in Read-Only mode'
-                : 'Quick Tag Settings (top margin, font size, color, background)'
-            }
-            aria-label="Quick Tag settings"
-            aria-expanded={quickTagOpen}
-            className={`h-full w-[20px] flex items-center justify-center rounded border transition-colors shrink-0 ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
-                : quickTagOpen
-                ? 'bg-blue-50 text-blue-700 border-blue-300'
-                : 'bg-white text-slate-600 border-slate-300 hover:text-slate-900 hover:bg-slate-100'
+                ? 'opacity-40 cursor-not-allowed text-slate-400'
+                : savedTextWidgetOpen
+                ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
             }`}
           >
-            <SlidersHorizontal className="w-3 h-3" />
+            <span className="flex items-center gap-1.5 min-w-0">
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span>{savedTextFullLabel}</span>
+            </span>
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
           </button>
-        </div>
-      </div>
-    ) : (
-      <div className="flex flex-col gap-0.5 h-[64px] shrink-0">
-        {renderSignaturesDropdown('stack-2')}
-        {renderStampsDropdown('stack-2')}
-      </div>
-    );
+        );
+      }
+
+      case 'rotate-left':
+        return renderStandardButton({
+          icon: <RotateCcw className={iconCls} />,
+          label: 'Rotate Left',
+          searchTarget: 'ribbon-rotate-left',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Rotate current page 90° counter-clockwise',
+          disabled: isBusy || isReadOnly || numPages === 0,
+          onClick: () => onRotateCurrent(-90),
+        });
+
+      case 'rotate-right':
+        return renderStandardButton({
+          icon: <RotateCw className={iconCls} />,
+          label: 'Rotate Right',
+          searchTarget: 'ribbon-rotate-right',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : 'Rotate current page 90° clockwise',
+          disabled: isBusy || isReadOnly || numPages === 0,
+          onClick: () => onRotateCurrent(90),
+        });
+
+      default:
+        return null;
+    }
+  };
 
   return (
     <div
@@ -4143,7 +4777,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             ref={pageCounterRef}
             data-pages-button-target="true"
             data-pages-panel-trigger="true"
-            data-search-target={!SHOW_MAIN_RIBBON_PAGES_BUTTON ? 'ribbon-pages-panel' : undefined}
+            data-pages-panel-trigger-id="tabrow-pages-pill"
+            data-search-target={!hasPagesPanelInHome ? 'ribbon-pages-panel' : undefined}
             data-ribbon-readout-pill="true"
             data-ribbon-pill-active={pagesPanelOpen ? 'true' : undefined}
             title="Open Pages panel"
@@ -4153,7 +4788,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               const panelWidth = 312;
               const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
               const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
-              onTogglePagesPanel?.({ left, top });
+              onTogglePagesPanel?.({ left, top }, 'tabrow-pages-pill');
             }}
             className={`group/pages-pill flex items-center gap-0 font-mono tabular-nums border rounded px-0.5 h-6 transition-colors ${
               numPages === 0
@@ -4229,7 +4864,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </span>
             <button
               type="button"
-              data-pages-panel-trigger="true"
               disabled={numPages === 0}
               aria-expanded={pagesPanelOpen}
               title="Open Pages panel"
@@ -4241,7 +4875,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 const panelWidth = 312;
                 const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
                 const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
-                onTogglePagesPanel?.({ left, top });
+                onTogglePagesPanel?.({ left, top }, 'tabrow-pages-pill');
               }}
               className={`flex items-center justify-center w-4 h-6 p-0 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
                 pagesPanelOpen
@@ -4272,7 +4906,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           <button
             type="button"
             data-page-queue-trigger="true"
-            data-search-target={!SHOW_MAIN_RIBBON_PAGES_BUTTON ? 'ribbon-page-queue' : undefined}
+            data-search-target={!hasPageQueueInHome ? 'ribbon-page-queue' : undefined}
             data-ribbon-readout-pill={pageQueueModeActive ? undefined : 'true'}
             disabled={numPages === 0 || isReadOnly}
             aria-pressed={pageQueueModeActive}
@@ -5059,7 +5693,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         )}
         <div
           ref={ribbonScrollRef}
+          data-ribbon-scroll="true"
           onScroll={updateRibbonScrollArrows}
+          onContextMenu={(e) => {
+            if (activeTab !== 'home' || !onOpenCustomizeRibbon) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('input, textarea, [contenteditable="true"]')) return;
+            e.preventDefault();
+            setPresetContextMenu(null);
+            setHomeContextMenu({ x: e.clientX, y: e.clientY });
+          }}
           className="flex items-stretch px-1.5 pr-6 py-1 overflow-x-auto overflow-y-hidden bg-white [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
         >
         {/* Permanently Fixed Vertical 3-Button Navigation Stack (Hand, Text, Annot) */}
@@ -5080,394 +5723,59 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         </RibbonGroup>
 
         {/* =================================================================== */}
-        {/* TAB 1: HOME                                                         */}
+        {/* TAB 1: HOME (Registry-Driven Auto-Packing Layout)                   */}
         {/* =================================================================== */}
         {activeTab === 'home' && (
-          <>
-            <RibbonGroup label="Comment">
-              {/* Split Typewriter Button + Full-Size Measure (Blueprint Mode) or Stacked Signatures & Stamps (+ Optional Quick Tag) */}
-              {renderSplitTypewriterButton(false)}
-              {isBlueprintMode ? (
-                <LargeRibbonButton
-                  icon={<Ruler className="w-[18px] h-[18px]" />}
-                  label="Measure"
-                  searchTarget="ribbon-measure"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Measure Tool — Click to place once, double-click to lock'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'distance'}
-                  locked={!isReadOnly && lockedTool === 'distance'}
-                  onClick={(e) => onSelectTool('distance', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('distance')}
-                />
-              ) : (
-                renderSignaturesStampsTagBlock()
-              )}
-              <div className="flex flex-col justify-center gap-0.5 pl-0.5">
-                <SmallRibbonButton
-                  icon={<Highlighter className="w-3.5 h-3.5" />}
-                  label="Text Highlight"
-                  searchTarget="ribbon-text-highlight"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Text Highlight — Highlight selected text, or drag over text (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'highlight'}
-                  locked={!isReadOnly && lockedTool === 'highlight'}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => onSelectTool('highlight', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('highlight')}
-                />
-                <SmallRibbonButton
-                  icon={<SquareDashed className="w-3.5 h-3.5" />}
-                  label="Area Highlight"
-                  searchTarget="ribbon-area-highlight"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Area Highlight — Box selected text, or drag translucent box (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'area-highlight'}
-                  locked={!isReadOnly && lockedTool === 'area-highlight'}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => onSelectTool('area-highlight', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('area-highlight')}
-                />
-                <SmallRibbonButton
-                  icon={<SearchCheck className="w-3.5 h-3.5" />}
-                  label="Search & Highlight"
-                  searchTarget="ribbon-search-highlight"
-                  title="Search text and highlight matches (Ctrl+F)"
-                  active={searchBarOpen}
-                  onClick={onToggleSearchBar}
-                />
-              </div>
-
-              <div className="flex flex-col justify-center gap-0.5">
-                <SmallRibbonButton
-                  icon={<Square className="w-3.5 h-3.5" />}
-                  label="Rectangle"
-                  searchTarget="ribbon-rect"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Draw Rectangle (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'rect'}
-                  locked={!isReadOnly && lockedTool === 'rect'}
-                  onClick={(e) => onSelectTool('rect', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('rect')}
-                />
-                <SmallRibbonButton
-                  icon={<ArrowUpRight className="w-3.5 h-3.5" />}
-                  label="Arrow"
-                  searchTarget="ribbon-arrow"
-                  title={
-                    isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Arrow (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'arrow'}
-                  locked={!isReadOnly && lockedTool === 'arrow'}
-                  onClick={(e) => onSelectTool('arrow', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('arrow')}
-                />
-                <SmallRibbonButton
-                  icon={<Minus className="w-3.5 h-3.5" />}
-                  label="Line"
-                  searchTarget="ribbon-line"
-                  title={
-                    isReadOnly ? 'Disabled in Read-Only mode' : 'Draw Line (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'line'}
-                  locked={!isReadOnly && lockedTool === 'line'}
-                  onClick={(e) => onSelectTool('line', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('line')}
-                />
-              </div>
-
-              <div className="flex flex-col justify-center gap-0.5">
-                <SmallRibbonButton
-                  icon={<Circle className="w-3.5 h-3.5" />}
-                  label="Oval"
-                  searchTarget="ribbon-oval"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Draw Oval / Ellipse (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'oval'}
-                  locked={!isReadOnly && lockedTool === 'oval'}
-                  onClick={(e) => onSelectTool('oval', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('oval')}
-                />
-                <SmallRibbonButton
-                  icon={<Cloud className="w-3.5 h-3.5" />}
-                  label="Cloud"
-                  searchTarget="ribbon-cloud"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Draw Revision Cloud (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'cloud'}
-                  locked={!isReadOnly && lockedTool === 'cloud'}
-                  onClick={(e) => onSelectTool('cloud', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('cloud')}
-                />
-                <SmallRibbonButton
-                  icon={<MessageSquare className="w-3.5 h-3.5" />}
-                  label="Callout"
-                  searchTarget="ribbon-callout"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Place Callout with Leader Arrow (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'callout'}
-                  locked={!isReadOnly && lockedTool === 'callout'}
-                  onClick={(e) => onSelectTool('callout', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('callout')}
-                />
-              </div>
-
-              <div className="flex flex-col justify-center gap-0.5">
-                <SmallRibbonButton
-                  icon={<TextCursorInput className="w-3.5 h-3.5" />}
-                  label="Textbox"
-                  searchTarget="ribbon-textbox"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Draw Bordered Textbox (double-click to lock)'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'textbox'}
-                  locked={!isReadOnly && lockedTool === 'textbox'}
-                  onClick={(e) => onSelectTool('textbox', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('textbox')}
-                />
-                <SmallRibbonButton
-                  icon={<ScanText className="w-3.5 h-3.5" />}
-                  label={ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan'}
-                  searchTarget="ribbon-fix-scan"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Fix Scan — Run or revert orientation, deskew, and OCR on selected or all pages'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && (ocrRunning || deskewRunning)}
-                  onClick={onOpenFixScanModal}
-                />
-                <SmallRibbonButton
-                  icon={<Ruler className="w-3.5 h-3.5" />}
-                  label="Measure"
-                  searchTarget="ribbon-measure"
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : 'Measure Tool — Click to place once, double-click to lock'
-                  }
-                  disabled={isReadOnly}
-                  active={!isReadOnly && activeTool === 'distance'}
-                  locked={!isReadOnly && lockedTool === 'distance'}
-                  onClick={(e) => onSelectTool('distance', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('distance')}
-                />
-              </div>
-            </RibbonGroup>
-
-            <RibbonGroup label="Page">
-              <div className="flex flex-col justify-center gap-0.5">
-                <SmallRibbonButton
-                  icon={<FilePlus2 className="w-3.5 h-3.5" />}
-                  label={insertionMode ? 'Inserting' : 'Insert'}
-                  searchTarget="ribbon-insert-pages"
-                  dangerGlow={!isReadOnly && insertionMode}
-                  title={
-                    isReadOnly
-                      ? 'Disabled in Read-Only mode'
-                      : insertionMode
-                      ? 'Insertion Mode Active — Click to Import or Turn Off'
-                      : 'Insert Blank Page or Merge PDF'
-                  }
-                  disabled={isBusy || isReadOnly}
-                  onClick={() =>
-                    insertionMode && onOpenInsertionModeModal
-                      ? onOpenInsertionModeModal()
-                      : onOpenInsertModal()
-                  }
-                />
-                <SmallRibbonButton
-                  icon={<Trash2 className="w-3.5 h-3.5" />}
-                  label="Delete"
-                  searchTarget="ribbon-delete-pages"
-                  title={
-                    isReadOnly ? 'Disabled in Read-Only mode' : 'Delete Pages from Document'
-                  }
-                  disabled={isBusy || isReadOnly}
-                  onClick={onOpenDeleteModal}
-                />
-                <SmallRibbonButton
-                  icon={<FileOutput className="w-3.5 h-3.5" />}
-                  label="Extract"
-                  searchTarget="ribbon-extract-pages"
-                  title="Extract Pages as New PDF"
-                  disabled={isBusy}
-                  onClick={onOpenExtractModal}
-                />
-              </div>
-              {SHOW_MAIN_RIBBON_PAGES_BUTTON && (
+          <div
+            data-home-ribbon-items="true"
+            className="flex items-center gap-1 h-[66px] px-2 shrink-0 flex-1"
+          >
+            {packedHomeColumns.map((col, colIdx) => {
+              if (col.kind === 'divider') {
+                return (
+                  <div
+                    key={`home-div-${colIdx}`}
+                    role="separator"
+                    aria-orientation="vertical"
+                    className="self-stretch my-0.5 mx-1.5 border-r border-slate-200 shrink-0"
+                  />
+                );
+              }
+              if (col.kind === 'large') {
+                return (
+                  <React.Fragment key={`home-lg-${col.entry.id}`}>
+                    {renderHomeRibbonItem(col.entry.id, 'large')}
+                  </React.Fragment>
+                );
+              }
+              if (col.kind === 'medium-stack') {
+                return (
+                  <div
+                    key={`home-med-${colIdx}-${col.entries.map((e) => e.id).join('-')}`}
+                    className="flex flex-col justify-center items-stretch gap-0.5 shrink-0"
+                  >
+                    {col.entries.map((entry) => (
+                      <React.Fragment key={entry.id}>
+                        {renderHomeRibbonItem(entry.id, 'medium')}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                );
+              }
+              return (
                 <div
-                  ref={pagesSplitRef}
-                  data-pages-panel-trigger="true"
-                  className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
-                    numPages === 0
-                      ? 'border-transparent opacity-40 text-slate-400'
-                      : pagesPanelOpen
-                      ? 'bg-blue-50 text-blue-700 border-blue-300'
-                      : pageQueueModeActive && !isReadOnly
-                      ? 'border-red-300 text-slate-700'
-                      : 'border-transparent text-slate-700 hover:border-slate-200'
-                  }`}
+                  key={`home-ico-${colIdx}-${col.entries.map((e) => e.id).join('-')}`}
+                  className="flex flex-col justify-center items-center gap-0.5 shrink-0"
                 >
-                  <button
-                    type="button"
-                    data-search-target="ribbon-pages-panel"
-                    disabled={numPages === 0}
-                    onClick={() => {
-                      const rect = pagesSplitRef.current?.getBoundingClientRect();
-                      const panelWidth = 312;
-                      const left = rect
-                        ? Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8))
-                        : 24;
-                      const top = rect
-                        ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64))
-                        : 120;
-                      onTogglePagesPanel?.({ left, top });
-                    }}
-                    title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
-                    className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                      numPages === 0
-                        ? 'cursor-not-allowed text-slate-400'
-                        : pagesPanelOpen
-                        ? 'bg-blue-50 text-blue-700'
-                        : 'hover:bg-slate-100 hover:text-slate-950'
-                    }`}
-                  >
-                    <Layers className="w-[17px] h-[17px]" />
-                    <span className="tracking-[-0.01em]">Pages</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-page-queue-trigger="true"
-                    data-search-target="ribbon-page-queue"
-                    disabled={numPages === 0 || isReadOnly}
-                    aria-pressed={pageQueueModeActive}
-                    title={
-                      isReadOnly
-                        ? 'Disabled in Read-Only mode'
-                        : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
-                    }
-                    onClick={() => {
-                      if (isReadOnly) return;
-                      onTogglePageQueueMode?.();
-                    }}
-                    className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                      numPages === 0 || isReadOnly
-                        ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
-                        : pageQueueModeActive
-                        ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
-                        : pagesPanelOpen
-                        ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
-                        : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                    }`}
-                  >
-                    <span>Queue</span>
-                    {!pageQueueModeActive && pageQueueCount > 0 && (
-                      <span
-                        title={`${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`}
-                        className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
-                      >
-                        {pageQueueCount}
-                      </span>
-                    )}
-                  </button>
+                  {col.entries.map((entry) => (
+                    <React.Fragment key={entry.id}>
+                      {renderHomeRibbonItem(entry.id, 'icon')}
+                    </React.Fragment>
+                  ))}
                 </div>
-              )}
-              <div className="flex flex-col justify-center gap-0.5 pl-0.5">
-                <SmallRibbonButton
-                  icon={<Camera className="w-3.5 h-3.5" />}
-                  label="Snapshot"
-                  searchTarget="ribbon-snapshot"
-                  title="Snapshot Tool — Drag region to capture 1:1 PNG (double-click to lock)"
-                  active={activeTool === 'snapshot'}
-                  locked={lockedTool === 'snapshot'}
-                  onClick={(e) => onSelectTool('snapshot', e.detail >= 2)}
-                  onDoubleClick={() => onLockTool('snapshot')}
-                />
-                <SmallRibbonButton
-                  icon={<Clipboard className="w-3.5 h-3.5" />}
-                  label="Clipboard"
-                  searchTarget="ribbon-clipboard"
-                  title={
-                    clipboard
-                      ? 'Clipboard Controls — Has items (View history, copy, or paste)'
-                      : 'Clipboard Controls — View history, copy, or paste items'
-                  }
-                  active={Boolean(clipboard)}
-                  indicatorDot={Boolean(clipboard)}
-                  indicatorDotTitle="Clipboard has items"
-                  onClick={onOpenClipboardPopover}
-                />
-                <SmallRibbonButton
-                  icon={<Mail className="w-3.5 h-3.5" />}
-                  label="Email PDF"
-                  searchTarget="ribbon-email-compress"
-                  title="Email & Compress PDF — Save, attach, compress, and copy or drag into email"
-                  disabled={isBusy || numPages === 0}
-                  onClick={() => onOpenEmailModal?.()}
-                />
-              </div>
-            </RibbonGroup>
-
-            {isBlueprintMode && (
-              <RibbonGroup label="Sign & Stamp">
-                {renderSignaturesStampsTagBlock()}
-              </RibbonGroup>
-            )}
-
-            <RibbonGroup label="Forms" isLast={!showFixFormInHomeTab}>
-              <LargeRibbonButton
-                icon={<FormInput className="w-[18px] h-[18px]" />}
-                label="Create Forms"
-                searchTarget="ribbon-create-forms"
-                title={
-                  isReadOnly
-                    ? 'Disabled in Read-Only mode'
-                    : isFormMode
-                    ? 'Form Mode active — Switch to Form Fields tab'
-                    : 'Enter Form Mode to create, move & configure interactive form fields'
-                }
-                active={!isReadOnly && isFormMode}
-                disabled={isBusy || isReadOnly}
-                onClick={() => onEnterFormMode?.()}
-              />
-            </RibbonGroup>
-
-            {showFixFormInHomeTab && renderFixFormGroup()}
-          </>
+              );
+            })}
+          </div>
         )}
 
         {/* =================================================================== */}
@@ -12761,6 +13069,362 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Lifted Signatures Dropdown OverlayPortal — stays mounted even if Signatures is removed from Home */}
+      <OverlayPortal id="ribbon-signature-dropdown" open={sigDropOpen}>
+        {({ zIndex, bringToFront }) => (
+          <div
+            ref={sigMenuRef}
+            onPointerDownCapture={bringToFront}
+            style={{ top: sigDropPos.top, left: sigDropPos.left, zIndex }}
+            className="fixed w-68 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+          >
+            <div className="px-3 pb-1 mb-1 border-b border-slate-100 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Signatures
+              </span>
+              {activeSignature && (
+                <span className="text-[10px] text-slate-400">
+                  {Math.round(activeSignature.defaultWidthPt || 150)}×
+                  {Math.round(activeSignature.defaultHeightPt || 54)}pt
+                </span>
+              )}
+            </div>
+
+            <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+              {visibleSignatures.length === 0 ? (
+                <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                  No visible signatures. Click Edit below to add or show signatures.
+                </div>
+              ) : (
+                visibleSignatures.map((s) => {
+                  const isSelected = activeSignature?.id === s.id && activeTool === 'signature';
+                  const isCurrent = activeSignature?.id === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      title={s.label}
+                      onClick={() => {
+                        onSelectSignature(s);
+                        setSigDropOpen(false);
+                      }}
+                      className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs transition-colors ${
+                        isSelected
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : isCurrent
+                          ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                        {s.imageDataUrl ? (
+                          <img
+                            src={s.imageDataUrl}
+                            alt={s.label}
+                            className="max-w-full max-h-full object-contain pointer-events-none"
+                          />
+                        ) : (
+                          <PenTool className="w-4 h-4 text-slate-400" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 text-left">
+                        <div className="truncate font-medium">{s.label}</div>
+                        <div className="text-[10px] text-slate-400 truncate">Signature</div>
+                      </div>
+                      {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSigDropOpen(false);
+                  onOpenSignaturesModal();
+                }}
+                className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+              >
+                <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Signatures...</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </OverlayPortal>
+
+      {/* Lifted Stamps Dropdown OverlayPortal — stays mounted even if Stamps is removed from Home */}
+      <OverlayPortal id="ribbon-stamp-dropdown" open={stampDropOpen}>
+        {({ zIndex, bringToFront }) => {
+          const isStampLocked = lockedTool === 'stamp';
+          return (
+            <div
+              ref={stampMenuRef}
+              onPointerDownCapture={bringToFront}
+              style={{ top: stampDropPos.top, left: stampDropPos.left, zIndex }}
+              className="fixed w-72 bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+            >
+              <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Stamps
+                  </span>
+                  {activeStamp && (
+                    <span className="text-[10px] text-slate-400 truncate">
+                      {Math.round(activeStamp.defaultWidthPt || 120)}×
+                      {Math.round(activeStamp.defaultHeightPt || 30)}pt
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  title={stampLockTooltip}
+                  aria-pressed={isStampLocked}
+                  onClick={handleToggleStampLockFromMenu}
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                    isStampLocked
+                      ? 'bg-amber-50 text-amber-700 border-amber-400 hover:bg-amber-100'
+                      : lockStampsByDefault
+                      ? 'bg-amber-50/50 text-amber-700 border-amber-200 hover:bg-amber-100/70'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300'
+                  }`}
+                >
+                  {isStampLocked ? (
+                    <Lock className="w-2.5 h-2.5" />
+                  ) : (
+                    <Unlock className="w-2.5 h-2.5" />
+                  )}
+                  <span>{isStampLocked ? 'Locked' : 'Lock'}</span>
+                </button>
+              </div>
+
+              <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
+                {visibleStamps.length === 0 ? (
+                  <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                    No visible stamps. Click Edit below to add or show stamps.
+                  </div>
+                ) : (
+                  visibleStamps.map((s) => {
+                    const isSelected = activeStamp?.id === s.id && activeTool === 'stamp';
+                    const isCurrent = activeStamp?.id === s.id;
+                    const isRowLocked = isSelected && isStampLocked;
+                    const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
+                    const symSubtitle = symDef?.equivLabel
+                      ? `Symbol · ${symDef.equivLabel}${
+                          symDef.charCode ? ` '${symDef.charCode}'` : ''
+                        }`
+                      : 'Symbol Stamp';
+                    const btnTitle = `${
+                      symDef
+                        ? `${s.label} — ${symDef.equivLabel || 'Vector Symbol'}${
+                            symDef.charCode ? ` (Key '${symDef.charCode}')` : ''
+                          }`
+                        : s.label
+                    } · ${stampLockTooltip}`;
+                    return (
+                      <div
+                        key={s.id}
+                        className={`w-full rounded flex items-center gap-1 pr-1 transition-colors ${
+                          isRowLocked
+                            ? 'bg-amber-50/70 text-blue-700 font-semibold ring-1 ring-inset ring-amber-300'
+                            : isSelected
+                            ? 'bg-blue-50 text-blue-700 font-semibold'
+                            : isCurrent
+                            ? 'bg-slate-50 text-slate-800 hover:bg-blue-50/70'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          title={btnTitle}
+                          onClick={(e) => {
+                            clearStampCloseTimer();
+                            if (e.detail >= 2) {
+                              onSelectStamp(s, {
+                                lock: true,
+                                keepCurrentTab: isStampDropdownFormatTab,
+                              });
+                              setStampDropOpen(false);
+                              return;
+                            }
+                            onSelectStamp(s, { keepCurrentTab: isStampDropdownFormatTab });
+                            stampCloseTimerRef.current = window.setTimeout(() => {
+                              stampCloseTimerRef.current = null;
+                              setStampDropOpen(false);
+                            }, 220);
+                          }}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            clearStampCloseTimer();
+                            onSelectStamp(s, {
+                              lock: true,
+                              keepCurrentTab: isStampDropdownFormatTab,
+                            });
+                            setStampDropOpen(false);
+                          }}
+                          className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2.5 text-xs text-left"
+                        >
+                          <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                            {(() => {
+                              if (symDef) {
+                                return (
+                                  <StampSymbolSvg
+                                    symbol={symDef}
+                                    color={s.textColor || s.color || '#0F172A'}
+                                    opacity={s.textOpacity ?? 1}
+                                    className="w-5 h-5 block"
+                                  />
+                                );
+                              }
+                              if (s.imageDataUrl) {
+                                return (
+                                  <img
+                                    src={s.imageDataUrl}
+                                    alt={s.label}
+                                    className="max-w-full max-h-full object-contain pointer-events-none"
+                                  />
+                                );
+                              }
+                              const bCol = s.borderColor ?? s.color ?? '#DC2626';
+                              const fCol = s.fillColor ?? 'transparent';
+                              const tCol = s.textColor ?? s.color ?? '#DC2626';
+                              const borderRgba = stampColorToRgba(
+                                bCol,
+                                s.borderOpacity ?? 1,
+                                '#DC2626'
+                              );
+                              const fillRgba = stampColorToRgba(
+                                fCol,
+                                s.fillOpacity ?? 1,
+                                'transparent'
+                              );
+                              const textRgba = stampColorToRgba(
+                                tCol,
+                                s.textOpacity ?? 1,
+                                '#DC2626'
+                              );
+                              return (
+                                <span
+                                  style={{
+                                    color: textRgba,
+                                    borderColor: borderRgba,
+                                    borderWidth:
+                                      bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
+                                    backgroundColor: fillRgba,
+                                  }}
+                                  className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
+                                >
+                                  {s.text || s.label}
+                                </span>
+                              );
+                            })()}
+                          </div>
+                          <div className="flex-1 min-w-0 text-left">
+                            <div className="truncate font-medium">{s.label}</div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {s.kind === 'symbol-stamp' ? symSubtitle : 'Stamp'}
+                            </div>
+                          </div>
+                          {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                        </button>
+                        <button
+                          type="button"
+                          title={isRowLocked ? 'Locked — Click to unlock' : stampLockTooltip}
+                          aria-label={
+                            isRowLocked
+                              ? `Unlock ${s.label}`
+                              : `Lock ${s.label} for repeated placement`
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            clearStampCloseTimer();
+                            if (isRowLocked) {
+                              onSelectStamp(s, {
+                                lock: false,
+                                keepCurrentTab: isStampDropdownFormatTab,
+                              });
+                            } else {
+                              onSelectStamp(s, {
+                                lock: true,
+                                keepCurrentTab: isStampDropdownFormatTab,
+                              });
+                            }
+                            setStampDropOpen(false);
+                          }}
+                          className={`p-1.5 rounded border transition-colors shrink-0 ${
+                            isRowLocked
+                              ? 'bg-amber-100 text-amber-700 border-amber-400 hover:bg-amber-200/80'
+                              : 'border-transparent text-slate-400 hover:text-amber-700 hover:bg-amber-50 hover:border-amber-300'
+                          }`}
+                        >
+                          {isRowLocked ? (
+                            <Lock className="w-3 h-3" />
+                          ) : (
+                            <Unlock className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearStampCloseTimer();
+                    setStampDropOpen(false);
+                    onOpenStampsModal();
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+                >
+                  <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Edit Stamps...</span>
+                </button>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Right-Click Context Menu for Home Ribbon Background */}
+      <OverlayPortal id="ribbon-home-context-menu" open={Boolean(homeContextMenu)}>
+        {({ zIndex: ctxZ }) => {
+          if (!homeContextMenu) return null;
+          const menuW = 186;
+          const menuH = 40;
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+          const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+          const left = Math.max(8, Math.min(homeContextMenu.x, vw - menuW - 8));
+          const top = Math.max(8, Math.min(homeContextMenu.y, vh - menuH - 8));
+          return (
+            <div
+              ref={homeContextMenuRef}
+              role="menu"
+              aria-label="Home ribbon customization menu"
+              style={{ left, top, zIndex: ctxZ }}
+              className="fixed min-w-[176px] py-1 bg-white border border-slate-200 rounded-md shadow-lg select-none"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHomeContextMenu(null);
+                  onOpenCustomizeRibbon?.(activeHomeMode);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span>Customize Ribbon...</span>
+              </button>
             </div>
           );
         }}

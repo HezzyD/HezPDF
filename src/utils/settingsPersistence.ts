@@ -60,6 +60,17 @@ import {
   normalizeToStandardPdfFontFamily,
 } from './styleCapabilities';
 import { DEFAULT_BLUEPRINT_CACHE_SORT_ORDER } from './blueprintSheetIndex';
+import {
+  BLUEPRINT_MAIN_RIBBON_LAYOUT,
+  DEFAULT_MAIN_RIBBON_LAYOUT,
+  MainRibbonEntry,
+  MainRibbonItemId,
+  MainRibbonLayoutPrefs,
+  collapseMainRibbonDividers,
+  createDefaultMainRibbonLayoutPrefs,
+  getAllDefaultMainRibbonItemIds,
+  sanitizeMainRibbonEntries,
+} from './ribbonConfig';
 
 const KEYS = {
   toolSnap: 'hezpdf.toolSnapSettings.v1',
@@ -100,6 +111,7 @@ const KEYS = {
   measureCapsV1Applied: 'hezpdf.measureCapsMigration.v1',
   formToolDefaultsV1Applied: 'hezpdf.formToolDefaultsMigrated.v1',
   formToolDefaultsV2Applied: 'hezpdf.formToolDefaultsMigrated.v2',
+  mainRibbonLayout: 'hezpdf.mainRibbonLayout.v1',
 } as const;
 
 const FORM_TOOL_KEYS: ToolId[] = [
@@ -2282,6 +2294,86 @@ export function saveToolFormFieldDefaults(defaults: ToolFormFieldDefaultsMap): v
   safeWriteJson(KEYS.toolFormFieldDefaults, defaults);
 }
 
+function appendNewlyIntroducedDefaults(
+  sanitized: MainRibbonEntry[],
+  factoryLayout: readonly MainRibbonEntry[],
+  knownIds: Set<string>
+): MainRibbonEntry[] {
+  const existingIds = new Set<MainRibbonItemId>();
+  for (const entry of sanitized) {
+    if (entry.type === 'item') {
+      existingIds.add(entry.id);
+    }
+  }
+  const appended: MainRibbonEntry[] = [...sanitized];
+  for (const entry of factoryLayout) {
+    if (entry.type !== 'item') continue;
+    if (!knownIds.has(entry.id) && !existingIds.has(entry.id)) {
+      appended.push({ type: 'item', id: entry.id, size: entry.size });
+      existingIds.add(entry.id);
+    }
+  }
+  return collapseMainRibbonDividers(appended);
+}
 
+export function loadMainRibbonLayoutPrefs(): MainRibbonLayoutPrefs {
+  const currentDefaultIds = getAllDefaultMainRibbonItemIds();
+  const saved = safeReadJson<Partial<MainRibbonLayoutPrefs>>(KEYS.mainRibbonLayout);
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    return createDefaultMainRibbonLayoutPrefs();
+  }
 
+  const knownSet = new Set<string>(
+    Array.isArray(saved.knownDefaultItemIds)
+      ? saved.knownDefaultItemIds.filter((id): id is string => typeof id === 'string')
+      : currentDefaultIds
+  );
 
+  const defaultMode = Array.isArray(saved.defaultMode)
+    ? appendNewlyIntroducedDefaults(
+        sanitizeMainRibbonEntries(saved.defaultMode),
+        DEFAULT_MAIN_RIBBON_LAYOUT,
+        knownSet
+      )
+    : null;
+
+  const blueprintMode = Array.isArray(saved.blueprintMode)
+    ? appendNewlyIntroducedDefaults(
+        sanitizeMainRibbonEntries(saved.blueprintMode),
+        BLUEPRINT_MAIN_RIBBON_LAYOUT,
+        knownSet
+      )
+    : null;
+
+  const nextKnownIds = Array.from(new Set<string>([...knownSet, ...currentDefaultIds]));
+
+  return {
+    schemaVersion: 1,
+    defaultMode,
+    blueprintMode,
+    knownDefaultItemIds: nextKnownIds,
+  };
+}
+
+export function saveMainRibbonLayoutPrefs(prefs: MainRibbonLayoutPrefs): void {
+  const currentDefaultIds = getAllDefaultMainRibbonItemIds();
+  const knownIds = Array.from(
+    new Set<string>([
+      ...(Array.isArray(prefs.knownDefaultItemIds)
+        ? prefs.knownDefaultItemIds.filter((id): id is string => typeof id === 'string')
+        : []),
+      ...currentDefaultIds,
+    ])
+  );
+  const payload: MainRibbonLayoutPrefs = {
+    schemaVersion: 1,
+    defaultMode: Array.isArray(prefs.defaultMode)
+      ? sanitizeMainRibbonEntries(prefs.defaultMode)
+      : null,
+    blueprintMode: Array.isArray(prefs.blueprintMode)
+      ? sanitizeMainRibbonEntries(prefs.blueprintMode)
+      : null,
+    knownDefaultItemIds: knownIds,
+  };
+  safeWriteJson(KEYS.mainRibbonLayout, payload);
+}

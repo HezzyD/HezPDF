@@ -3197,6 +3197,7 @@ export const SnapSettingsModal: React.FC<{
   onToggleUnsnappedCrosshairs?: () => void;
   initialTab?: SettingsTabId;
   onOpenCommandPaletteWithQuery?: (query: string) => void;
+  onOpenCustomizeRibbon?: () => void;
 }> = ({
   proximity,
   onChange,
@@ -3254,6 +3255,7 @@ export const SnapSettingsModal: React.FC<{
   onToggleUnsnappedCrosshairs,
   initialTab,
   onOpenCommandPaletteWithQuery,
+  onOpenCustomizeRibbon,
 }) => {
   const [settingsSearchQuery, setSettingsSearchQuery] = useState<string>('');
   const [settingsSearchOpen, setSettingsSearchOpen] = useState<boolean>(false);
@@ -4856,7 +4858,7 @@ export const SnapSettingsModal: React.FC<{
                 </label>
               </div>
 
-              <div data-search-target="settings-show-tag-input" className="pt-3">
+              <div data-search-target="settings-show-tag-input" className="py-3">
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -4874,11 +4876,34 @@ export const SnapSettingsModal: React.FC<{
                       Show Quick Tag input in Home ribbon
                     </div>
                     <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
-                      Places the Quick Tag box below Signatures and Stamps. Turn off to hide it and
-                      give Signatures and Stamps taller stacked buttons.
+                      Places the Quick Tag box in the Home ribbon. Turn off to remove it from the
+                      ribbon layout.
                     </div>
                   </div>
                 </label>
+              </div>
+
+              <div
+                data-search-target="settings-customize-ribbon"
+                className="pt-3 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Customize Main Ribbon (Home)
+                  </div>
+                  <div className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                    Add, remove, reorder, or resize buttons and dividers for Default and Blueprint
+                    modes. You can also right-click the Home ribbon background.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenCustomizeRibbon?.()}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-800 hover:bg-slate-100 transition-colors"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Customize Ribbon...</span>
+                </button>
               </div>
             </div>
           </section>
