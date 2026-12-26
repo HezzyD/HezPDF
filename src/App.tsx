@@ -108,6 +108,15 @@ import {
   type FormRecognitionRequest,
 } from './utils/formRecognition';
 import { FixFormModal } from './components/FixFormModal';
+import { CustomizeRibbonModal } from './components/CustomizeRibbonModal';
+import {
+  MainRibbonEntry,
+  MainRibbonLayoutPrefs,
+  MainRibbonMode,
+  cloneMainRibbonEntries,
+  collapseMainRibbonDividers,
+  resolveMainRibbonEntries,
+} from './utils/ribbonConfig';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
 import {
   isSelectAllBlockedByFocusOrMenu,
@@ -159,6 +168,7 @@ import {
   loadDistanceScale,
   loadGeneralAppSettings,
   loadGlobalSnapEnabled,
+  loadMainRibbonLayoutPrefs,
   loadMeasureSettings,
   loadNudgeStepPt,
   loadPagesPanelState,
@@ -189,6 +199,7 @@ import {
   saveDistanceScale,
   saveGeneralAppSettings,
   saveGlobalSnapEnabled,
+  saveMainRibbonLayoutPrefs,
   saveMeasureSettings,
   saveNudgeStepPt,
   savePagesPanelState,
@@ -1790,23 +1801,140 @@ export default function App() {
     saveQuickTagSettings(quickTagSettings);
   }, [quickTagSettings]);
 
-  const handleUpdateGeneralSettings = useCallback((next: GeneralAppSettings) => {
-    const normalized: GeneralAppSettings = {
-      ...next,
-      pageCacheBudgetMb: clampRamTargetMb(next.pageCacheBudgetMb),
-    };
-    setGeneralSettings(normalized);
-    saveGeneralAppSettings(normalized);
-    if (normalized.permanentInsertionMode) {
-      setInsertionMode(false);
-      setInsertionModalOpen(false);
-    }
-    try {
-      localStorage.setItem(RAM_TARGET_STORAGE_KEY, String(normalized.pageCacheBudgetMb));
-    } catch {
-      // ignore storage write errors
+  const [mainRibbonLayoutPrefs, setMainRibbonLayoutPrefs] = useState<MainRibbonLayoutPrefs>(() =>
+    loadMainRibbonLayoutPrefs()
+  );
+  const mainRibbonLayoutPrefsRef = useRef<MainRibbonLayoutPrefs>(mainRibbonLayoutPrefs);
+  mainRibbonLayoutPrefsRef.current = mainRibbonLayoutPrefs;
+  const [customizeRibbonState, setCustomizeRibbonState] = useState<{
+    open: boolean;
+    mode: MainRibbonMode;
+  }>({ open: false, mode: 'default' });
+  const pagesPanelTriggerSourceRef = useRef<'tabrow-pages-pill' | 'ribbon-pages-btn'>(
+    'tabrow-pages-pill'
+  );
+
+  const handleOpenCustomizeRibbon = useCallback((mode?: MainRibbonMode) => {
+    const resolvedMode: MainRibbonMode =
+      mode ?? (viewModeRef.current === 'blueprint' ? 'blueprint' : 'default');
+    setCustomizeRibbonState({ open: true, mode: resolvedMode });
+  }, []);
+
+  const handleUpdateMainRibbonLayoutPrefs = useCallback((next: MainRibbonLayoutPrefs) => {
+    setMainRibbonLayoutPrefs(next);
+    mainRibbonLayoutPrefsRef.current = next;
+    saveMainRibbonLayoutPrefs(next);
+
+    const activeMode: MainRibbonMode =
+      viewModeRef.current === 'blueprint' ? 'blueprint' : 'default';
+    const effective = resolveMainRibbonEntries(next, activeMode, {
+      showTagInput: generalSettingsRef.current.showTagInput,
+    });
+    const hasQuickTag = effective.some((e) => e.type === 'item' && e.id === 'quick-tag');
+    if (hasQuickTag !== generalSettingsRef.current.showTagInput) {
+      const updatedGeneral: GeneralAppSettings = {
+        ...generalSettingsRef.current,
+        showTagInput: hasQuickTag,
+      };
+      setGeneralSettings(updatedGeneral);
+      generalSettingsRef.current = updatedGeneral;
+      saveGeneralAppSettings(updatedGeneral);
     }
   }, []);
+
+  const handleResetMainRibbonMode = useCallback(
+    (mode: MainRibbonMode) => {
+      const cur = mainRibbonLayoutPrefsRef.current;
+      const next: MainRibbonLayoutPrefs = {
+        ...cur,
+        defaultMode: mode === 'default' ? null : cur.defaultMode,
+        blueprintMode: mode === 'blueprint' ? null : cur.blueprintMode,
+      };
+      const activeMode: MainRibbonMode =
+        viewModeRef.current === 'blueprint' ? 'blueprint' : 'default';
+      if (mode === activeMode && !generalSettingsRef.current.showTagInput) {
+        const updatedGeneral: GeneralAppSettings = {
+          ...generalSettingsRef.current,
+          showTagInput: true,
+        };
+        setGeneralSettings(updatedGeneral);
+        generalSettingsRef.current = updatedGeneral;
+        saveGeneralAppSettings(updatedGeneral);
+      }
+      setMainRibbonLayoutPrefs(next);
+      mainRibbonLayoutPrefsRef.current = next;
+      saveMainRibbonLayoutPrefs(next);
+    },
+    []
+  );
+
+  const reconcileModeEntriesForQuickTag = useCallback(
+    (entries: MainRibbonEntry[] | null, showQuickTag: boolean): MainRibbonEntry[] | null => {
+      if (entries === null) return null;
+      const hasQuickTag = entries.some((e) => e.type === 'item' && e.id === 'quick-tag');
+      if (showQuickTag && !hasQuickTag) {
+        const next = cloneMainRibbonEntries(entries);
+        const stampIdx = next.findIndex((e) => e.type === 'item' && e.id === 'stamp');
+        const sigIdx = next.findIndex((e) => e.type === 'item' && e.id === 'signature');
+        const insertAt = stampIdx >= 0 ? stampIdx + 1 : sigIdx >= 0 ? sigIdx + 1 : next.length;
+        next.splice(insertAt, 0, { type: 'item', id: 'quick-tag', size: 'medium' });
+        return next;
+      }
+      if (!showQuickTag && hasQuickTag) {
+        return collapseMainRibbonDividers(
+          entries.filter((e) => !(e.type === 'item' && e.id === 'quick-tag'))
+        );
+      }
+      return entries;
+    },
+    []
+  );
+
+  const handleUpdateGeneralSettings = useCallback(
+    (next: GeneralAppSettings) => {
+      const prevShowTagInput = generalSettingsRef.current.showTagInput;
+      const normalized: GeneralAppSettings = {
+        ...next,
+        pageCacheBudgetMb: clampRamTargetMb(next.pageCacheBudgetMb),
+      };
+      setGeneralSettings(normalized);
+      generalSettingsRef.current = normalized;
+      saveGeneralAppSettings(normalized);
+
+      if (normalized.showTagInput !== prevShowTagInput) {
+        const curRibbon = mainRibbonLayoutPrefsRef.current;
+        const nextDefault = reconcileModeEntriesForQuickTag(
+          curRibbon.defaultMode,
+          normalized.showTagInput
+        );
+        const nextBlueprint = reconcileModeEntriesForQuickTag(
+          curRibbon.blueprintMode,
+          normalized.showTagInput
+        );
+        if (nextDefault !== curRibbon.defaultMode || nextBlueprint !== curRibbon.blueprintMode) {
+          const updatedRibbon: MainRibbonLayoutPrefs = {
+            ...curRibbon,
+            defaultMode: nextDefault,
+            blueprintMode: nextBlueprint,
+          };
+          setMainRibbonLayoutPrefs(updatedRibbon);
+          mainRibbonLayoutPrefsRef.current = updatedRibbon;
+          saveMainRibbonLayoutPrefs(updatedRibbon);
+        }
+      }
+
+      if (normalized.permanentInsertionMode) {
+        setInsertionMode(false);
+        setInsertionModalOpen(false);
+      }
+      try {
+        localStorage.setItem(RAM_TARGET_STORAGE_KEY, String(normalized.pageCacheBudgetMb));
+      } catch {
+        // ignore storage write errors
+      }
+    },
+    [reconcileModeEntriesForQuickTag]
+  );
 
   useEffect(() => {
     pageRenderCache.setBlueprintCacheSortConfig(
@@ -2044,20 +2172,36 @@ export default function App() {
     pageRenderCache.resetGpuCrashCap();
   }, []);
 
-  // Keep docked Pages panel aligned with the Pages ribbon trigger across window & panel resizes
+  const findPagesPanelTriggerRect = useCallback(
+    (preferredSource: 'tabrow-pages-pill' | 'ribbon-pages-btn'): DOMRect | null => {
+      const trySelector = (selector: string): DOMRect | null => {
+        const nodes = document.querySelectorAll<HTMLElement>(selector);
+        for (const el of Array.from(nodes)) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) return rect;
+        }
+        return null;
+      };
+      return (
+        trySelector(`[data-pages-panel-trigger-id="${preferredSource}"]`) ||
+        trySelector('[data-pages-panel-trigger-id="tabrow-pages-pill"]') ||
+        trySelector('[data-pages-panel-trigger="true"]')
+      );
+    },
+    []
+  );
+
+  // Keep docked Pages panel aligned with whichever Pages trigger opened it across resize, horizontal ribbon scroll, & layout changes
   useEffect(() => {
     if (!pagesPanelOpen || pagesPanelState.isDetached) return;
     const syncToTrigger = () => {
       const panelWidth = pagesPanelState.width ?? 312;
-      const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
-      if (btn) {
-        const rect = btn.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
-          const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
-          setPagesPanelAnchor({ x: left, y: top });
-          return;
-        }
+      const rect = findPagesPanelTriggerRect(pagesPanelTriggerSourceRef.current);
+      if (rect) {
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+        const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+        setPagesPanelAnchor({ x: left, y: top });
+        return;
       }
       setPagesPanelAnchor((prev) => ({
         x: Math.max(8, Math.min(Math.max(8, window.innerWidth - panelWidth - 8), prev.x)),
@@ -2065,13 +2209,35 @@ export default function App() {
       }));
     };
     syncToTrigger();
+    const rafId = requestAnimationFrame(syncToTrigger);
     window.addEventListener('resize', syncToTrigger);
-    return () => window.removeEventListener('resize', syncToTrigger);
-  }, [pagesPanelOpen, pagesPanelState.isDetached, pagesPanelState.width]);
+    const ribbonScrollEl = document.querySelector<HTMLElement>('[data-ribbon-scroll="true"]');
+    ribbonScrollEl?.addEventListener('scroll', syncToTrigger, { passive: true });
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', syncToTrigger);
+      ribbonScrollEl?.removeEventListener('scroll', syncToTrigger);
+    };
+  }, [
+    pagesPanelOpen,
+    pagesPanelState.isDetached,
+    pagesPanelState.width,
+    findPagesPanelTriggerRect,
+    activeTab,
+    viewMode,
+    mainRibbonLayoutPrefs,
+    generalSettings.showTagInput,
+  ]);
 
   const handleTogglePagesPanel = useCallback(
-    (anchorRect: { left: number; top: number }) => {
+    (
+      anchorRect: { left: number; top: number },
+      triggerSource?: 'tabrow-pages-pill' | 'ribbon-pages-btn'
+    ) => {
       if (!activeDocTabId || numPages === 0) return;
+      if (triggerSource) {
+        pagesPanelTriggerSourceRef.current = triggerSource;
+      }
       const panelWidth = pagesPanelState.width ?? 312;
       const clampedLeft = Math.max(
         8,
@@ -2085,17 +2251,70 @@ export default function App() {
 
   const handleDockPagesPanel = useCallback(() => {
     const panelWidth = pagesPanelState.width ?? 312;
-    const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
-    if (btn) {
-      const rect = btn.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
-        const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
-        setPagesPanelAnchor({ x: left, y: top });
-      }
+    const rect = findPagesPanelTriggerRect(pagesPanelTriggerSourceRef.current);
+    if (rect) {
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - panelWidth - 8));
+      const top = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 64));
+      setPagesPanelAnchor({ x: left, y: top });
     }
     setPagesPanelState((prev) => ({ ...prev, isDetached: false }));
-  }, [pagesPanelState.width]);
+  }, [pagesPanelState.width, findPagesPanelTriggerRect]);
+
+  const resolveSavedTextAnchor = useCallback((): { left: number; top: number } => {
+    const triggers = document.querySelectorAll<HTMLElement>('[data-saved-text-trigger="true"]');
+    for (const el of Array.from(triggers)) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const container = el.closest<HTMLElement>('[data-saved-text-anchor-container="true"]');
+        const containerRect = container?.getBoundingClientRect();
+        const useRect =
+          containerRect && containerRect.width > 0 && containerRect.height > 0
+            ? containerRect
+            : rect;
+        const left = Math.max(8, Math.min(useRect.left, Math.max(8, window.innerWidth - 280)));
+        const top = Math.max(8, Math.min(useRect.bottom + 4, Math.max(8, window.innerHeight - 80)));
+        return { left, top };
+      }
+    }
+    return {
+      left: Math.max(8, Math.min(16, Math.max(8, window.innerWidth - 280))),
+      top: Math.max(8, Math.min(112, Math.max(8, window.innerHeight - 80))),
+    };
+  }, []);
+
+  // Keep docked Saved Text widget dynamically anchored across resize, horizontal ribbon scroll, & ribbon layout edits
+  useEffect(() => {
+    if (!savedTextWidget.open || savedTextWidget.isDetached) return;
+    const syncSavedTextAnchor = () => {
+      const next = resolveSavedTextAnchor();
+      setSavedTextWidget((prev) => {
+        if (prev.isDetached) return prev;
+        if (Math.abs(prev.anchorX - next.left) < 0.5 && Math.abs(prev.anchorY - next.top) < 0.5) {
+          return prev;
+        }
+        return { ...prev, anchorX: next.left, anchorY: next.top };
+      });
+    };
+    syncSavedTextAnchor();
+    const rafId = requestAnimationFrame(syncSavedTextAnchor);
+    window.addEventListener('resize', syncSavedTextAnchor);
+    const ribbonScrollEl = document.querySelector<HTMLElement>('[data-ribbon-scroll="true"]');
+    ribbonScrollEl?.addEventListener('scroll', syncSavedTextAnchor, { passive: true });
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', syncSavedTextAnchor);
+      ribbonScrollEl?.removeEventListener('scroll', syncSavedTextAnchor);
+    };
+  }, [
+    savedTextWidget.open,
+    savedTextWidget.isDetached,
+    resolveSavedTextAnchor,
+    setSavedTextWidget,
+    activeTab,
+    viewMode,
+    mainRibbonLayoutPrefs,
+    generalSettings.showTagInput,
+  ]);
 
   // Modals (per-tab open states stored in tabUiByTabId)
   const [exportSheetMetaVersion, setExportSheetMetaVersion] = useState<number>(0);
@@ -18917,7 +19136,11 @@ export default function App() {
           'stamp tag',
         ],
         locate: () => {
-          if (generalSettings.showTagInput) {
+          const activeMode: MainRibbonMode = viewMode === 'blueprint' ? 'blueprint' : 'default';
+          const hasQuickTag = resolveMainRibbonEntries(mainRibbonLayoutPrefs, activeMode, {
+            showTagInput: generalSettings.showTagInput,
+          }).some((e) => e.type === 'item' && e.id === 'quick-tag');
+          if (hasQuickTag) {
             locateRibbonTarget('ribbon-quick-tag-settings', {
               tab: 'home',
               label: 'Quick Tag Settings & Font Size',
@@ -18930,7 +19153,11 @@ export default function App() {
           }
         },
         run: () => {
-          if (generalSettings.showTagInput) {
+          const activeMode: MainRibbonMode = viewMode === 'blueprint' ? 'blueprint' : 'default';
+          const hasQuickTag = resolveMainRibbonEntries(mainRibbonLayoutPrefs, activeMode, {
+            showTagInput: generalSettings.showTagInput,
+          }).some((e) => e.type === 'item' && e.id === 'quick-tag');
+          if (hasQuickTag) {
             locateRibbonTarget('ribbon-quick-tag-settings', {
               tab: 'home',
               label: 'Quick Tag Settings & Font Size',
@@ -18941,6 +19168,33 @@ export default function App() {
               label: 'Enable Quick Tag Input in Ribbon',
             });
           }
+        },
+      },
+      {
+        id: 'action-customize-main-ribbon',
+        title: 'Customize Main Ribbon',
+        category: 'View',
+        location: 'Home Ribbon → Right-Click → Customize Ribbon...',
+        popular: true,
+        keywords: [
+          'customize ribbon',
+          'customize main ribbon',
+          'home ribbon',
+          'toolbar',
+          'reorder buttons',
+          'icon size',
+          'add divider',
+          'blueprint ribbon',
+          'reset ribbon',
+        ],
+        locate: () => {
+          openSettingsTab('general');
+          spotlightUiTarget('settings-customize-ribbon', {
+            label: 'Customize Main Ribbon (Home)',
+          });
+        },
+        run: () => {
+          handleOpenCustomizeRibbon(viewModeRef.current === 'blueprint' ? 'blueprint' : 'default');
         },
       },
       {
@@ -19701,12 +19955,18 @@ export default function App() {
         keywords: ['pages', 'thumbnails', 'sidebar', 'reorder pages', 'disciplines', 'sheet index', 'overview'],
         locate: locateRibbonTarget('ribbon-pages-panel', { label: 'Pages Panel' }),
         run: requireDoc(() => {
-          const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
-          const rect = btn?.getBoundingClientRect();
+          const ribbonBtn = document.querySelector<HTMLElement>(
+            '[data-pages-panel-trigger-id="ribbon-pages-btn"]'
+          );
+          const ribbonRect = ribbonBtn?.getBoundingClientRect();
+          const useSource: 'ribbon-pages-btn' | 'tabrow-pages-pill' =
+            ribbonRect && ribbonRect.width > 0 && ribbonRect.height > 0
+              ? 'ribbon-pages-btn'
+              : 'tabrow-pages-pill';
+          const rect = findPagesPanelTriggerRect(useSource);
           handleTogglePagesPanel(
-            rect && rect.width > 0
-              ? { left: rect.left, top: rect.bottom + 4 }
-              : { left: 16, top: 120 }
+            rect ? { left: rect.left, top: rect.bottom + 4 } : { left: 16, top: 120 },
+            useSource
           );
         }),
       },
@@ -19729,24 +19989,36 @@ export default function App() {
         ],
         locate: requireEditableDoc(() => {
           if (!pagesPanelOpen) {
-            const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
-            const rect = btn?.getBoundingClientRect();
+            const ribbonBtn = document.querySelector<HTMLElement>(
+              '[data-pages-panel-trigger-id="ribbon-pages-btn"]'
+            );
+            const ribbonRect = ribbonBtn?.getBoundingClientRect();
+            const useSource: 'ribbon-pages-btn' | 'tabrow-pages-pill' =
+              ribbonRect && ribbonRect.width > 0 && ribbonRect.height > 0
+                ? 'ribbon-pages-btn'
+                : 'tabrow-pages-pill';
+            const rect = findPagesPanelTriggerRect(useSource);
             handleTogglePagesPanel(
-              rect && rect.width > 0
-                ? { left: rect.left, top: rect.bottom + 4 }
-                : { left: 16, top: 120 }
+              rect ? { left: rect.left, top: rect.bottom + 4 } : { left: 16, top: 120 },
+              useSource
             );
           }
           spotlightUiTarget('pages-panel-stack', { label: 'Link Adjacent Pages into a Stack' });
         }),
         run: requireEditableDoc(() => {
           if (!pagesPanelOpen) {
-            const btn = document.querySelector<HTMLElement>('[data-pages-panel-trigger="true"]');
-            const rect = btn?.getBoundingClientRect();
+            const ribbonBtn = document.querySelector<HTMLElement>(
+              '[data-pages-panel-trigger-id="ribbon-pages-btn"]'
+            );
+            const ribbonRect = ribbonBtn?.getBoundingClientRect();
+            const useSource: 'ribbon-pages-btn' | 'tabrow-pages-pill' =
+              ribbonRect && ribbonRect.width > 0 && ribbonRect.height > 0
+                ? 'ribbon-pages-btn'
+                : 'tabrow-pages-pill';
+            const rect = findPagesPanelTriggerRect(useSource);
             handleTogglePagesPanel(
-              rect && rect.width > 0
-                ? { left: rect.left, top: rect.bottom + 4 }
-                : { left: 16, top: 120 }
+              rect ? { left: rect.left, top: rect.bottom + 4 } : { left: 16, top: 120 },
+              useSource
             );
           }
           spotlightUiTarget('pages-panel-stack', { label: 'Link Adjacent Pages into a Stack' });
@@ -20100,6 +20372,7 @@ export default function App() {
     applyZoomMode,
     currentPage,
     exitFormMode,
+    findPagesPanelTriggerRect,
     generalSettings.showTagInput,
     globalSnapEnabled,
     handleAlignSelected,
@@ -20110,6 +20383,7 @@ export default function App() {
     handleExportPdf,
     handleInspectZoom,
     handleNextView,
+    handleOpenCustomizeRibbon,
     handleOpenRevDateModal,
     handlePreviousView,
     handlePrintPdf,
@@ -20132,6 +20406,7 @@ export default function App() {
     handleTriggerOpenFile,
     handleZoomStep,
     isReadingMode,
+    mainRibbonLayoutPrefs,
     numPages,
     openSettingsTab,
     pageQueueModeActive,
@@ -20588,6 +20863,8 @@ export default function App() {
         onResetQuickTagSettings={handleResetQuickTagSettings}
         onCreateQuickTag={handleCreateQuickTag}
         showTagInput={generalSettings.showTagInput}
+        mainRibbonLayoutPrefs={mainRibbonLayoutPrefs}
+        onOpenCustomizeRibbon={handleOpenCustomizeRibbon}
         onFutureButtonClick={() => showToast('Your future is bright')}
         onOpenEmailModal={handleRequestOpenEmailModal}
         printMarginSettings={printMarginSettings}
@@ -22933,6 +23210,10 @@ export default function App() {
             setSnapSettingsOpen(false);
             openCommandPalette(q);
           }}
+          onOpenCustomizeRibbon={() => {
+            setSnapSettingsOpen(false);
+            handleOpenCustomizeRibbon();
+          }}
           generalSettings={generalSettings}
           onChangeGeneralSettings={handleUpdateGeneralSettings}
           onResetGeneralSettings={() =>
@@ -23168,12 +23449,15 @@ export default function App() {
               y,
             }))
           }
-          onDockBack={() =>
+          onDockBack={() => {
+            const next = resolveSavedTextAnchor();
             setSavedTextWidget((prev) => ({
               ...prev,
               isDetached: false,
-            }))
-          }
+              anchorX: next.left,
+              anchorY: next.top,
+            }));
+          }}
           onTogglePin={handleToggleSavedTextPin}
           onOpenEditModal={() => setSavedTextModalOpen(true)}
           onOpenSignatureDropdown={() => {
@@ -23199,6 +23483,17 @@ export default function App() {
             setOpenStampDropdownNonce((n) => n + 1);
           }}
           onClose={handleCloseSavedTextWidget}
+        />
+      )}
+
+      {customizeRibbonState.open && (
+        <CustomizeRibbonModal
+          initialMode={customizeRibbonState.mode}
+          prefs={mainRibbonLayoutPrefs}
+          showTagInput={generalSettings.showTagInput}
+          onChangePrefs={handleUpdateMainRibbonLayoutPrefs}
+          onResetMode={handleResetMainRibbonMode}
+          onClose={() => setCustomizeRibbonState((prev) => ({ ...prev, open: false }))}
         />
       )}
 
