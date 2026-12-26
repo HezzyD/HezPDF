@@ -450,33 +450,33 @@ html.dark .hover\:bg-white:not([data-pdf-paper="true"]):not([data-pdf-paper="tru
 html.dark .focus\:bg-white:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):focus,
 html.dark .group:hover .group-hover\:bg-white:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]).bg-white,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: #0F0F0F;
 }
 
 html.dark .bg-white\/98:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/98 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/98:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(15, 15, 15, 0.98);
 }
 
 html.dark .bg-white\/95:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]).bg-white\/95,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/95 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/95:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(15, 15, 15, 0.95);
 }
 
 html.dark .bg-white\/90:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/90 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/90:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(15, 15, 15, 0.90);
 }
 
 html.dark .bg-white\/85:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/85 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/85:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(15, 15, 15, 0.85);
 }
 
 html.dark .bg-white\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/80 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-white\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(15, 15, 15, 0.80);
 }
 
@@ -493,7 +493,7 @@ html.dark .bg-white\/60:not([data-pdf-paper="true"]):not([data-pdf-paper="true"]
 html.dark .bg-slate-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .disabled\:bg-slate-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):disabled,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]).bg-slate-50,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-50 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: #171717;
 }
 
@@ -514,7 +514,7 @@ html.dark .bg-slate-50\/40:not([data-pdf-paper="true"]):not([data-pdf-paper="tru
 html.dark .bg-slate-100:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .disabled\:bg-slate-100:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):disabled,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]).bg-slate-100,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-100 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-100:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: #1F1F1F;
 }
 
@@ -527,7 +527,7 @@ html.dark .bg-slate-100\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="tr
 }
 
 html.dark .bg-slate-200:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-200 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-slate-200:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: #2A2A2A;
 }
 
@@ -550,14 +550,14 @@ html.dark .hover\:bg-slate-50:not([data-pdf-paper="true"]):not([data-pdf-paper="
 html.dark .hover\:bg-slate-50\/90:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-slate-50\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .group:hover .group-hover\:bg-slate-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-50:hover {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: #1A1A1A;
 }
 
 html.dark .hover\:bg-slate-100:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-slate-100\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-slate-100\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-100:hover {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-100:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: #1F1F1F;
 }
 
@@ -568,12 +568,14 @@ html.dark .hover\:bg-slate-200\/75:not([data-pdf-paper="true"]):not([data-pdf-pa
 html.dark .hover\:bg-slate-200\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-slate-200\/60:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-slate-200\/50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-200:hover {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-200:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-200\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: #2A2A2A;
 }
 
 html.dark .hover\:bg-slate-300\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark .hover\:bg-slate-300\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+html.dark .hover\:bg-slate-300\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-slate-300\/70:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: #363636;
 }
 
@@ -638,7 +640,8 @@ html.dark .border-slate-300\/70:not([data-pdf-paper="true"]):not([data-pdf-paper
 html.dark .border-slate-300\/40:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .hover\:border-slate-300:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]).border-slate-300,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .border-slate-300 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .border-slate-300,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:border-slate-300:hover {
   border-color: #383838;
 }
 
@@ -704,12 +707,14 @@ html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overla
 
 html.dark .hover\:text-slate-950:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:text-slate-900:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:text-slate-950:hover,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:text-slate-900:hover {
   color: #FFFFFF;
 }
 
 html.dark .hover\:text-slate-800:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:text-slate-700:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:text-slate-800:hover,
 html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:text-slate-700:hover {
   color: #E3E3E3;
 }
@@ -763,7 +768,9 @@ html.dark .bg-blue-50\/45:not([data-pdf-paper="true"]):not([data-pdf-paper="true
 html.dark .bg-blue-50\/40:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-blue-50\/25:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-blue-50\/15:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-50 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-50\/95:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-50\/70:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(59, 130, 246, 0.14);
 }
 
@@ -772,7 +779,7 @@ html.dark .bg-blue-100\/90:not([data-pdf-paper="true"]):not([data-pdf-paper="tru
 html.dark .bg-blue-100\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-blue-100\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-blue-100\/60:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-100 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-blue-100:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(59, 130, 246, 0.26);
 }
 
@@ -791,7 +798,7 @@ html.dark .hover\:bg-blue-50\/70:not([data-pdf-paper="true"]):not([data-pdf-pape
 html.dark .hover\:bg-blue-50\/50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-blue-50\/40:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .focus\:bg-blue-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):focus,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-blue-50:hover {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-blue-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: rgba(59, 130, 246, 0.16);
 }
 
@@ -799,7 +806,8 @@ html.dark .hover\:bg-blue-100:not([data-pdf-paper="true"]):not([data-pdf-paper="
 html.dark .hover\:bg-blue-100\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-blue-100\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
 html.dark .hover\:bg-blue-100\/60:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-blue-100:hover {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-blue-100:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-blue-100\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: rgba(59, 130, 246, 0.28);
 }
 
@@ -812,14 +820,16 @@ html.dark .border-blue-200:not([data-pdf-paper="true"]):not([data-pdf-paper="tru
 html.dark .border-blue-200\/90:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .border-blue-200\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .border-blue-200\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark .hover\:border-blue-200:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+html.dark .hover\:border-blue-200:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .border-blue-200 {
   border-color: rgba(96, 165, 250, 0.35);
 }
 
 html.dark .border-blue-300:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .border-blue-300\/85:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .hover\:border-blue-300:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .border-blue-300 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .border-blue-300,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:border-blue-300:hover {
   border-color: rgba(96, 165, 250, 0.45);
 }
 
@@ -837,7 +847,9 @@ html.dark .ring-blue-200\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="t
 }
 
 html.dark .ring-blue-300:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark .ring-blue-300\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+html.dark .ring-blue-300\/80:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .ring-blue-300,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .ring-blue-300\/80 {
   --tw-ring-color: rgba(96, 165, 250, 0.45);
 }
 
@@ -918,13 +930,13 @@ html.dark .bg-indigo-50\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="tr
 html.dark .bg-indigo-50\/45:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-indigo-50\/30:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-indigo-50\/25:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-indigo-50 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-indigo-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: rgba(99, 102, 241, 0.15);
 }
 
 html.dark .bg-indigo-100:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-indigo-100\/60:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-indigo-100 {
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .bg-indigo-100:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
   background-color: #1B1B3A;
 }
 
@@ -1091,7 +1103,8 @@ html.dark .hover\:text-amber-950:not([data-pdf-paper="true"]):not([data-pdf-pape
 html.dark .bg-red-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-red-50\/70:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .bg-red-50\/30:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
-html.dark .hover\:bg-red-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+html.dark .hover\:bg-red-50:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:bg-red-50:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
   background-color: rgba(239, 68, 68, 0.16);
 }
 
@@ -1105,7 +1118,8 @@ html.dark .hover\:border-red-200:not([data-pdf-paper="true"]):not([data-pdf-pape
 html.dark .text-red-600:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .text-red-700:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
 html.dark .hover\:text-red-600:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
-html.dark .hover\:text-red-700:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+html.dark .hover\:text-red-700:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark :is([data-form-saved-text-popup="true"], [data-column-selection-overlay="true"], [data-tab-order-toolbar="true"]) .hover\:text-red-600:hover {
   color: #F87171;
 }
 
@@ -1366,14 +1380,112 @@ html.dark [data-hezpdf-ribbon-body="true"] .via-white\/95 {
 }
 
 /* --------------------------------------------------------------------------
+   7b. Form Filling Suggestion Popover (FormSavedTextPopup)
+   Matches SavedTextFloatingWidget (#0F0F0F body + #1F1F1F charcoal headers)
+   while keeping crisp blue/indigo titles and excluding nested paper thumbs.
+   -------------------------------------------------------------------------- */
+
+/* Charcoal (#1F1F1F) section headers & promoted banner */
+html.dark [data-form-saved-text-popup="true"] .bg-slate-100\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark [data-form-saved-text-popup="true"] .bg-slate-100\/90:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark [data-form-saved-text-popup="true"] .bg-indigo-50\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark [data-form-saved-text-popup="true"] .bg-indigo-50\/90:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark [data-form-saved-text-popup="true"] div.bg-blue-50\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
+  background-color: #1F1F1F;
+}
+
+/* Subtle dark border on promoted banner & section separator */
+html.dark [data-form-saved-text-popup="true"] .border-indigo-100 {
+  border-color: #2A2A2A;
+}
+
+html.dark [data-form-saved-text-popup="true"] .bg-slate-200\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
+  background-color: #2A2A2A;
+}
+
+html.dark [data-form-saved-text-popup="true"] .border-slate-300\/70 {
+  border-color: #383838;
+}
+
+/* Interactive active option, hover, & keyboard-focus states */
+html.dark [data-form-saved-text-popup="true"] button.bg-blue-50\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *),
+html.dark [data-form-saved-text-popup="true"] .hover\:bg-blue-50\/75:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
+  background-color: rgba(59, 130, 246, 0.16);
+}
+
+html.dark [data-form-saved-text-popup="true"] .bg-blue-100\/90:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
+  background-color: rgba(59, 130, 246, 0.26);
+}
+
+html.dark [data-form-saved-text-popup="true"] .bg-blue-200\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *) {
+  background-color: rgba(59, 130, 246, 0.34);
+}
+
+html.dark [data-form-saved-text-popup="true"] .hover\:bg-blue-200\/70:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
+  background-color: rgba(59, 130, 246, 0.36);
+}
+
+html.dark [data-form-saved-text-popup="true"] .border-blue-200\/80 {
+  border-color: rgba(96, 165, 250, 0.35);
+}
+
+html.dark [data-form-saved-text-popup="true"] .hover\:bg-slate-100\/80:not([data-pdf-paper="true"]):not([data-form-saved-text-popup="true"] [data-pdf-paper="true"] *):hover {
+  background-color: #1F1F1F;
+}
+
+/* Crisp light blue/indigo text & hover text inside FormSavedTextPopup */
+html.dark [data-form-saved-text-popup="true"] .text-blue-500,
+html.dark [data-form-saved-text-popup="true"] .hover\:text-blue-600:hover {
+  color: #60A5FA;
+}
+
+html.dark [data-form-saved-text-popup="true"] .hover\:text-blue-700:hover {
+  color: #93C5FD;
+}
+
+html.dark [data-form-saved-text-popup="true"] .hover\:text-blue-800:hover {
+  color: #BFDBFE;
+}
+
+html.dark [data-form-saved-text-popup="true"] .text-blue-900,
+html.dark [data-form-saved-text-popup="true"] .text-blue-950 {
+  color: #DBEAFE;
+}
+
+html.dark [data-form-saved-text-popup="true"] .text-indigo-950 {
+  color: #E0E7FF;
+}
+
+/* --------------------------------------------------------------------------
    8. Paper & Ink Pad Safeguard (opaque white backing for ink canvases/PNGs)
    -------------------------------------------------------------------------- */
 
 html.dark canvas[data-pdf-paper="true"],
 html.dark img[data-pdf-paper="true"],
+html.dark [data-pdf-paper="true"].bg-white,
+html.dark [data-form-saved-text-popup="true"] [data-pdf-paper="true"].bg-white,
 html.dark [data-pdf-paper="true"].bg-slate-50,
 html.dark [data-pdf-paper="true"].bg-slate-50\/50 {
   background-color: #FFFFFF;
+}
+
+html.dark [data-form-saved-text-popup="true"] [data-pdf-paper="true"] .text-slate-600 {
+  color: #475569;
+}
+
+/* Neutral 5x5 off-white checkerboard for Format Preset swatches (immune to Dark Mode) */
+.pdf-preset-checkerboard,
+html.dark .pdf-preset-checkerboard,
+html.dark [data-pdf-paper="true"].pdf-preset-checkerboard {
+  background-color: #F1F5F9;
+  background-image: conic-gradient(
+    #DCE3EC 90deg,
+    #F1F5F9 90deg 180deg,
+    #DCE3EC 180deg 270deg,
+    #F1F5F9 270deg
+  );
+  background-size: 10px 10px;
+  background-position: 0 0;
 }
 
 /* Bottom-right scan status pill inline link (Dark Mode high-contrast blue) */

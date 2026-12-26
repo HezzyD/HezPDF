@@ -1127,9 +1127,13 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
                             : 'bg-white hover:bg-blue-50/75 text-slate-800'
                         }`}
                       >
-                        <div className="w-24 h-10 shrink-0 rounded border border-slate-200/90 bg-slate-50/70 px-1.5 py-1 flex items-center justify-center overflow-hidden">
+                        <div
+                          data-pdf-paper="true"
+                          className="w-24 h-10 shrink-0 rounded border border-slate-200/90 bg-white px-1.5 py-1 flex items-center justify-center overflow-hidden"
+                        >
                           {sig.imageDataUrl ? (
                             <img
+                              data-pdf-paper="true"
                               src={sig.imageDataUrl}
                               alt={sig.label || 'Signature'}
                               draggable={false}
@@ -1280,7 +1284,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
 
               {/* 3. Saved Text Section */}
               <div className="divide-y divide-slate-100">
-                <div className="px-2.5 py-1 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center justify-between">
+                <div className="px-2.5 py-1 bg-slate-100 text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center justify-between">
                   <span>{filteredSuggested.length > 0 ? 'Other Saved Text' : 'Saved Text'}</span>
                   {manualFilterQuery.trim() && (
                     <span className="text-[9px] font-normal text-blue-600 truncate max-w-[130px]">
@@ -1303,7 +1307,7 @@ export const FormSavedTextPopup = forwardRef<FormSavedTextPopupHandle, FormSaved
               {/* 4. Session "Recent" Section at the Bottom */}
               {filteredRecents.length > 0 && (
                 <div className="divide-y divide-slate-100">
-                  <div className="px-2.5 py-1 bg-slate-50 text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                  <div className="px-2.5 py-1 bg-slate-100 text-[10px] font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1">
                     <Clock className="w-3 h-3 shrink-0" />
                     <span>Recent (This Session)</span>
                   </div>

@@ -102,7 +102,6 @@ export function isSvgHoverGlowAnnotation(type: PdfAnnotation['type']): boolean {
     type === 'cloud' ||
     type === 'highlight' ||
     type === 'area-highlight' ||
-    type === 'checkmark' ||
     type === 'ink' ||
     type === 'callout'
   );
@@ -143,14 +142,6 @@ export function getAnnotationHoverGlowMetrics(
       case 'callout': {
         const calloutSwPt = swPt ?? 1.5;
         return computeHoverGlowMetrics(calloutSwPt, scale, borderOp > 0 && calloutSwPt > 0);
-      }
-      case 'checkmark': {
-        const effChkSwPx = Math.max(1.8 * scale, swPx);
-        return computeHoverGlowMetrics(
-          effChkSwPx / Math.max(0.1, scale),
-          scale,
-          borderOp > 0
-        );
       }
       case 'ink':
         return computeHoverGlowMetrics(

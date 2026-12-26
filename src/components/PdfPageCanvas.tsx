@@ -64,6 +64,7 @@ import {
   type FormSavedTextPopupHandle,
 } from './FormSavedTextPopup';
 import { FormTabOrderOverlay } from './FormTabOrderOverlay';
+import { type OverlapHoverPreview } from './AnnotationContextMenu';
 import { getFormFieldDisplayLabel } from '../utils/savedText';
 import { recordFormAutofillValue } from '../utils/formAutofillHistory';
 import {
@@ -163,6 +164,7 @@ import {
   type ColumnVerticalGridLine,
 } from '../utils/columnSelect';
 import {
+  formatReadableAnnotationTypeName,
   getStrokeDashArray,
   isFormFieldType,
   toExcelSafeMappingName,
@@ -535,7 +537,11 @@ export interface PdfPageCanvasProps {
   ) => void;
   onDeleteAnnotation: (id: string) => void;
   onPageDimensions: (pageNumber: number, width: number, height: number, rotation: number) => void;
-  onAnnotationContextMenu: (e: React.MouseEvent, annot: PdfAnnotation) => void;
+  onAnnotationContextMenu: (
+    e: React.MouseEvent,
+    annot: PdfAnnotation,
+    overlappingStack?: PdfAnnotation[]
+  ) => void;
   hasClipboardContent?: boolean;
   canGoBack?: boolean;
   onPageContextMenu?: (
@@ -570,6 +576,7 @@ export interface PdfPageCanvasProps {
   showNearTextAltHint?: boolean;
   textSelectCopyFormat?: TextSelectCopyFormat;
   onChangeTextSelectCopyFormat?: (format: TextSelectCopyFormat) => void;
+  overlapHoverPreview?: OverlapHoverPreview | null;
   onHoveredAnnotChange?: (pageNumber: number, annotId: string | null) => void;
   onHandTextHoverChange?: (pageNumber: number, hoveringText: boolean) => void;
   onHandInteractionTarget?: (target: 'annotation' | 'text') => void;
@@ -747,7 +754,6 @@ const FIRST_POINT_SNAP_HOVER_TOOLS = new Set<ToolId>([
   'line',
   'arrow',
   'distance',
-  'checkmark',
 ]);
 
 function isHoverSnapTool(tool: ToolId): boolean {
@@ -4549,7 +4555,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
       <span
         className={`inline-flex items-center justify-center w-3 h-3 rounded-full border shrink-0 transition-colors ${
           active
-            ? 'bg-slate-700 border-slate-700 text-white'
+            ? 'bg-blue-600 border-blue-600 text-white'
             : 'bg-transparent border-slate-300 text-transparent'
         }`}
       >
@@ -4558,10 +4564,10 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
     );
 
     const getNeutralToggleClass = (active: boolean) =>
-      `inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-medium transition-colors whitespace-nowrap ${
+      `inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-medium transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
         active
-          ? 'bg-slate-100/95 text-slate-800 border-slate-300/95 hover:bg-slate-200/75 shadow-[inset_0_1px_1px_rgba(15,23,42,0.05)]'
-          : 'bg-white/90 text-slate-600 border-slate-200/90 hover:bg-slate-50 hover:text-slate-800'
+          ? 'bg-blue-50 text-blue-700 border-blue-300 hover:bg-blue-100'
+          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-slate-950 hover:border-slate-300'
       }`;
 
     const renderCellSlot = (colId: string, bandIdx: number, topPx: number) => {
@@ -5754,7 +5760,7 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   onClick={onMergeLastSplit}
                   className={getNeutralToggleClass(false)}
                 >
-                  <Layers className="w-3 h-3 shrink-0 text-slate-500" />
+                  <Layers className="w-3 h-3 shrink-0 opacity-80" />
                   <span>Merge</span>
                 </button>
               )}
@@ -5774,9 +5780,9 @@ const ColumnSelectionOverlay = React.memo<ColumnSelectionOverlayProps>(
                   className={`${getNeutralToggleClass(isRunningOcr)} disabled:opacity-60 disabled:cursor-wait`}
                 >
                   {isRunningOcr ? (
-                    <Loader2 className="w-3 h-3 shrink-0 animate-spin text-slate-600" />
+                    <Loader2 className="w-3 h-3 shrink-0 animate-spin text-blue-600" />
                   ) : (
-                    <ScanText className="w-3 h-3 shrink-0 text-slate-500" />
+                    <ScanText className="w-3 h-3 shrink-0 opacity-80" />
                   )}
                   <span>{isRunningOcr ? 'OCR…' : 'OCR'}</span>
                 </button>
@@ -6302,6 +6308,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   showNearTextAltHint = true,
   textSelectCopyFormat = 'plain',
   onChangeTextSelectCopyFormat,
+  overlapHoverPreview = null,
   onHoveredAnnotChange,
   onHandTextHoverChange,
   onHandInteractionTarget,
@@ -6571,6 +6578,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [canvasPaintedNonce, setCanvasPaintedNonce] = useState<number>(0);
   const [editingAnnotId, setEditingAnnotId] = useState<string | null>(null);
   const [hoveredAnnotId, setHoveredAnnotId] = useState<string | null>(null);
+  const selectedSet = useMemo(() => new Set(selectedAnnotationIds), [selectedAnnotationIds]);
+  const externalHoveredAnnotId =
+    overlapHoverPreview &&
+    !(overlapHoverPreview.mode === 'toggle' && selectedSet.has(overlapHoverPreview.targetId))
+      ? overlapHoverPreview.targetId
+      : null;
+  const isAnnotPendingDeselect = (annotId: string): boolean => {
+    if (!overlapHoverPreview || !selectedSet.has(annotId)) return false;
+    return overlapHoverPreview.mode === 'replace'
+      ? overlapHoverPreview.targetId !== annotId
+      : overlapHoverPreview.targetId === annotId;
+  };
+  const effectiveHoveredAnnotId = externalHoveredAnnotId ?? hoveredAnnotId;
   const [isTextSelectingInHand, setIsTextSelectingInHand] = useState<boolean>(false);
   const isTextSelectingInHandRef = useRef<boolean>(false);
   isTextSelectingInHandRef.current = isTextSelectingInHand;
@@ -7202,8 +7222,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     return out;
   }, [textSpans, suppressedNativeKeys, baseSize.width, baseSize.height]);
 
-  const selectedSet = useMemo(() => new Set(selectedAnnotationIds), [selectedAnnotationIds]);
-
   const isArmedSavedText =
     activeTool === 'typewriter' && pendingTypewriterText !== null && pendingTypewriterText.length > 0;
   const isArmedStampPlacement = activeTool === 'stamp' || activeTool === 'signature';
@@ -7395,13 +7413,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   ]);
 
   const hoveredSvgGlow = useMemo(() => {
-    if (!hoveredAnnotId) return null;
-    const hovered = pageAnnotations.find((a) => a.id === hoveredAnnotId);
+    if (!effectiveHoveredAnnotId) return null;
+    const hovered = pageAnnotations.find((a) => a.id === effectiveHoveredAnnotId);
     if (!hovered || shouldBypassAnnotationHit(hovered) || !isSvgHoverGlowAnnotation(hovered.type)) {
       return null;
     }
     return getAnnotationHoverGlowMetrics(hovered, scale, 'svg');
-  }, [hoveredAnnotId, pageAnnotations, shouldBypassAnnotationHit, scale]);
+  }, [effectiveHoveredAnnotId, pageAnnotations, shouldBypassAnnotationHit, scale]);
 
   const handledCanvasFocusReqNonceRef = useRef<number | null>(null);
   useEffect(() => {
@@ -12752,10 +12770,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     });
     const baseW =
       activeStamp.defaultWidthPt ||
-      (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 130);
+      (activeStamp.kind === 'symbol-stamp' ? 36 : 130);
     const baseH =
       activeStamp.defaultHeightPt ||
-      (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
+      (activeStamp.kind === 'symbol-stamp' ? 36 : 44);
     const effAutoShrink = Boolean(activeStamp.autoShrink);
     const effAutoExpand = Boolean(activeStamp.autoExpand);
 
@@ -13291,7 +13309,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       shiftPressed,
     });
     const thickOff =
-      hoverSnapTool === 'checkmark' || hoverSnapTool === 'area-select'
+      hoverSnapTool === 'area-select'
         ? 0
         : getToolBorderOffsetPt(hoverSnapTool, activeStyle.strokeWidth ?? 1, scale);
     const tbInsetPt =
@@ -13384,6 +13402,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       for (const a of annots) {
         if (!isFormMode && isFormFieldType(a.type)) continue;
         if (isFormMode && formModeOtherMarkupsMode === 'locked' && !isFormFieldType(a.type)) {
+          continue;
+        }
+        if (a.type === 'highlight' && a.rects && a.rects.length > 0) {
+          const hitsAnyRect = a.rects.some(
+            (r) =>
+              r.x <= x2 &&
+              r.x + r.width >= x1 &&
+              r.y <= y2 &&
+              r.y + r.height >= y1
+          );
+          if (hitsAnyRect) {
+            hits.push(a.id);
+          }
           continue;
         }
         const b = getAnnotFullBoundsNorm(a);
@@ -16176,6 +16207,227 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, []);
 
+  const pageAnnotationsById = useMemo(
+    () => new Map(pageAnnotations.map((a) => [a.id, a])),
+    [pageAnnotations]
+  );
+
+  const pageAnnotationsIndexById = useMemo(
+    () => new Map(pageAnnotations.map((a, idx) => [a.id, idx])),
+    [pageAnnotations]
+  );
+
+  const getOverlappingAnnotationsAtPoint = useCallback(
+    (clientX: number, clientY: number): PdfAnnotation[] => {
+      if (
+        typeof document === 'undefined' ||
+        typeof document.elementsFromPoint !== 'function'
+      ) {
+        return [];
+      }
+      const container = containerRef.current;
+      const elements = document.elementsFromPoint(clientX, clientY);
+      const seenIds = new Set<string>();
+      const hits: PdfAnnotation[] = [];
+      for (const el of elements) {
+        const hitEl = el.hasAttribute('data-annot-hit-id')
+          ? el
+          : typeof el.closest === 'function'
+          ? el.closest('[data-annot-hit-id]')
+          : null;
+        if (!hitEl) continue;
+        if (container && !container.contains(hitEl)) continue;
+        const id = hitEl.getAttribute('data-annot-hit-id');
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        const annot = pageAnnotationsById.get(id);
+        if (!annot) continue;
+        if (!isFormMode && isFormFieldType(annot.type)) continue;
+        if (shouldBypassAnnotationHit(annot)) continue;
+        hits.push(annot);
+      }
+      // Sort strictly in true top-to-bottom document z-order (highest pageAnnotations index first)
+      // so temporary selection lifting or editing layers never invert the reported stack order.
+      hits.sort(
+        (a, b) =>
+          (pageAnnotationsIndexById.get(b.id) ?? -1) -
+          (pageAnnotationsIndexById.get(a.id) ?? -1)
+      );
+      return hits;
+    },
+    [pageAnnotationsById, pageAnnotationsIndexById, isFormMode, shouldBypassAnnotationHit]
+  );
+
+  const [overlapBehindHint, setOverlapBehindHint] = useState<{
+    label: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const overlapBehindHintVisibleRef = useRef<boolean>(false);
+  const overlapBehindHintTimerRef = useRef<number | null>(null);
+  const overlapBehindClientRef = useRef<{ x: number; y: number } | null>(null);
+
+  const hideOverlapBehindHint = useCallback(() => {
+    if (overlapBehindHintTimerRef.current !== null) {
+      window.clearTimeout(overlapBehindHintTimerRef.current);
+      overlapBehindHintTimerRef.current = null;
+    }
+    overlapBehindClientRef.current = null;
+    if (overlapBehindHintVisibleRef.current) {
+      overlapBehindHintVisibleRef.current = false;
+      setOverlapBehindHint(null);
+    }
+  }, []);
+
+  const evaluateOverlapBehindHintAt = useCallback(
+    (clientX: number, clientY: number) => {
+      const hits = getOverlappingAnnotationsAtPoint(clientX, clientY);
+      if (hits.length < 2) {
+        if (overlapBehindHintVisibleRef.current) {
+          overlapBehindHintVisibleRef.current = false;
+          setOverlapBehindHint(null);
+        }
+        return;
+      }
+      const topBounds = getAnnotFullBoundsNorm(hits[0]);
+      const topArea =
+        Math.max(0, topBounds.maxX - topBounds.minX) *
+        Math.max(0, topBounds.maxY - topBounds.minY);
+      const smallerUnder = hits.slice(1).filter((a) => {
+        const b = getAnnotFullBoundsNorm(a);
+        const area = Math.max(0, b.maxX - b.minX) * Math.max(0, b.maxY - b.minY);
+        return area < topArea;
+      });
+      if (smallerUnder.length === 0) {
+        if (overlapBehindHintVisibleRef.current) {
+          overlapBehindHintVisibleRef.current = false;
+          setOverlapBehindHint(null);
+        }
+        return;
+      }
+      const label =
+        smallerUnder.length === 1
+          ? `Right-click to select ${formatReadableAnnotationTypeName(smallerUnder[0])} behind`
+          : 'Right-click to select behind';
+      overlapBehindHintVisibleRef.current = true;
+      setOverlapBehindHint({ label, x: clientX, y: clientY });
+    },
+    [getOverlappingAnnotationsAtPoint, getAnnotFullBoundsNorm]
+  );
+
+  const updateOverlapBehindHintForPointerMove = useCallback(
+    (clientX: number, clientY: number) => {
+      if (
+        !hoveredAnnotId ||
+        (activeTool !== 'annot-select' && activeTool !== 'hand') ||
+        Boolean(editingAnnotId) ||
+        Boolean(drawDraft) ||
+        Boolean(dragActionRef.current) ||
+        Boolean(pendingCursorPaste) ||
+        inspectorPickActive ||
+        isViewportHandPanningRef.current
+      ) {
+        hideOverlapBehindHint();
+        return;
+      }
+      overlapBehindClientRef.current = { x: clientX, y: clientY };
+      if (overlapBehindHintVisibleRef.current) {
+        evaluateOverlapBehindHintAt(clientX, clientY);
+        return;
+      }
+      if (overlapBehindHintTimerRef.current !== null) {
+        window.clearTimeout(overlapBehindHintTimerRef.current);
+      }
+      overlapBehindHintTimerRef.current = window.setTimeout(() => {
+        overlapBehindHintTimerRef.current = null;
+        const pos = overlapBehindClientRef.current;
+        if (!pos) return;
+        evaluateOverlapBehindHintAt(pos.x, pos.y);
+      }, 220);
+    },
+    [
+      hoveredAnnotId,
+      activeTool,
+      editingAnnotId,
+      drawDraft,
+      pendingCursorPaste,
+      inspectorPickActive,
+      hideOverlapBehindHint,
+      evaluateOverlapBehindHintAt,
+    ]
+  );
+
+  useEffect(() => {
+    if (
+      !hoveredAnnotId ||
+      (activeTool !== 'annot-select' && activeTool !== 'hand') ||
+      Boolean(editingAnnotId) ||
+      Boolean(drawDraft) ||
+      Boolean(pendingCursorPaste) ||
+      inspectorPickActive ||
+      isViewportHandPanning
+    ) {
+      hideOverlapBehindHint();
+      return;
+    }
+    const lastPos = lastCanvasPointerRef.current;
+    if (lastPos) {
+      updateOverlapBehindHintForPointerMove(lastPos.clientX, lastPos.clientY);
+    }
+  }, [
+    hoveredAnnotId,
+    activeTool,
+    editingAnnotId,
+    drawDraft,
+    pendingCursorPaste,
+    inspectorPickActive,
+    isViewportHandPanning,
+    hideOverlapBehindHint,
+    updateOverlapBehindHintForPointerMove,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (overlapBehindHintTimerRef.current !== null) {
+        window.clearTimeout(overlapBehindHintTimerRef.current);
+        overlapBehindHintTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const triggerAnnotationContextMenu = useCallback(
+    (e: React.MouseEvent, annot: PdfAnnotation, bypassHit: boolean) => {
+      if (bypassHit) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hideOverlapBehindHint();
+      const hits = getOverlappingAnnotationsAtPoint(e.clientX, e.clientY);
+      const stack = hits.some((h) => h.id === annot.id) ? hits : [...hits, annot];
+      stack.sort(
+        (a, b) =>
+          (pageAnnotationsIndexById.get(b.id) ?? -1) -
+          (pageAnnotationsIndexById.get(a.id) ?? -1)
+      );
+      const overlappingStack = stack.length > 0 ? stack : [annot];
+      const isMod = e.ctrlKey || e.metaKey;
+      if (!isMod) {
+        const anyInStackSelected = overlappingStack.some((item) => selectedSet.has(item.id));
+        if (!anyInStackSelected) {
+          onSelectAnnotations([overlappingStack[0].id]);
+        }
+      }
+      onAnnotationContextMenu(e, overlappingStack[0], overlappingStack);
+    },
+    [
+      hideOverlapBehindHint,
+      getOverlappingAnnotationsAtPoint,
+      pageAnnotationsIndexById,
+      selectedSet,
+      onSelectAnnotations,
+      onAnnotationContextMenu,
+    ]
+  );
+
   const hitTestSelectableTextAt = useCallback(
     (
       clientX: number,
@@ -16392,6 +16644,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     if (e.button !== 0) return;
 
     hideNearTextHint();
+    hideOverlapBehindHint();
 
     if (focusedFillFormFieldId) {
       onChangeFocusedFillFormFieldId?.(null);
@@ -16701,10 +16954,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       });
       const baseW =
         activeStamp.defaultWidthPt ||
-        (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 130);
+        (activeStamp.kind === 'symbol-stamp' ? 36 : 130);
       const baseH =
         activeStamp.defaultHeightPt ||
-        (activeStamp.kind === 'checkmark' ? 22 : activeStamp.kind === 'symbol-stamp' ? 36 : 44);
+        (activeStamp.kind === 'symbol-stamp' ? 36 : 44);
       const effAutoShrink = Boolean(activeStamp.autoShrink);
       const effAutoExpand = Boolean(activeStamp.autoExpand);
 
@@ -16769,10 +17022,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
       const id = `stamp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const isSig = activeStamp.kind === 'signature-image';
-      const isCheck = activeStamp.kind === 'checkmark';
       onAddAnnotation({
         id,
-        type: isCheck ? 'checkmark' : isSig ? 'signature' : 'image-stamp',
+        type: isSig ? 'signature' : 'image-stamp',
         pageNumber,
         x: res.boxLeftPt / Math.max(1, baseSize.width),
         y: res.boxTopPt / Math.max(1, baseSize.height),
@@ -16797,50 +17049,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           textOpacity: activeStamp.textOpacity ?? activeStyle.textOpacity,
           strokeWidth: activeStamp.borderWidth ?? activeStyle.strokeWidth,
         },
-        createdAt: Date.now(),
-      });
-      onSelectAnnotations([id]);
-      return;
-    }
-
-    if (activeTool === 'checkmark') {
-      e.stopPropagation();
-      const cfg = resolveEffectiveSnapConfig({
-        tool: 'checkmark',
-        settingsMap: toolSnapSettings,
-        globalSnapEnabled,
-        ctrlPressed: e.ctrlKey,
-        shiftPressed: e.shiftKey,
-      });
-      const pt = solvePointSnap({
-        rawXPt: xPt,
-        rawYPt: yPt,
-        pageWidthPt: baseSize.width,
-        pageHeightPt: baseSize.height,
-        scale,
-        targets: effectiveTargets,
-        useBaseline: cfg.snapBaseline,
-        useBelowText: cfg.snapBelowText,
-        useTopOfText: cfg.snapTopOfText,
-        useLineSnap: cfg.lineSnap,
-        useUnderscoreLines: cfg.snapUnderscoreLines,
-        thicknessOffsetPt: 0,
-        proximity: snapProximity,
-        visibleBoundsPt: getVisibleBoundsPt(),
-      });
-      const sizePt = 20;
-      const cx = Math.max(0, Math.min(baseSize.width - sizePt, pt.xPt - sizePt / 2));
-      const cy = Math.max(0, Math.min(baseSize.height - sizePt, pt.yPt - sizePt / 2));
-      const id = `chk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      onAddAnnotation({
-        id,
-        type: 'checkmark',
-        pageNumber,
-        x: cx / Math.max(1, baseSize.width),
-        y: cy / Math.max(1, baseSize.height),
-        width: sizePt / Math.max(1, baseSize.width),
-        height: sizePt / Math.max(1, baseSize.height),
-        style: { ...activeStyle },
         createdAt: Date.now(),
       });
       onSelectAnnotations([id]);
@@ -16962,6 +17170,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   };
 
   const startMoveAnnotation = (e: React.PointerEvent, annot: PdfAnnotation) => {
+    hideOverlapBehindHint();
     if (e.button !== 0 || inspectorPickActive || pendingCursorPaste) return;
     if (!isFormMode && isFormFieldType(annot.type)) return;
     if (shouldBypassAnnotationHit(annot)) return;
@@ -17942,6 +18151,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       onPointerMove={(e) => {
         lastCanvasPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
         handleHandTextPointerEvent(e);
+        if ((e.buttons & 1) === 0) {
+          updateOverlapBehindHintForPointerMove(e.clientX, e.clientY);
+        } else {
+          hideOverlapBehindHint();
+        }
         if (
           activeTool === 'text-select' &&
           columnSelectMode === 'none' &&
@@ -18002,6 +18216,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         lastCanvasPointerRef.current = null;
         cancelHandTextHover(!isTextSelectingInHandRef.current);
         hideNearTextHint();
+        hideOverlapBehindHint();
         if (textSelectHitZone !== 'none') {
           setTextSelectHitZone('none');
         }
@@ -18327,13 +18542,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             if (!fn || (fieldNameCountMap.get(fn) || 0) < 2) continue;
             if (
               selectedSet.has(a.id) ||
-              hoveredAnnotId === a.id ||
+              effectiveHoveredAnnotId === a.id ||
               hoveredFormFieldId === a.id
             ) {
               activeLinkedFieldNames.add(fn);
             }
           }
         }
+
+        const EXTERNAL_HOVER_GLOW_Z = BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE - 2;
+        const LIFTED_SELECTED_HIT_Z = BASE_TIER_Z.CANVAS.ANNOTATION_SELECTION_LINE - 1;
 
         const renderPlacedAnnotation = (annot: PdfAnnotation, isGhostPreview = false) => {
         if (
@@ -18358,17 +18576,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const isEditing =
           !isGhostPreview && !isNonFormLockedOrDimmedInFormMode && editingAnnotId === annot.id;
         const bypassHit = isGhostPreview || (shouldBypassAnnotationHit(annot) && !isEditing);
+        const isExternallyHovered =
+          !isGhostPreview &&
+          !isLockedFormField &&
+          !isNonFormLockedOrDimmedInFormMode &&
+          externalHoveredAnnotId === annot.id &&
+          !shouldBypassAnnotationHit(annot);
         const isHovered =
           !isGhostPreview &&
           !isLockedFormField &&
           !isNonFormLockedOrDimmedInFormMode &&
-          hoveredAnnotId === annot.id &&
+          effectiveHoveredAnnotId === annot.id &&
           !shouldBypassAnnotationHit(annot);
         const isHoveredBody =
           !bypassHit &&
           !isLockedFormField &&
           !isNonFormLockedOrDimmedInFormMode &&
-          hoveredAnnotId === annot.id;
+          effectiveHoveredAnnotId === annot.id;
         const isHighlightedSelection = isSelected;
 
         const x = annot.x * widthPx;
@@ -18414,7 +18638,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           annot.type === 'cloud' ||
           annot.type === 'highlight' ||
           annot.type === 'area-highlight' ||
-          annot.type === 'checkmark' ||
           annot.type === 'ink';
         const hideWrapperOutline = isLineLike || isEditing;
 
@@ -18426,22 +18649,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           Boolean(annot.style.fillColor && annot.style.fillColor !== 'transparent') &&
           (annot.style.fillOpacity ?? 1) > 0;
 
+        const isPendingDeselect = isSelected && isAnnotPendingDeselect(annot.id);
         const htmlHoverGlow =
           isHoveredBody && !isSvgGlowHandled
             ? getAnnotationHoverGlowMetrics(annot, scale, 'html').cssBoxShadow
             : undefined;
-        const boxSelShadow = isHighlightedSelection
-          ? '0 0 0 3px rgba(37, 99, 235, 0.14)'
-          : undefined;
+        const boxSelShadow =
+          isHighlightedSelection && !isPendingDeselect
+            ? '0 0 0 3px rgba(37, 99, 235, 0.14)'
+            : undefined;
         const boxShadowStyle = htmlHoverGlow ?? boxSelShadow;
 
         const boxOutlineStyle = hideWrapperOutline
           ? undefined
           : isHighlightedSelection
-          ? '1.5px dashed #2563EB'
+          ? isPendingDeselect
+            ? '1.5px dashed rgba(100, 116, 139, 0.32)'
+            : '1.5px dashed #2563EB'
           : undefined;
         const boxOutlineOffset =
           !hideWrapperOutline && isHighlightedSelection ? '2px' : undefined;
+        const selectionChromeTransition = 'outline-color 120ms ease, box-shadow 120ms ease';
 
         const toRgba = (hex: string | undefined, a: number): string | undefined => {
           if (!hex || hex === 'transparent') return undefined;
@@ -18548,7 +18776,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   height={heightPx}
                   viewBox={`0 0 ${widthPx} ${heightPx}`}
                   className="absolute inset-0 pointer-events-none overflow-visible"
-                  style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
+                  style={{
+                    zIndex: isExternallyHovered
+                      ? EXTERNAL_HOVER_GLOW_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  }}
                 >
                   <g filter={glowFilterUrl}>
                     {hasRects ? (
@@ -18595,35 +18827,90 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   </g>
                 </svg>
               )}
-              <div
-                className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
-                style={{
-                  boxSizing: 'border-box',
-                  left: `${x}px`,
-                  top: `${y}px`,
-                  width: `${w}px`,
-                  height: `${h}px`,
-                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
-                  boxShadow: boxShadowStyle,
-                  outline: boxOutlineStyle,
-                  outlineOffset: boxOutlineOffset,
-                  cursor: bypassHit ? undefined : 'move',
-                }}
-                onPointerEnter={() => {
-                  if (!bypassHit) setHoveredAnnotId(annot.id);
-                }}
-                onPointerLeave={() =>
-                  setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
-                }
-                onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                onContextMenu={(e) => {
-                  if (bypassHit) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelectAnnotations([annot.id]);
-                  onAnnotationContextMenu(e, annot);
-                }}
-              />
+              {annot.type === 'highlight' && hasRects ? (
+                <>
+                  {!bypassHit && (
+                    <svg
+                      width={widthPx}
+                      height={heightPx}
+                      viewBox={`0 0 ${widthPx} ${heightPx}`}
+                      className="absolute inset-0 pointer-events-none overflow-visible"
+                      style={{
+                        zIndex: isSelected
+                          ? LIFTED_SELECTED_HIT_Z
+                          : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                      }}
+                    >
+                      {annot.rects!.map((r, idx) => (
+                        <rect
+                          key={`hl-hit-${idx}`}
+                          data-annot-hit-id={annot.id}
+                          x={r.x * widthPx}
+                          y={r.y * heightPx}
+                          width={Math.max(2, r.width * widthPx)}
+                          height={Math.max(2, r.height * heightPx)}
+                          fill="transparent"
+                          pointerEvents="fill"
+                          style={{ pointerEvents: 'fill', cursor: 'move' }}
+                          onPointerEnter={() => setHoveredAnnotId(annot.id)}
+                          onPointerLeave={() =>
+                            setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                          }
+                          onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                          onContextMenu={(e) =>
+                            triggerAnnotationContextMenu(e, annot, bypassHit)
+                          }
+                        />
+                      ))}
+                    </svg>
+                  )}
+                  {isHighlightedSelection && (
+                    <div
+                      className="absolute pointer-events-none"
+                      style={{
+                        boxSizing: 'border-box',
+                        left: `${x}px`,
+                        top: `${y}px`,
+                        width: `${w}px`,
+                        height: `${h}px`,
+                        zIndex: LIFTED_SELECTED_HIT_Z,
+                        boxShadow: boxSelShadow,
+                        outline: boxOutlineStyle,
+                        outlineOffset: boxOutlineOffset,
+                        transition: selectionChromeTransition,
+                      }}
+                    />
+                  )}
+                </>
+              ) : (
+                <div
+                  data-annot-hit-id={bypassHit ? undefined : annot.id}
+                  className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
+                  style={{
+                    boxSizing: 'border-box',
+                    left: `${x}px`,
+                    top: `${y}px`,
+                    width: `${w}px`,
+                    height: `${h}px`,
+                    zIndex: isSelected
+                      ? LIFTED_SELECTED_HIT_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    boxShadow: boxShadowStyle,
+                    outline: boxOutlineStyle,
+                    outlineOffset: boxOutlineOffset,
+                    transition: selectionChromeTransition,
+                    cursor: bypassHit ? undefined : 'move',
+                  }}
+                  onPointerEnter={() => {
+                    if (!bypassHit) setHoveredAnnotId(annot.id);
+                  }}
+                  onPointerLeave={() =>
+                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                  onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
+                />
+              )}
             </React.Fragment>
           );
         }
@@ -18699,6 +18986,106 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             distanceBadgeLayout = { midX, midY, rotDeg, boxW, boxH, labelFs, label };
           }
 
+          const lineGlowGroup =
+            glow && glowStrokes ? (
+              <g filter={glowFilterUrl}>
+                <line
+                  x1={clipped.sx1}
+                  y1={clipped.sy1}
+                  x2={clipped.sx2}
+                  y2={clipped.sy2}
+                  strokeLinecap="round"
+                  {...glowStrokes.outer}
+                />
+                <line
+                  x1={clipped.sx1}
+                  y1={clipped.sy1}
+                  x2={clipped.sx2}
+                  y2={clipped.sy2}
+                  strokeLinecap="round"
+                  {...glowStrokes.inner}
+                />
+                {renderSvgLineCap(
+                  `${annot.id}-start-glow-outer`,
+                  x1,
+                  y1,
+                  angle + Math.PI,
+                  startCap,
+                  startAlign,
+                  strokeColor,
+                  linearSwPt,
+                  scale,
+                  1,
+                  { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
+                )}
+                {renderSvgLineCap(
+                  `${annot.id}-end-glow-outer`,
+                  x2,
+                  y2,
+                  angle,
+                  endCap,
+                  endAlign,
+                  strokeColor,
+                  linearSwPt,
+                  scale,
+                  1,
+                  { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
+                )}
+                {renderSvgLineCap(
+                  `${annot.id}-start-glow-inner`,
+                  x1,
+                  y1,
+                  angle + Math.PI,
+                  startCap,
+                  startAlign,
+                  strokeColor,
+                  linearSwPt,
+                  scale,
+                  1,
+                  { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
+                )}
+                {renderSvgLineCap(
+                  `${annot.id}-end-glow-inner`,
+                  x2,
+                  y2,
+                  angle,
+                  endCap,
+                  endAlign,
+                  strokeColor,
+                  linearSwPt,
+                  scale,
+                  1,
+                  { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
+                )}
+                {distanceBadgeLayout && (
+                  <g
+                    transform={`translate(${distanceBadgeLayout.midX}, ${distanceBadgeLayout.midY}) rotate(${distanceBadgeLayout.rotDeg})`}
+                  >
+                    <rect
+                      x={-distanceBadgeLayout.boxW / 2}
+                      y={-distanceBadgeLayout.boxH / 2}
+                      width={distanceBadgeLayout.boxW}
+                      height={distanceBadgeLayout.boxH}
+                      rx={2}
+                      fill="none"
+                      stroke={HOVER_GLOW_OUTER_COLOR}
+                      strokeWidth={glow.badgeOuterStrokePx}
+                    />
+                    <rect
+                      x={-distanceBadgeLayout.boxW / 2}
+                      y={-distanceBadgeLayout.boxH / 2}
+                      width={distanceBadgeLayout.boxW}
+                      height={distanceBadgeLayout.boxH}
+                      rx={2}
+                      fill="none"
+                      stroke={HOVER_GLOW_INNER_COLOR}
+                      strokeWidth={glow.badgeInnerStrokePx}
+                    />
+                  </g>
+                )}
+              </g>
+            ) : null;
+
           return (
             <React.Fragment key={annot.id}>
               <svg
@@ -18708,104 +19095,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 className="absolute inset-0 pointer-events-none overflow-visible"
                 style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
               >
-                {glow && glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <line
-                      x1={clipped.sx1}
-                      y1={clipped.sy1}
-                      x2={clipped.sx2}
-                      y2={clipped.sy2}
-                      strokeLinecap="round"
-                      {...glowStrokes.outer}
-                    />
-                    <line
-                      x1={clipped.sx1}
-                      y1={clipped.sy1}
-                      x2={clipped.sx2}
-                      y2={clipped.sy2}
-                      strokeLinecap="round"
-                      {...glowStrokes.inner}
-                    />
-                    {renderSvgLineCap(
-                      `${annot.id}-start-glow-outer`,
-                      x1,
-                      y1,
-                      angle + Math.PI,
-                      startCap,
-                      startAlign,
-                      strokeColor,
-                      linearSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
-                    )}
-                    {renderSvgLineCap(
-                      `${annot.id}-end-glow-outer`,
-                      x2,
-                      y2,
-                      angle,
-                      endCap,
-                      endAlign,
-                      strokeColor,
-                      linearSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
-                    )}
-                    {renderSvgLineCap(
-                      `${annot.id}-start-glow-inner`,
-                      x1,
-                      y1,
-                      angle + Math.PI,
-                      startCap,
-                      startAlign,
-                      strokeColor,
-                      linearSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
-                    )}
-                    {renderSvgLineCap(
-                      `${annot.id}-end-glow-inner`,
-                      x2,
-                      y2,
-                      angle,
-                      endCap,
-                      endAlign,
-                      strokeColor,
-                      linearSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
-                    )}
-                    {distanceBadgeLayout && (
-                      <g
-                        transform={`translate(${distanceBadgeLayout.midX}, ${distanceBadgeLayout.midY}) rotate(${distanceBadgeLayout.rotDeg})`}
-                      >
-                        <rect
-                          x={-distanceBadgeLayout.boxW / 2}
-                          y={-distanceBadgeLayout.boxH / 2}
-                          width={distanceBadgeLayout.boxW}
-                          height={distanceBadgeLayout.boxH}
-                          rx={2}
-                          fill="none"
-                          stroke={HOVER_GLOW_OUTER_COLOR}
-                          strokeWidth={glow.badgeOuterStrokePx}
-                        />
-                        <rect
-                          x={-distanceBadgeLayout.boxW / 2}
-                          y={-distanceBadgeLayout.boxH / 2}
-                          width={distanceBadgeLayout.boxW}
-                          height={distanceBadgeLayout.boxH}
-                          rx={2}
-                          fill="none"
-                          stroke={HOVER_GLOW_INNER_COLOR}
-                          strokeWidth={glow.badgeInnerStrokePx}
-                        />
-                      </g>
-                    )}
-                  </g>
-                )}
+                {!isExternallyHovered && lineGlowGroup}
                 <line
                   x1={clipped.sx1}
                   y1={clipped.sy1}
@@ -18868,7 +19158,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   </g>
                 )}
               </svg>
+              {isExternallyHovered && lineGlowGroup && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: EXTERNAL_HOVER_GLOW_Z }}
+                >
+                  {lineGlowGroup}
+                </svg>
+              )}
               <div
+                data-annot-hit-id={bypassHit ? undefined : annot.id}
                 className={`absolute ${
                   bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
                 }`}
@@ -18879,7 +19181,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   height: `${hitHalfH * 2}px`,
                   transformOrigin: `0 ${hitHalfH}px`,
                   transform: `rotate(${angleDeg}deg)`,
-                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  zIndex: isSelected
+                    ? LIFTED_SELECTED_HIT_Z
+                    : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
                 }}
                 onPointerEnter={() => {
                   if (!bypassHit) setHoveredAnnotId(annot.id);
@@ -18888,16 +19192,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
                 }
                 onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                onContextMenu={(e) => {
-                  if (bypassHit) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelectAnnotations([annot.id]);
-                  onAnnotationContextMenu(e, annot);
-                }}
+                onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
               />
               {distanceBadgeLayout && (
                 <div
+                  data-annot-hit-id={bypassHit ? undefined : annot.id}
                   className={`absolute ${
                     bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
                   }`}
@@ -18907,7 +19206,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     width: `${distanceBadgeLayout.boxW}px`,
                     height: `${distanceBadgeLayout.boxH}px`,
                     transform: `rotate(${distanceBadgeLayout.rotDeg}deg)`,
-                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    zIndex: isSelected
+                      ? LIFTED_SELECTED_HIT_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
                   }}
                   onPointerEnter={() => {
                     if (!bypassHit) setHoveredAnnotId(annot.id);
@@ -18916,25 +19217,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
                   }
                   onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
-                  }}
+                  onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
                 />
               )}
             </React.Fragment>
           );
         }
 
-        // --- Vector Shapes (Rect, Oval, Cloud, Checkmark, Ink) ---
+        // --- Vector Shapes (Rect, Oval, Cloud, Ink) ---
         if (
           annot.type === 'rect' ||
           annot.type === 'oval' ||
           annot.type === 'cloud' ||
-          annot.type === 'checkmark' ||
           annot.type === 'ink'
         ) {
           const isPerimeterShape =
@@ -18943,6 +19237,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const shapeFillOp = (annot.style.fillOpacity ?? shapeDefaultFillOp) * opacity;
           const isUnfilled =
             isPerimeterShape && (fill === 'none' || !hasFill || shapeFillOp <= 0.001);
+          const hasInkPaths = Boolean(annot.inkPaths && annot.inkPaths.length > 0);
+          const usesSvgGeometryHit =
+            isUnfilled ||
+            annot.type === 'oval' ||
+            annot.type === 'cloud' ||
+            (annot.type === 'ink' && hasInkPaths);
           const perimeterHitStrokeWidth = Math.max(12, sw + 10);
           const handlePerimeterPointerEnter = () => {
             if (!bypassHit) setHoveredAnnotId(annot.id);
@@ -18954,236 +19254,230 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             startMoveAnnotation(e, annot);
           };
           const handlePerimeterContextMenu = (e: React.MouseEvent<SVGElement>) => {
-            if (bypassHit) return;
-            e.preventDefault();
-            e.stopPropagation();
-            onSelectAnnotations([annot.id]);
-            onAnnotationContextMenu(e, annot);
+            triggerAnnotationContextMenu(e, annot, bypassHit);
           };
 
           let shapeSvgBody: React.ReactNode = null;
+          let shapeGlowSvgBody: React.ReactNode = null;
+          let shapeHitSvgBody: React.ReactNode = null;
           if (annot.type === 'rect') {
             const fillOp = (annot.style.fillOpacity ?? 1) * opacity;
             const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
-            shapeSvgBody = (
-              <>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, wRaw)}
-                      height={Math.max(2, hRaw)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <rect
-                      x={x}
-                      y={y}
-                      width={Math.max(2, wRaw)}
-                      height={Math.max(2, hRaw)}
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <rect
-                  x={x}
-                  y={y}
-                  width={Math.max(2, wRaw)}
-                  height={Math.max(2, hRaw)}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
-                />
-                {isUnfilled && !bypassHit && (
+            if (glowStrokes) {
+              shapeGlowSvgBody = (
+                <g filter={glowFilterUrl}>
                   <rect
                     x={x}
                     y={y}
                     width={Math.max(2, wRaw)}
                     height={Math.max(2, hRaw)}
-                    fill="none"
-                    stroke="transparent"
-                    strokeWidth={perimeterHitStrokeWidth}
-                    pointerEvents="stroke"
-                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
-                    onPointerEnter={handlePerimeterPointerEnter}
-                    onPointerLeave={handlePerimeterPointerLeave}
-                    onPointerDown={handlePerimeterPointerDown}
-                    onContextMenu={handlePerimeterContextMenu}
+                    strokeLinejoin="round"
+                    {...glowStrokes.outer}
                   />
-                )}
-              </>
+                  <rect
+                    x={x}
+                    y={y}
+                    width={Math.max(2, wRaw)}
+                    height={Math.max(2, hRaw)}
+                    strokeLinejoin="round"
+                    {...glowStrokes.inner}
+                  />
+                </g>
+              );
+            }
+            shapeSvgBody = (
+              <rect
+                x={x}
+                y={y}
+                width={Math.max(2, wRaw)}
+                height={Math.max(2, hRaw)}
+                stroke={hasVisibleStroke ? stroke : 'none'}
+                strokeWidth={sw}
+                strokeDasharray={dashArr}
+                strokeOpacity={borderOp}
+                fill={fill}
+                fillOpacity={fill !== 'none' ? fillOp : 0}
+              />
             );
+            if (isUnfilled && !bypassHit) {
+              shapeHitSvgBody = (
+                <rect
+                  data-annot-hit-id={annot.id}
+                  x={x}
+                  y={y}
+                  width={Math.max(2, wRaw)}
+                  height={Math.max(2, hRaw)}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={perimeterHitStrokeWidth}
+                  pointerEvents="stroke"
+                  style={{ pointerEvents: 'stroke', cursor: 'move' }}
+                  onPointerEnter={handlePerimeterPointerEnter}
+                  onPointerLeave={handlePerimeterPointerLeave}
+                  onPointerDown={handlePerimeterPointerDown}
+                  onContextMenu={handlePerimeterContextMenu}
+                />
+              );
+            }
           } else if (annot.type === 'oval') {
             const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
             const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
-            shapeSvgBody = (
-              <>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <ellipse
-                      cx={x + wRaw / 2}
-                      cy={y + hRaw / 2}
-                      rx={Math.max(1, wRaw / 2)}
-                      ry={Math.max(1, hRaw / 2)}
-                      {...glowStrokes.outer}
-                    />
-                    <ellipse
-                      cx={x + wRaw / 2}
-                      cy={y + hRaw / 2}
-                      rx={Math.max(1, wRaw / 2)}
-                      ry={Math.max(1, hRaw / 2)}
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <ellipse
-                  cx={x + wRaw / 2}
-                  cy={y + hRaw / 2}
-                  rx={Math.max(1, wRaw / 2)}
-                  ry={Math.max(1, hRaw / 2)}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
-                />
-                {isUnfilled && !bypassHit && (
+            if (glowStrokes) {
+              shapeGlowSvgBody = (
+                <g filter={glowFilterUrl}>
                   <ellipse
                     cx={x + wRaw / 2}
                     cy={y + hRaw / 2}
                     rx={Math.max(1, wRaw / 2)}
                     ry={Math.max(1, hRaw / 2)}
-                    fill="none"
-                    stroke="transparent"
-                    strokeWidth={perimeterHitStrokeWidth}
-                    pointerEvents="stroke"
-                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
-                    onPointerEnter={handlePerimeterPointerEnter}
-                    onPointerLeave={handlePerimeterPointerLeave}
-                    onPointerDown={handlePerimeterPointerDown}
-                    onContextMenu={handlePerimeterContextMenu}
+                    {...glowStrokes.outer}
                   />
-                )}
-              </>
+                  <ellipse
+                    cx={x + wRaw / 2}
+                    cy={y + hRaw / 2}
+                    rx={Math.max(1, wRaw / 2)}
+                    ry={Math.max(1, hRaw / 2)}
+                    {...glowStrokes.inner}
+                  />
+                </g>
+              );
+            }
+            shapeSvgBody = (
+              <ellipse
+                cx={x + wRaw / 2}
+                cy={y + hRaw / 2}
+                rx={Math.max(1, wRaw / 2)}
+                ry={Math.max(1, hRaw / 2)}
+                stroke={hasVisibleStroke ? stroke : 'none'}
+                strokeWidth={sw}
+                strokeDasharray={dashArr}
+                strokeOpacity={borderOp}
+                fill={fill}
+                fillOpacity={fill !== 'none' ? fillOp : 0}
+              />
             );
+            if (!bypassHit) {
+              shapeHitSvgBody = (
+                <ellipse
+                  data-annot-hit-id={annot.id}
+                  cx={x + wRaw / 2}
+                  cy={y + hRaw / 2}
+                  rx={Math.max(1, wRaw / 2)}
+                  ry={Math.max(1, hRaw / 2)}
+                  fill={isUnfilled ? 'none' : 'transparent'}
+                  stroke="transparent"
+                  strokeWidth={perimeterHitStrokeWidth}
+                  pointerEvents={isUnfilled ? 'stroke' : 'all'}
+                  style={{
+                    pointerEvents: isUnfilled ? 'stroke' : 'all',
+                    cursor: 'move',
+                  }}
+                  onPointerEnter={handlePerimeterPointerEnter}
+                  onPointerLeave={handlePerimeterPointerLeave}
+                  onPointerDown={handlePerimeterPointerDown}
+                  onContextMenu={handlePerimeterContextMenu}
+                />
+              );
+            }
           } else if (annot.type === 'cloud') {
             const fillOp = (annot.style.fillOpacity ?? 0.35) * opacity;
             const hasVisibleStroke = borderOp > 0 && sw > 0 && stroke !== 'none';
             const cloudD = buildCloudPath(x, y, wRaw, hRaw);
+            if (glowStrokes) {
+              shapeGlowSvgBody = (
+                <g filter={glowFilterUrl}>
+                  <path d={cloudD} strokeLinejoin="round" {...glowStrokes.outer} />
+                  <path d={cloudD} strokeLinejoin="round" {...glowStrokes.inner} />
+                </g>
+              );
+            }
             shapeSvgBody = (
-              <>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.outer} />
-                    <path d={cloudD} strokeLinejoin="round" {...glowStrokes.inner} />
-                  </g>
-                )}
+              <path
+                d={cloudD}
+                stroke={hasVisibleStroke ? stroke : 'none'}
+                strokeWidth={sw}
+                strokeDasharray={dashArr}
+                strokeOpacity={borderOp}
+                fill={fill}
+                fillOpacity={fill !== 'none' ? fillOp : 0}
+              />
+            );
+            if (!bypassHit) {
+              shapeHitSvgBody = (
                 <path
+                  data-annot-hit-id={annot.id}
                   d={cloudD}
-                  stroke={hasVisibleStroke ? stroke : 'none'}
-                  strokeWidth={sw}
-                  strokeDasharray={dashArr}
-                  strokeOpacity={borderOp}
-                  fill={fill}
-                  fillOpacity={fill !== 'none' ? fillOp : 0}
+                  fill={isUnfilled ? 'none' : 'transparent'}
+                  stroke="transparent"
+                  strokeWidth={perimeterHitStrokeWidth}
+                  pointerEvents={isUnfilled ? 'stroke' : 'all'}
+                  style={{
+                    pointerEvents: isUnfilled ? 'stroke' : 'all',
+                    cursor: 'move',
+                  }}
+                  onPointerEnter={handlePerimeterPointerEnter}
+                  onPointerLeave={handlePerimeterPointerLeave}
+                  onPointerDown={handlePerimeterPointerDown}
+                  onContextMenu={handlePerimeterContextMenu}
                 />
-                {isUnfilled && !bypassHit && (
-                  <path
-                    d={cloudD}
-                    fill="none"
-                    stroke="transparent"
-                    strokeWidth={perimeterHitStrokeWidth}
-                    pointerEvents="stroke"
-                    style={{ pointerEvents: 'stroke', cursor: 'move' }}
-                    onPointerEnter={handlePerimeterPointerEnter}
-                    onPointerLeave={handlePerimeterPointerLeave}
-                    onPointerDown={handlePerimeterPointerDown}
-                    onContextMenu={handlePerimeterContextMenu}
-                  />
-                )}
-              </>
-            );
-          } else if (annot.type === 'checkmark') {
-            const cw = Math.max(12 * scale, wRaw);
-            const ch = Math.max(12 * scale, hRaw);
-            const strokeColor = stroke === 'none' ? '#16A34A' : stroke;
-            const effChkSw = Math.max(1.8 * scale, sw);
-            const pts = `${x + cw * 0.15},${y + ch * 0.55} ${x + cw * 0.42},${y + ch * 0.82} ${
-              x + cw * 0.88
-            },${y + ch * 0.2}`;
-            shapeSvgBody = (
-              <>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <polyline
-                      points={pts}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <polyline
-                      points={pts}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
-                  </g>
-                )}
-                <polyline
-                  points={pts}
-                  fill="none"
-                  stroke={strokeColor}
-                  strokeWidth={effChkSw}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  opacity={borderOp}
-                />
-              </>
-            );
+              );
+            }
           } else if (annot.type === 'ink' && annot.inkPaths) {
             const strokeColor = stroke === 'none' ? '#2563EB' : stroke;
-            shapeSvgBody = (
-              <>
-                {glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    {annot.inkPaths.map((path, idx) => (
-                      <React.Fragment key={`ink-glow-${idx}`}>
-                        <polyline
-                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          {...glowStrokes.outer}
-                        />
-                        <polyline
-                          points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          {...glowStrokes.inner}
-                        />
-                      </React.Fragment>
-                    ))}
-                  </g>
-                )}
-                {annot.inkPaths.map((path, idx) => (
-                  <polyline
-                    key={idx}
-                    points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
-                    fill="none"
-                    stroke={strokeColor}
-                    strokeWidth={sw}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={borderOp}
-                  />
-                ))}
-              </>
-            );
+            if (glowStrokes) {
+              shapeGlowSvgBody = (
+                <g filter={glowFilterUrl}>
+                  {annot.inkPaths.map((path, idx) => (
+                    <React.Fragment key={`ink-glow-${idx}`}>
+                      <polyline
+                        points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        {...glowStrokes.outer}
+                      />
+                      <polyline
+                        points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        {...glowStrokes.inner}
+                      />
+                    </React.Fragment>
+                  ))}
+                </g>
+              );
+            }
+            shapeSvgBody = annot.inkPaths.map((path, idx) => (
+              <polyline
+                key={idx}
+                points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                fill="none"
+                stroke={strokeColor}
+                strokeWidth={sw}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={borderOp}
+              />
+            ));
+            if (!bypassHit) {
+              shapeHitSvgBody = annot.inkPaths.map((path, idx) => (
+                <polyline
+                  key={`ink-hit-${idx}`}
+                  data-annot-hit-id={annot.id}
+                  points={path.map((p) => `${p.x * widthPx},${p.y * heightPx}`).join(' ')}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={Math.max(12, sw + 10)}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  pointerEvents="stroke"
+                  style={{ pointerEvents: 'stroke', cursor: 'move' }}
+                  onPointerEnter={handlePerimeterPointerEnter}
+                  onPointerLeave={handlePerimeterPointerLeave}
+                  onPointerDown={handlePerimeterPointerDown}
+                  onContextMenu={handlePerimeterContextMenu}
+                />
+              ));
+            }
           }
 
           return (
@@ -19196,10 +19490,37 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   className="absolute inset-0 pointer-events-none overflow-visible"
                   style={{ zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS }}
                 >
+                  {!isExternallyHovered && shapeGlowSvgBody}
                   {shapeSvgBody}
                 </svg>
               )}
-              {isUnfilled ? (
+              {isExternallyHovered && shapeGlowSvgBody && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: EXTERNAL_HOVER_GLOW_Z }}
+                >
+                  {shapeGlowSvgBody}
+                </svg>
+              )}
+              {shapeHitSvgBody && (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{
+                    zIndex: isSelected
+                      ? LIFTED_SELECTED_HIT_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  }}
+                >
+                  {shapeHitSvgBody}
+                </svg>
+              )}
+              {usesSvgGeometryHit ? (
                 isHighlightedSelection ? (
                   <div
                     className="absolute pointer-events-none"
@@ -19209,15 +19530,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                       top: `${y}px`,
                       width: `${w}px`,
                       height: `${h}px`,
-                      zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                      zIndex: LIFTED_SELECTED_HIT_Z,
                       boxShadow: boxSelShadow,
                       outline: boxOutlineStyle,
                       outlineOffset: boxOutlineOffset,
+                      transition: selectionChromeTransition,
                     }}
                   />
                 ) : null
               ) : (
                 <div
+                  data-annot-hit-id={bypassHit ? undefined : annot.id}
                   className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
                   style={{
                     boxSizing: 'border-box',
@@ -19225,10 +19548,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     top: `${y}px`,
                     width: `${w}px`,
                     height: `${h}px`,
-                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    zIndex: isSelected
+                      ? LIFTED_SELECTED_HIT_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
                     boxShadow: boxShadowStyle,
                     outline: boxOutlineStyle,
                     outlineOffset: boxOutlineOffset,
+                    transition: selectionChromeTransition,
                     cursor: bypassHit ? undefined : 'move',
                   }}
                   onPointerEnter={() => {
@@ -19238,13 +19564,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
                   }
                   onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
-                  }}
+                  onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
                 />
               )}
             </React.Fragment>
@@ -19264,6 +19584,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           const rotDeg = geom.rotationCwDeg;
 
           let calloutLeaderSvg: React.ReactNode = null;
+          let calloutLeaderExternalGlowSvg: React.ReactNode = null;
           let calloutLeaderHits: React.ReactNode = null;
           if (
             annot.type === 'callout' &&
@@ -19280,6 +19601,49 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const leaderColor = stroke === 'none' ? '#DC2626' : stroke;
             const calloutSwPt = annot.style.strokeWidth ?? 1.5;
             const angle = Math.atan2(py - svgAnchorY, px - svgKneeX);
+            const calloutGlowGroup =
+              glow && glowStrokes ? (
+                <g filter={glowFilterUrl}>
+                  <polyline
+                    points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    {...glowStrokes.outer}
+                  />
+                  <polyline
+                    points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    {...glowStrokes.inner}
+                  />
+                  {renderSvgLineCap(
+                    `${annot.id}-callout-tip-glow-outer`,
+                    px,
+                    py,
+                    angle,
+                    'closed-arrow',
+                    'edge',
+                    leaderColor,
+                    calloutSwPt,
+                    scale,
+                    1,
+                    { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
+                  )}
+                  {renderSvgLineCap(
+                    `${annot.id}-callout-tip-glow-inner`,
+                    px,
+                    py,
+                    angle,
+                    'closed-arrow',
+                    'edge',
+                    leaderColor,
+                    calloutSwPt,
+                    scale,
+                    1,
+                    { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
+                  )}
+                </g>
+              ) : null;
 
             calloutLeaderSvg = (
               <svg
@@ -19292,48 +19656,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   opacity: htmlWrapperDimOpacity,
                 }}
               >
-                {glow && glowStrokes && (
-                  <g filter={glowFilterUrl}>
-                    <polyline
-                      points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.outer}
-                    />
-                    <polyline
-                      points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      {...glowStrokes.inner}
-                    />
-                    {renderSvgLineCap(
-                      `${annot.id}-callout-tip-glow-outer`,
-                      px,
-                      py,
-                      angle,
-                      'closed-arrow',
-                      'edge',
-                      leaderColor,
-                      calloutSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_OUTER_COLOR, expandPx: glow.capOuterExpandPx }
-                    )}
-                    {renderSvgLineCap(
-                      `${annot.id}-callout-tip-glow-inner`,
-                      px,
-                      py,
-                      angle,
-                      'closed-arrow',
-                      'edge',
-                      leaderColor,
-                      calloutSwPt,
-                      scale,
-                      1,
-                      { color: HOVER_GLOW_INNER_COLOR, expandPx: glow.capInnerExpandPx }
-                    )}
-                  </g>
-                )}
+                {!isExternallyHovered && calloutGlowGroup}
                 <polyline
                   points={`${svgAnchorX},${svgAnchorY} ${svgKneeX},${svgAnchorY} ${px},${py}`}
                   fill="none"
@@ -19356,6 +19679,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               </svg>
             );
 
+            if (isExternallyHovered && calloutGlowGroup) {
+              calloutLeaderExternalGlowSvg = (
+                <svg
+                  width={widthPx}
+                  height={heightPx}
+                  viewBox={`0 0 ${widthPx} ${heightPx}`}
+                  className="absolute inset-0 pointer-events-none overflow-visible"
+                  style={{ zIndex: EXTERNAL_HOVER_GLOW_Z }}
+                >
+                  {calloutGlowGroup}
+                </svg>
+              );
+            }
+
             const hitBoxMidX = x + w / 2;
             const hitBoxMidY = y + h / 2;
             const hitAnchorX = px < hitBoxMidX ? x : x + w;
@@ -19372,6 +19709,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               return (
                 <div
                   key={`${annot.id}-callout-hit-${sIdx}`}
+                  data-annot-hit-id={bypassHit ? undefined : annot.id}
                   className={`absolute ${
                     bypassHit ? 'pointer-events-none' : 'pointer-events-auto cursor-move'
                   }`}
@@ -19382,7 +19720,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     height: `${hitHalf * 2}px`,
                     transformOrigin: `0 ${hitHalf}px`,
                     transform: `rotate(${segDeg}deg)`,
-                    zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                    zIndex: isSelected
+                      ? LIFTED_SELECTED_HIT_Z
+                      : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
                   }}
                   onPointerEnter={() => {
                     if (!bypassHit) setHoveredAnnotId(annot.id);
@@ -19391,23 +19731,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
                   }
                   onPointerDown={(e) => startMoveAnnotation(e, annot)}
-                  onContextMenu={(e) => {
-                    if (bypassHit) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onSelectAnnotations([annot.id]);
-                    onAnnotationContextMenu(e, annot);
-                  }}
+                  onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
                 />
               );
             });
           }
 
+          const renderLiftedTextboxHit =
+            isSelected && !isEditing && !bypassHit && !isNonFormLockedOrDimmedInFormMode;
+
           return (
             <React.Fragment key={annot.id}>
               {calloutLeaderSvg}
+              {calloutLeaderExternalGlowSvg}
               {calloutLeaderHits}
               <div
+                data-annot-hit-id={bypassHit ? undefined : annot.id}
                 data-rich-text-editing-annot={isEditing ? annot.id : undefined}
                 className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
                 style={{
@@ -19419,11 +19758,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   top: `${localTop}px`,
                   width: `${localW}px`,
                   height: `${localH}px`,
-                  zIndex: BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
+                  zIndex: isEditing
+                    ? LIFTED_SELECTED_HIT_Z
+                    : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
                   opacity: htmlWrapperDimOpacity,
-                  boxShadow: boxShadowStyle,
-                  outline: boxOutlineStyle,
-                  outlineOffset: boxOutlineOffset,
+                  boxShadow: renderLiftedTextboxHit
+                    ? !isExternallyHovered
+                      ? htmlHoverGlow
+                      : undefined
+                    : !isExternallyHovered
+                    ? boxShadowStyle
+                    : boxSelShadow,
+                  outline: renderLiftedTextboxHit ? undefined : boxOutlineStyle,
+                  outlineOffset: renderLiftedTextboxHit ? undefined : boxOutlineOffset,
+                  transition: selectionChromeTransition,
                   transform: rotDeg ? `rotate(${rotDeg}deg)` : undefined,
                   transformOrigin: 'center center',
                   border:
@@ -19459,13 +19807,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onSelectAnnotations([annot.id]);
                   setEditingAnnotId(annot.id);
                 }}
-                onContextMenu={(e) => {
-                  if (bypassHit) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelectAnnotations([annot.id]);
-                  onAnnotationContextMenu(e, annot);
-                }}
+                onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
               >
                 <RichTextInlineEditor
                   annot={annot}
@@ -19579,6 +19921,54 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   onSanitizationNotice={onSanitizationNotice}
                 />
               </div>
+              {isExternallyHovered && !isEditing && htmlHoverGlow && (
+                <div
+                  className="absolute pointer-events-none"
+                  style={{
+                    boxSizing: 'border-box',
+                    left: `${localLeft}px`,
+                    top: `${localTop}px`,
+                    width: `${localW}px`,
+                    height: `${localH}px`,
+                    zIndex: EXTERNAL_HOVER_GLOW_Z,
+                    boxShadow: htmlHoverGlow,
+                    transform: rotDeg ? `rotate(${rotDeg}deg)` : undefined,
+                    transformOrigin: 'center center',
+                  }}
+                />
+              )}
+              {renderLiftedTextboxHit && (
+                <div
+                  className="absolute pointer-events-auto"
+                  style={{
+                    boxSizing: 'border-box',
+                    left: `${localLeft}px`,
+                    top: `${localTop}px`,
+                    width: `${localW}px`,
+                    height: `${localH}px`,
+                    zIndex: LIFTED_SELECTED_HIT_Z,
+                    boxShadow: boxSelShadow,
+                    outline: boxOutlineStyle,
+                    outlineOffset: boxOutlineOffset,
+                    transition: selectionChromeTransition,
+                    transform: rotDeg ? `rotate(${rotDeg}deg)` : undefined,
+                    transformOrigin: 'center center',
+                    cursor: isDocumentReadOnly ? 'default' : 'move',
+                  }}
+                  onPointerEnter={() => setHoveredAnnotId(annot.id)}
+                  onPointerLeave={() =>
+                    setHoveredAnnotId((prev) => (prev === annot.id ? null : prev))
+                  }
+                  onPointerDown={(e) => startMoveAnnotation(e, annot)}
+                  onDoubleClick={(e) => {
+                    if (isDocumentReadOnly) return;
+                    e.stopPropagation();
+                    onSelectAnnotations([annot.id]);
+                    setEditingAnnotId(annot.id);
+                  }}
+                  onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
+                />
+              )}
             </React.Fragment>
           );
         }
@@ -19855,12 +20245,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             // Keep border width constant at 1px when !hasAuthorFormBorder so selecting/editing
             // never shifts the inner content box horizontally or vertically.
             const ringWidthPx = isSelected ? 2 : 1;
-            const ringColor = isSelected
-              ? tempFormFieldColor
-              : toRgba(tempFormFieldColor, 0.9 * opacity) || tempFormFieldColor;
+            const normalRingColor = toRgba(tempFormFieldColor, 0.9 * opacity) || tempFormFieldColor;
+            const ringColor =
+              isSelected && !isPendingDeselect
+                ? tempFormFieldColor
+                : isPendingDeselect
+                ? 'rgba(100, 116, 139, 0.32)'
+                : normalRingColor;
             const formModeOutlineStyle = isHiddenOrNoViewInFormMode ? 'dashed' : 'solid';
-            const selectedGlow =
-              toRgba(tempFormFieldColor, 0.25) || 'rgba(59, 130, 246, 0.25)';
+            const selectedGlow = isPendingDeselect
+              ? 'rgba(100, 116, 139, 0.08)'
+              : toRgba(tempFormFieldColor, 0.25) || 'rgba(59, 130, 246, 0.25)';
             formFieldStyleOverrides = {
               display: 'flex',
               alignItems: formAlignItems,
@@ -19871,7 +20266,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               backgroundColor: hasAuthorFormFill ? authorFormFillColor : 'transparent',
               ...(hasAuthorFormBorder
                 ? buildAuthorBorderCssProps()
-                : { border: `1px ${formModeOutlineStyle} ${ringColor}` }),
+                : {
+                    border: `1px ${formModeOutlineStyle} ${
+                      isPendingDeselect ? normalRingColor : ringColor
+                    }`,
+                  }),
               outline: isLinkedTwinHighlighted
                 ? `2px dashed ${tempFormFieldColor}`
                 : hasAuthorFormBorder
@@ -19885,10 +20284,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               boxShadow: isLinkedTwinHighlighted
                 ? `0 0 0 3px ${toRgba(tempFormFieldColor, 0.22) || 'rgba(59, 130, 246, 0.22)'}`
                 : isSelected
-                ? hasAuthorFormBorder
+                ? isPendingDeselect
+                  ? `0 0 0 2px ${selectedGlow}`
+                  : hasAuthorFormBorder
                   ? `0 0 0 2px ${selectedGlow}`
                   : `inset 0 0 0 1px ${ringColor}, 0 0 0 2px ${selectedGlow}`
                 : boxShadowStyle,
+              transition: selectionChromeTransition,
             };
           } else if (isButtonField) {
             // 1D. Clickable Pushbuttons in Fill Mode: transparent hotspot when unstyled & uncaptioned, crisp tactile button otherwise
@@ -20179,10 +20581,27 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         const showFormModeNamePill =
           isFormField && isFormMode && (isSelected || isFormFieldHovered || isLinkedTwinHighlighted);
         const flipNamePillBelow = divTop < 22;
+        const renderLiftedHtmlHit =
+          isSelected &&
+          !isEditing &&
+          !bypassHit &&
+          !isLockedFormField &&
+          !isNonFormLockedOrDimmedInFormMode &&
+          !isEditableDropdownPopoverOpen;
+        const liftedHtmlHeightPx = useAutoLegacyTypewriterHeight && twRotDeg === 0
+          ? Math.max(
+              divMinOrFixedH,
+              (measureTypewriterContentAtScale1Pt(annot).contentH +
+                getTypewriterPaddingPt(annot.style) * 2 +
+                getTypewriterBorderPt(annot.style) * 2) *
+                scale
+            )
+          : Math.max(divMinOrFixedH, twEditingMinHPx);
 
         return (
+          <React.Fragment key={annot.id}>
           <div
-            key={annot.id}
+            data-annot-hit-id={bypassHit || isLockedFormField ? undefined : annot.id}
             data-rich-text-editing-annot={isEditing ? annot.id : undefined}
             className={`absolute ${bypassHit ? 'pointer-events-none' : 'pointer-events-auto'}`}
             style={{
@@ -20199,6 +20618,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               zIndex:
                 isFormField && isEditableDropdownPopoverOpen
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + 20
+                  : isEditing
+                  ? LIFTED_SELECTED_HIT_Z
                   : !isFormMode && annot.type === 'signature'
                   ? BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS + (isSelected ? 5 : 4)
                   : isFormField && (isSelected || isFormFieldHovered || isFormFieldFocused)
@@ -20206,9 +20627,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS,
               opacity: isHiddenOrNoViewInFormMode ? 0.45 : htmlWrapperDimOpacity,
               mixBlendMode: annotMixBlendMode,
-              boxShadow: boxShadowStyle,
-              outline: boxOutlineStyle,
-              outlineOffset: boxOutlineOffset,
+              boxShadow: renderLiftedHtmlHit
+                ? !isExternallyHovered
+                  ? htmlHoverGlow
+                  : undefined
+                : !isExternallyHovered
+                ? boxShadowStyle
+                : boxSelShadow,
+              outline: renderLiftedHtmlHit ? undefined : boxOutlineStyle,
+              outlineOffset: renderLiftedHtmlHit ? undefined : boxOutlineOffset,
+              transition: selectionChromeTransition,
               transform: divTransform,
               transformOrigin: divTransformOrigin,
               border:
@@ -20313,10 +20741,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 e.stopPropagation();
                 return;
               }
-              e.preventDefault();
-              e.stopPropagation();
-              onSelectAnnotations([annot.id]);
-              onAnnotationContextMenu(e, annot);
+              triggerAnnotationContextMenu(e, annot, bypassHit);
             }}
           >
             {isTypewriter && (
@@ -22294,6 +22719,89 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               </div>
             )}
           </div>
+          {isExternallyHovered && !isEditing && htmlHoverGlow && (
+            <div
+              className="absolute pointer-events-none"
+              style={{
+                boxSizing: 'border-box',
+                left: `${divLeft}px`,
+                top: `${divTop}px`,
+                width: `${divWidth}px`,
+                height: `${liftedHtmlHeightPx}px`,
+                zIndex: EXTERNAL_HOVER_GLOW_Z,
+                boxShadow: htmlHoverGlow,
+                transform: divTransform,
+                transformOrigin: divTransformOrigin,
+              }}
+            />
+          )}
+          {renderLiftedHtmlHit && (
+            <div
+              className="absolute pointer-events-auto"
+              style={{
+                boxSizing: 'border-box',
+                left: `${divLeft}px`,
+                top: `${divTop}px`,
+                width: `${divWidth}px`,
+                height: `${liftedHtmlHeightPx}px`,
+                zIndex: LIFTED_SELECTED_HIT_Z,
+                boxShadow: boxSelShadow,
+                outline: boxOutlineStyle,
+                outlineOffset: boxOutlineOffset,
+                transition: selectionChromeTransition,
+                transform: divTransform,
+                transformOrigin: divTransformOrigin,
+                cursor: isDocumentReadOnly ? 'default' : 'move',
+              }}
+              onPointerEnter={() => {
+                setHoveredAnnotId(annot.id);
+                if (isFormField) {
+                  setHoveredFormFieldId(annot.id);
+                }
+              }}
+              onPointerLeave={() => {
+                setHoveredAnnotId((prev) => (prev === annot.id ? null : prev));
+                if (isFormField) {
+                  setHoveredFormFieldId((prev) => (prev === annot.id ? null : prev));
+                }
+              }}
+              onPointerDown={(e) => {
+                if (isFormMode && isFormField && e.button === 0 && e.altKey) {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  if (formModeEditTrigger === 'alt-click') {
+                    triggerFormModeQuickFill(annot);
+                  } else {
+                    onSelectAnnotations([annot.id]);
+                    onOpenFormFieldPropertiesModal?.(annot.id);
+                  }
+                  return;
+                }
+                startMoveAnnotation(e, annot);
+              }}
+              onDoubleClick={(e) => {
+                if (isDocumentReadOnly) return;
+                if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+                if (isFormMode && isFormField) {
+                  e.stopPropagation();
+                  if (formModeEditTrigger === 'double-click') {
+                    triggerFormModeQuickFill(annot);
+                  } else {
+                    onSelectAnnotations([annot.id]);
+                    onOpenFormFieldPropertiesModal?.(annot.id);
+                  }
+                  return;
+                }
+                if (isTypewriter) {
+                  e.stopPropagation();
+                  onSelectAnnotations([annot.id]);
+                  setEditingAnnotId(annot.id);
+                }
+              }}
+              onContextMenu={(e) => triggerAnnotationContextMenu(e, annot, bypassHit)}
+            />
+          )}
+          </React.Fragment>
         );
         };
         return (
@@ -24075,8 +24583,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const y1 = annot.y * heightPx;
             const x2 = (annot.x2 ?? annot.x + annot.width) * widthPx;
             const y2 = (annot.y2 ?? annot.y + annot.height) * heightPx;
+            const pendingDeselect = isAnnotPendingDeselect(annot.id);
             return (
-              <g key={`${annot.id}-sel-line`}>
+              <g
+                key={`${annot.id}-sel-line`}
+                style={{
+                  opacity: pendingDeselect ? 0.25 : 1,
+                  transition: 'opacity 120ms ease',
+                }}
+              >
                 <line
                   x1={x1}
                   y1={y1}
@@ -24091,7 +24606,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   y1={y1}
                   x2={x2}
                   y2={y2}
-                  stroke="#2563EB"
+                  stroke={pendingDeselect ? '#64748B' : '#2563EB'}
                   strokeWidth={1.5}
                   strokeLinecap="round"
                 />
@@ -24113,6 +24628,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             const bypassHit = shouldBypassAnnotationHit(annot) && !isEditing;
             if (!isSelected || bypassHit) return null;
 
+            const isPendingDeselect = isAnnotPendingDeselect(annot.id);
+            const handleBorderClass = isPendingDeselect ? 'border-slate-400' : 'border-blue-600';
+
           const isLineLike =
             annot.type === 'line' || annot.type === 'arrow' || annot.type === 'distance';
           if (isLineLike) {
@@ -24124,20 +24642,24 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               <React.Fragment key={`${annot.id}-handles`}>
                 <div
                   onPointerDown={(e) => startResizeHandle(e, annot, 'p1')}
-                  className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
+                  className={`absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 ${handleBorderClass} shadow pointer-events-auto cursor-grab`}
                   style={{
                     left: `${x1}px`,
                     top: `${y1}px`,
                     zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
+                    opacity: isPendingDeselect ? 0.25 : 1,
+                    transition: 'opacity 120ms ease, border-color 120ms ease',
                   }}
                 />
                 <div
                   onPointerDown={(e) => startResizeHandle(e, annot, 'p2')}
-                  className="absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 border-blue-600 shadow pointer-events-auto cursor-grab"
+                  className={`absolute w-3 h-3 -ml-1.5 -mt-1.5 rounded-full bg-white border-2 ${handleBorderClass} shadow pointer-events-auto cursor-grab`}
                   style={{
                     left: `${x2}px`,
                     top: `${y2}px`,
                     zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE,
+                    opacity: isPendingDeselect ? 0.25 : 1,
+                    transition: 'opacity 120ms ease, border-color 120ms ease',
                   }}
                 />
               </React.Fragment>
@@ -24161,6 +24683,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   top: `${aabbTop}px`,
                   width: `${aabbW}px`,
                   height: `${aabbH}px`,
+                  opacity: isPendingDeselect ? 0.25 : 1,
+                  transition: 'opacity 120ms ease',
                 }}
               >
                 {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[])
@@ -24192,7 +24716,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                     <div
                       key={dir}
                       onPointerDown={(e) => startResizeHandle(e, annot, dir)}
-                      className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
+                      className={`absolute w-2.5 h-2.5 bg-white border ${handleBorderClass} rounded-[2px] shadow-sm pointer-events-auto`}
                       style={{
                         ...posStyle,
                         cursor: cur,
@@ -24228,7 +24752,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             annot.type === 'rect' ||
             annot.type === 'oval' ||
             annot.type === 'cloud' ||
-            annot.type === 'checkmark' ||
             annot.type === 'ink';
           const handleBoxTransform =
             annot.type !== 'typewriter' &&
@@ -24248,6 +24771,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 width: `${w}px`,
                 height: `${h}px`,
                 transform: handleBoxTransform,
+                opacity: isPendingDeselect ? 0.25 : 1,
+                transition: 'opacity 120ms ease',
               }}
             >
               {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as HandleDir[]).map((dir) => {
@@ -24273,7 +24798,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                   <div
                     key={dir}
                     onPointerDown={(e) => startResizeHandle(e, annot, dir)}
-                    className="absolute w-2.5 h-2.5 bg-white border border-blue-600 rounded-[2px] shadow-sm pointer-events-auto"
+                    className={`absolute w-2.5 h-2.5 bg-white border ${handleBorderClass} rounded-[2px] shadow-sm pointer-events-auto`}
                     style={{
                       ...posStyle,
                       cursor: cur,
@@ -24641,19 +25166,57 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            data-pdf-paper="true"
             style={{
               left: `${Math.min(window.innerWidth - 165, Math.max(8, nearTextHintPos.x + 14))}px`,
               top: `${Math.min(window.innerHeight - 28, Math.max(8, nearTextHintPos.y + 14))}px`,
               zIndex: 99990,
             }}
-            className="fixed pointer-events-none select-none whitespace-nowrap bg-sky-50/90 text-sky-800 border border-sky-200/80 backdrop-blur-[2px] text-[10px] leading-tight px-1.5 py-0.5 rounded shadow-xs"
+            className="fixed pointer-events-none select-none whitespace-nowrap bg-sky-50/95 text-sky-900 border border-sky-200/90 backdrop-blur-[2px] text-[10px] leading-tight px-1.5 py-0.5 rounded shadow-sm"
           >
             Hold{' '}
-            <kbd className="px-1 py-0 text-[9.5px] font-semibold bg-white/80 text-sky-900 border border-sky-200 rounded-[3px]">
+            <kbd className="px-1 py-0 text-[9.5px] font-semibold bg-white/90 text-sky-900 border border-sky-200 rounded-[3px]">
               Alt
             </kbd>{' '}
             for Area Select
           </div>,
+          document.body
+        )}
+      {overlapBehindHint &&
+        hoveredAnnotId !== null &&
+        (activeTool === 'annot-select' || activeTool === 'hand') &&
+        !editingAnnotId &&
+        !drawDraft &&
+        !pendingCursorPaste &&
+        !inspectorPickActive &&
+        !isViewportHandPanning &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const estPillW = Math.min(
+              280,
+              Math.max(148, Math.ceil(overlapBehindHint.label.length * 5.6 + 18))
+            );
+            return (
+              <div
+                data-pdf-paper="true"
+                style={{
+                  left: `${Math.min(
+                    window.innerWidth - estPillW,
+                    Math.max(8, overlapBehindHint.x + 14)
+                  )}px`,
+                  top: `${Math.min(
+                    window.innerHeight - 28,
+                    Math.max(8, overlapBehindHint.y + 14)
+                  )}px`,
+                  zIndex: 99990,
+                }}
+                className="fixed pointer-events-none select-none whitespace-nowrap bg-sky-50/95 text-sky-900 border border-sky-200/90 backdrop-blur-[2px] text-[10px] leading-tight px-1.5 py-0.5 rounded shadow-sm"
+              >
+                {overlapBehindHint.label}
+              </div>
+            );
+          })(),
           document.body
         )}
     </div>

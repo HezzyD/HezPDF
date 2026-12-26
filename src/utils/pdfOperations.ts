@@ -2313,46 +2313,6 @@ export async function applyFlattenedAnnotationsToDoc(
         break;
       }
 
-      case 'checkmark': {
-        const pts = [
-          { lx: 0.15, ly: 0.55 },
-          { lx: 0.42, ly: 0.82 },
-          { lx: 0.88, ly: 0.2 },
-        ].map(({ lx, ly }) => {
-          let rx = lx;
-          let ry = ly;
-          if (relCw === 90) {
-            rx = 1 - ly;
-            ry = lx;
-          } else if (relCw === 180) {
-            rx = 1 - lx;
-            ry = 1 - ly;
-          } else if (relCw === 270) {
-            rx = ly;
-            ry = 1 - lx;
-          }
-          return {
-            px: x + rx * Math.max(14, w || 20),
-            py: topY - ry * Math.max(14, h || 20),
-          };
-        });
-        page.drawLine({
-          start: { x: pts[0].px, y: pts[0].py },
-          end: { x: pts[1].px, y: pts[1].py },
-          thickness: Math.max(1.5, strokeWidth),
-          color: strokeColor,
-          opacity: borderOp,
-        });
-        page.drawLine({
-          start: { x: pts[1].px, y: pts[1].py },
-          end: { x: pts[2].px, y: pts[2].py },
-          thickness: Math.max(1.5, strokeWidth),
-          color: strokeColor,
-          opacity: borderOp,
-        });
-        break;
-      }
-
       case 'typewriter': {
         const recordTwLayoutWarning = (
           reason: ExportLayoutWarning['reason'],

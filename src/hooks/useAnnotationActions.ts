@@ -56,6 +56,7 @@ import {
   applyTextCase,
   doesAnnotationMatchPreset,
   filterStylePatchForType,
+  formatAnnotationBehindLabel,
   formatToolOrTypeLabel,
   getPresetsForTool,
   isFormFieldType,
@@ -122,12 +123,20 @@ import {
 import { type DesktopDropTabFilePayload, getDesktopBridge } from '../utils/desktopBridge';
 import { releaseLazyPdfJsDocForTab } from '../utils/pdfJsLazyLoader';
 
+export interface OverlappingMenuItem {
+  id: string;
+  type: AnnotationType;
+  label: string;
+}
+
 export interface AnnotationContextMenuState {
   x: number;
   y: number;
+  pageNumber: number;
   annotId: string;
   annotType: AnnotationType;
   typeLabel: string;
+  overlappingStack?: OverlappingMenuItem[];
 }
 
 export interface AnnotationActionsDelegates {
@@ -1871,17 +1880,29 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   );
 
   const handleCanvasAnnotationContextMenu = useCallback(
-    (e: React.MouseEvent, annot: PdfAnnotation) => {
+    (e: React.MouseEvent, annot: PdfAnnotation, overlappingStack?: PdfAnnotation[]) => {
       const label =
         annot.type === 'image-stamp' && annot.imageDataUrl
           ? 'Snapshot / Image'
           : formatToolOrTypeLabel(annot.type);
+      const rawStack =
+        overlappingStack && overlappingStack.length > 0 ? overlappingStack : [annot];
+      const stackItems: OverlappingMenuItem[] = rawStack.map((a) => ({
+        id: a.id,
+        type: a.type,
+        label: formatAnnotationBehindLabel(a),
+      }));
+      const hasStackSection = stackItems.length >= 2;
+      const menuW = hasStackSection ? 268 : 216;
+      const menuH = 290 + (hasStackSection ? 36 + Math.min(stackItems.length, 6) * 28 : 0);
       setContextMenu({
-        x: Math.min(e.clientX, window.innerWidth - 200),
-        y: Math.min(e.clientY, window.innerHeight - 280),
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH)),
+        pageNumber: annot.pageNumber,
         annotId: annot.id,
         annotType: annot.type,
         typeLabel: label,
+        overlappingStack: stackItems,
       });
     },
     [setContextMenu]

@@ -1471,11 +1471,12 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
                           setEditingPresetId(p.id);
                           onSelectPreset(p.id);
                         }}
+                        data-pdf-paper="true"
                         title={p.isLocked ? `${p.name} (Locked Default)` : p.name}
-                        className={`relative w-9 h-8 rounded border flex items-center justify-center transition-all ${
+                        className={`pdf-preset-checkerboard relative w-9 h-8 p-0 rounded border flex items-center justify-center transition-all ${
                           isEditing
-                            ? 'ring-2 ring-blue-600 ring-offset-1 border-blue-500 bg-blue-50/40'
-                            : 'border-slate-300 hover:border-slate-400 bg-white'
+                            ? 'ring-2 ring-blue-600 ring-offset-1 border-blue-500'
+                            : 'border-slate-300 hover:border-slate-400'
                         }`}
                       >
                         <PresetShapePreview preset={p} tool={activeTool} />

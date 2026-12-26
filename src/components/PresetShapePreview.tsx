@@ -12,6 +12,8 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   const fill = preset.fillColor === 'transparent' ? 'none' : preset.fillColor || 'none';
   const borderOp = preset.borderOpacity ?? 1;
   const fillOp = preset.fillOpacity ?? (fill === 'none' ? 0 : 1);
+  const hasFill = fill !== 'none' && fillOp > 0;
+  const hasBorder = border !== 'none' && borderOp > 0;
   const dash = getStrokeDashArray(
     preset.saveMoreOptions && preset.overrideKeys.includes('lineStyle')
       ? preset.overrideValues.lineStyle
@@ -28,12 +30,12 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   if (tool === 'area-highlight' || tool === 'highlight') {
     const hlColor = fill === 'none' ? '#FFF300' : fill;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <rect
           x="2"
-          y="3"
+          y="2.5"
           width="16"
-          height="12"
+          height="13"
           rx="2"
           fill={hlColor}
           fillOpacity={Math.max(0.25, fillOp)}
@@ -45,17 +47,17 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   // Oval / Circle tool
   if (tool === 'oval') {
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <ellipse
           cx="10"
           cy="9"
-          rx="7.5"
+          rx="7.3"
           ry="6"
-          fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.2, fillOp)}
+          fill={hasFill ? fill : 'none'}
+          fillOpacity={hasFill ? Math.max(0.2, fillOp) : 0}
           stroke={border}
           strokeOpacity={borderOp}
-          strokeWidth="2"
+          strokeWidth="1.9"
           strokeDasharray={dash}
         />
       </svg>
@@ -65,11 +67,11 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   // Revision Cloud tool
   if (tool === 'cloud') {
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <path
           d="M 5.5 14 C 3 14 2 12.2 2.4 10.2 C 1.8 8.2 3.2 6.2 5.2 6.2 C 6.2 4 8.6 3 10.6 4.2 C 12.6 3.2 15.2 4.4 15.4 6.6 C 17.4 7 18.4 9.2 17.4 11 C 17.8 12.8 16.4 14 14.5 14 Z"
-          fill={fill}
-          fillOpacity={fill === 'none' ? 0 : Math.max(0.2, fillOp)}
+          fill={hasFill ? fill : 'none'}
+          fillOpacity={hasFill ? Math.max(0.2, fillOp) : 0}
           stroke={border}
           strokeOpacity={borderOp}
           strokeWidth="1.75"
@@ -83,7 +85,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   // Line tool
   if (tool === 'line') {
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <line
           x1="3"
           y1="14"
@@ -103,7 +105,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   if (tool === 'arrow') {
     const c = border === 'none' ? '#DC2626' : border;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <g opacity={Math.max(0.2, borderOp)}>
           <line
             x1="3"
@@ -125,7 +127,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
   if (tool === 'distance') {
     const c = border === 'none' ? '#DC2626' : border;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <g opacity={Math.max(0.2, borderOp)}>
           <line
             x1="3"
@@ -143,34 +145,16 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     );
   }
 
-  // Checkmark tool
-  if (tool === 'checkmark') {
-    const c = border === 'none' ? '#000000' : border;
-    return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
-        <polyline
-          points="3.5,10 8,14.5 16.5,4"
-          fill="none"
-          stroke={c}
-          strokeOpacity={Math.max(0.2, borderOp)}
-          strokeWidth="2.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </svg>
-    );
-  }
-
   // Stamp tool
   if (tool === 'stamp') {
     const c = border === 'none' ? '#DC2626' : border;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <rect
-          x="2"
-          y="3.5"
-          width="16"
-          height="11"
+          x="2.5"
+          y="3"
+          width="15"
+          height="12"
           rx="1.5"
           fill="none"
           stroke={c}
@@ -194,12 +178,10 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Typewriter Presets (Locked Default 1 + independent custom/stock Typewriter presets)
   if (tool === 'typewriter') {
-    const hasBorder = border !== 'none' && borderOp > 0;
-    const hasFill = fill !== 'none' && fillOp > 0;
     const showBox = !preset.isLocked && (hasBorder || hasFill);
     if (!showBox) {
       return (
-        <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+        <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
           <text
             x="10"
             y="12.8"
@@ -216,14 +198,14 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
       );
     }
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <rect
-          x="2"
-          y="3"
-          width="16"
-          height="12"
+          x="2.5"
+          y="2.5"
+          width="15"
+          height="13"
           rx="1.5"
-          fill={fill}
+          fill={hasFill ? fill : 'none'}
           fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
           stroke={hasBorder ? border : '#CBD5E1'}
           strokeOpacity={hasBorder ? borderOp : 0.9}
@@ -248,15 +230,13 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Callout tool
   if (tool === 'callout') {
-    const hasBorder = border !== 'none' && borderOp > 0;
-    const hasFill = fill !== 'none' && fillOp > 0;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <line
           x1="5"
           y1="12"
-          x2="2"
-          y2="16"
+          x2="2.2"
+          y2="15.8"
           stroke={hasBorder ? border : '#DC2626'}
           strokeOpacity={hasBorder ? borderOp : 0.65}
           strokeWidth="1.6"
@@ -264,11 +244,11 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
         />
         <rect
           x="4"
-          y="2"
-          width="14"
-          height="11"
+          y="2.2"
+          width="13.8"
+          height="10.8"
           rx="1.5"
-          fill={fill}
+          fill={hasFill ? fill : 'none'}
           fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
           stroke={hasBorder ? border : '#CBD5E1'}
           strokeOpacity={hasBorder ? borderOp : 0.9}
@@ -276,7 +256,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
           strokeDasharray={hasBorder ? dash : '2 1.5'}
         />
         <text
-          x="11"
+          x="10.9"
           y="10.4"
           textAnchor="middle"
           fontSize="8.5"
@@ -300,8 +280,6 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     tool === 'form-checkbox' ||
     tool === 'form-radio'
   ) {
-    const hasBorder = border !== 'none' && borderOp > 0;
-    const hasFill = fill !== 'none' && fillOp > 0;
     const presetFormBorderStyle =
       preset.saveMoreOptions && preset.overrideKeys.includes('formBorderStyle')
         ? preset.overrideValues.formBorderStyle
@@ -309,11 +287,11 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     const formDash = presetFormBorderStyle === 'dashed' ? '3 2' : dash;
     if (tool === 'form-radio') {
       return (
-        <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+        <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
           <circle
             cx="10"
             cy="9"
-            r="6.5"
+            r="6.2"
             fill={hasFill ? fill : 'none'}
             fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
             stroke={hasBorder ? border : '#CBD5E1'}
@@ -327,7 +305,7 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     }
     if (tool === 'form-checkbox') {
       return (
-        <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+        <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
           <rect
             x="3.5"
             y="2.5"
@@ -355,24 +333,24 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
     }
     const isUnderlineBorder = hasBorder && presetFormBorderStyle === 'underline';
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         {isUnderlineBorder ? (
           <>
             {hasFill && (
               <rect
-                x="2"
-                y="3"
-                width="16"
-                height="12"
+                x="2.5"
+                y="2.5"
+                width="15"
+                height="13"
                 rx="1.5"
                 fill={fill}
                 fillOpacity={Math.max(0.25, fillOp)}
               />
             )}
             <line
-              x1="2"
+              x1="2.5"
               y1="15"
-              x2="18"
+              x2="17.5"
               y2="15"
               stroke={border}
               strokeOpacity={borderOp}
@@ -382,10 +360,10 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
         ) : (
           (hasBorder || hasFill) && (
             <rect
-              x="2"
-              y="3"
-              width="16"
-              height="12"
+              x="2.5"
+              y="2.5"
+              width="15"
+              height="13"
               rx="1.5"
               fill={hasFill ? fill : 'none'}
               fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
@@ -414,17 +392,15 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Textbox Presets
   if (tool === 'textbox') {
-    const hasBorder = border !== 'none' && borderOp > 0;
-    const hasFill = fill !== 'none' && fillOp > 0;
     return (
-      <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+      <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
         <rect
-          x="2"
-          y="3"
-          width="16"
-          height="12"
+          x="2.5"
+          y="2.5"
+          width="15"
+          height="13"
           rx="1.5"
-          fill={fill}
+          fill={hasFill ? fill : 'none'}
           fillOpacity={hasFill ? Math.max(0.25, fillOp) : 0}
           stroke={hasBorder ? border : '#CBD5E1'}
           strokeOpacity={hasBorder ? borderOp : 0.9}
@@ -449,31 +425,20 @@ export const PresetShapePreview: React.FC<PresetShapePreviewProps> = ({ preset, 
 
   // Rectangle & Default Shape Preview
   return (
-    <svg width="20" height="18" viewBox="0 0 20 18" className="block shrink-0">
+    <svg viewBox="0 0 20 18" className="block w-full h-full shrink-0">
       <rect
         x="2.5"
-        y="3"
+        y="2.5"
         width="15"
-        height="12"
+        height="13"
         rx="1.5"
-        fill={fill}
-        fillOpacity={fill === 'none' ? 0 : Math.max(0.2, fillOp)}
+        fill={hasFill ? fill : 'none'}
+        fillOpacity={hasFill ? Math.max(0.2, fillOp) : 0}
         stroke={border}
         strokeOpacity={borderOp}
-        strokeWidth="2"
+        strokeWidth="1.9"
         strokeDasharray={dash}
       />
-      {fill === 'none' && (
-        <line
-          x1="4"
-          y1="14"
-          x2="16"
-          y2="4"
-          stroke="#DC2626"
-          strokeWidth="1.1"
-          strokeOpacity="0.5"
-        />
-      )}
     </svg>
   );
 };

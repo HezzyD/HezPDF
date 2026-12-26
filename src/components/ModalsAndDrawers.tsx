@@ -1015,8 +1015,9 @@ export const FillSignModal: React.FC<{
               <button
                 key={s.id}
                 type="button"
+                data-pdf-paper="true"
                 onClick={() => onSaveAndSelectStamp(s)}
-                className="p-3 border border-slate-200 rounded-md hover:bg-blue-50/50 hover:border-blue-400 text-left transition-colors"
+                className="p-3 bg-white border border-slate-200 rounded-md hover:bg-blue-50 hover:border-blue-400 text-left transition-colors"
               >
                 <div className="text-[11px] text-slate-500 mb-1">{s.label}</div>
                 {s.imageDataUrl ? (
@@ -1028,7 +1029,8 @@ export const FillSignModal: React.FC<{
                   />
                 ) : (
                   <div
-                    className="inline-block px-2 py-0.5 border-2 rounded text-xs font-bold tracking-wider"
+                    data-pdf-paper="true"
+                    className="inline-block px-2 py-0.5 bg-white border-2 rounded text-xs font-bold tracking-wider"
                     style={{ borderColor: s.color || '#DC2626', color: s.color || '#DC2626' }}
                   >
                     {s.text}
@@ -2774,8 +2776,12 @@ export const ClipboardModal: React.FC<{
             </div>
 
             {clipboard.kind === 'image' && clipboard.imageDataUrl && (
-              <div className="border border-slate-200 rounded-md p-2 bg-slate-50 flex justify-center max-h-52 overflow-hidden">
+              <div
+                data-pdf-paper="true"
+                className="border border-slate-200 rounded-md p-2 bg-slate-50 flex justify-center max-h-52 overflow-hidden"
+              >
                 <img
+                  data-pdf-paper="true"
                   src={clipboard.imageDataUrl}
                   alt="Captured snapshot"
                   className="max-h-48 object-contain"
@@ -2907,8 +2913,12 @@ export const ClipboardModal: React.FC<{
                     <div className="flex items-center gap-2.5">
                       {/* Mini Thumbnail or Kind Icon */}
                       {item.kind === 'image' && item.imageDataUrl ? (
-                        <div className="w-9 h-9 rounded border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0">
+                        <div
+                          data-pdf-paper="true"
+                          className="w-9 h-9 rounded border border-slate-200 bg-white overflow-hidden flex items-center justify-center shrink-0"
+                        >
                           <img
+                            data-pdf-paper="true"
                             src={item.imageDataUrl}
                             alt={item.label}
                             className="max-w-full max-h-full object-contain"
@@ -12285,6 +12295,7 @@ export const AdjustSnapModal: React.FC<{
           {/* 12pt Live Underscore Preview (Zoomable & Pannable) */}
           <div
             ref={underscoreViewportRef}
+            data-pdf-paper="true"
             onMouseDown={startViewportPan}
             className={`rounded border border-slate-200 bg-white overflow-auto ${
               previewZoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
@@ -12460,6 +12471,7 @@ export const AdjustSnapModal: React.FC<{
           {/* 12pt Live Vector Line Preview (Zoomable & Pannable) */}
           <div
             ref={vectorViewportRef}
+            data-pdf-paper="true"
             onMouseDown={startViewportPan}
             className={`rounded border border-slate-200 bg-white overflow-auto ${
               previewZoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
@@ -16254,7 +16266,10 @@ export const BorderlessCheckboxOversizeModal: React.FC<{
 
         {/* Live Preview Canvas */}
         <div className="rounded-md border border-slate-200 bg-slate-50 p-4 flex flex-col items-center gap-3">
-          <div className="relative flex items-center justify-center w-[124px] h-[124px] bg-white rounded border border-slate-200 shadow-2xs">
+          <div
+            data-pdf-paper="true"
+            className="relative flex items-center justify-center w-[124px] h-[124px] bg-white rounded border border-slate-200 shadow-2xs"
+          >
             {/* Dashed Blue Oversized Field /Rect */}
             <div
               className="absolute border-[1.5px] border-dashed border-blue-500 bg-blue-500/5 flex items-center justify-center transition-all duration-75"
@@ -16321,7 +16336,10 @@ export const BorderlessCheckboxOversizeModal: React.FC<{
 
           <div className="flex flex-wrap items-center justify-center gap-3 text-[10.5px] text-slate-600">
             <span className="inline-flex items-center gap-1.5">
-              <span className="w-3 h-3 border-2 border-slate-900 inline-block" />
+              <span
+                data-pdf-paper="true"
+                className="w-3 h-3 bg-white border-2 border-slate-900 inline-block"
+              />
               <span>Pre-printed PDF square</span>
             </span>
             <span className="inline-flex items-center gap-1.5">

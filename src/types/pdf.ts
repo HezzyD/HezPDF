@@ -125,7 +125,6 @@ export type ToolId =
   | 'typewriter'
   | 'highlight'
   | 'area-highlight'
-  | 'checkmark'
   | 'rect'
   | 'arrow'
   | 'line'
@@ -176,7 +175,6 @@ export type AnnotationType =
   | 'typewriter'
   | 'textbox'
   | 'callout'
-  | 'checkmark'
   | 'form-textfield'
   | 'form-checkbox'
   | 'form-radio'
@@ -696,7 +694,7 @@ export interface OcrJobState {
 export interface PredefinedStamp {
   id: string;
   label: string;
-  kind: 'signature-image' | 'text-stamp' | 'symbol-stamp' | 'checkmark';
+  kind: 'signature-image' | 'text-stamp' | 'symbol-stamp';
   imageDataUrl?: string;
   rawUploadDataUrl?: string;
   symbolId?: string;

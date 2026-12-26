@@ -48,7 +48,6 @@ const ANNOT_TOOL_TO_TYPE: Partial<Record<ToolId, AnnotationType>> = {
   'area-highlight': 'area-highlight',
   stamp: 'image-stamp',
   signature: 'signature',
-  checkmark: 'checkmark',
 };
 
 const TYPE_LABELS: Record<AnnotationType, [string, string]> = {
@@ -65,7 +64,6 @@ const TYPE_LABELS: Record<AnnotationType, [string, string]> = {
   'area-highlight': ['area highlight', 'area highlights'],
   'image-stamp': ['stamp', 'stamps'],
   signature: ['signature', 'signatures'],
-  checkmark: ['checkmark', 'checkmarks'],
   'form-textfield': ['text field', 'text fields'],
   'form-checkbox': ['checkbox', 'checkboxes'],
   'form-radio': ['radio button', 'radio buttons'],

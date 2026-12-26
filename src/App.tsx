@@ -18,6 +18,7 @@ import {
   FileUp,
   HelpCircle,
   Info,
+  Layers,
   Loader2,
   LocateFixed,
   Lock,
@@ -118,6 +119,7 @@ import {
   resolveMainRibbonEntries,
 } from './utils/ribbonConfig';
 import { recomputeFormCalculations } from './utils/formFieldFormatters';
+import { BUILTIN_SIMPLE_CHECKMARK_STAMP } from './utils/stampSymbols';
 import {
   isSelectAllBlockedByFocusOrMenu,
   resolveSelectAllScope,
@@ -179,6 +181,7 @@ import {
   loadSnapProximity,
   loadStamps,
   loadLockStampsByDefault,
+  loadCheckmarkStampId,
   loadSymbolAlignments,
   loadToolActivePresets,
   loadToolCapLinkSettings,
@@ -210,6 +213,7 @@ import {
   saveSnapProximity,
   saveStamps,
   saveLockStampsByDefault,
+  saveCheckmarkStampId,
   saveSymbolAlignments,
   saveToolActivePresets,
   saveToolCapLinkSettings,
@@ -482,7 +486,12 @@ import {
 import {
   useAnnotationActions,
   type AnnotationActionsDelegates,
+  type AnnotationContextMenuState,
 } from './hooks/useAnnotationActions';
+import {
+  AnnotationContextMenu,
+  type OverlapHoverPreview,
+} from './components/AnnotationContextMenu';
 
 void ensurePdfJsWorkerConfigured();
 
@@ -1438,13 +1447,8 @@ export default function App() {
   const handleHandInteractionTarget = useCallback((target: 'annotation' | 'text') => {
     lastHandTargetRef.current = target;
   }, []);
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    annotId: string;
-    annotType: AnnotationType;
-    typeLabel: string;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<AnnotationContextMenuState | null>(null);
+  const [overlapHoverPreview, setOverlapHoverPreview] = useState<OverlapHoverPreview | null>(null);
   const [pageContextMenu, setPageContextMenu] = useState<{
     x: number;
     y: number;
@@ -2412,6 +2416,29 @@ export default function App() {
     [stamps]
   );
 
+  const [checkmarkStampId, setCheckmarkStampId] = useState<string | null>(() =>
+    loadCheckmarkStampId()
+  );
+  const resolvedCheckmarkStamp = useMemo<PredefinedStamp>(() => {
+    if (
+      checkmarkStampId &&
+      checkmarkStampId !== 'plain' &&
+      checkmarkStampId !== BUILTIN_SIMPLE_CHECKMARK_STAMP.id
+    ) {
+      const found = stamps.find(
+        (s) => s.id === checkmarkStampId && s.kind !== 'signature-image'
+      );
+      if (found) return found;
+    }
+    return BUILTIN_SIMPLE_CHECKMARK_STAMP;
+  }, [checkmarkStampId, stamps]);
+  const resolvedCheckmarkStampRef = useRef<PredefinedStamp>(resolvedCheckmarkStamp);
+  resolvedCheckmarkStampRef.current = resolvedCheckmarkStamp;
+
+  useEffect(() => {
+    saveCheckmarkStampId(checkmarkStampId);
+  }, [checkmarkStampId]);
+
   useEffect(() => {
     saveStamps(stamps);
   }, [stamps]);
@@ -2432,7 +2459,9 @@ export default function App() {
     }
 
     const stampItems = stamps.filter((s) => s.kind !== 'signature-image');
-    if (stampItems.length === 0) {
+    if (activeStamp?.id === BUILTIN_SIMPLE_CHECKMARK_STAMP.id) {
+      // Preserve virtual built-in simple checkmark fallback stamp
+    } else if (stampItems.length === 0) {
       if (activeStamp !== null) setActiveStamp(null);
     } else if (!activeStamp) {
       setActiveStamp(stampItems.find((s) => s.visible !== false) || stampItems[0]);
@@ -3526,7 +3555,6 @@ export default function App() {
         tool === 'ink' ||
         tool === 'highlight' ||
         tool === 'area-highlight' ||
-        tool === 'checkmark' ||
         tool === 'signature' ||
         tool === 'stamp' ||
         tool === 'image-stamp';
@@ -3553,8 +3581,6 @@ export default function App() {
           ? 'Pencil'
           : tool === 'highlight'
           ? 'Highlight'
-          : tool === 'checkmark'
-          ? 'Checkmark'
           : (() => {
               const raw = formatToolOrTypeLabel(tool);
               return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Markup Tool';
@@ -14804,6 +14830,27 @@ export default function App() {
     [activeStamp, handleSelectStamp, lockedTool, stamps]
   );
 
+  const handleSelectCheckmarkStampId = useCallback(
+    (stampId: string | null) => {
+      const normalized =
+        stampId && stampId !== 'plain' && stampId !== BUILTIN_SIMPLE_CHECKMARK_STAMP.id
+          ? stampId
+          : null;
+      const prevResolvedId = resolvedCheckmarkStampRef.current.id;
+      setCheckmarkStampId(normalized);
+      saveCheckmarkStampId(normalized);
+      const nextStamp =
+        (normalized
+          ? stamps.find((s) => s.id === normalized && s.kind !== 'signature-image')
+          : null) ?? BUILTIN_SIMPLE_CHECKMARK_STAMP;
+      resolvedCheckmarkStampRef.current = nextStamp;
+      if (activeTool === 'stamp' && activeStamp?.id === prevResolvedId) {
+        setActiveStamp(nextStamp);
+      }
+    },
+    [activeStamp?.id, activeTool, stamps]
+  );
+
   const handleCommitStampSize = useCallback((stampId: string, widthPt: number, heightPt: number) => {
     setStamps((prev) =>
       prev.map((s) =>
@@ -15214,7 +15261,6 @@ export default function App() {
         presetScopeTool !== 'line' &&
         presetScopeTool !== 'arrow' &&
         presetScopeTool !== 'distance' &&
-        presetScopeTool !== 'checkmark' &&
         presetScopeTool !== 'stamp';
       const showTextColorForTool = isTextOrMarkColorCapable(presetScopeTool);
       const isHighlightForTool =
@@ -15743,13 +15789,13 @@ export default function App() {
   );
 
   const handleCanvasAnnotationContextMenuWithClose = useCallback(
-    (e: React.MouseEvent, annot: PdfAnnotation) => {
+    (e: React.MouseEvent, annot: PdfAnnotation, overlappingStack?: PdfAnnotation[]) => {
       if (viewModeRef.current !== 'form' && isFormFieldType(annot.type)) {
         return;
       }
       setPageContextMenu(null);
       setLinkContextMenu(null);
-      handleCanvasAnnotationContextMenu(e, annot);
+      handleCanvasAnnotationContextMenu(e, annot, overlappingStack);
     },
     [handleCanvasAnnotationContextMenu]
   );
@@ -18625,7 +18671,7 @@ export default function App() {
         locate: locateRibbonTarget('ribbon-stamps', { label: 'Stamps & Checkmarks' }),
         run: () => {
           if (activeIsReadOnlyRef.current) return;
-          handleSelectTool('checkmark');
+          handleSelectStamp(resolvedCheckmarkStampRef.current);
         },
       },
       {
@@ -20815,6 +20861,9 @@ export default function App() {
         onSelectStamp={handleSelectStamp}
         onToggleStampLock={handleToggleStampLock}
         lockStampsByDefault={lockStampsByDefault}
+        checkmarkStampId={checkmarkStampId}
+        resolvedCheckmarkStamp={resolvedCheckmarkStamp}
+        onSelectCheckmarkStampId={handleSelectCheckmarkStampId}
         openSignatureDropdownNonce={openSignatureDropdownNonce}
         openStampDropdownNonce={openStampDropdownNonce}
         isBlueprintMode={viewMode === 'blueprint'}
@@ -21613,6 +21662,13 @@ export default function App() {
                                 showNearTextAltHint={showNearTextAltHint}
                                 textSelectCopyFormat={textSelectCopyFormat}
                                 onChangeTextSelectCopyFormat={handleChangeTextSelectCopyFormat}
+                                overlapHoverPreview={
+                                  contextMenu &&
+                                  (contextMenu.pageNumber === pageNum ||
+                                    overlapHoverPreview?.mode === 'replace')
+                                    ? overlapHoverPreview
+                                    : null
+                                }
                                 onHoveredAnnotChange={handleHoveredAnnotChange}
                                 onHandTextHoverChange={handleHandTextHoverChange}
                                 onHandInteractionTarget={handleHandInteractionTarget}
@@ -22173,118 +22229,26 @@ export default function App() {
       {contextMenu && !(viewMode !== 'form' && isFormFieldType(contextMenu.annotType)) && (
         <OverlayPortal id="annotation-context-menu">
           {({ zIndex, bringToFront }) => (
-            <div
-              onPointerDownCapture={bringToFront}
-              onMouseDown={(e) => e.stopPropagation()}
-              style={{ left: contextMenu.x, top: contextMenu.y, zIndex }}
-              className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 text-xs text-slate-800 select-none"
-            >
-          <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 border-b border-slate-100">
-            {selectedAnnotationIds.length > 1
-              ? `${selectedAnnotationIds.length} annotations`
-              : contextMenu.typeLabel}
-          </div>
-          {activeIsReadOnly ? (
-            <button
-              type="button"
-              onClick={() => {
-                performCopyOrCut(false);
+            <AnnotationContextMenu
+              contextMenu={contextMenu}
+              zIndex={zIndex}
+              bringToFront={bringToFront}
+              activeIsReadOnly={activeIsReadOnly}
+              viewMode={viewMode}
+              selectedAnnotationIds={selectedAnnotationIds}
+              selectedAnnotations={selectedAnnotations}
+              onSelectAnnotations={handleSelectAnnotations}
+              onCopy={() => performCopyOrCut(false)}
+              onOpenProperties={(annotId) => setFormFieldPropsAnnotId(annotId)}
+              onReorderSelected={handleReorderSelected}
+              onDuplicateSelected={handleDuplicateSelected}
+              onDeleteSelected={handleDeleteAnnotations}
+              onHoverPreviewChange={setOverlapHoverPreview}
+              onClose={() => {
+                setOverlapHoverPreview(null);
                 setContextMenu(null);
               }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>Copy</span>
-            </button>
-          ) : (
-            <>
-          {viewMode === 'form' &&
-            selectedAnnotationIds.length <= 1 &&
-            isFormFieldType(contextMenu.annotType) && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  performCopyOrCut(false);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span>Copy</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setFormFieldPropsAnnotId(contextMenu.annotId);
-                  setContextMenu(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left font-medium"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>Properties...</span>
-              </button>
-              <div className="my-1 border-t border-slate-100" />
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => handleReorderSelected('front')}
-            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left"
-          >
-            <ArrowUpToLine className="w-3.5 h-3.5" />
-            <span>Bring to Front</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleReorderSelected('forward')}
-            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left"
-          >
-            <ArrowUp className="w-3.5 h-3.5" />
-            <span>Move Up</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleReorderSelected('backward')}
-            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left"
-          >
-            <ArrowDown className="w-3.5 h-3.5" />
-            <span>Move Down</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleReorderSelected('back')}
-            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 hover:text-blue-700 text-left"
-          >
-            <ArrowDownToLine className="w-3.5 h-3.5" />
-            <span>Send to Bottom</span>
-          </button>
-          <div className="my-1 border-t border-slate-100" />
-          <button
-            type="button"
-            onClick={() => {
-              handleDuplicateSelected();
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 text-left"
-          >
-            <Copy className="w-3.5 h-3.5" />
-            <span>Duplicate</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              handleDeleteAnnotations(selectedAnnotationIds);
-              setContextMenu(null);
-            }}
-            className="w-full px-3 py-1.5 flex items-center gap-2 text-red-600 hover:bg-red-50 text-left"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete</span>
-          </button>
-            </>
-          )}
-            </div>
+            />
           )}
         </OverlayPortal>
       )}
@@ -23353,7 +23317,6 @@ export default function App() {
             presetScopeTool !== 'line' &&
             presetScopeTool !== 'arrow' &&
             presetScopeTool !== 'distance' &&
-            presetScopeTool !== 'checkmark' &&
             presetScopeTool !== 'stamp'
           }
           allowTextColor={Boolean(presetScopeTool && isTextOrMarkColorCapable(presetScopeTool))}
