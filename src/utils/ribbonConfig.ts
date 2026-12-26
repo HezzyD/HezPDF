@@ -49,6 +49,7 @@ export interface MainRibbonItemEntry {
   type: 'item';
   id: MainRibbonItemId;
   size: MainRibbonItemSize;
+  subItemId?: MainRibbonItemId | null;
 }
 
 export interface MainRibbonDividerEntry {
@@ -69,6 +70,7 @@ export interface MainRibbonItemMeta {
   label: string;
   category: MainRibbonItemCategory;
   defaultSize: MainRibbonItemSize;
+  defaultSubItemId?: MainRibbonItemId | null;
   supportedSizes: readonly MainRibbonItemSize[];
   visibility?: 'always' | 'when-has-form-fields';
   description: string;
@@ -89,10 +91,11 @@ export const MAIN_RIBBON_ITEM_REGISTRY: Record<MainRibbonItemId, MainRibbonItemM
     label: 'Typewriter',
     category: 'Text & Sign',
     defaultSize: 'large',
+    defaultSubItemId: 'saved-text',
     supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description:
-      'Place text anywhere on the page. In Large size, includes the bundled Saved Text dropdown.',
+      'Place text anywhere on the page. Defaults to pairing with Saved Text when Large.',
   },
   signature: {
     id: 'signature',
@@ -326,17 +329,18 @@ export const MAIN_RIBBON_ITEM_REGISTRY: Record<MainRibbonItemId, MainRibbonItemM
     label: 'Pages',
     category: 'Page',
     defaultSize: 'large',
+    defaultSubItemId: 'page-queue',
     supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description:
-      'Open the floating Pages panel. In Large size, includes the bundled Queue split-button.',
+      'Open the floating Pages panel. Defaults to pairing with Queue when Large.',
   },
   'page-queue': {
     id: 'page-queue',
     label: 'Queue',
     category: 'Page',
     defaultSize: 'medium',
-    supportedSizes: ['medium', 'icon'],
+    supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description: 'Toggle Page Queue mode to collect pages for printing, extracting, or rotating.',
   },
@@ -345,16 +349,16 @@ export const MAIN_RIBBON_ITEM_REGISTRY: Record<MainRibbonItemId, MainRibbonItemM
     label: 'Saved Text',
     category: 'Text & Sign',
     defaultSize: 'medium',
-    supportedSizes: ['medium', 'icon'],
+    supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
-    description: 'Standalone trigger to open the reusable Saved Text presets widget.',
+    description: 'Open the reusable Saved Text presets widget.',
   },
   'rotate-left': {
     id: 'rotate-left',
     label: 'Rotate Left',
     category: 'Page',
     defaultSize: 'medium',
-    supportedSizes: ['medium', 'icon'],
+    supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description: 'Rotate the current page 90° counter-clockwise.',
   },
@@ -363,7 +367,7 @@ export const MAIN_RIBBON_ITEM_REGISTRY: Record<MainRibbonItemId, MainRibbonItemM
     label: 'Rotate Right',
     category: 'Page',
     defaultSize: 'medium',
-    supportedSizes: ['medium', 'icon'],
+    supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description: 'Rotate the current page 90° clockwise.',
   },
@@ -385,11 +389,36 @@ export function isMainRibbonItemId(value: unknown): value is MainRibbonItemId {
 }
 
 /**
+ * Every ribbon item except `quick-tag` (inline text input) can be selected as a Large sub-button.
+ */
+export function canBeMainRibbonSubItem(id: MainRibbonItemId): boolean {
+  return id !== 'quick-tag';
+}
+
+/**
+ * Collect all item IDs currently occupied on the ribbon, including both primary entries
+ * and any `subItemId` attached to a `'large'` entry.
+ */
+export function getUsedMainRibbonItemIds(
+  entries: readonly MainRibbonEntry[]
+): Set<MainRibbonItemId> {
+  const used = new Set<MainRibbonItemId>();
+  for (const entry of entries) {
+    if (entry.type !== 'item') continue;
+    used.add(entry.id);
+    if (entry.size === 'large' && entry.subItemId && isMainRibbonItemId(entry.subItemId)) {
+      used.add(entry.subItemId);
+    }
+  }
+  return used;
+}
+
+/**
  * Factory default Home ribbon layout for Default view mode.
- * Matches the exact factory-default order, sizes, and dividers.
+ * Matches the exact factory-default order, sizes, sub-buttons, and dividers.
  */
 export const DEFAULT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
-  { type: 'item', id: 'typewriter', size: 'large' },
+  { type: 'item', id: 'typewriter', size: 'large', subItemId: 'saved-text' },
   { type: 'item', id: 'signature', size: 'medium' },
   { type: 'item', id: 'stamp', size: 'medium' },
   { type: 'item', id: 'quick-tag', size: 'medium' },
@@ -420,11 +449,11 @@ export const DEFAULT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
 
 /**
  * Factory default Home ribbon layout for Blueprint view mode.
- * Features Typewriter large + Measure large upfront, Sign & Stamp moved to its own group,
- * and omits any duplicate medium Measure button.
+ * Features Typewriter large (+ Saved Text sub-button) + Measure large upfront,
+ * Sign & Stamp moved to its own group, and omits any duplicate medium Measure button.
  */
 export const BLUEPRINT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
-  { type: 'item', id: 'typewriter', size: 'large' },
+  { type: 'item', id: 'typewriter', size: 'large', subItemId: 'saved-text' },
   { type: 'item', id: 'distance', size: 'large' },
   { type: 'item', id: 'highlight', size: 'medium' },
   { type: 'item', id: 'area-highlight', size: 'medium' },
@@ -469,9 +498,15 @@ export function getAllDefaultMainRibbonItemIds(): MainRibbonItemId[] {
   const result: MainRibbonItemId[] = [];
   for (const layout of [DEFAULT_MAIN_RIBBON_LAYOUT, BLUEPRINT_MAIN_RIBBON_LAYOUT]) {
     for (const entry of layout) {
-      if (entry.type === 'item' && !seen.has(entry.id)) {
-        seen.add(entry.id);
-        result.push(entry.id);
+      if (entry.type === 'item') {
+        if (!seen.has(entry.id)) {
+          seen.add(entry.id);
+          result.push(entry.id);
+        }
+        if (entry.subItemId && !seen.has(entry.subItemId)) {
+          seen.add(entry.subItemId);
+          result.push(entry.subItemId);
+        }
       }
     }
   }
@@ -511,7 +546,10 @@ export function collapseMainRibbonDividers(entries: readonly MainRibbonEntry[]):
  * Sanitize an arbitrary persisted entry array:
  * - Drops unknown item IDs or malformed entries
  * - Clamps invalid size to item.defaultSize
- * - Deduplicates repeated item IDs (keeping first occurrence)
+ * - Validates `subItemId` (must be a valid non-`quick-tag` item ID, not equal to `entry.id`,
+ *   and only preserved when `entry.size === 'large'`)
+ * - Deduplicates repeated item IDs across BOTH primary entries and `subItemId`s so a tool
+ *   assigned as a `subItemId` is never duplicated as a standalone entry
  * - Collapses consecutive / leading / trailing dividers
  */
 export function sanitizeMainRibbonEntries(raw: unknown): MainRibbonEntry[] {
@@ -536,7 +574,24 @@ export function sanitizeMainRibbonEntries(raw: unknown): MainRibbonEntry[] {
         (meta.supportedSizes as readonly string[]).includes(rawSize)
           ? (rawSize as MainRibbonItemSize)
           : meta.defaultSize;
-      intermediate.push({ type: 'item', id: obj.id, size: validSize });
+
+      let validSubItemId: MainRibbonItemId | undefined;
+      if (
+        validSize === 'large' &&
+        isMainRibbonItemId(obj.subItemId) &&
+        canBeMainRibbonSubItem(obj.subItemId) &&
+        obj.subItemId !== obj.id &&
+        !seenIds.has(obj.subItemId)
+      ) {
+        validSubItemId = obj.subItemId;
+        seenIds.add(obj.subItemId);
+      }
+
+      intermediate.push(
+        validSubItemId
+          ? { type: 'item', id: obj.id, size: validSize, subItemId: validSubItemId }
+          : { type: 'item', id: obj.id, size: validSize }
+      );
     }
   }
 
@@ -594,7 +649,7 @@ export function packMainRibbonEntries(
 ): PackedRibbonColumn[] {
   const { showFixForm = false, isItemVisible } = options;
 
-  // Step 1: Strip invisible contextual items & collapse any resulting adjacent/edge dividers
+  // Step 1: Strip invisible contextual items & hidden contextual sub-buttons, then collapse edge/double dividers
   const visibleRaw: MainRibbonEntry[] = [];
   for (const entry of entries) {
     if (entry.type === 'divider') {
@@ -605,6 +660,22 @@ export function packMainRibbonEntries(
     if (!meta) continue;
     if (meta.visibility === 'when-has-form-fields' && !showFixForm) continue;
     if (isItemVisible && !isItemVisible(entry.id)) continue;
+
+    if (entry.size === 'large' && entry.subItemId) {
+      const subMeta = MAIN_RIBBON_ITEM_REGISTRY[entry.subItemId];
+      const subVisible =
+        Boolean(subMeta) &&
+        canBeMainRibbonSubItem(entry.subItemId) &&
+        !(subMeta.visibility === 'when-has-form-fields' && !showFixForm) &&
+        !(isItemVisible && !isItemVisible(entry.subItemId));
+      visibleRaw.push(
+        subVisible
+          ? entry
+          : { type: 'item', id: entry.id, size: 'large' }
+      );
+      continue;
+    }
+
     visibleRaw.push(entry);
   }
   const cleaned = collapseMainRibbonDividers(visibleRaw);

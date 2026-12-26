@@ -69,6 +69,7 @@ import {
   collapseMainRibbonDividers,
   createDefaultMainRibbonLayoutPrefs,
   getAllDefaultMainRibbonItemIds,
+  getUsedMainRibbonItemIds,
   sanitizeMainRibbonEntries,
 } from './ribbonConfig';
 
@@ -2299,18 +2300,24 @@ function appendNewlyIntroducedDefaults(
   factoryLayout: readonly MainRibbonEntry[],
   knownIds: Set<string>
 ): MainRibbonEntry[] {
-  const existingIds = new Set<MainRibbonItemId>();
-  for (const entry of sanitized) {
-    if (entry.type === 'item') {
-      existingIds.add(entry.id);
-    }
-  }
+  const existingIds = getUsedMainRibbonItemIds(sanitized);
   const appended: MainRibbonEntry[] = [...sanitized];
   for (const entry of factoryLayout) {
     if (entry.type !== 'item') continue;
     if (!knownIds.has(entry.id) && !existingIds.has(entry.id)) {
-      appended.push({ type: 'item', id: entry.id, size: entry.size });
+      const subId =
+        entry.size === 'large' &&
+        entry.subItemId &&
+        !existingIds.has(entry.subItemId)
+          ? entry.subItemId
+          : undefined;
+      appended.push(
+        subId
+          ? { type: 'item', id: entry.id, size: entry.size, subItemId: subId }
+          : { type: 'item', id: entry.id, size: entry.size }
+      );
       existingIds.add(entry.id);
+      if (subId) existingIds.add(subId);
     }
   }
   return collapseMainRibbonDividers(appended);

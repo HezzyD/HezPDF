@@ -230,6 +230,7 @@ import {
   MainRibbonLayoutPrefs,
   MainRibbonMode,
   createDefaultMainRibbonLayoutPrefs,
+  getUsedMainRibbonItemIds,
   packMainRibbonEntries,
   resolveMainRibbonEntries,
 } from '../utils/ribbonConfig';
@@ -448,8 +449,18 @@ interface LargeButtonProps {
   active?: boolean;
   locked?: boolean;
   disabled?: boolean;
+  dangerGlow?: boolean;
+  emeraldActive?: boolean;
+  hasChevron?: boolean;
+  badgeCount?: number;
+  badgeTitle?: string;
+  indicatorDot?: boolean;
+  indicatorDotTitle?: string;
+  indicatorDotColorClass?: string;
   title?: string;
   searchTarget?: string;
+  dataAttrs?: Record<string, string | undefined>;
+  onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
   accent?: boolean;
@@ -461,8 +472,18 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
   active,
   locked,
   disabled,
+  dangerGlow,
+  emeraldActive,
+  hasChevron,
+  badgeCount,
+  badgeTitle,
+  indicatorDot,
+  indicatorDotTitle,
+  indicatorDotColorClass = 'bg-blue-500',
   title,
   searchTarget,
+  dataAttrs,
+  onMouseDown,
   onClick,
   onDoubleClick,
   accent,
@@ -470,15 +491,21 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
   <button
     type="button"
     data-search-target={searchTarget}
+    {...dataAttrs}
     disabled={disabled}
     title={title || label}
+    onMouseDown={onMouseDown}
     onClick={onClick}
     onDoubleClick={onDoubleClick}
     className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
       disabled
         ? 'opacity-40 cursor-not-allowed text-slate-400'
+        : dangerGlow
+        ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700'
         : locked
         ? 'bg-blue-50 text-blue-700 ring-1 ring-amber-400'
+        : emeraldActive
+        ? 'bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
         : active
         ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
         : accent
@@ -486,7 +513,7 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
         : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
     }`}
   >
-    {locked && (
+    {locked && !disabled && (
       <span
         className="absolute top-1 right-1 text-amber-600 pointer-events-none"
         title="Locked in multi-use sticky mode"
@@ -494,10 +521,267 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
         <Lock className="w-2.5 h-2.5" />
       </span>
     )}
+    {!locked && !disabled && indicatorDot && (
+      <span
+        title={indicatorDotTitle}
+        aria-hidden={!indicatorDotTitle}
+        className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${indicatorDotColorClass} ring-2 ring-white pointer-events-none`}
+      />
+    )}
+    {!disabled && typeof badgeCount === 'number' && badgeCount > 0 && (
+      <span
+        title={badgeTitle}
+        className="absolute top-1 right-1 inline-flex items-center justify-center min-w-[14px] h-[14px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums pointer-events-none"
+      >
+        {badgeCount}
+      </span>
+    )}
     <span className="flex items-center justify-center w-5 h-5">{icon}</span>
-    <span className="text-center tracking-[-0.01em]">{label}</span>
+    <span className="inline-flex items-center gap-0.5 text-center tracking-[-0.01em]">
+      <span>{label}</span>
+      {hasChevron && <ChevronDown className="w-2.5 h-2.5 shrink-0 opacity-75" />}
+    </span>
   </button>
 );
+
+interface LargeSplitSlotConfig {
+  icon: React.ReactNode;
+  label: string;
+  subLabel?: string;
+  subShortLabel?: string;
+  active?: boolean;
+  locked?: boolean;
+  disabled?: boolean;
+  dangerGlow?: boolean;
+  emeraldActive?: boolean;
+  hasChevron?: boolean;
+  badgeCount?: number;
+  badgeTitle?: string;
+  indicatorDot?: boolean;
+  indicatorDotTitle?: string;
+  indicatorDotColorClass?: string;
+  title: string;
+  searchTarget?: string;
+  dataAttrs?: Record<string, string | undefined>;
+  wrapRef?: React.RefObject<HTMLDivElement | null>;
+  onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onDoubleClick?: () => void;
+}
+
+interface LargeSplitRibbonButtonProps {
+  parent: LargeSplitSlotConfig;
+  sub: LargeSplitSlotConfig;
+  containerDataAttrs?: Record<string, string | undefined>;
+  containerRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+/**
+ * Unified 64px Large Split-Button renderer for any parent + sub-button pairing on the Home ribbon.
+ * Top ~2/3 (42px) renders the parent tool/action; bottom ~1/3 (20px) renders the sub-button with
+ * dynamic text fitting, badges/dots, and native trigger/spotlight attributes.
+ */
+const LargeSplitRibbonButton: React.FC<LargeSplitRibbonButtonProps> = ({
+  parent,
+  sub,
+  containerDataAttrs,
+  containerRef,
+}) => {
+  const subBtnRef = useRef<HTMLButtonElement | null>(null);
+  const subProbeRef = useRef<HTMLSpanElement | null>(null);
+  const fullSubLabel = sub.subLabel || sub.label;
+  const shortSubLabel = sub.subShortLabel || fullSubLabel;
+  const [fittedSubLabel, setFittedSubLabel] = useState<string>(fullSubLabel);
+
+  useLayoutEffect(() => {
+    const measure = () => {
+      if (shortSubLabel === fullSubLabel) {
+        setFittedSubLabel(fullSubLabel);
+        return;
+      }
+      const btn = subBtnRef.current;
+      const probe = subProbeRef.current;
+      if (!btn || !probe) {
+        setFittedSubLabel(fullSubLabel);
+        return;
+      }
+      const textW = probe.getBoundingClientRect().width;
+      const chromeReserve =
+        8 +
+        (sub.hasChevron ? 12 : 0) +
+        (typeof sub.badgeCount === 'number' && sub.badgeCount > 0 ? 18 : 0) +
+        (sub.indicatorDot ? 10 : 0) +
+        (sub.locked ? 12 : 0);
+      setFittedSubLabel(textW + chromeReserve <= btn.clientWidth ? fullSubLabel : shortSubLabel);
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [
+    fullSubLabel,
+    shortSubLabel,
+    sub.hasChevron,
+    sub.badgeCount,
+    sub.indicatorDot,
+    sub.locked,
+    parent.label,
+  ]);
+
+  const parentActive = Boolean(!parent.disabled && (parent.active || parent.locked || parent.emeraldActive));
+  const subActive = Boolean(!sub.disabled && (sub.active || sub.locked || sub.emeraldActive || sub.dangerGlow));
+
+  const containerBorderClass =
+    parent.disabled && sub.disabled
+      ? 'opacity-40 border-transparent text-slate-400'
+      : parent.locked
+      ? 'bg-blue-50 text-blue-700 border-amber-400'
+      : parent.dangerGlow || sub.dangerGlow
+      ? 'border-red-300 text-slate-700'
+      : parent.emeraldActive
+      ? 'bg-emerald-50/70 text-emerald-800 border-emerald-300'
+      : parentActive || subActive
+      ? 'bg-blue-50 text-blue-700 border-blue-300'
+      : 'border-transparent text-slate-700 hover:border-slate-200';
+
+  const topButton = (
+    <button
+      type="button"
+      data-search-target={parent.searchTarget}
+      {...parent.dataAttrs}
+      disabled={parent.disabled}
+      title={parent.title}
+      onMouseDown={parent.onMouseDown}
+      onClick={parent.onClick}
+      onDoubleClick={parent.onDoubleClick}
+      className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1.5 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
+        parent.disabled
+          ? 'opacity-40 cursor-not-allowed text-slate-400'
+          : parent.dangerGlow
+          ? 'bg-red-600 text-white hover:bg-red-700'
+          : parent.emeraldActive
+          ? 'bg-emerald-50/90 text-emerald-800 hover:bg-emerald-100/80'
+          : parent.active || parent.locked
+          ? 'bg-blue-50 text-blue-700'
+          : 'hover:bg-slate-100 hover:text-slate-950'
+      }`}
+    >
+      {!parent.disabled && parent.locked && (
+        <span
+          className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+          title="Locked in multi-use sticky mode"
+        >
+          <Lock className="w-2.5 h-2.5" />
+        </span>
+      )}
+      {!parent.disabled && !parent.locked && parent.indicatorDot && (
+        <span
+          title={parent.indicatorDotTitle}
+          aria-hidden={!parent.indicatorDotTitle}
+          className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+            parent.indicatorDotColorClass || 'bg-blue-500'
+          } ring-1 ring-white pointer-events-none`}
+        />
+      )}
+      {!parent.disabled && typeof parent.badgeCount === 'number' && parent.badgeCount > 0 && (
+        <span
+          title={parent.badgeTitle}
+          className="absolute top-0.5 right-0.5 inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[8.5px] font-bold leading-none tabular-nums pointer-events-none"
+        >
+          {parent.badgeCount}
+        </span>
+      )}
+      <span className="flex items-center justify-center w-[17px] h-[17px]">{parent.icon}</span>
+      <span className="inline-flex items-center gap-0.5 tracking-[-0.01em]">
+        <span>{parent.label}</span>
+        {parent.hasChevron && <ChevronDown className="w-2.5 h-2.5 shrink-0 opacity-75" />}
+      </span>
+    </button>
+  );
+
+  const bottomButton = (
+    <button
+      ref={subBtnRef}
+      type="button"
+      data-search-target={sub.searchTarget}
+      {...sub.dataAttrs}
+      disabled={sub.disabled}
+      title={sub.title}
+      onMouseDown={sub.onMouseDown}
+      onClick={sub.onClick}
+      onDoubleClick={sub.onDoubleClick}
+      className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-0.5 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
+        sub.disabled
+          ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
+          : sub.dangerGlow
+          ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
+          : sub.emeraldActive
+          ? 'bg-emerald-600 text-white border-emerald-500 hover:bg-emerald-700'
+          : sub.locked
+          ? 'bg-blue-600 text-white border-amber-400 ring-1 ring-amber-400/80'
+          : sub.active
+          ? 'bg-blue-600 text-white border-blue-500'
+          : parentActive
+          ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
+          : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+      }`}
+    >
+      <span
+        ref={subProbeRef}
+        aria-hidden="true"
+        className="fixed -top-[9999px] left-0 text-[10px] font-medium leading-none whitespace-nowrap pointer-events-none"
+      >
+        {fullSubLabel}
+      </span>
+      {!sub.disabled && sub.locked && (
+        <Lock className="w-2 h-2 shrink-0 text-amber-200" aria-hidden="true" />
+      )}
+      <span className="truncate">{fittedSubLabel}</span>
+      {!sub.disabled && sub.indicatorDot && (
+        <span
+          title={sub.indicatorDotTitle}
+          aria-hidden={!sub.indicatorDotTitle}
+          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+            sub.active || sub.emeraldActive || sub.dangerGlow
+              ? 'bg-white'
+              : sub.indicatorDotColorClass || 'bg-blue-500'
+          }`}
+        />
+      )}
+      {!sub.disabled && typeof sub.badgeCount === 'number' && sub.badgeCount > 0 && (
+        <span
+          title={sub.badgeTitle}
+          className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums shrink-0"
+        >
+          {sub.badgeCount}
+        </span>
+      )}
+      {sub.hasChevron && <ChevronDown className="w-2.5 h-2.5 shrink-0" />}
+    </button>
+  );
+
+  return (
+    <div
+      ref={containerRef}
+      {...containerDataAttrs}
+      className={`relative flex flex-col min-w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${containerBorderClass}`}
+    >
+      {parent.wrapRef ? (
+        <div ref={parent.wrapRef} className="flex-[2] w-full flex min-h-0">
+          {topButton}
+        </div>
+      ) : (
+        topButton
+      )}
+      {sub.wrapRef ? (
+        <div ref={sub.wrapRef} className="flex-1 w-full flex min-h-0">
+          {bottomButton}
+        </div>
+      ) : (
+        bottomButton
+      )}
+    </div>
+  );
+};
 
 interface SmallButtonProps {
   icon: React.ReactNode;
@@ -1351,23 +1635,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     () => resolveMainRibbonEntries(mainRibbonLayoutPrefs, activeHomeMode, { showTagInput }),
     [mainRibbonLayoutPrefs, activeHomeMode, showTagInput]
   );
-  const hasQuickTagInHome = useMemo(
-    () => activeHomeEntries.some((entry) => entry.type === 'item' && entry.id === 'quick-tag'),
+  const usedHomeItemIds = useMemo(
+    () => getUsedMainRibbonItemIds(activeHomeEntries),
     [activeHomeEntries]
   );
-  const hasPagesPanelInHome = useMemo(
-    () => activeHomeEntries.some((entry) => entry.type === 'item' && entry.id === 'pages-panel'),
-    [activeHomeEntries]
-  );
-  const hasPageQueueInHome = useMemo(
-    () =>
-      activeHomeEntries.some(
-        (entry) =>
-          entry.type === 'item' &&
-          (entry.id === 'page-queue' || (entry.id === 'pages-panel' && entry.size === 'large'))
-      ),
-    [activeHomeEntries]
-  );
+  const hasQuickTagInHome = usedHomeItemIds.has('quick-tag');
+  const hasPagesPanelInHome = usedHomeItemIds.has('pages-panel');
+  const hasPageQueueInHome = usedHomeItemIds.has('page-queue');
 
   useEffect(() => {
     if (!presetContextMenu) return;
@@ -3787,92 +4061,53 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     onTogglePagesPanel?.({ left, top }, 'ribbon-pages-btn');
   };
 
-  const renderHomeRibbonItem = (id: MainRibbonItemId, size: MainRibbonItemSize): React.ReactNode => {
-    const iconCls = size === 'large' ? 'w-[18px] h-[18px]' : 'w-3.5 h-3.5';
+  const buildHomeItemSpec = (
+    id: MainRibbonItemId,
+    role: 'large' | 'split-top' | 'split-sub' | 'medium' | 'icon'
+  ): LargeSplitSlotConfig | null => {
+    const iconCls =
+      role === 'large'
+        ? 'w-[18px] h-[18px]'
+        : role === 'split-top'
+        ? 'w-[17px] h-[17px]'
+        : 'w-3.5 h-3.5';
 
-    // Helper for standard tool / action buttons across large, medium, and icon sizes
-    const renderStandardButton = (cfg: {
-      icon: React.ReactNode;
-      label: string;
-      largeLabel?: string;
-      searchTarget?: string;
-      title: string;
-      disabled?: boolean;
-      active?: boolean;
-      locked?: boolean;
-      dangerGlow?: boolean;
-      indicatorDot?: boolean;
-      indicatorDotTitle?: string;
-      indicatorDotColorClass?: string;
-      dataAttrs?: Record<string, string | undefined>;
-      onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
-      onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
-      onDoubleClick?: () => void;
-    }) => {
-      if (size === 'large') {
-        return (
-          <LargeRibbonButton
-            icon={cfg.icon}
-            label={cfg.largeLabel || cfg.label}
-            searchTarget={cfg.searchTarget}
-            title={cfg.title}
-            disabled={cfg.disabled}
-            active={cfg.active}
-            locked={cfg.locked}
-            onClick={cfg.onClick}
-            onDoubleClick={cfg.onDoubleClick}
-          />
-        );
+    const openSavedTextFromEl = (el: HTMLElement) => {
+      if (isReadOnly) return;
+      const anchorEl =
+        el.closest<HTMLElement>('[data-saved-text-anchor-container="true"]') || el;
+      const rect = anchorEl.getBoundingClientRect();
+      onToggleSavedTextWidget({
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
+        top: rect.bottom + 4,
+      });
+    };
+
+    const toggleSignatureDropdownFromEl = (el: HTMLElement) => {
+      if (isReadOnly) return;
+      if (!sigDropOpen) {
+        setSigDropPos(computeFixedPos(el, 268));
+        setStampDropOpen(false);
       }
-      if (size === 'icon') {
-        return (
-          <IconRibbonButton
-            icon={cfg.icon}
-            label={cfg.label}
-            searchTarget={cfg.searchTarget}
-            title={cfg.title}
-            disabled={cfg.disabled}
-            active={cfg.active}
-            locked={cfg.locked}
-            dangerGlow={cfg.dangerGlow}
-            indicatorDot={cfg.indicatorDot}
-            indicatorDotColorClass={cfg.indicatorDotColorClass}
-            dataAttrs={cfg.dataAttrs}
-            onMouseDown={cfg.onMouseDown}
-            onClick={cfg.onClick}
-            onDoubleClick={cfg.onDoubleClick}
-          />
-        );
+      setSigDropOpen((v) => !v);
+    };
+
+    const toggleStampDropdownFromEl = (el: HTMLElement) => {
+      if (isReadOnly) return;
+      if (!stampDropOpen) {
+        setStampDropPos(computeFixedPos(el, 268));
+        setSigDropOpen(false);
       }
-      return (
-        <SmallRibbonButton
-          icon={cfg.icon}
-          label={cfg.label}
-          searchTarget={cfg.searchTarget}
-          title={cfg.title}
-          disabled={cfg.disabled}
-          active={cfg.active}
-          locked={cfg.locked}
-          dangerGlow={cfg.dangerGlow}
-          indicatorDot={cfg.indicatorDot}
-          indicatorDotTitle={cfg.indicatorDotTitle}
-          fullWidth
-          dataAttrs={cfg.dataAttrs}
-          onMouseDown={cfg.onMouseDown}
-          onClick={cfg.onClick}
-          onDoubleClick={cfg.onDoubleClick}
-        />
-      );
+      setStampDropOpen((v) => !v);
     };
 
     switch (id) {
-      case 'typewriter': {
-        if (size === 'large') {
-          return renderSplitTypewriterButton(false);
-        }
-        return renderStandardButton({
+      case 'typewriter':
+        return {
           icon: <Keyboard className={iconCls} />,
           label: 'Typewriter',
+          subLabel: 'Typewriter',
+          subShortLabel: 'Type',
           searchTarget: 'ribbon-typewriter',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3882,30 +4117,54 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'typewriter',
           onClick: (e) => onSelectTool('typewriter', e.detail >= 2),
           onDoubleClick: () => onLockTool('typewriter'),
-        });
-      }
+        };
 
-      case 'signature': {
-        if (size === 'large') return renderSignaturesDropdown('large', false);
-        if (size === 'icon') return renderSignaturesDropdown('icon', false);
-        return renderSignaturesDropdown('stack-3', false);
-      }
+      case 'signature':
+        return {
+          icon: <PenTool className={iconCls} />,
+          label: 'Signatures',
+          subLabel: 'Signatures',
+          subShortLabel: 'Sign',
+          searchTarget: 'ribbon-signatures',
+          hasChevron: true,
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : activeSignature
+            ? `Signatures (${activeSignature.label}) — Click to choose or edit`
+            : 'Signatures — Choose or manage signatures',
+          disabled: isReadOnly,
+          active: !isReadOnly && (activeTool === 'signature' || sigDropOpen),
+          locked: !isReadOnly && lockedTool === 'signature',
+          wrapRef: sigWrapRef,
+          onClick: (e) => toggleSignatureDropdownFromEl(e.currentTarget),
+        };
 
-      case 'stamp': {
-        if (size === 'large') return renderStampsDropdown('large', false);
-        if (size === 'icon') return renderStampsDropdown('icon', false);
-        return renderStampsDropdown('stack-3', false);
-      }
-
-      case 'quick-tag': {
-        return renderQuickTagMedium();
-      }
+      case 'stamp':
+        return {
+          icon: <Stamp className={iconCls} />,
+          label: 'Stamps',
+          subLabel: 'Stamps',
+          subShortLabel: 'Stamp',
+          searchTarget: 'ribbon-stamps',
+          hasChevron: true,
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : activeStamp
+            ? `Stamps (${activeStamp.label}) — Click to choose or edit`
+            : 'Stamps — Choose or manage stamps',
+          disabled: isReadOnly,
+          active: !isReadOnly && (activeTool === 'stamp' || stampDropOpen),
+          locked: !isReadOnly && lockedTool === 'stamp',
+          wrapRef: stampWrapRef,
+          onClick: (e) => toggleStampDropdownFromEl(e.currentTarget),
+        };
 
       case 'highlight':
-        return renderStandardButton({
+        return {
           icon: <Highlighter className={iconCls} />,
-          label: 'Text Highlight',
-          largeLabel: 'Highlight',
+          label: role === 'large' || role === 'split-top' ? 'Highlight' : 'Text Highlight',
+          subLabel: 'Highlight',
+          subShortLabel: 'Text HL',
           searchTarget: 'ribbon-text-highlight',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3916,13 +4175,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           onMouseDown: (e) => e.preventDefault(),
           onClick: (e) => onSelectTool('highlight', e.detail >= 2),
           onDoubleClick: () => onLockTool('highlight'),
-        });
+        };
 
       case 'area-highlight':
-        return renderStandardButton({
+        return {
           icon: <SquareDashed className={iconCls} />,
-          label: 'Area Highlight',
-          largeLabel: 'Area HL',
+          label: role === 'large' || role === 'split-top' ? 'Area HL' : 'Area Highlight',
+          subLabel: 'Area HL',
+          subShortLabel: 'Area',
           searchTarget: 'ribbon-area-highlight',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3933,23 +4193,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           onMouseDown: (e) => e.preventDefault(),
           onClick: (e) => onSelectTool('area-highlight', e.detail >= 2),
           onDoubleClick: () => onLockTool('area-highlight'),
-        });
+        };
 
       case 'search-highlight':
-        return renderStandardButton({
+        return {
           icon: <SearchCheck className={iconCls} />,
-          label: 'Search & Highlight',
-          largeLabel: 'Search HL',
+          label: role === 'large' || role === 'split-top' ? 'Search HL' : 'Search & Highlight',
+          subLabel: 'Search HL',
+          subShortLabel: 'Search',
           searchTarget: 'ribbon-search-highlight',
           title: 'Search text and highlight matches (Ctrl+F)',
           active: searchBarOpen,
           onClick: onToggleSearchBar,
-        });
+        };
 
       case 'rect':
-        return renderStandardButton({
+        return {
           icon: <Square className={iconCls} />,
           label: 'Rectangle',
+          subLabel: 'Rectangle',
+          subShortLabel: 'Rect',
           searchTarget: 'ribbon-rect',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3959,12 +4222,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'rect',
           onClick: (e) => onSelectTool('rect', e.detail >= 2),
           onDoubleClick: () => onLockTool('rect'),
-        });
+        };
 
       case 'arrow':
-        return renderStandardButton({
+        return {
           icon: <ArrowUpRight className={iconCls} />,
           label: 'Arrow',
+          subLabel: 'Arrow',
+          subShortLabel: 'Arrow',
           searchTarget: 'ribbon-arrow',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3974,12 +4239,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'arrow',
           onClick: (e) => onSelectTool('arrow', e.detail >= 2),
           onDoubleClick: () => onLockTool('arrow'),
-        });
+        };
 
       case 'line':
-        return renderStandardButton({
+        return {
           icon: <Minus className={iconCls} />,
           label: 'Line',
+          subLabel: 'Line',
+          subShortLabel: 'Line',
           searchTarget: 'ribbon-line',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -3989,12 +4256,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'line',
           onClick: (e) => onSelectTool('line', e.detail >= 2),
           onDoubleClick: () => onLockTool('line'),
-        });
+        };
 
       case 'oval':
-        return renderStandardButton({
+        return {
           icon: <Circle className={iconCls} />,
           label: 'Oval',
+          subLabel: 'Oval',
+          subShortLabel: 'Oval',
           searchTarget: 'ribbon-oval',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4004,12 +4273,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'oval',
           onClick: (e) => onSelectTool('oval', e.detail >= 2),
           onDoubleClick: () => onLockTool('oval'),
-        });
+        };
 
       case 'cloud':
-        return renderStandardButton({
+        return {
           icon: <Cloud className={iconCls} />,
           label: 'Cloud',
+          subLabel: 'Cloud',
+          subShortLabel: 'Cloud',
           searchTarget: 'ribbon-cloud',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4019,12 +4290,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'cloud',
           onClick: (e) => onSelectTool('cloud', e.detail >= 2),
           onDoubleClick: () => onLockTool('cloud'),
-        });
+        };
 
       case 'callout':
-        return renderStandardButton({
+        return {
           icon: <MessageSquare className={iconCls} />,
           label: 'Callout',
+          subLabel: 'Callout',
+          subShortLabel: 'Callout',
           searchTarget: 'ribbon-callout',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4034,12 +4307,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'callout',
           onClick: (e) => onSelectTool('callout', e.detail >= 2),
           onDoubleClick: () => onLockTool('callout'),
-        });
+        };
 
       case 'textbox':
-        return renderStandardButton({
+        return {
           icon: <TextCursorInput className={iconCls} />,
           label: 'Textbox',
+          subLabel: 'Textbox',
+          subShortLabel: 'Text',
           searchTarget: 'ribbon-textbox',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4049,12 +4324,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'textbox',
           onClick: (e) => onSelectTool('textbox', e.detail >= 2),
           onDoubleClick: () => onLockTool('textbox'),
-        });
+        };
 
       case 'fix-scan':
-        return renderStandardButton({
+        return {
           icon: <ScanText className={iconCls} />,
           label: ocrRunning || deskewRunning ? 'Fixing Scan' : 'Fix Scan',
+          subLabel: ocrRunning || deskewRunning ? 'Fixing' : 'Fix Scan',
+          subShortLabel: 'Scan',
           searchTarget: 'ribbon-fix-scan',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4062,12 +4339,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           disabled: isReadOnly,
           active: !isReadOnly && (ocrRunning || deskewRunning),
           onClick: onOpenFixScanModal,
-        });
+        };
 
       case 'distance':
-        return renderStandardButton({
+        return {
           icon: <Ruler className={iconCls} />,
           label: 'Measure',
+          subLabel: 'Measure',
+          subShortLabel: 'Meas',
           searchTarget: 'ribbon-measure',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4077,12 +4356,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'distance',
           onClick: (e) => onSelectTool('distance', e.detail >= 2),
           onDoubleClick: () => onLockTool('distance'),
-        });
+        };
 
       case 'insert-pages':
-        return renderStandardButton({
+        return {
           icon: <FilePlus2 className={iconCls} />,
           label: insertionMode ? 'Inserting' : 'Insert',
+          subLabel: insertionMode ? 'Inserting' : 'Insert',
+          subShortLabel: 'Insert',
           searchTarget: 'ribbon-insert-pages',
           dangerGlow: !isReadOnly && insertionMode,
           active: !isReadOnly && insertionMode,
@@ -4096,46 +4377,54 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             insertionMode && onOpenInsertionModeModal
               ? onOpenInsertionModeModal()
               : onOpenInsertModal(),
-        });
+        };
 
       case 'delete-pages':
-        return renderStandardButton({
+        return {
           icon: <Trash2 className={iconCls} />,
           label: 'Delete',
+          subLabel: 'Delete',
+          subShortLabel: 'Del',
           searchTarget: 'ribbon-delete-pages',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
             : 'Delete Pages from Document',
           disabled: isBusy || isReadOnly,
           onClick: onOpenDeleteModal,
-        });
+        };
 
       case 'extract-pages':
-        return renderStandardButton({
+        return {
           icon: <FileOutput className={iconCls} />,
           label: 'Extract',
+          subLabel: 'Extract',
+          subShortLabel: 'Ext',
           searchTarget: 'ribbon-extract-pages',
           title: 'Extract Pages as New PDF',
           disabled: isBusy,
           onClick: onOpenExtractModal,
-        });
+        };
 
       case 'snapshot':
-        return renderStandardButton({
+        return {
           icon: <Camera className={iconCls} />,
           label: 'Snapshot',
+          subLabel: 'Snapshot',
+          subShortLabel: 'Snap',
           searchTarget: 'ribbon-snapshot',
           title: 'Snapshot Tool — Drag region to capture 1:1 PNG (double-click to lock)',
           active: activeTool === 'snapshot',
           locked: lockedTool === 'snapshot',
           onClick: (e) => onSelectTool('snapshot', e.detail >= 2),
           onDoubleClick: () => onLockTool('snapshot'),
-        });
+        };
 
       case 'clipboard':
-        return renderStandardButton({
+        return {
           icon: <Clipboard className={iconCls} />,
           label: 'Clipboard',
+          subLabel: 'Clipboard',
+          subShortLabel: 'Clip',
           searchTarget: 'ribbon-clipboard',
           title: clipboard
             ? 'Clipboard Controls — Has items (View history, copy, or paste)'
@@ -4144,22 +4433,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           indicatorDot: Boolean(clipboard),
           indicatorDotTitle: 'Clipboard has items',
           onClick: onOpenClipboardPopover,
-        });
+        };
 
       case 'email-compress':
-        return renderStandardButton({
+        return {
           icon: <Mail className={iconCls} />,
           label: 'Email PDF',
+          subLabel: 'Email PDF',
+          subShortLabel: 'Email',
           searchTarget: 'ribbon-email-compress',
           title: 'Email & Compress PDF — Save, attach, compress, and copy or drag into email',
           disabled: isBusy || numPages === 0,
           onClick: () => onOpenEmailModal?.(),
-        });
+        };
 
       case 'create-forms':
-        return renderStandardButton({
+        return {
           icon: <FormInput className={iconCls} />,
           label: 'Create Forms',
+          subLabel: 'Create Forms',
+          subShortLabel: 'Forms',
           searchTarget: 'ribbon-create-forms',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4169,50 +4462,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           active: !isReadOnly && isFormMode,
           disabled: isBusy || isReadOnly,
           onClick: () => onEnterFormMode?.(),
-        });
+        };
 
       case 'fix-form': {
         const fixFormDisabled = isBusy || isReadOnly;
-        const fixFormTitle = isReadOnly
-          ? 'Disabled in Read-Only mode'
-          : isFixFormApplied
-          ? 'Form layout adjusted — click to view changes or restore original'
-          : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form';
-        if (size === 'large') {
-          return (
-            <button
-              type="button"
-              data-search-target="ribbon-fix-form"
-              disabled={fixFormDisabled}
-              title={fixFormTitle}
-              onClick={() => {
-                if (fixFormDisabled) return;
-                onOpenFixFormModal?.();
-              }}
-              className={`relative group flex flex-col items-center justify-center gap-1 px-2 py-1.5 min-w-[54px] h-[64px] rounded-md text-[11px] font-medium leading-tight transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                fixFormDisabled
-                  ? 'opacity-40 cursor-not-allowed text-slate-400'
-                  : isFixFormApplied
-                  ? 'cursor-pointer bg-emerald-50/90 text-emerald-800 ring-1 ring-emerald-300 hover:bg-emerald-100/80'
-                  : 'cursor-pointer text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`}
-            >
-              {isFixFormApplied && !isReadOnly && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white pointer-events-none"
-                />
-              )}
-              <Wand2
-                className={`w-[18px] h-[18px] shrink-0 ${
-                  isFixFormApplied && !isReadOnly ? 'text-emerald-600' : ''
-                }`}
-              />
-              <span>Fix Form</span>
-            </button>
-          );
-        }
-        return renderStandardButton({
+        return {
           icon: (
             <Wand2
               className={`${iconCls} ${
@@ -4221,10 +4475,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             />
           ),
           label: 'Fix Form',
+          subLabel: 'Fix Form',
+          subShortLabel: 'Fix',
           searchTarget: 'ribbon-fix-form',
-          title: fixFormTitle,
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : isFixFormApplied
+            ? 'Form layout adjusted — click to view changes or restore original'
+            : 'Fix Form — Adjust single-line text field alignment, height, and font size to match the printed form',
           disabled: fixFormDisabled,
           active: !isReadOnly && isFixFormApplied,
+          emeraldActive: !isReadOnly && isFixFormApplied,
           indicatorDot: !isReadOnly && isFixFormApplied,
           indicatorDotColorClass: 'bg-emerald-500',
           indicatorDotTitle: 'Form layout adjusted',
@@ -4232,13 +4493,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             if (fixFormDisabled) return;
             onOpenFixFormModal?.();
           },
-        });
+        };
       }
 
       case 'checkmark':
-        return renderStandardButton({
+        return {
           icon: <Check className={iconCls} />,
           label: 'Checkmark',
+          subLabel: 'Checkmark',
+          subShortLabel: 'Check',
           searchTarget: 'ribbon-checkmark',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4248,14 +4511,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           locked: !isReadOnly && lockedTool === 'checkmark',
           onClick: (e) => onSelectTool('checkmark', e.detail >= 2),
           onDoubleClick: () => onLockTool('checkmark'),
-        });
+        };
 
       case 'ink': {
-        // Freehand ink drawing is not yet an active interactive ToolId in App tool state
         const inkToolId = 'ink' as unknown as ToolId;
-        return renderStandardButton({
+        return {
           icon: <Pencil className={iconCls} />,
           label: 'Pen Draw',
+          subLabel: 'Pen Draw',
+          subShortLabel: 'Pen',
           searchTarget: 'ribbon-ink',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4263,103 +4527,44 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           disabled: true,
           active: !isReadOnly && activeTool === inkToolId,
           onClick: () => {},
-        });
+        };
       }
 
-      case 'pages-panel': {
-        if (size === 'large') {
-          return (
-            <div
-              ref={pagesSplitRef}
-              data-pages-panel-trigger="true"
-              data-pages-panel-trigger-id="ribbon-pages-btn"
-              className={`relative flex flex-col w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${
-                numPages === 0
-                  ? 'border-transparent opacity-40 text-slate-400'
-                  : pagesPanelOpen
-                  ? 'bg-blue-50 text-blue-700 border-blue-300'
-                  : pageQueueModeActive && !isReadOnly
-                  ? 'border-red-300 text-slate-700'
-                  : 'border-transparent text-slate-700 hover:border-slate-200'
-              }`}
-            >
-              <button
-                type="button"
-                data-search-target="ribbon-pages-panel"
-                disabled={numPages === 0}
-                onClick={() => openPagesPanelFromRibbonEl(pagesSplitRef.current)}
-                title="Open floating Pages panel to inspect, jump to, and reorder imported PDF page groups"
-                className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                  numPages === 0
-                    ? 'cursor-not-allowed text-slate-400'
-                    : pagesPanelOpen
-                    ? 'bg-blue-50 text-blue-700'
-                    : 'hover:bg-slate-100 hover:text-slate-950'
-                }`}
-              >
-                <Layers className="w-[17px] h-[17px]" />
-                <span className="tracking-[-0.01em]">Pages</span>
-              </button>
-              <button
-                type="button"
-                data-page-queue-trigger="true"
-                data-search-target="ribbon-page-queue"
-                disabled={numPages === 0 || isReadOnly}
-                aria-pressed={pageQueueModeActive}
-                title={
-                  isReadOnly
-                    ? 'Disabled in Read-Only mode'
-                    : 'Page Queue — Counts pages; useful for printing, extracting, deleting, rotating, or handing off sheet sets'
-                }
-                onClick={() => {
-                  if (isReadOnly) return;
-                  onTogglePageQueueMode?.();
-                }}
-                className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-1 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
-                  numPages === 0 || isReadOnly
-                    ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
-                    : pageQueueModeActive
-                    ? 'bg-red-600 text-white border border-red-500 shadow-[0_0_12px_rgba(220,38,38,0.75)] ring-2 ring-red-400/60 hover:bg-red-700 z-10'
-                    : pagesPanelOpen
-                    ? 'border-blue-200 bg-blue-100/60 text-blue-700 hover:bg-blue-100'
-                    : 'border-slate-200 bg-slate-50/90 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
-                }`}
-              >
-                <span>Queue</span>
-                {!pageQueueModeActive && pageQueueCount > 0 && (
-                  <span
-                    title={`${pageQueueCount} saved page ${
-                      pageQueueCount === 1 ? 'queue' : 'queues'
-                    } on this PDF`}
-                    className="inline-flex items-center justify-center min-w-[13px] h-[13px] px-1 rounded-full bg-slate-600 text-white text-[9px] font-bold leading-none tabular-nums"
-                  >
-                    {pageQueueCount}
-                  </span>
-                )}
-              </button>
-            </div>
-          );
-        }
-        return renderStandardButton({
+      case 'pages-panel':
+        return {
           icon: <Layers className={iconCls} />,
           label: 'Pages',
+          subLabel: 'Pages',
+          subShortLabel: 'Pages',
           searchTarget: 'ribbon-pages-panel',
           title: 'Open floating Pages panel to inspect, jump to, and reorder pages',
           disabled: numPages === 0,
           active: pagesPanelOpen,
-          dataAttrs: {
-            'data-pages-panel-trigger': 'true',
-            'data-pages-panel-trigger-id': 'ribbon-pages-btn',
+          dataAttrs:
+            role === 'split-top'
+              ? undefined
+              : {
+                  'data-pages-panel-trigger': 'true',
+                  'data-pages-panel-trigger-id': 'ribbon-pages-btn',
+                },
+          onClick: (e) => {
+            if (role === 'split-top') {
+              openPagesPanelFromRibbonEl(pagesSplitRef.current || e.currentTarget);
+            } else {
+              openPagesPanelFromRibbonEl(e.currentTarget);
+            }
           },
-          onClick: (e) => openPagesPanelFromRibbonEl(e.currentTarget),
-        });
-      }
+        };
 
       case 'page-queue':
-        return renderStandardButton({
+        return {
           icon: <ListOrdered className={iconCls} />,
           label:
-            !pageQueueModeActive && pageQueueCount > 0 ? `Queue (${pageQueueCount})` : 'Queue',
+            role === 'medium' && !pageQueueModeActive && pageQueueCount > 0
+              ? `Queue (${pageQueueCount})`
+              : 'Queue',
+          subLabel: 'Queue',
+          subShortLabel: 'Queue',
           searchTarget: 'ribbon-page-queue',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
@@ -4367,7 +4572,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           disabled: numPages === 0 || isReadOnly,
           active: !isReadOnly && pageQueueModeActive,
           dangerGlow: !isReadOnly && pageQueueModeActive,
-          indicatorDot: !isReadOnly && !pageQueueModeActive && pageQueueCount > 0,
+          badgeCount:
+            role !== 'medium' && !pageQueueModeActive && pageQueueCount > 0
+              ? pageQueueCount
+              : undefined,
+          badgeTitle:
+            pageQueueCount > 0
+              ? `${pageQueueCount} saved page ${pageQueueCount === 1 ? 'queue' : 'queues'} on this PDF`
+              : undefined,
+          indicatorDot: role === 'medium' || role === 'icon'
+            ? !isReadOnly && !pageQueueModeActive && pageQueueCount > 0
+            : false,
           dataAttrs: {
             'data-page-queue-trigger': 'true',
           },
@@ -4375,94 +4590,214 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             if (isReadOnly) return;
             onTogglePageQueueMode?.();
           },
-        });
+        };
 
-      case 'saved-text': {
-        const savedTitle = isReadOnly
-          ? 'Disabled in Read-Only mode'
-          : savedTextCount === 0
-          ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
-          : 'Open Saved Text presets dropdown (draggable widget)';
-        if (size === 'icon') {
-          return (
-            <IconRibbonButton
-              icon={<FileText className="w-3.5 h-3.5" />}
-              label={savedTextFullLabel}
-              searchTarget="ribbon-saved-text"
-              title={savedTitle}
-              disabled={isReadOnly}
-              active={!isReadOnly && savedTextWidgetOpen}
-              dataAttrs={{ 'data-saved-text-trigger': 'true' }}
-              onClick={(e) => {
-                if (isReadOnly) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                onToggleSavedTextWidget({
-                  left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
-                  top: rect.bottom + 4,
-                });
-              }}
-            />
-          );
-        }
-        return (
-          <button
-            type="button"
-            disabled={isReadOnly}
-            data-saved-text-trigger="true"
-            data-search-target="ribbon-saved-text"
-            title={savedTitle}
-            onClick={(e) => {
-              if (isReadOnly) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              onToggleSavedTextWidget({
-                left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)),
-                top: rect.bottom + 4,
-              });
-            }}
-            className={`relative flex items-center justify-between gap-1.5 px-2 h-[21px] w-full rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
-              isReadOnly
-                ? 'opacity-40 cursor-not-allowed text-slate-400'
-                : savedTextWidgetOpen
-                ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
-                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-            }`}
-          >
-            <span className="flex items-center gap-1.5 min-w-0">
-              <FileText className="w-3.5 h-3.5 shrink-0" />
-              <span>{savedTextFullLabel}</span>
-            </span>
-            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-          </button>
-        );
-      }
+      case 'saved-text':
+        return {
+          icon: <FileText className={iconCls} />,
+          label: savedTextFullLabel,
+          subLabel: savedTextFullLabel,
+          subShortLabel: savedTextShortLabel,
+          searchTarget: 'ribbon-saved-text',
+          hasChevron: true,
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : savedTextCount === 0
+            ? 'Add Text — open Saved Text menu to add reusable text, dates, or addresses'
+            : 'Open Saved Text presets dropdown (draggable widget)',
+          disabled: isReadOnly,
+          active: !isReadOnly && savedTextWidgetOpen,
+          dataAttrs: { 'data-saved-text-trigger': 'true' },
+          onClick: (e) => openSavedTextFromEl(e.currentTarget),
+        };
 
       case 'rotate-left':
-        return renderStandardButton({
+        return {
           icon: <RotateCcw className={iconCls} />,
-          label: 'Rotate Left',
+          label: role === 'large' || role === 'split-top' ? 'Rotate L' : 'Rotate Left',
+          subLabel: 'Rotate L',
+          subShortLabel: 'Rot L',
           searchTarget: 'ribbon-rotate-left',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
             : 'Rotate current page 90° counter-clockwise',
           disabled: isBusy || isReadOnly || numPages === 0,
           onClick: () => onRotateCurrent(-90),
-        });
+        };
 
       case 'rotate-right':
-        return renderStandardButton({
+        return {
           icon: <RotateCw className={iconCls} />,
-          label: 'Rotate Right',
+          label: role === 'large' || role === 'split-top' ? 'Rotate R' : 'Rotate Right',
+          subLabel: 'Rotate R',
+          subShortLabel: 'Rot R',
           searchTarget: 'ribbon-rotate-right',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
             : 'Rotate current page 90° clockwise',
           disabled: isBusy || isReadOnly || numPages === 0,
           onClick: () => onRotateCurrent(90),
-        });
+        };
 
       default:
         return null;
     }
+  };
+
+  const renderHomeRibbonItem = (
+    id: MainRibbonItemId,
+    size: MainRibbonItemSize,
+    subItemId?: MainRibbonItemId | null
+  ): React.ReactNode => {
+    if (id === 'quick-tag') {
+      return renderQuickTagMedium();
+    }
+
+    // Unified Large Split-Button when any Large item has a valid subItemId
+    if (size === 'large' && subItemId && subItemId !== 'quick-tag' && subItemId !== id) {
+      const parentSpec = buildHomeItemSpec(id, 'split-top');
+      const subSpec = buildHomeItemSpec(subItemId, 'split-sub');
+      if (parentSpec && subSpec) {
+        const containerDataAttrs: Record<string, string | undefined> = {};
+        if (id === 'saved-text' || subItemId === 'saved-text') {
+          containerDataAttrs['data-saved-text-anchor-container'] = 'true';
+        }
+        if (id === 'pages-panel') {
+          containerDataAttrs['data-pages-panel-trigger'] = 'true';
+          containerDataAttrs['data-pages-panel-trigger-id'] = 'ribbon-pages-btn';
+        }
+        return (
+          <LargeSplitRibbonButton
+            parent={parentSpec}
+            sub={subSpec}
+            containerDataAttrs={
+              Object.keys(containerDataAttrs).length > 0 ? containerDataAttrs : undefined
+            }
+            containerRef={id === 'pages-panel' ? pagesSplitRef : undefined}
+          />
+        );
+      }
+    }
+
+    // Standard full-height Large button (64px) without sub-button
+    if (size === 'large') {
+      const spec = buildHomeItemSpec(id, 'large');
+      if (!spec) return null;
+      const btn = (
+        <LargeRibbonButton
+          icon={spec.icon}
+          label={spec.label}
+          searchTarget={spec.searchTarget}
+          title={spec.title}
+          disabled={spec.disabled}
+          active={spec.active}
+          locked={spec.locked}
+          dangerGlow={spec.dangerGlow}
+          emeraldActive={spec.emeraldActive}
+          hasChevron={spec.hasChevron}
+          badgeCount={spec.badgeCount}
+          badgeTitle={spec.badgeTitle}
+          indicatorDot={spec.indicatorDot}
+          indicatorDotTitle={spec.indicatorDotTitle}
+          indicatorDotColorClass={spec.indicatorDotColorClass}
+          dataAttrs={spec.dataAttrs}
+          onMouseDown={spec.onMouseDown}
+          onClick={spec.onClick}
+          onDoubleClick={spec.onDoubleClick}
+        />
+      );
+      if (spec.wrapRef) {
+        return (
+          <div ref={spec.wrapRef} className="relative shrink-0 flex">
+            {btn}
+          </div>
+        );
+      }
+      return btn;
+    }
+
+    // Signatures & Stamps retain their compact dropdown button layout in medium / icon modes
+    if (id === 'signature') {
+      return renderSignaturesDropdown(size === 'icon' ? 'icon' : 'stack-3', false);
+    }
+    if (id === 'stamp') {
+      return renderStampsDropdown(size === 'icon' ? 'icon' : 'stack-3', false);
+    }
+
+    // Icon size (21x21 square)
+    if (size === 'icon') {
+      const spec = buildHomeItemSpec(id, 'icon');
+      if (!spec) return null;
+      return (
+        <IconRibbonButton
+          icon={spec.icon}
+          label={spec.label}
+          searchTarget={spec.searchTarget}
+          title={spec.title}
+          disabled={spec.disabled}
+          active={spec.active}
+          locked={spec.locked}
+          dangerGlow={spec.dangerGlow}
+          indicatorDot={spec.indicatorDot}
+          indicatorDotColorClass={spec.indicatorDotColorClass}
+          dataAttrs={spec.dataAttrs}
+          onMouseDown={spec.onMouseDown}
+          onClick={spec.onClick}
+          onDoubleClick={spec.onDoubleClick}
+        />
+      );
+    }
+
+    // Medium size (21px tall stretched row)
+    if (id === 'saved-text') {
+      const spec = buildHomeItemSpec('saved-text', 'medium');
+      if (!spec) return null;
+      return (
+        <button
+          type="button"
+          disabled={spec.disabled}
+          data-saved-text-trigger="true"
+          data-search-target={spec.searchTarget}
+          title={spec.title}
+          onClick={spec.onClick}
+          className={`relative flex items-center justify-between gap-1.5 px-2 h-[21px] w-full rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+            spec.disabled
+              ? 'opacity-40 cursor-not-allowed text-slate-400'
+              : spec.active
+              ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-300/80'
+              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 min-w-0">
+            <FileText className="w-3.5 h-3.5 shrink-0" />
+            <span>{spec.label}</span>
+          </span>
+          <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+        </button>
+      );
+    }
+
+    const spec = buildHomeItemSpec(id, 'medium');
+    if (!spec) return null;
+    return (
+      <SmallRibbonButton
+        icon={spec.icon}
+        label={spec.label}
+        searchTarget={spec.searchTarget}
+        title={spec.title}
+        disabled={spec.disabled}
+        active={spec.active}
+        locked={spec.locked}
+        dangerGlow={spec.dangerGlow}
+        indicatorDot={spec.indicatorDot}
+        indicatorDotTitle={spec.indicatorDotTitle}
+        fullWidth
+        dataAttrs={spec.dataAttrs}
+        onMouseDown={spec.onMouseDown}
+        onClick={spec.onClick}
+        onDoubleClick={spec.onDoubleClick}
+      />
+    );
   };
 
   return (
@@ -5743,8 +6078,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               }
               if (col.kind === 'large') {
                 return (
-                  <React.Fragment key={`home-lg-${col.entry.id}`}>
-                    {renderHomeRibbonItem(col.entry.id, 'large')}
+                  <React.Fragment
+                    key={`home-lg-${col.entry.id}-${col.entry.subItemId ?? 'none'}`}
+                  >
+                    {renderHomeRibbonItem(col.entry.id, 'large', col.entry.subItemId)}
                   </React.Fragment>
                 );
               }
