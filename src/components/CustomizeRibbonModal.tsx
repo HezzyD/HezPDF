@@ -23,6 +23,7 @@ import {
   Pencil,
   PenTool,
   Plus,
+  Redo2,
   RotateCcw,
   RotateCw,
   Ruler,
@@ -36,6 +37,7 @@ import {
   Stamp,
   TextCursorInput,
   Trash2,
+  Undo2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -76,6 +78,44 @@ const SIZE_LABELS: Record<MainRibbonItemSize, string> = {
   medium: 'Medium',
   icon: 'Icon',
 };
+
+interface RibbonHistorySnapshot {
+  defaultMode: MainRibbonEntry[] | null;
+  blueprintMode: MainRibbonEntry[] | null;
+  editMode: MainRibbonMode;
+}
+
+const MAX_RIBBON_HISTORY = 50;
+
+function createHistorySnapshot(
+  prefs: MainRibbonLayoutPrefs,
+  editMode: MainRibbonMode
+): RibbonHistorySnapshot {
+  return {
+    defaultMode: prefs.defaultMode ? cloneMainRibbonEntries(prefs.defaultMode) : null,
+    blueprintMode: prefs.blueprintMode ? cloneMainRibbonEntries(prefs.blueprintMode) : null,
+    editMode,
+  };
+}
+
+function isTextInputTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName === 'INPUT') {
+    const inputType = ((el as HTMLInputElement).type || 'text').toLowerCase();
+    return (
+      inputType === 'text' ||
+      inputType === 'search' ||
+      inputType === 'url' ||
+      inputType === 'tel' ||
+      inputType === 'email' ||
+      inputType === 'password' ||
+      inputType === 'number'
+    );
+  }
+  return false;
+}
 
 const VerticalDividerIcon: React.FC<{ className?: string }> = ({ className = 'w-3.5 h-3.5' }) => (
   <svg
@@ -256,11 +296,95 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
     y: number;
   } | null>(null);
 
+  const [undoStack, setUndoStack] = useState<RibbonHistorySnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<RibbonHistorySnapshot[]>([]);
+
   const isTopmostRef = useRef(true);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const editingModeRef = useRef(editingMode);
+  editingModeRef.current = editingMode;
+  const undoStackRef = useRef<RibbonHistorySnapshot[]>([]);
+  const redoStackRef = useRef<RibbonHistorySnapshot[]>([]);
   const rowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const rowContextMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const pushHistorySnapshot = useCallback((modeForSnapshot?: MainRibbonMode) => {
+    const snap = createHistorySnapshot(
+      prefsRef.current,
+      modeForSnapshot ?? editingModeRef.current
+    );
+    const nextUndo = [...undoStackRef.current, snap];
+    if (nextUndo.length > MAX_RIBBON_HISTORY) {
+      nextUndo.splice(0, nextUndo.length - MAX_RIBBON_HISTORY);
+    }
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = [];
+    setUndoStack(nextUndo);
+    setRedoStack([]);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const currentUndo = undoStackRef.current;
+    if (currentUndo.length === 0) return;
+    const target = currentUndo[currentUndo.length - 1];
+    const nextUndo = currentUndo.slice(0, -1);
+    const currentSnap = createHistorySnapshot(prefsRef.current, target.editMode);
+    const nextRedo = [...redoStackRef.current, currentSnap];
+    if (nextRedo.length > MAX_RIBBON_HISTORY) {
+      nextRedo.splice(0, nextRedo.length - MAX_RIBBON_HISTORY);
+    }
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+
+    const restoredPrefs: MainRibbonLayoutPrefs = {
+      ...prefsRef.current,
+      defaultMode: target.defaultMode ? cloneMainRibbonEntries(target.defaultMode) : null,
+      blueprintMode: target.blueprintMode ? cloneMainRibbonEntries(target.blueprintMode) : null,
+    };
+    prefsRef.current = restoredPrefs;
+    onChangePrefs(restoredPrefs);
+    if (editingModeRef.current !== target.editMode) {
+      editingModeRef.current = target.editMode;
+      setEditingMode(target.editMode);
+    }
+    setSelectedIndex(null);
+    setRowContextMenu(null);
+  }, [onChangePrefs]);
+
+  const handleRedo = useCallback(() => {
+    const currentRedo = redoStackRef.current;
+    if (currentRedo.length === 0) return;
+    const target = currentRedo[currentRedo.length - 1];
+    const nextRedo = currentRedo.slice(0, -1);
+    const currentSnap = createHistorySnapshot(prefsRef.current, target.editMode);
+    const nextUndo = [...undoStackRef.current, currentSnap];
+    if (nextUndo.length > MAX_RIBBON_HISTORY) {
+      nextUndo.splice(0, nextUndo.length - MAX_RIBBON_HISTORY);
+    }
+    undoStackRef.current = nextUndo;
+    redoStackRef.current = nextRedo;
+    setUndoStack(nextUndo);
+    setRedoStack(nextRedo);
+
+    const restoredPrefs: MainRibbonLayoutPrefs = {
+      ...prefsRef.current,
+      defaultMode: target.defaultMode ? cloneMainRibbonEntries(target.defaultMode) : null,
+      blueprintMode: target.blueprintMode ? cloneMainRibbonEntries(target.blueprintMode) : null,
+    };
+    prefsRef.current = restoredPrefs;
+    onChangePrefs(restoredPrefs);
+    if (editingModeRef.current !== target.editMode) {
+      editingModeRef.current = target.editMode;
+      setEditingMode(target.editMode);
+    }
+    setSelectedIndex(null);
+    setRowContextMenu(null);
+  }, [onChangePrefs]);
 
   const {
     panelRef,
@@ -278,7 +402,30 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.defaultPrevented) return;
+
+      // Local modal Undo / Redo shortcuts (Ctrl/Cmd+Z, Ctrl/Cmd+Y, Ctrl/Cmd+Shift+Z)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lowerKey = e.key.toLowerCase();
+        const isUndoShortcut = lowerKey === 'z' && !e.shiftKey;
+        const isRedoShortcut =
+          (lowerKey === 'y' && !e.shiftKey) || (lowerKey === 'z' && e.shiftKey);
+        if ((isUndoShortcut || isRedoShortcut) && isTopmostRef.current) {
+          if (isTextInputTarget(e.target) || isTextInputTarget(document.activeElement)) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (isUndoShortcut) {
+            handleUndo();
+          } else {
+            handleRedo();
+          }
+          return;
+        }
+      }
+
+      if (e.key !== 'Escape') return;
       if (rowContextMenu) {
         e.preventDefault();
         e.stopPropagation();
@@ -297,7 +444,7 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [panelRef, rowContextMenu]);
+  }, [panelRef, rowContextMenu, handleUndo, handleRedo]);
 
   useEffect(() => {
     if (!rowContextMenu) return;
@@ -331,16 +478,31 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
 
   const commitModeEntries = useCallback(
     (nextEntries: MainRibbonEntry[]) => {
+      pushHistorySnapshot(editingMode);
       const cloned = cloneMainRibbonEntries(nextEntries);
       const nextPrefs: MainRibbonLayoutPrefs = {
-        ...prefs,
-        defaultMode: editingMode === 'default' ? cloned : prefs.defaultMode,
-        blueprintMode: editingMode === 'blueprint' ? cloned : prefs.blueprintMode,
+        ...prefsRef.current,
+        defaultMode: editingMode === 'default' ? cloned : prefsRef.current.defaultMode,
+        blueprintMode: editingMode === 'blueprint' ? cloned : prefsRef.current.blueprintMode,
       };
+      prefsRef.current = nextPrefs;
       onChangePrefs(nextPrefs);
     },
-    [editingMode, onChangePrefs, prefs]
+    [editingMode, onChangePrefs, pushHistorySnapshot]
   );
+
+  const handleResetCurrentMode = useCallback(() => {
+    if (!isModeCustomized) return;
+    pushHistorySnapshot(editingMode);
+    prefsRef.current = {
+      ...prefsRef.current,
+      defaultMode: editingMode === 'default' ? null : prefsRef.current.defaultMode,
+      blueprintMode: editingMode === 'blueprint' ? null : prefsRef.current.blueprintMode,
+    };
+    onResetMode(editingMode);
+    setSelectedIndex(null);
+    setRowContextMenu(null);
+  }, [editingMode, isModeCustomized, onResetMode, pushHistorySnapshot]);
 
   const handleAddItem = useCallback(
     (meta: MainRibbonItemMeta) => {
@@ -463,6 +625,7 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
     (index: number, nextSubId: MainRibbonItemId | null) => {
       const target = activeEntries[index];
       if (!target || target.type !== 'item' || target.size !== 'large') return;
+      if ((target.subItemId ?? null) === nextSubId) return;
       if (nextSubId !== null) {
         if (
           !canBeMainRibbonSubItem(nextSubId) ||
@@ -1364,20 +1527,53 @@ export const CustomizeRibbonModal: React.FC<CustomizeRibbonModalProps> = ({
 
               {/* Footer */}
               <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 border-t border-slate-200 bg-slate-50">
-                <button
-                  type="button"
-                  disabled={!isModeCustomized}
-                  onClick={() => {
-                    onResetMode(editingMode);
-                    setSelectedIndex(null);
-                    setRowContextMenu(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none transition-colors"
-                  title={`Reset ${editingMode === 'blueprint' ? 'Blueprint' : 'Default'} Home ribbon to factory layout`}
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>{resetButtonLabel}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!isModeCustomized}
+                    onClick={handleResetCurrentMode}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none transition-colors"
+                    title={`Reset ${editingMode === 'blueprint' ? 'Blueprint' : 'Default'} Home ribbon to factory layout`}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{resetButtonLabel}</span>
+                  </button>
+
+                  <div
+                    role="group"
+                    aria-label="Ribbon layout undo and redo"
+                    className="inline-flex items-center rounded-md border border-slate-300 bg-white overflow-hidden divide-x divide-slate-200"
+                  >
+                    <button
+                      type="button"
+                      disabled={undoStack.length === 0}
+                      onClick={handleUndo}
+                      title={
+                        undoStack.length > 0
+                          ? `Undo ribbon change (Ctrl+Z) · ${undoStack.length} available`
+                          : 'Undo ribbon change (Ctrl+Z)'
+                      }
+                      aria-label="Undo ribbon change"
+                      className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={redoStack.length === 0}
+                      onClick={handleRedo}
+                      title={
+                        redoStack.length > 0
+                          ? `Redo ribbon change (Ctrl+Y) · ${redoStack.length} available`
+                          : 'Redo ribbon change (Ctrl+Y)'
+                      }
+                      aria-label="Redo ribbon change"
+                      className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                    >
+                      <Redo2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
 
                 <span className="text-[11px] text-slate-500 hidden sm:inline">
                   Changes save immediately for{' '}

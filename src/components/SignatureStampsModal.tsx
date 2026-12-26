@@ -197,6 +197,7 @@ const TextStampSnapAimingSection: React.FC<{
               title="Aligns the center of the stamp border stroke onto the center of the PDF line"
             >
               <svg
+                data-pdf-paper="true"
                 width="36"
                 height="20"
                 viewBox="0 0 36 20"
@@ -245,6 +246,7 @@ const TextStampSnapAimingSection: React.FC<{
               title="Places the outer edge of the stamp border flush against the edge of the PDF line (no overlap)"
             >
               <svg
+                data-pdf-paper="true"
                 width="36"
                 height="20"
                 viewBox="0 0 36 20"
@@ -2950,6 +2952,7 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                                   <button
                                     key={sym.id}
                                     type="button"
+                                    data-pdf-paper="true"
                                     title={`${sym.name}${metaTooltip}`}
                                     onClick={() => {
                                       setSelectedSymbolId(sym.id);
@@ -3672,10 +3675,11 @@ export const SignatureStampsModal: React.FC<SignatureStampsModalProps> = ({
                     <button
                       key={f.id}
                       type="button"
+                      data-pdf-paper="true"
                       onClick={() => setTypedFontId(f.id)}
                       className={`p-2.5 rounded-md border text-left transition-all ${
                         selected
-                          ? 'border-blue-600 bg-blue-50/60 ring-1 ring-blue-500'
+                          ? 'border-blue-600 bg-blue-50 ring-1 ring-blue-500'
                           : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
                       }`}
                     >

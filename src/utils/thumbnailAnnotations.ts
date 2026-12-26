@@ -784,26 +784,6 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
       continue;
     }
 
-    if (annot.type === 'checkmark') {
-      const cw = Math.max(6 * scale, w);
-      const ch = Math.max(6 * scale, h);
-      const strokeColor = stroke === 'none' ? '#16A34A' : stroke;
-      const effChkSw = Math.max(1.2 * scale, sw);
-      ctx.save();
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = effChkSw;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.globalAlpha = Math.max(0, Math.min(1, borderOp));
-      ctx.beginPath();
-      ctx.moveTo(x + cw * 0.15, y + ch * 0.55);
-      ctx.lineTo(x + cw * 0.42, y + ch * 0.82);
-      ctx.lineTo(x + cw * 0.88, y + ch * 0.2);
-      ctx.stroke();
-      ctx.restore();
-      continue;
-    }
-
     if (annot.type === 'callout' || annot.type === 'textbox') {
       if (annot.type === 'callout' && annot.pointerX !== undefined && annot.pointerY !== undefined) {
         const px = annot.pointerX * safeW;

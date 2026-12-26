@@ -296,17 +296,6 @@ export const INITIAL_TOOL_SNAP_SETTINGS: ToolSnapSettingsMap = {
     angleStep: 45,
     circleSnapEnabled: false,
   },
-  checkmark: {
-    snapBaseline: false,
-    snapBelowText: true,
-    snapTopOfText: true,
-    lineSnapEnabled: true,
-    snapHorizontalLines: true,
-    snapCellCenter: true,
-    snapUnderscoreLines: true,
-    angleSnapEnabled: false,
-    angleStep: 45,
-  },
   signature: {
     snapBaseline: true,
     snapBelowText: true,
@@ -429,7 +418,6 @@ export function getPrintMarginHalfStrokePt(
     tool === 'area-highlight' ||
     tool === 'area-select' ||
     tool === 'highlight' ||
-    tool === 'checkmark' ||
     tool === 'hand' ||
     tool === 'text-select' ||
     tool === 'annot-select' ||
@@ -605,10 +593,10 @@ export function resolveEffectiveSnapConfig(params: {
     };
   }
 
-  // Stamp / Image-Stamp / Checkmark modifier matrix:
+  // Stamp / Image-Stamp modifier matrix:
   // - Main group: Below Text, Top of Text, Vertical Lines, Horizontal Lines, Writing Line, Smart Alignment
   // - Shift target: Cell Center
-  if (tool === 'stamp' || tool === 'image-stamp' || tool === 'checkmark') {
+  if (tool === 'stamp' || tool === 'image-stamp') {
     const baseVertLine = baseLine;
     const baseHorzLine = raw.snapHorizontalLines !== false;
     const baseSmartAlign = baseBaseline && rawSmartAlign;

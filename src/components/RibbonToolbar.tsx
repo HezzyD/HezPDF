@@ -184,7 +184,11 @@ import {
   FormRecognitionRequest,
 } from '../utils/formRecognition';
 import { PresetShapePreview } from './PresetShapePreview';
-import { getStampSymbolById, stampColorToRgba } from '../utils/stampSymbols';
+import {
+  BUILTIN_SIMPLE_CHECKMARK_STAMP,
+  getStampSymbolById,
+  stampColorToRgba,
+} from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
 import { markRibbonPointerInteraction } from '../utils/richText';
@@ -343,6 +347,9 @@ interface RibbonToolbarProps {
   ) => void;
   onToggleStampLock?: (options?: { keepCurrentTab?: boolean }) => void;
   lockStampsByDefault?: boolean;
+  checkmarkStampId?: string | null;
+  resolvedCheckmarkStamp?: PredefinedStamp | null;
+  onSelectCheckmarkStampId?: (stampId: string | null) => void;
   openSignatureDropdownNonce?: number;
   openStampDropdownNonce?: number;
   onOpenAdjustSnapModal: (initialTool?: 'typewriter' | 'signature') => void;
@@ -464,6 +471,7 @@ interface LargeButtonProps {
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
   accent?: boolean;
+  lockPosition?: 'left' | 'right';
 }
 
 const LargeRibbonButton: React.FC<LargeButtonProps> = ({
@@ -487,6 +495,7 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
   onClick,
   onDoubleClick,
   accent,
+  lockPosition = 'right',
 }) => (
   <button
     type="button"
@@ -515,7 +524,9 @@ const LargeRibbonButton: React.FC<LargeButtonProps> = ({
   >
     {locked && !disabled && (
       <span
-        className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+        className={`absolute top-1 ${
+          lockPosition === 'left' ? 'left-1' : 'right-1'
+        } text-amber-600 pointer-events-none`}
         title="Locked in multi-use sticky mode"
       >
         <Lock className="w-2.5 h-2.5" />
@@ -564,9 +575,11 @@ interface LargeSplitSlotConfig {
   searchTarget?: string;
   dataAttrs?: Record<string, string | undefined>;
   wrapRef?: React.RefObject<HTMLDivElement | null>;
+  cornerAction?: React.ReactNode;
   onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }
 
 interface LargeSplitRibbonButtonProps {
@@ -653,6 +666,7 @@ const LargeSplitRibbonButton: React.FC<LargeSplitRibbonButtonProps> = ({
       onMouseDown={parent.onMouseDown}
       onClick={parent.onClick}
       onDoubleClick={parent.onDoubleClick}
+      onContextMenu={parent.onContextMenu}
       className={`relative flex-[2] w-full flex flex-col items-center justify-center gap-0.5 px-1.5 rounded-t-[5px] text-[11px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
         parent.disabled
           ? 'opacity-40 cursor-not-allowed text-slate-400'
@@ -667,7 +681,9 @@ const LargeSplitRibbonButton: React.FC<LargeSplitRibbonButtonProps> = ({
     >
       {!parent.disabled && parent.locked && (
         <span
-          className="absolute top-1 right-1 text-amber-600 pointer-events-none"
+          className={`absolute top-1 ${
+            parent.cornerAction ? 'left-1' : 'right-1'
+          } text-amber-600 pointer-events-none`}
           title="Locked in multi-use sticky mode"
         >
           <Lock className="w-2.5 h-2.5" />
@@ -709,6 +725,7 @@ const LargeSplitRibbonButton: React.FC<LargeSplitRibbonButtonProps> = ({
       onMouseDown={sub.onMouseDown}
       onClick={sub.onClick}
       onDoubleClick={sub.onDoubleClick}
+      onContextMenu={sub.onContextMenu}
       className={`relative flex-1 w-full rounded-b-[5px] border-t flex items-center justify-center gap-0.5 px-1 text-[10px] font-medium leading-none transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-blue-600 ${
         sub.disabled
           ? 'opacity-40 cursor-not-allowed border-slate-200 bg-slate-50/70 text-slate-400'
@@ -765,9 +782,10 @@ const LargeSplitRibbonButton: React.FC<LargeSplitRibbonButtonProps> = ({
       {...containerDataAttrs}
       className={`relative flex flex-col min-w-[64px] h-[64px] rounded-md select-none shrink-0 border transition-colors ${containerBorderClass}`}
     >
-      {parent.wrapRef ? (
-        <div ref={parent.wrapRef} className="flex-[2] w-full flex min-h-0">
+      {parent.wrapRef || parent.cornerAction ? (
+        <div ref={parent.wrapRef} className="relative flex-[2] w-full flex min-h-0">
           {topButton}
+          {parent.cornerAction}
         </div>
       ) : (
         topButton
@@ -795,6 +813,7 @@ interface SmallButtonProps {
   title?: string;
   searchTarget?: string;
   fullWidth?: boolean;
+  flex1?: boolean;
   dataAttrs?: Record<string, string | undefined>;
   onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
@@ -813,6 +832,7 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
   title,
   searchTarget,
   fullWidth,
+  flex1,
   dataAttrs,
   onMouseDown,
   onClick,
@@ -828,8 +848,10 @@ const SmallRibbonButton: React.FC<SmallButtonProps> = ({
     onClick={onClick}
     onDoubleClick={onDoubleClick}
     className={`relative flex items-center gap-1.5 px-2 h-[21px] ${
-      fullWidth ? 'w-full' : ''
-    } rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
+      flex1 ? 'flex-1 min-w-0' : fullWidth ? 'w-full' : ''
+    } rounded text-[11px] font-medium transition-colors select-none whitespace-nowrap ${
+      flex1 ? '' : 'shrink-0'
+    } focus-visible:outline-2 focus-visible:outline-blue-600 ${
       disabled
         ? 'opacity-40 cursor-not-allowed text-slate-400'
         : dangerGlow
@@ -875,6 +897,7 @@ interface IconRibbonButtonProps {
   onMouseDown?: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onDoubleClick?: () => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }
 
 const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
@@ -892,6 +915,7 @@ const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
   onMouseDown,
   onClick,
   onDoubleClick,
+  onContextMenu,
 }) => (
   <button
     type="button"
@@ -903,6 +927,7 @@ const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
     onMouseDown={onMouseDown}
     onClick={onClick}
     onDoubleClick={onDoubleClick}
+    onContextMenu={onContextMenu}
     className={`relative flex items-center justify-center w-[21px] h-[21px] rounded transition-colors select-none shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600 ${
       disabled
         ? 'opacity-40 cursor-not-allowed text-slate-400'
@@ -1332,7 +1357,6 @@ function getContextRelevance(
     'oval',
     'cloud',
     'ink',
-    'checkmark',
     'textbox',
     'callout',
     'typewriter',
@@ -1373,7 +1397,6 @@ function getContextRelevance(
     'oval',
     'cloud',
     'ink',
-    'checkmark',
     'typewriter',
     'textbox',
     'callout',
@@ -1527,6 +1550,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onSelectStamp,
   onToggleStampLock,
   lockStampsByDefault = false,
+  checkmarkStampId = null,
+  resolvedCheckmarkStamp = null,
+  onSelectCheckmarkStampId,
   openSignatureDropdownNonce = 0,
   openStampDropdownNonce = 0,
   onOpenAdjustSnapModal,
@@ -1637,6 +1663,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   );
   const usedHomeItemIds = useMemo(
     () => getUsedMainRibbonItemIds(activeHomeEntries),
+    [activeHomeEntries]
+  );
+  const effectiveCheckmarkStamp = resolvedCheckmarkStamp ?? BUILTIN_SIMPLE_CHECKMARK_STAMP;
+  const isCheckmarkOnActiveRibbon = useMemo(
+    () =>
+      activeHomeEntries.some(
+        (entry) =>
+          entry.type === 'item' && (entry.id === 'checkmark' || entry.subItemId === 'checkmark')
+      ),
     [activeHomeEntries]
   );
   const hasQuickTagInHome = usedHomeItemIds.has('quick-tag');
@@ -1806,6 +1841,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [sigDropPos, setSigDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [stampDropOpen, setStampDropOpen] = useState(false);
   const [stampDropPos, setStampDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [checkmarkPickerOpen, setCheckmarkPickerOpen] = useState(false);
+  const [checkmarkPickerPos, setCheckmarkPickerPos] = useState<{ top: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
+  const checkmarkPickerWrapRef = useRef<HTMLDivElement | null>(null);
+  const checkmarkPickerMenuRef = useRef<HTMLDivElement | null>(null);
   const [quickTagText, setQuickTagText] = useState('');
   const [quickTagOpen, setQuickTagOpen] = useState(false);
   const [quickTagPos, setQuickTagPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -2155,6 +2197,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     autoGrowMarginOpen ||
     sigDropOpen ||
     stampDropOpen ||
+    checkmarkPickerOpen ||
     quickTagOpen ||
     tabOrderScopeOpen ||
     formRecogMenuOpen;
@@ -2405,6 +2448,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       ) {
         setStampDropOpen(false);
       }
+      if (
+        checkmarkPickerOpen &&
+        !checkmarkPickerWrapRef.current?.contains(target) &&
+        !checkmarkPickerMenuRef.current?.contains(target)
+      ) {
+        setCheckmarkPickerOpen(false);
+      }
 
       // Snap dropdown special rule:
       // Stays open until user clicks the snap button again or chooses another tool/setting;
@@ -2455,6 +2505,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         setAutoGrowMarginOpen(false);
         setSigDropOpen(false);
         setStampDropOpen(false);
+        setCheckmarkPickerOpen(false);
+        setQuickTagOpen(false);
         setTabOrderScopeOpen(false);
         setFormRecogMenuOpen(false);
       }
@@ -2502,6 +2554,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     autoGrowMarginOpen,
     sigDropOpen,
     stampDropOpen,
+    checkmarkPickerOpen,
+    quickTagOpen,
   ]);
 
   // Close snap and advanced menus when switching tabs or switching active tool
@@ -2526,6 +2580,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setFormCalcOpen(false);
     setFormButtonOpen(false);
     setTwPadOpen(false);
+    setCheckmarkPickerOpen(false);
     if (skipNextStampDropCloseRef.current) {
       skipNextStampDropCloseRef.current = false;
     } else {
@@ -2804,6 +2859,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     setNudgeOpen(false);
     setSigDropOpen(false);
     setStampDropOpen(false);
+    setCheckmarkPickerOpen(false);
     setQuickTagOpen(false);
     setFormRecogMenuOpen(false);
     if (activeTab !== 'home') {
@@ -2882,12 +2938,6 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           icon: <SquareDashed className="w-[17px] h-[17px]" />,
           label: 'Area HL',
           title: 'Area Highlight — Click to activate, double-click to lock sticky mode',
-        };
-      case 'checkmark':
-        return {
-          icon: <Check className="w-[17px] h-[17px]" />,
-          label: 'Checkmark',
-          title: 'Checkmark — Click to activate, double-click to lock sticky mode',
         };
       case 'rect':
         return {
@@ -4496,7 +4546,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         };
       }
 
-      case 'checkmark':
+      case 'checkmark': {
+        const isCheckmarkShortcutActive =
+          !isReadOnly &&
+          activeTool === 'stamp' &&
+          activeStamp?.id === effectiveCheckmarkStamp.id;
+        const isCheckmarkShortcutLocked =
+          !isReadOnly &&
+          lockedTool === 'stamp' &&
+          activeStamp?.id === effectiveCheckmarkStamp.id;
         return {
           icon: <Check className={iconCls} />,
           label: 'Checkmark',
@@ -4505,13 +4563,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           searchTarget: 'ribbon-checkmark',
           title: isReadOnly
             ? 'Disabled in Read-Only mode'
-            : 'Checkmark Tool — Click to place once, double-click to lock',
+            : `Checkmark (${effectiveCheckmarkStamp.label}) — Click to place once, double-click to lock sticky mode`,
           disabled: isReadOnly,
-          active: !isReadOnly && activeTool === 'checkmark',
-          locked: !isReadOnly && lockedTool === 'checkmark',
-          onClick: (e) => onSelectTool('checkmark', e.detail >= 2),
-          onDoubleClick: () => onLockTool('checkmark'),
+          active: isCheckmarkShortcutActive,
+          locked: isCheckmarkShortcutLocked,
+          onClick: (e) => {
+            if (isReadOnly) return;
+            if (e.detail >= 2) {
+              onSelectStamp(effectiveCheckmarkStamp, { lock: true });
+            } else {
+              onSelectStamp(effectiveCheckmarkStamp);
+            }
+          },
+          onDoubleClick: () => {
+            if (isReadOnly) return;
+            onSelectStamp(effectiveCheckmarkStamp, { lock: true });
+          },
         };
+      }
 
       case 'ink': {
         const inkToolId = 'ink' as unknown as ToolId;
@@ -4644,6 +4713,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     }
   };
 
+  const toggleCheckmarkPickerFromEl = (el: HTMLElement) => {
+    if (isReadOnly) return;
+    if (!checkmarkPickerOpen) {
+      setCheckmarkPickerPos(computeFixedPos(el, 272));
+      setSigDropOpen(false);
+      setStampDropOpen(false);
+      setQuickTagOpen(false);
+    }
+    setCheckmarkPickerOpen((v) => !v);
+  };
+
   const renderHomeRibbonItem = (
     id: MainRibbonItemId,
     size: MainRibbonItemSize,
@@ -4744,6 +4824,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           onMouseDown={spec.onMouseDown}
           onClick={spec.onClick}
           onDoubleClick={spec.onDoubleClick}
+          onContextMenu={spec.onContextMenu}
         />
       );
     }
@@ -7212,6 +7293,118 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
             </div>
 
+            {/* CHECKMARK BUTTON PICKER — shown in Stamps Tool Format tab only when Checkmark is on the active Home ribbon */}
+            {!activeFillFormField &&
+              !isAreaSelectFormatActive &&
+              formatTool === 'stamp' &&
+              isCheckmarkOnActiveRibbon && (() => {
+                const symDef = effectiveCheckmarkStamp.symbolId
+                  ? getStampSymbolById(effectiveCheckmarkStamp.symbolId)
+                  : undefined;
+                const triggerLabel =
+                  effectiveCheckmarkStamp.id === BUILTIN_SIMPLE_CHECKMARK_STAMP.id
+                    ? 'Simple Checkmark'
+                    : effectiveCheckmarkStamp.label;
+                return (
+                  <RibbonGroup label="Checkmark Button">
+                    <div
+                      ref={checkmarkPickerWrapRef}
+                      className="flex flex-col justify-center gap-1 h-[62px] min-w-[146px] max-w-[196px]"
+                    >
+                      <span className="text-[10px] font-semibold text-slate-500 leading-none tracking-tight select-none">
+                        Checkmark Button
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isReadOnly}
+                        data-search-target="ribbon-checkmark-button-picker"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => toggleCheckmarkPickerFromEl(e.currentTarget)}
+                        title="Choose which stamp the Checkmark button on the Home ribbon places"
+                        aria-label="Checkmark Button stamp"
+                        aria-expanded={checkmarkPickerOpen}
+                        className={`h-[28px] w-full px-1.5 rounded border flex items-center gap-1.5 text-left transition-colors ${
+                          isReadOnly
+                            ? 'opacity-40 cursor-not-allowed bg-white text-slate-400 border-slate-200'
+                            : checkmarkPickerOpen
+                            ? 'bg-blue-50 border-blue-400 text-blue-800 shadow-2xs'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                        }`}
+                      >
+                        <span
+                          data-pdf-paper="true"
+                          className="w-6 h-5 rounded-[3px] border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-0.5"
+                        >
+                          {symDef ? (
+                            <StampSymbolSvg
+                              symbol={symDef}
+                              color={
+                                effectiveCheckmarkStamp.textColor ||
+                                effectiveCheckmarkStamp.color ||
+                                '#0F172A'
+                              }
+                              opacity={effectiveCheckmarkStamp.textOpacity ?? 1}
+                              className="w-3.5 h-3.5 block"
+                            />
+                          ) : effectiveCheckmarkStamp.imageDataUrl ? (
+                            <img
+                              src={effectiveCheckmarkStamp.imageDataUrl}
+                              alt={effectiveCheckmarkStamp.label}
+                              className="max-w-full max-h-full object-contain pointer-events-none"
+                            />
+                          ) : (
+                            (() => {
+                              const bCol =
+                                effectiveCheckmarkStamp.borderColor ??
+                                effectiveCheckmarkStamp.color ??
+                                '#DC2626';
+                              const fCol = effectiveCheckmarkStamp.fillColor ?? 'transparent';
+                              const tCol =
+                                effectiveCheckmarkStamp.textColor ??
+                                effectiveCheckmarkStamp.color ??
+                                '#DC2626';
+                              return (
+                                <span
+                                  style={{
+                                    color: stampColorToRgba(
+                                      tCol,
+                                      effectiveCheckmarkStamp.textOpacity ?? 1,
+                                      '#DC2626'
+                                    ),
+                                    borderColor: stampColorToRgba(
+                                      bCol,
+                                      effectiveCheckmarkStamp.borderOpacity ?? 1,
+                                      '#DC2626'
+                                    ),
+                                    borderWidth:
+                                      bCol === 'transparent' ||
+                                      (effectiveCheckmarkStamp.borderOpacity ?? 1) <= 0
+                                        ? 0
+                                        : 1,
+                                    backgroundColor: stampColorToRgba(
+                                      fCol,
+                                      effectiveCheckmarkStamp.fillOpacity ?? 1,
+                                      'transparent'
+                                    ),
+                                  }}
+                                  className="px-0.5 rounded-[2px] text-[7px] font-bold uppercase tracking-tight truncate max-w-full leading-tight"
+                                >
+                                  {effectiveCheckmarkStamp.text || effectiveCheckmarkStamp.label}
+                                </span>
+                              );
+                            })()
+                          )}
+                        </span>
+                        <span className="flex-1 min-w-0 truncate text-[11px] font-medium">
+                          {triggerLabel}
+                        </span>
+                        <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                      </button>
+                    </div>
+                  </RibbonGroup>
+                );
+              })()}
+
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
             {!activeFillFormField &&
               !isAreaSelectFormatActive &&
@@ -7255,6 +7448,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               y: e.clientY,
                             });
                           }}
+                          data-pdf-paper="true"
                           title={`${preset.name}${
                             preset.isLocked
                               ? ' (Locked Default)'
@@ -7262,10 +7456,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               ? ' (Includes saved tool options)'
                               : ''
                           } — Double-click or right-click to edit`}
-                          className={`relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
+                          className={`pdf-preset-checkerboard relative w-[30px] h-[29px] p-0 rounded border flex items-center justify-center transition-all shrink-0 ${
                             isActive && !colorPresetsDisabled
-                              ? 'ring-2 ring-blue-600 border-blue-500 bg-blue-50/40'
-                              : 'border-slate-300 bg-white hover:border-slate-400 hover:bg-slate-50'
+                              ? 'ring-2 ring-blue-600 border-blue-500'
+                              : 'border-slate-300 hover:border-slate-400'
                           }`}
                         >
                           <PresetShapePreview preset={preset} tool={formatTool} />
@@ -7412,8 +7606,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         }`}
                       >
                         <svg
+                          data-pdf-paper="true"
                           viewBox="0 0 24 16"
-                          className="w-6 h-4 shrink-0"
+                          className={`w-6 h-4 shrink-0 rounded-[2px] ${
+                            formBorderOpen ? '' : 'bg-white border border-slate-200/80'
+                          }`}
                           aria-hidden="true"
                         >
                           {curBorderStyle === 'underline' ? (
@@ -13458,7 +13655,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           : 'text-slate-700 hover:bg-slate-100'
                       }`}
                     >
-                      <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                      <div
+                        data-pdf-paper="true"
+                        className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1"
+                      >
                         {s.imageDataUrl ? (
                           <img
                             src={s.imageDataUrl}
@@ -13608,7 +13808,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           }}
                           className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2.5 text-xs text-left"
                         >
-                          <div className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1">
+                          <div
+                            data-pdf-paper="true"
+                            className="w-16 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1"
+                          >
                             {(() => {
                               if (symDef) {
                                 return (
@@ -13725,6 +13928,197 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 >
                   <Edit3 className="w-3.5 h-3.5 shrink-0" />
                   <span>Edit Stamps...</span>
+                </button>
+              </div>
+            </div>
+          );
+        }}
+      </OverlayPortal>
+
+      {/* Root-level Checkmark Button Stamp Picker (Stamps Tool Format Tab) */}
+      <OverlayPortal id="ribbon-checkmark-button-picker" open={checkmarkPickerOpen}>
+        {({ zIndex, bringToFront }) => {
+          const allNonSigStamps = stamps.filter((s) => s.kind !== 'signature-image');
+          const isBuiltinFallbackActive =
+            effectiveCheckmarkStamp.id === BUILTIN_SIMPLE_CHECKMARK_STAMP.id;
+          const hadMissingStamp = Boolean(
+            checkmarkStampId &&
+              checkmarkStampId !== 'plain' &&
+              checkmarkStampId !== BUILTIN_SIMPLE_CHECKMARK_STAMP.id &&
+              isBuiltinFallbackActive
+          );
+          const builtinSymbol = getStampSymbolById(BUILTIN_SIMPLE_CHECKMARK_STAMP.symbolId);
+          return (
+            <div
+              ref={checkmarkPickerMenuRef}
+              onPointerDownCapture={bringToFront}
+              style={{ top: checkmarkPickerPos.top, left: checkmarkPickerPos.left, zIndex }}
+              className="fixed w-[272px] bg-white border border-slate-200 rounded-md shadow-2xl py-1.5 text-left select-none"
+            >
+              <div className="px-2.5 pb-1.5 mb-1 border-b border-slate-100">
+                <div className="text-xs font-semibold text-slate-800 leading-tight">
+                  Checkmark Button
+                </div>
+                <div className="text-[10px] text-slate-400 leading-tight mt-0.5">
+                  Choose which stamp the Home Checkmark button places
+                </div>
+              </div>
+
+              <div className="max-h-60 overflow-y-auto px-1 space-y-0.5">
+                {allNonSigStamps.length === 0 ? (
+                  <div className="px-2.5 py-2 text-[11px] text-slate-400 text-center">
+                    No custom stamps yet — using Simple Checkmark.
+                  </div>
+                ) : (
+                  allNonSigStamps.map((s) => {
+                    const isSelected = effectiveCheckmarkStamp.id === s.id;
+                    const symDef = s.symbolId ? getStampSymbolById(s.symbolId) : undefined;
+                    const subtitle =
+                      s.kind === 'symbol-stamp'
+                        ? symDef?.equivLabel
+                          ? `Symbol · ${symDef.equivLabel}`
+                          : 'Symbol Stamp'
+                        : s.imageDataUrl
+                        ? 'Image Stamp'
+                        : 'Text Stamp';
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectCheckmarkStampId?.(s.id);
+                          setCheckmarkPickerOpen(false);
+                        }}
+                        className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs text-left transition-colors ${
+                          isSelected
+                            ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-inset ring-blue-200'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <div
+                          data-pdf-paper="true"
+                          className="w-12 h-7 rounded border border-slate-200 bg-white flex items-center justify-center overflow-hidden shrink-0 px-1"
+                        >
+                          {(() => {
+                            if (symDef) {
+                              return (
+                                <StampSymbolSvg
+                                  symbol={symDef}
+                                  color={s.textColor || s.color || '#0F172A'}
+                                  opacity={s.textOpacity ?? 1}
+                                  className="w-5 h-5 block"
+                                />
+                              );
+                            }
+                            if (s.imageDataUrl) {
+                              return (
+                                <img
+                                  src={s.imageDataUrl}
+                                  alt={s.label}
+                                  className="max-w-full max-h-full object-contain pointer-events-none"
+                                />
+                              );
+                            }
+                            const bCol = s.borderColor ?? s.color ?? '#DC2626';
+                            const fCol = s.fillColor ?? 'transparent';
+                            const tCol = s.textColor ?? s.color ?? '#DC2626';
+                            const borderRgba = stampColorToRgba(
+                              bCol,
+                              s.borderOpacity ?? 1,
+                              '#DC2626'
+                            );
+                            const fillRgba = stampColorToRgba(
+                              fCol,
+                              s.fillOpacity ?? 1,
+                              'transparent'
+                            );
+                            const textRgba = stampColorToRgba(
+                              tCol,
+                              s.textOpacity ?? 1,
+                              '#DC2626'
+                            );
+                            return (
+                              <span
+                                style={{
+                                  color: textRgba,
+                                  borderColor: borderRgba,
+                                  borderWidth:
+                                    bCol === 'transparent' || (s.borderOpacity ?? 1) <= 0 ? 0 : 1,
+                                  backgroundColor: fillRgba,
+                                }}
+                                className="px-1 py-0.5 border rounded-[2px] text-[8px] font-bold uppercase tracking-wider truncate max-w-full"
+                              >
+                                {s.text || s.label}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="truncate font-medium">{s.label}</div>
+                          <div className="text-[10px] text-slate-400 truncate">{subtitle}</div>
+                        </div>
+                        {isSelected && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectCheckmarkStampId?.(null);
+                    setCheckmarkPickerOpen(false);
+                  }}
+                  className={`w-full px-2 py-1.5 rounded flex items-center gap-2.5 text-xs text-left transition-colors ${
+                    isBuiltinFallbackActive
+                      ? 'bg-blue-50 text-blue-700 font-semibold ring-1 ring-inset ring-blue-200'
+                      : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <div
+                    data-pdf-paper="true"
+                    className="w-12 h-7 rounded border border-slate-200 bg-white flex items-center justify-center shrink-0"
+                  >
+                    {builtinSymbol ? (
+                      <StampSymbolSvg
+                        symbol={builtinSymbol}
+                        color={BUILTIN_SIMPLE_CHECKMARK_STAMP.textColor || '#0F172A'}
+                        opacity={BUILTIN_SIMPLE_CHECKMARK_STAMP.textOpacity ?? 1}
+                        className="w-5 h-5 block"
+                      />
+                    ) : (
+                      <Check className="w-4 h-4 text-slate-900" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="truncate font-medium">
+                      {BUILTIN_SIMPLE_CHECKMARK_STAMP.label}
+                    </div>
+                    <div className="text-[10px] text-slate-400 truncate">
+                      {hadMissingStamp
+                        ? 'Built-in fallback (linked stamp deleted)'
+                        : 'Built-in fallback'}
+                    </div>
+                  </div>
+                  {isBuiltinFallbackActive && (
+                    <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  )}
+                </button>
+              </div>
+
+              <div className="mt-1 pt-1 border-t border-slate-100 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCheckmarkPickerOpen(false);
+                    onOpenStampsModal();
+                  }}
+                  className="w-full px-2.5 py-1.5 rounded flex items-center gap-2 text-xs font-medium text-blue-700 hover:bg-blue-50 transition-colors"
+                >
+                  <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Manage Stamps...</span>
                 </button>
               </div>
             </div>

@@ -202,14 +202,6 @@ export const INITIAL_TOOL_STYLES: ToolStyleMap = {
     paddingPt: 2,
     fontSize: 12,
   },
-  checkmark: {
-    ...DEFAULT_STYLE,
-    strokeColor: '#000000',
-    borderOpacity: 1,
-    fillOpacity: 0,
-    textColor: '#000000',
-    strokeWidth: 2.5,
-  },
   'form-textfield': {
     ...DEFAULT_STYLE,
     strokeColor: 'transparent',
@@ -820,7 +812,6 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   'form-listbox': makeFormFieldPresets('listbox', 'form-listbox'),
   'form-button': makeFormFieldPresets('button', 'form-button'),
   'form-signature': makeFormFieldPresets('signature', 'form-signature'),
-  checkmark: makeLinePresets('check'),
   stamp: makeLinePresets('stamp'),
 };
 
@@ -1043,6 +1034,80 @@ export function formatToolOrTypeLabel(raw: string): string {
   return raw.replace('-', ' ');
 }
 
+export function formatReadableAnnotationTypeName(annot: PdfAnnotation): string {
+  switch (annot.type) {
+    case 'typewriter':
+      return 'Typewriter';
+    case 'textbox':
+      return 'Textbox';
+    case 'callout':
+      return 'Callout';
+    case 'highlight':
+      return 'Highlight';
+    case 'area-highlight':
+      return 'Area Highlight';
+    case 'rect':
+      return 'Rectangle';
+    case 'oval':
+      return 'Oval';
+    case 'cloud':
+      return 'Cloud';
+    case 'line':
+      return 'Line';
+    case 'arrow':
+      return 'Arrow';
+    case 'distance':
+      return 'Measure';
+    case 'ink':
+      return 'Ink';
+    case 'signature':
+      return 'Signature';
+    case 'image-stamp':
+      return annot.stampId || annot.stampSymbolId
+        ? 'Stamp'
+        : annot.imageDataUrl
+        ? 'Image'
+        : 'Stamp';
+    case 'form-textfield':
+      return 'Text Field';
+    case 'form-checkbox':
+      return 'Checkbox';
+    case 'form-radio':
+      return 'Radio Button';
+    case 'form-dropdown':
+      return 'Dropdown';
+    case 'form-listbox':
+      return 'List Box';
+    case 'form-button':
+      return 'Button';
+    case 'form-signature':
+      return 'Signature Field';
+    default: {
+      const base = formatToolOrTypeLabel(String(annot.type));
+      return base.charAt(0).toUpperCase() + base.slice(1);
+    }
+  }
+}
+
+export function formatAnnotationBehindLabel(annot: PdfAnnotation): string {
+  const typeName = formatReadableAnnotationTypeName(annot);
+  const rawText =
+    (annot.text && annot.text.trim()) ||
+    (annot.runs && annot.runs.length > 0
+      ? annot.runs.map((r) => r.text).join('')
+      : '') ||
+    (annot.formField?.buttonCaption && annot.formField.buttonCaption.trim()) ||
+    (annot.fieldName ? annot.fieldName : '');
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (!normalized) return typeName;
+  const maxChars = 24;
+  const snippet =
+    normalized.length > maxChars
+      ? `${normalized.slice(0, maxChars).trimEnd()}…`
+      : normalized;
+  return `${typeName}: "${snippet}"`;
+}
+
 export function isFormFieldType(type?: string | null): boolean {
   return (
     type === 'form-textfield' ||
@@ -1186,7 +1251,6 @@ export function isStylePropertyValidForType(
         type === 'oval' ||
         type === 'cloud' ||
         type === 'ink' ||
-        type === 'checkmark' ||
         type === 'typewriter' ||
         type === 'textbox' ||
         type === 'callout' ||

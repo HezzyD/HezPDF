@@ -1754,6 +1754,7 @@ export const AttachmentPreviewModal: React.FC<AttachmentPreviewModalProps> = ({
                   <div className="w-fit min-w-full h-fit min-h-full mx-auto p-6 flex items-center justify-center">
                     <img
                       ref={imageElRef}
+                      data-pdf-paper="true"
                       src={imageObjectUrl}
                       alt={activeFileName}
                       draggable={false}

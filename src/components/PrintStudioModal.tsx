@@ -283,7 +283,7 @@ export function filterAnnotationsForPrintWhat(
       return {
         shouldRenderPdfPage: true,
         filteredAnnotations: pageAnnotations.filter(
-          (a) => a.type === 'signature' || a.type === 'image-stamp' || a.type === 'checkmark'
+          (a) => a.type === 'signature' || a.type === 'image-stamp'
         ),
       };
     case 'form-fields-only':

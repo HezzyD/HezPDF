@@ -1,3 +1,5 @@
+import type { PredefinedStamp } from '../types/pdf';
+
 export type StampSymbolCategory = 'standard' | 'wingdings' | 'wingdings2' | 'webdings';
 
 export interface StampSymbolPath {
@@ -17,6 +19,32 @@ export interface StampSymbolDef {
   keywords: string[];
   paths: StampSymbolPath[];
 }
+
+export const PLAIN_CHECK_SYMBOL: StampSymbolDef = {
+  id: 'plain-check',
+  name: 'Simple Checkmark',
+  category: 'standard',
+  keywords: ['check', 'checkmark', 'plain', 'simple', 'tick', 'approve', 'yes', 'done', 'ok'],
+  paths: [{ d: 'M3.6 13.2L10.08 19.68L21.12 4.8', stroke: true, strokeWidth: 2.6 }],
+};
+
+export const BUILTIN_SIMPLE_CHECKMARK_STAMP: PredefinedStamp = {
+  id: '__builtin-simple-checkmark__',
+  label: 'Simple Checkmark (Built-in)',
+  kind: 'symbol-stamp',
+  symbolId: 'plain-check',
+  color: '#0F172A',
+  textColor: '#0F172A',
+  borderColor: 'transparent',
+  fillColor: 'transparent',
+  borderOpacity: 0,
+  fillOpacity: 0,
+  textOpacity: 1,
+  borderWidth: 0,
+  defaultWidthPt: 24,
+  defaultHeightPt: 24,
+  visible: true,
+};
 
 export const STAMP_SYMBOLS: StampSymbolDef[] = [
   // =========================================================================
@@ -1258,6 +1286,7 @@ export const STAMP_SYMBOLS: StampSymbolDef[] = [
 
 export function getStampSymbolById(symbolId?: string): StampSymbolDef | undefined {
   if (!symbolId) return undefined;
+  if (symbolId === PLAIN_CHECK_SYMBOL.id) return PLAIN_CHECK_SYMBOL;
   return STAMP_SYMBOLS.find((s) => s.id === symbolId);
 }
 

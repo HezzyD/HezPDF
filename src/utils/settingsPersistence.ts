@@ -106,6 +106,7 @@ const KEYS = {
   pageQueueHotkeys: 'hezpdf.pageQueueHotkeys.v1',
   stamps: 'hezpdf.stamps.v1',
   lockStampsByDefault: 'hezpdf.lockStampsByDefault.v1',
+  checkmarkStampId: 'hezpdf.checkmarkStampId.v1',
   defaultsV2Applied: 'hezpdf.defaultsMigration.v2',
   defaultsV3Applied: 'hezpdf.defaultsMigration.v3',
   defaultsV4Applied: 'hezpdf.defaultsMigration.v4',
@@ -564,10 +565,7 @@ export function loadToolStyles(defaults: ToolStyleMap): ToolStyleMap {
         combined.fontFamily = normalizeToStandardPdfFontFamily(combined.fontFamily);
       }
       if (migrateV2) {
-        if (k === 'checkmark') {
-          if (combined.strokeColor?.toUpperCase() === '#16A34A') combined.strokeColor = '#000000';
-          if (combined.textColor?.toUpperCase() === '#16A34A') combined.textColor = '#000000';
-        } else if (k === 'rect') {
+        if (k === 'rect') {
           if (combined.fillOpacity === 0.35) combined.fillOpacity = 1;
           combined.opacity = 1;
         } else if (k === 'textbox') {
@@ -1162,9 +1160,12 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
   return saved
     .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
     .map((s) => {
+      const isLegacyCheckmark = (s.kind as string) === 'checkmark';
       const kind: PredefinedStamp['kind'] =
-        s.kind === 'signature-image' || s.kind === 'checkmark' || s.kind === 'symbol-stamp'
+        s.kind === 'signature-image' || s.kind === 'symbol-stamp'
           ? s.kind
+          : isLegacyCheckmark
+          ? 'symbol-stamp'
           : 'text-stamp';
       const hasVisibleBorder = Boolean(
         s.borderColor !== 'transparent' &&
@@ -1174,6 +1175,7 @@ export function loadStamps(defaults: PredefinedStamp[]): PredefinedStamp[] {
       return {
         ...s,
         kind,
+        ...(isLegacyCheckmark && !s.symbolId ? { symbolId: 'plain-check' } : {}),
         label: typeof s.label === 'string' && s.label.trim() ? s.label : 'Signature / Stamp',
         visible: typeof s.visible === 'boolean' ? s.visible : true,
         borderOpacity: typeof s.borderOpacity === 'number' ? s.borderOpacity : 1,
@@ -1247,6 +1249,36 @@ export function loadLockStampsByDefault(): boolean {
 
 export function saveLockStampsByDefault(locked: boolean): void {
   safeWriteJson(KEYS.lockStampsByDefault, locked);
+}
+
+export const DEFAULT_CHECKMARK_STAMP_ID = 'stamp-wd2-check';
+
+export function loadCheckmarkStampId(): string | null {
+  try {
+    const raw = window.localStorage.getItem(KEYS.checkmarkStampId);
+    if (raw === null) return DEFAULT_CHECKMARK_STAMP_ID;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || parsed === 'plain' || parsed === '__builtin-simple-checkmark__') {
+      return null;
+    }
+    if (typeof parsed === 'string') {
+      const trimmed = parsed.trim();
+      return trimmed.length > 0 &&
+        trimmed !== 'plain' &&
+        trimmed !== '__builtin-simple-checkmark__'
+        ? trimmed
+        : null;
+    }
+    return DEFAULT_CHECKMARK_STAMP_ID;
+  } catch {
+    return DEFAULT_CHECKMARK_STAMP_ID;
+  }
+}
+
+export function saveCheckmarkStampId(stampId: string | null): void {
+  const normalized =
+    stampId && stampId !== 'plain' && stampId !== '__builtin-simple-checkmark__' ? stampId : null;
+  safeWriteJson(KEYS.checkmarkStampId, normalized);
 }
 
 export const DEFAULT_PAGES_PANEL_WIDTH = 312;
