@@ -1,5 +1,7 @@
 mod desktop_compress;
 mod desktop_email;
+mod desktop_flat_edit;
+mod desktop_flat_edit_fonts;
 mod desktop_fs;
 mod desktop_hw;
 mod desktop_incremental_save;
@@ -3693,6 +3695,15 @@ pub fn run() {
             desktop_structural::desktop_structural_insert_blank_doc,
             desktop_structural::desktop_structural_insert_doc,
             desktop_structural::desktop_structural_batch_export_to_dir,
+            desktop_flat_edit::desktop_flat_edit_inspect_page,
+            desktop_flat_edit::desktop_flat_edit_transform_objects,
+            desktop_flat_edit::desktop_flat_edit_delete_objects,
+            desktop_flat_edit::desktop_flat_edit_update_text_line,
+            desktop_flat_edit::desktop_flat_edit_join_paragraph,
+            desktop_flat_edit_fonts::desktop_list_system_fonts,
+            desktop_flat_edit_fonts::desktop_flat_edit_load_font_file,
+            desktop_flat_edit_fonts::desktop_flat_edit_check_glyphs,
+            desktop_flat_edit_fonts::desktop_flat_edit_get_subset_font_bytes,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,
             desktop_fs::desktop_pick_folder_dialog,

@@ -34,6 +34,7 @@ const MAX_BG_PREFETCH_QUEUE: usize = 128;
 const MAX_BG_L2_QUEUE: usize = 32;
 const SEARCH_INDEX_BATCH_PAGES: usize = 16;
 const MAX_SEARCH_MATCHES: usize = 5000;
+const MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC: usize = 24;
 
 pub(crate) static NEXT_TEMP_DOC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -569,6 +570,37 @@ impl RustRenderCache {
         });
     }
 
+    fn rekey_doc_dirty_pages(
+        &mut self,
+        doc_key: &str,
+        old_revision: u32,
+        new_revision: u32,
+        dirty_pages: &HashSet<u32>,
+    ) {
+        let old_entries = std::mem::take(&mut self.entries);
+        let mut next_entries = HashMap::with_capacity(old_entries.len());
+        let mut next_total: u64 = 0;
+
+        for (mut key, entry) in old_entries {
+            if key.doc_key != doc_key {
+                next_total = next_total.saturating_add(entry.size_bytes);
+                next_entries.insert(key, entry);
+            } else if key.revision == old_revision && !dirty_pages.contains(&key.page_index) {
+                key.revision = new_revision;
+                next_total = next_total.saturating_add(entry.size_bytes);
+                next_entries.entry(key).or_insert(entry);
+            } else if key.revision == new_revision {
+                next_total = next_total.saturating_add(entry.size_bytes);
+                next_entries.insert(key, entry);
+            }
+        }
+
+        // Recompute exact total in case any `or_insert` skipped a duplicate key
+        let exact_total: u64 = next_entries.values().map(|v| v.size_bytes).sum();
+        self.entries = next_entries;
+        self.total_bytes = exact_total;
+    }
+
     fn set_max_bytes(&mut self, max_bytes: u64) {
         let clamped = max_bytes.clamp(MIN_CACHE_BUDGET_BYTES, MAX_DYNAMIC_CACHE_BUDGET_BYTES);
         self.max_bytes = clamped;
@@ -639,6 +671,7 @@ struct QueryJob {
     revision: u32,
     priority: u8,
     request: WorkerRequest,
+    payload: Vec<u8>,
     reply: oneshot::Sender<Result<Vec<u8>, String>>,
 }
 
@@ -1325,7 +1358,7 @@ impl WorkerRuntime {
                 continue;
             }
 
-            match proc.send_cmd(&job.request, &[]) {
+            match proc.send_cmd(&job.request, &job.payload) {
                 Ok((resp, payload)) if resp.ok => return Ok(payload),
                 Ok((resp, _)) if resp.code.as_deref() == Some("DOC_NOT_OPEN") => {
                     proc.synced_docs.remove(&job.doc_key);
@@ -1336,12 +1369,13 @@ impl WorkerRuntime {
                         }
                         continue;
                     }
-                    match proc.send_cmd(&job.request, &[]) {
+                    match proc.send_cmd(&job.request, &job.payload) {
                         Ok((resp2, payload2)) if resp2.ok => return Ok(payload2),
                         Ok((resp2, _)) => {
-                            return Err(resp2
+                            let msg = resp2
                                 .error
-                                .unwrap_or_else(|| "PDFium query failed".to_string()));
+                                .unwrap_or_else(|| "PDFium query failed".to_string());
+                            return Err(format_worker_err_with_code(resp2.code.as_deref(), msg));
                         }
                         Err(e) => {
                             last_err = e;
@@ -1353,9 +1387,10 @@ impl WorkerRuntime {
                     }
                 }
                 Ok((resp, _)) => {
-                    return Err(resp
+                    let msg = resp
                         .error
-                        .unwrap_or_else(|| "PDFium query failed".to_string()));
+                        .unwrap_or_else(|| "PDFium query failed".to_string());
+                    return Err(format_worker_err_with_code(resp.code.as_deref(), msg));
                 }
                 Err(e) => {
                     last_err = e;
@@ -1375,6 +1410,26 @@ impl WorkerRuntime {
     }
 }
 
+fn format_worker_err_with_code(code: Option<&str>, msg: String) -> String {
+    if let Some(c) = code.map(str::trim).filter(|c| !c.is_empty() && *c != "DOC_NOT_OPEN") {
+        let prefix = format!("{c}:");
+        if msg.starts_with(&prefix) {
+            msg
+        } else {
+            format!("{c}: {msg}")
+        }
+    } else {
+        msg
+    }
+}
+
+struct UndoSnapshotEntry {
+    doc_key: String,
+    source: DocSource,
+    created_seq: u64,
+    coalesce_key: Option<String>,
+}
+
 pub struct RenderEngineState {
     pdfium_available: Arc<AtomicBool>,
     pdfium_path: Option<PathBuf>,
@@ -1382,7 +1437,8 @@ pub struct RenderEngineState {
     foreground_workers: u32,
     background_workers: u32,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
-    undo_snapshots: Arc<Mutex<HashMap<String, (String, DocSource)>>>,
+    undo_snapshots: Arc<Mutex<HashMap<String, UndoSnapshotEntry>>>,
+    next_undo_seq: AtomicU64,
     cache: Arc<Mutex<RustRenderCache>>,
     search_index_cache: Arc<Mutex<HashMap<(String, u32), Vec<Option<PageSearchIndex>>>>>,
     search_prewarm_in_flight: Arc<Mutex<HashSet<(String, u32)>>>,
@@ -1435,6 +1491,7 @@ impl RenderEngineState {
                     background_workers: 0,
                     docs,
                     undo_snapshots,
+                    next_undo_seq: AtomicU64::new(1),
                     cache,
                     search_index_cache,
                     search_prewarm_in_flight,
@@ -1520,6 +1577,7 @@ impl RenderEngineState {
             background_workers,
             docs,
             undo_snapshots,
+            next_undo_seq: AtomicU64::new(1),
             cache,
             search_index_cache,
             search_prewarm_in_flight,
@@ -1567,7 +1625,7 @@ impl RenderEngineState {
         if let Ok(guard) = self.undo_snapshots.lock() {
             if guard
                 .values()
-                .any(|(_, src)| matches!(src, DocSource::TempFile(p) if paths_match(p, path)))
+                .any(|entry| matches!(&entry.source, DocSource::TempFile(p) if paths_match(p, path)))
             {
                 return true;
             }
@@ -1583,6 +1641,20 @@ impl RenderEngineState {
         guard
             .get(doc_key)
             .map(|d| d.source.clone())
+            .ok_or_else(|| format!("Document '{doc_key}' is not registered"))
+    }
+
+    pub(crate) fn get_doc_source_and_revision(
+        &self,
+        doc_key: &str,
+    ) -> Result<(DocSource, u32), String> {
+        let guard = self
+            .docs
+            .read()
+            .map_err(|_| "Document registry lock poisoned".to_string())?;
+        guard
+            .get(doc_key)
+            .map(|d| (d.source.clone(), d.revision))
             .ok_or_else(|| format!("Document '{doc_key}' is not registered"))
     }
 
@@ -1618,32 +1690,140 @@ impl RenderEngineState {
         }
     }
 
+    fn prune_old_temp_undo_snapshots_locked(
+        map: &mut HashMap<String, UndoSnapshotEntry>,
+        doc_key: &str,
+    ) -> Vec<PathBuf> {
+        let mut temp_entries: Vec<(String, u64)> = map
+            .iter()
+            .filter_map(|(k, entry)| {
+                if entry.doc_key == doc_key && matches!(entry.source, DocSource::TempFile(_)) {
+                    Some((k.clone(), entry.created_seq))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if temp_entries.len() <= MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC {
+            return Vec::new();
+        }
+
+        temp_entries.sort_by_key(|(_, seq)| *seq);
+        let remove_count = temp_entries.len() - MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC;
+        let mut evicted_paths = Vec::with_capacity(remove_count);
+        for (key, _) in temp_entries.into_iter().take(remove_count) {
+            if let Some(removed) = map.remove(&key) {
+                if let DocSource::TempFile(p) = removed.source {
+                    evicted_paths.push(p);
+                }
+            }
+        }
+        evicted_paths
+    }
+
     pub(crate) fn save_undo_snapshot(
         &self,
         snapshot_key: String,
         doc_key: String,
         source: DocSource,
     ) -> Result<(), String> {
-        let replaced_temp = {
+        let mut candidate_temps = Vec::new();
+        {
             let mut guard = self
                 .undo_snapshots
                 .lock()
                 .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
-            guard
-                .insert(snapshot_key, (doc_key, source))
-                .and_then(|(_, old_src)| match old_src {
-                    DocSource::TempFile(p) => Some(p),
-                    _ => None,
-                })
-        };
+            let seq = self.next_undo_seq.fetch_add(1, Ordering::Relaxed);
+            if let Some(old_entry) = guard.insert(
+                snapshot_key,
+                UndoSnapshotEntry {
+                    doc_key: doc_key.clone(),
+                    source,
+                    created_seq: seq,
+                    coalesce_key: None,
+                },
+            ) {
+                if let DocSource::TempFile(p) = old_entry.source {
+                    candidate_temps.push(p);
+                }
+            }
+            candidate_temps.extend(Self::prune_old_temp_undo_snapshots_locked(
+                &mut guard,
+                &doc_key,
+            ));
+        }
 
-        if let Some(old_path) = replaced_temp {
+        for old_path in candidate_temps {
             if !self.is_temp_path_referenced(&old_path) {
                 remove_temp_file_best_effort(old_path);
             }
         }
 
         Ok(())
+    }
+
+    pub(crate) fn save_flat_edit_undo_snapshot(
+        &self,
+        doc_key: &str,
+        source: DocSource,
+        coalesce_key: Option<&str>,
+    ) -> Result<String, String> {
+        let normalized_ck = coalesce_key.map(str::trim).filter(|s| !s.is_empty());
+        let mut candidate_temps = Vec::new();
+
+        let snapshot_key = {
+            let mut guard = self
+                .undo_snapshots
+                .lock()
+                .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
+
+            if let Some(ck) = normalized_ck {
+                let latest_match = guard
+                    .iter()
+                    .filter(|(_, entry)| entry.doc_key == doc_key)
+                    .max_by_key(|(_, entry)| entry.created_seq)
+                    .and_then(|(k, entry)| {
+                        if entry.coalesce_key.as_deref() == Some(ck) {
+                            Some(k.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(existing_key) = latest_match {
+                    return Ok(existing_key);
+                }
+            }
+
+            let seq = self.next_undo_seq.fetch_add(1, Ordering::Relaxed);
+            let key = format!("flat_undo_{doc_key}_{seq}");
+            if let Some(old_entry) = guard.insert(
+                key.clone(),
+                UndoSnapshotEntry {
+                    doc_key: doc_key.to_string(),
+                    source,
+                    created_seq: seq,
+                    coalesce_key: normalized_ck.map(|s| s.to_string()),
+                },
+            ) {
+                if let DocSource::TempFile(p) = old_entry.source {
+                    candidate_temps.push(p);
+                }
+            }
+            candidate_temps.extend(Self::prune_old_temp_undo_snapshots_locked(
+                &mut guard,
+                doc_key,
+            ));
+            key
+        };
+
+        for old_path in candidate_temps {
+            if !self.is_temp_path_referenced(&old_path) {
+                remove_temp_file_best_effort(old_path);
+            }
+        }
+
+        Ok(snapshot_key)
     }
 
     pub(crate) fn take_or_get_undo_snapshot(
@@ -1654,15 +1834,17 @@ impl RenderEngineState {
             .undo_snapshots
             .lock()
             .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
-        Ok(guard.get(snapshot_key).map(|(_, src)| src.clone()))
+        Ok(guard.get(snapshot_key).map(|entry| entry.source.clone()))
     }
 
     pub(crate) fn delete_undo_snapshots(&self, snapshot_keys: &[String]) {
         let mut candidate_temps = Vec::new();
         if let Ok(mut guard) = self.undo_snapshots.lock() {
             for key in snapshot_keys {
-                if let Some((_, DocSource::TempFile(p))) = guard.remove(key) {
-                    candidate_temps.push(p);
+                if let Some(entry) = guard.remove(key) {
+                    if let DocSource::TempFile(p) = entry.source {
+                        candidate_temps.push(p);
+                    }
                 }
             }
         }
@@ -1676,9 +1858,9 @@ impl RenderEngineState {
     pub(crate) fn clear_undo_snapshots_for_doc(&self, doc_key: &str) {
         let mut candidate_temps = Vec::new();
         if let Ok(mut guard) = self.undo_snapshots.lock() {
-            guard.retain(|_, (owner_doc_key, src)| {
-                if owner_doc_key == doc_key {
-                    if let DocSource::TempFile(p) = src {
+            guard.retain(|_, entry| {
+                if entry.doc_key == doc_key {
+                    if let DocSource::TempFile(p) = &entry.source {
                         candidate_temps.push(p.clone());
                     }
                     false
@@ -1701,7 +1883,7 @@ impl RenderEngineState {
             .map(|guard| {
                 guard
                     .values()
-                    .any(|(_, src)| matches!(src, DocSource::Path(p) if paths_match(p, target_path)))
+                    .any(|entry| matches!(&entry.source, DocSource::Path(p) if paths_match(p, target_path)))
             })
             .unwrap_or(false);
 
@@ -1722,9 +1904,9 @@ impl RenderEngineState {
 
         let mut updated_any = false;
         if let Ok(mut guard) = self.undo_snapshots.lock() {
-            for (_, src) in guard.values_mut() {
-                if matches!(src, DocSource::Path(p) if paths_match(p, target_path)) {
-                    *src = DocSource::TempFile(copy_path.clone());
+            for entry in guard.values_mut() {
+                if matches!(&entry.source, DocSource::Path(p) if paths_match(p, target_path)) {
+                    entry.source = DocSource::TempFile(copy_path.clone());
                     updated_any = true;
                 }
             }
@@ -1733,6 +1915,89 @@ impl RenderEngineState {
         if !updated_any {
             let _ = std::fs::remove_file(&copy_path);
         }
+    }
+
+    pub(crate) fn register_doc_dirty_pages(
+        &self,
+        doc_key: &str,
+        new_source: DocSource,
+        dirty_pages: &[usize],
+    ) -> Result<u64, String> {
+        let (old_rev, next_rev, old_doc) = {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| "Document registry lock poisoned".to_string())?;
+            let existing = guard
+                .get(doc_key)
+                .ok_or_else(|| format!("Document '{doc_key}' is not registered"))?;
+            let old_rev = existing.revision;
+            let next_rev = old_rev
+                .checked_add(1)
+                .ok_or_else(|| "Document revision overflow".to_string())?;
+            let page_count = existing.page_count;
+            let prev = guard.insert(
+                doc_key.to_string(),
+                RegisteredDoc {
+                    revision: next_rev,
+                    source: new_source,
+                    page_count,
+                },
+            );
+            (old_rev, next_rev, prev)
+        };
+
+        if let Some(prev) = old_doc {
+            if let DocSource::TempFile(old_path) = prev.source {
+                if !self.is_temp_path_referenced(&old_path) {
+                    remove_temp_file_best_effort(old_path);
+                }
+            }
+        }
+
+        let dirty_set: HashSet<u32> = dirty_pages
+            .iter()
+            .filter_map(|&p| u32::try_from(p).ok())
+            .collect();
+
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.rekey_doc_dirty_pages(doc_key, old_rev, next_rev, &dirty_set);
+        }
+
+        if let Ok(mut idx_cache) = self.search_index_cache.lock() {
+            let old_key = (doc_key.to_string(), old_rev);
+            if let Some(mut slots) = idx_cache.remove(&old_key) {
+                for &p in &dirty_set {
+                    if let Some(slot) = slots.get_mut(p as usize) {
+                        *slot = None;
+                    }
+                }
+                idx_cache.retain(|(k, _), _| k != doc_key);
+                idx_cache.insert((doc_key.to_string(), next_rev), slots);
+            } else {
+                idx_cache.retain(|(k, rev), _| !(k == doc_key && *rev != next_rev));
+            }
+        }
+
+        if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
+            in_flight.retain(|(k, rev)| !(k == doc_key && *rev != next_rev));
+        }
+
+        if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
+            if dirty_set.is_empty() {
+                let old_key = (doc_key.to_string(), old_rev as u64);
+                if let Some(entry) = scan_cache.remove(&old_key) {
+                    scan_cache.retain(|(k, _), _| k != doc_key);
+                    scan_cache.insert((doc_key.to_string(), next_rev as u64), entry);
+                } else {
+                    scan_cache.retain(|(k, rev), _| !(k == doc_key && *rev != next_rev as u64));
+                }
+            } else {
+                scan_cache.retain(|(k, rev), _| !(k == doc_key && *rev != next_rev as u64));
+            }
+        }
+
+        Ok(next_rev as u64)
     }
 
     pub(crate) fn register_doc(
@@ -1940,12 +2205,23 @@ impl RenderEngineState {
         Ok(rx)
     }
 
-    fn enqueue_query(
+    pub(crate) fn enqueue_query(
         &self,
         doc_key: String,
         revision: u32,
         priority: u8,
         request: WorkerRequest,
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
+        self.enqueue_query_with_payload(doc_key, revision, priority, request, Vec::new())
+    }
+
+    pub(crate) fn enqueue_query_with_payload(
+        &self,
+        doc_key: String,
+        revision: u32,
+        priority: u8,
+        request: WorkerRequest,
+        payload: Vec<u8>,
     ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
         if !self.pdfium_available.load(Ordering::Relaxed) {
             let err = self
@@ -1963,6 +2239,7 @@ impl RenderEngineState {
             revision,
             priority,
             request,
+            payload,
             reply: tx,
         };
 
@@ -4729,6 +5006,7 @@ mod tests {
             search_prewarm_in_flight: Arc::new(Mutex::new(HashSet::new())),
             print_scan_cache: Arc::new(Mutex::new(HashMap::new())),
             undo_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            next_undo_seq: AtomicU64::new(1),
             clean_hez_temp_files: Arc::new(Mutex::new(HashMap::new())),
             queues: Arc::new((
                 Mutex::new(SharedPoolQueues {
@@ -5672,5 +5950,123 @@ mod tests {
             !replaced_temp.exists(),
             "Replaced same-revision TempFile should be cleaned up"
         );
+    }
+
+    #[test]
+    fn rekey_doc_dirty_pages_preserves_untouched_and_drops_dirty() {
+        let mut cache = RustRenderCache::new(MIN_CACHE_BUDGET_BYTES);
+        let mk_key = |doc: &str, rev: u32, page: u32| RenderCacheKey {
+            doc_key: doc.to_string(),
+            revision: rev,
+            page_index: page,
+            width_px: 100,
+            height_px: 100,
+            clip: None,
+        };
+        cache.insert(mk_key("docA", 1, 0), Arc::new(vec![1u8; 10]));
+        cache.insert(mk_key("docA", 1, 1), Arc::new(vec![2u8; 20]));
+        cache.insert(mk_key("docA", 1, 2), Arc::new(vec![3u8; 30]));
+        cache.insert(mk_key("docB", 1, 1), Arc::new(vec![4u8; 40]));
+        assert_eq!(cache.stats().0, 100);
+
+        let mut dirty = HashSet::new();
+        dirty.insert(1);
+        cache.rekey_doc_dirty_pages("docA", 1, 2, &dirty);
+
+        assert!(cache.contains(&mk_key("docA", 2, 0)));
+        assert!(!cache.contains(&mk_key("docA", 2, 1)));
+        assert!(!cache.contains(&mk_key("docA", 1, 1)));
+        assert!(cache.contains(&mk_key("docA", 2, 2)));
+        assert!(cache.contains(&mk_key("docB", 1, 1)));
+        assert_eq!(cache.stats().0, 80);
+    }
+
+    #[test]
+    fn flat_edit_undo_snapshot_coalesces_and_prunes_temp_files() {
+        let state = make_headless_state();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hezpdf_flat_undo_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        // Coalescing same coalesce_key reuses the first snapshot key
+        let k1 = state
+            .save_flat_edit_undo_snapshot(
+                "doc1",
+                DocSource::InlineBytes(Arc::new(b"v1".to_vec())),
+                Some("drag-1"),
+            )
+            .unwrap();
+        let k2 = state
+            .save_flat_edit_undo_snapshot(
+                "doc1",
+                DocSource::InlineBytes(Arc::new(b"v2".to_vec())),
+                Some("drag-1"),
+            )
+            .unwrap();
+        assert_eq!(k1, k2);
+
+        // Changing coalesce_key or passing None breaks coalescing
+        let k3 = state
+            .save_flat_edit_undo_snapshot(
+                "doc1",
+                DocSource::InlineBytes(Arc::new(b"v3".to_vec())),
+                Some("drag-2"),
+            )
+            .unwrap();
+        assert_ne!(k1, k3);
+        let k4 = state
+            .save_flat_edit_undo_snapshot(
+                "doc1",
+                DocSource::InlineBytes(Arc::new(b"v4".to_vec())),
+                None,
+            )
+            .unwrap();
+        assert_ne!(k3, k4);
+        let k5 = state
+            .save_flat_edit_undo_snapshot(
+                "doc1",
+                DocSource::InlineBytes(Arc::new(b"v5".to_vec())),
+                Some("drag-2"),
+            )
+            .unwrap();
+        assert_ne!(k3, k5);
+
+        // Pruning oldest TempFile snapshots beyond MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC
+        let total = MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC + 4;
+        let mut temp_paths = Vec::new();
+        let mut snap_keys = Vec::new();
+        for i in 0..total {
+            let p = temp_dir.join(format!("snap_{i}.pdf"));
+            std::fs::write(&p, format!("snap-{i}")).unwrap();
+            let k = state
+                .save_flat_edit_undo_snapshot("doc-prune", DocSource::TempFile(p.clone()), None)
+                .unwrap();
+            temp_paths.push(p);
+            snap_keys.push(k);
+        }
+
+        // Oldest 4 should have been evicted from undo_snapshots and deleted
+        for i in 0..4 {
+            assert!(
+                state.take_or_get_undo_snapshot(&snap_keys[i]).unwrap().is_none(),
+                "Expected oldest snapshot {i} to be pruned"
+            );
+            assert!(
+                !temp_paths[i].exists(),
+                "Expected evicted temp file {i} to be removed"
+            );
+        }
+        // Remaining MAX_TEMP_UNDO_SNAPSHOTS_PER_DOC should still exist
+        for i in 4..total {
+            assert!(
+                state.take_or_get_undo_snapshot(&snap_keys[i]).unwrap().is_some(),
+                "Expected recent snapshot {i} to remain"
+            );
+        }
+
+        state.clear_undo_snapshots_for_doc("doc-prune");
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

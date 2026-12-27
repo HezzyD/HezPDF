@@ -1,0 +1,1284 @@
+use crate::desktop_flat_edit_fonts::{
+    custom_fonts_dir_for_app, plan_text_edit_fonts, unpack_worker_font_payload,
+};
+use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, INLINE_BYTES_THRESHOLD, NEXT_TEMP_DOC_ID};
+pub use crate::pdfium_worker::{
+    FlatImageObject, FlatObjectTransformOp, FlatPageClassification, FlatPathObject,
+    FlatTextLineObject,
+};
+use crate::pdfium_worker::{split_text_runs_by_scope, WorkerFlatPageInspection, WorkerRequest};
+use lopdf::content::Content;
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::State;
+
+const MAX_FORM_SCAN_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlatPageInspectionResult {
+    pub page_index: usize,
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub text_lines: Vec<FlatTextLineObject>,
+    pub images: Vec<FlatImageObject>,
+    pub paths: Vec<FlatPathObject>,
+    pub paths_truncated: bool,
+    pub total_path_count: usize,
+    pub page_classification: FlatPageClassification,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlatEditMutationResult {
+    pub next_revision: u64,
+    pub undo_snapshot_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PageSharedFormInfo {
+    None,
+    Specific {
+        shared_ordinal_paths: HashSet<Vec<usize>>,
+        expected_top_form_count: usize,
+    },
+    AllFormsShared,
+}
+
+fn is_form_ordinal_path_shared(
+    info: &PageSharedFormInfo,
+    ordinal_path: &[usize],
+    worker_top_form_count: usize,
+) -> bool {
+    if ordinal_path.is_empty() {
+        return false;
+    }
+    match info {
+        PageSharedFormInfo::None => false,
+        PageSharedFormInfo::AllFormsShared => true,
+        PageSharedFormInfo::Specific {
+            shared_ordinal_paths,
+            expected_top_form_count,
+        } => {
+            if *expected_top_form_count != worker_top_form_count {
+                return true;
+            }
+            for k in 1..=ordinal_path.len() {
+                if shared_ordinal_paths.contains(&ordinal_path[..k]) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn resolve_inherited_page_resources<'a>(
+    doc: &'a Document,
+    page_id: ObjectId,
+) -> Option<&'a Dictionary> {
+    let mut visited = HashSet::new();
+    let mut current = Some(page_id);
+    while let Some(id) = current {
+        if !visited.insert(id) {
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(res_obj) = dict.get(b"Resources") {
+            if let Ok((_, Object::Dictionary(res_dict))) = doc.dereference(res_obj) {
+                return Some(res_dict);
+            }
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|p| p.as_reference().ok());
+    }
+    None
+}
+
+fn get_xobject_dict<'a>(
+    doc: &'a Document,
+    resources: &'a Dictionary,
+) -> Option<&'a Dictionary> {
+    let xobj_entry = resources.get(b"XObject").ok()?;
+    match doc.dereference(xobj_entry) {
+        Ok((_, Object::Dictionary(d))) => Some(d),
+        _ => None,
+    }
+}
+
+fn is_form_xobject_stream<'a>(
+    doc: &'a Document,
+    obj: &'a Object,
+) -> Option<(ObjectId, &'a lopdf::Stream)> {
+    let (resolved_id, resolved_obj) = doc.dereference(obj).ok()?;
+    let obj_id = resolved_id?;
+    let Object::Stream(stream) = resolved_obj else {
+        return None;
+    };
+    let subtype = stream.dict.get(b"Subtype").ok()?;
+    let Ok((_, Object::Name(name))) = doc.dereference(subtype) else {
+        return None;
+    };
+    if name.as_slice() == b"Form" {
+        Some((obj_id, stream))
+    } else {
+        None
+    }
+}
+
+fn collect_page_form_xobject_ids(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    visited: &mut HashSet<ObjectId>,
+    out_ids: &mut HashSet<ObjectId>,
+    depth: usize,
+) {
+    if depth >= MAX_FORM_SCAN_DEPTH {
+        return;
+    }
+    let Some(res_dict) = resources else {
+        return;
+    };
+    let Some(xobj_dict) = get_xobject_dict(doc, res_dict) else {
+        return;
+    };
+    for (_, entry) in xobj_dict.iter() {
+        if let Some((form_id, form_stream)) = is_form_xobject_stream(doc, entry) {
+            out_ids.insert(form_id);
+            if visited.insert(form_id) {
+                let child_res = form_stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|o| match doc.dereference(o) {
+                        Ok((_, Object::Dictionary(d))) => Some(d),
+                        _ => None,
+                    });
+                collect_page_form_xobject_ids(doc, child_res, visited, out_ids, depth + 1);
+            }
+        }
+    }
+}
+
+fn walk_stream_for_shared_form_ordinals(
+    doc: &Document,
+    content_bytes: &[u8],
+    resources: Option<&Dictionary>,
+    shared_form_ids: &HashSet<ObjectId>,
+    prefix: &[usize],
+    shared_ordinal_paths: &mut HashSet<Vec<usize>>,
+    active_forms: &mut HashSet<ObjectId>,
+    depth: usize,
+) -> Result<usize, ()> {
+    if depth >= MAX_FORM_SCAN_DEPTH || content_bytes.is_empty() {
+        return Ok(0);
+    }
+    let content = Content::decode(content_bytes).map_err(|_| ())?;
+    let Some(res_dict) = resources else {
+        return Ok(0);
+    };
+    let Some(xobj_dict) = get_xobject_dict(doc, res_dict) else {
+        return Ok(0);
+    };
+
+    let mut form_ordinal: usize = 0;
+    for op in &content.operations {
+        if op.operator != "Do" {
+            continue;
+        }
+        let Some(Object::Name(xobj_name)) = op.operands.first() else {
+            continue;
+        };
+        let Ok(entry) = xobj_dict.get(xobj_name.as_slice()) else {
+            continue;
+        };
+        let Some((form_id, form_stream)) = is_form_xobject_stream(doc, entry) else {
+            continue;
+        };
+
+        let mut ord_path = Vec::with_capacity(prefix.len() + 1);
+        ord_path.extend_from_slice(prefix);
+        ord_path.push(form_ordinal);
+        form_ordinal += 1;
+
+        if shared_form_ids.contains(&form_id) {
+            shared_ordinal_paths.insert(ord_path);
+            // Any descendant inside a shared Form XObject is also treated as shared
+            continue;
+        }
+
+        if active_forms.insert(form_id) {
+            let child_bytes = form_stream
+                .decompressed_content()
+                .unwrap_or_else(|_| form_stream.content.clone());
+            let child_res = form_stream
+                .dict
+                .get(b"Resources")
+                .ok()
+                .and_then(|o| match doc.dereference(o) {
+                    Ok((_, Object::Dictionary(d))) => Some(d),
+                    _ => None,
+                })
+                .or(Some(res_dict));
+            let _ = walk_stream_for_shared_form_ordinals(
+                doc,
+                &child_bytes,
+                child_res,
+                shared_form_ids,
+                &ord_path,
+                shared_ordinal_paths,
+                active_forms,
+                depth + 1,
+            );
+            active_forms.remove(&form_id);
+        }
+    }
+
+    Ok(form_ordinal)
+}
+
+fn detect_page_shared_forms_in_doc(doc: &Document, page_index: usize) -> PageSharedFormInfo {
+    let pages = doc.get_pages();
+    let target_page_num = match u32::try_from(page_index).ok().and_then(|i| i.checked_add(1)) {
+        Some(n) => n,
+        None => return PageSharedFormInfo::None,
+    };
+    let Some(&target_page_id) = pages.get(&target_page_num) else {
+        return PageSharedFormInfo::None;
+    };
+
+    let mut form_ref_counts: HashMap<ObjectId, usize> = HashMap::new();
+    let mut target_page_forms: HashSet<ObjectId> = HashSet::new();
+
+    for (&page_num, &page_id) in &pages {
+        let resources = resolve_inherited_page_resources(doc, page_id);
+        let mut visited = HashSet::new();
+        let mut page_forms = HashSet::new();
+        collect_page_form_xobject_ids(doc, resources, &mut visited, &mut page_forms, 0);
+        if page_num == target_page_num {
+            target_page_forms = page_forms.clone();
+        }
+        for fid in page_forms {
+            *form_ref_counts.entry(fid).or_insert(0) += 1;
+        }
+    }
+
+    let shared_form_ids: HashSet<ObjectId> = target_page_forms
+        .into_iter()
+        .filter(|fid| form_ref_counts.get(fid).copied().unwrap_or(0) > 1)
+        .collect();
+
+    if shared_form_ids.is_empty() {
+        return PageSharedFormInfo::None;
+    }
+
+    let content_bytes = doc.get_page_content(target_page_id);
+    if content_bytes.is_empty() {
+        return PageSharedFormInfo::AllFormsShared;
+    }
+    let resources = resolve_inherited_page_resources(doc, target_page_id);
+    let mut shared_ordinal_paths = HashSet::new();
+    let mut active_forms = HashSet::new();
+
+    match walk_stream_for_shared_form_ordinals(
+        doc,
+        &content_bytes,
+        resources,
+        &shared_form_ids,
+        &[],
+        &mut shared_ordinal_paths,
+        &mut active_forms,
+        0,
+    ) {
+        Ok(expected_top_form_count) => PageSharedFormInfo::Specific {
+            shared_ordinal_paths,
+            expected_top_form_count,
+        },
+        Err(()) => PageSharedFormInfo::AllFormsShared,
+    }
+}
+
+fn detect_page_shared_forms(source: &DocSource, page_index: usize) -> PageSharedFormInfo {
+    let doc_res = match source {
+        DocSource::Path(path) | DocSource::TempFile(path) => Document::load(path),
+        DocSource::InlineBytes(bytes) => Document::load_mem(bytes),
+    };
+    let Ok(doc) = doc_res else {
+        return PageSharedFormInfo::AllFormsShared;
+    };
+    detect_page_shared_forms_in_doc(&doc, page_index)
+}
+
+fn apply_shared_form_flags(
+    worker: WorkerFlatPageInspection,
+    shared_info: &PageSharedFormInfo,
+) -> FlatPageInspectionResult {
+    let top_count = worker.top_level_form_count;
+
+    let text_lines = worker
+        .text_lines
+        .into_iter()
+        .map(|mut w| {
+            w.item.is_shared_form = w
+                .form_ordinal_paths
+                .iter()
+                .any(|ord| is_form_ordinal_path_shared(shared_info, ord, top_count));
+            w.item
+        })
+        .collect();
+
+    let images = worker
+        .images
+        .into_iter()
+        .map(|mut w| {
+            w.item.is_shared_form =
+                is_form_ordinal_path_shared(shared_info, &w.form_ordinal_path, top_count);
+            w.item
+        })
+        .collect();
+
+    let paths = worker
+        .paths
+        .into_iter()
+        .map(|mut w| {
+            w.item.is_shared_form =
+                is_form_ordinal_path_shared(shared_info, &w.form_ordinal_path, top_count);
+            w.item
+        })
+        .collect();
+
+    FlatPageInspectionResult {
+        page_index: worker.page_index,
+        width_pt: worker.width_pt,
+        height_pt: worker.height_pt,
+        text_lines,
+        images,
+        paths,
+        paths_truncated: worker.paths_truncated,
+        total_path_count: worker.total_path_count,
+        page_classification: worker.page_classification,
+    }
+}
+
+async fn run_worker_inspect(
+    state: &RenderEngineState,
+    doc_key: &str,
+    revision: u32,
+    page_index: u32,
+) -> Result<WorkerFlatPageInspection, String> {
+    let req = WorkerRequest::FlatEditInspectPage {
+        doc_key: doc_key.to_string(),
+        revision,
+        page_index,
+    };
+    let rx = state.enqueue_query(doc_key.to_string(), revision, 0, req)?;
+    let bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditInspectPage channel".to_string())??;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid FlatEditInspectPage worker JSON payload: {e}"))
+}
+
+async fn ensure_targets_not_in_shared_form(
+    state: &RenderEngineState,
+    doc_key: &str,
+    revision: u32,
+    page_index: usize,
+    source: &DocSource,
+    target_paths: &[Vec<usize>],
+) -> Result<(), String> {
+    let nested_paths: Vec<&[usize]> = target_paths
+        .iter()
+        .filter(|p| p.len() > 1)
+        .map(|p| p.as_slice())
+        .collect();
+    if nested_paths.is_empty() {
+        return Ok(());
+    }
+
+    let source_clone = source.clone();
+    let shared_info = tauri::async_runtime::spawn_blocking(move || {
+        detect_page_shared_forms(&source_clone, page_index)
+    })
+    .await
+    .map_err(|e| format!("Shared Form XObject scan task failed: {e}"))?;
+
+    match shared_info {
+        PageSharedFormInfo::None => Ok(()),
+        PageSharedFormInfo::AllFormsShared => Err(
+            "SHARED_FORM_XOBJECT: Cannot edit objects inside a Form XObject shared across multiple pages"
+                .to_string(),
+        ),
+        PageSharedFormInfo::Specific { .. } => {
+            let page_idx_u32 = u32::try_from(page_index)
+                .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+            let worker_info = run_worker_inspect(state, doc_key, revision, page_idx_u32).await?;
+            let top_count = worker_info.top_level_form_count;
+
+            for target in nested_paths {
+                // Find the deepest enclosing form mapping whose object_path is a strict prefix of target
+                let matched_ord = worker_info
+                    .form_mappings
+                    .iter()
+                    .filter(|m| {
+                        m.object_path.len() < target.len()
+                            && target.starts_with(&m.object_path)
+                    })
+                    .max_by_key(|m| m.object_path.len())
+                    .map(|m| m.form_ordinal_path.as_slice());
+
+                match matched_ord {
+                    Some(ord) if is_form_ordinal_path_shared(&shared_info, ord, top_count) => {
+                        return Err(
+                            "SHARED_FORM_XOBJECT: Cannot edit objects inside a Form XObject shared across multiple pages"
+                                .to_string(),
+                        );
+                    }
+                    None => {
+                        return Err(
+                            "SHARED_FORM_XOBJECT: Unable to verify enclosing Form XObject ownership"
+                                .to_string(),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn allocate_mutation_output_path(
+    current_source: &DocSource,
+    next_rev_hint: u32,
+) -> Result<Option<PathBuf>, String> {
+    let use_temp_file = match current_source {
+        DocSource::InlineBytes(bytes) => bytes.len() > INLINE_BYTES_THRESHOLD,
+        DocSource::Path(path) | DocSource::TempFile(path) => std::fs::metadata(path)
+            .map(|m| m.len() as usize > INLINE_BYTES_THRESHOLD)
+            .unwrap_or(true),
+    };
+    if !use_temp_file {
+        return Ok(None);
+    }
+
+    let dir = temp_render_dir();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create HezPDF-Render temp dir: {e}"))?;
+    }
+    let seq = NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(dir.join(format!("doc_{seq}_r{next_rev_hint}.pdf"))))
+}
+
+async fn finalize_mutation_doc_source(
+    output_path: Option<PathBuf>,
+    worker_bytes: Vec<u8>,
+    next_rev_hint: u32,
+) -> Result<DocSource, String> {
+    if let Some(temp_path) = output_path {
+        if !temp_path.is_file() {
+            return Err("Flat-edit worker did not produce output temp file".to_string());
+        }
+        return Ok(DocSource::TempFile(temp_path));
+    }
+
+    if worker_bytes.is_empty() {
+        return Err("Flat-edit worker returned empty PDF bytes".to_string());
+    }
+
+    if worker_bytes.len() <= INLINE_BYTES_THRESHOLD {
+        Ok(DocSource::InlineBytes(Arc::new(worker_bytes)))
+    } else {
+        let seq = NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = tauri::async_runtime::spawn_blocking(move || {
+            let dir = temp_render_dir();
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("Failed to create HezPDF-Render temp dir: {e}"))?;
+            }
+            let file_path = dir.join(format!("doc_{seq}_r{next_rev_hint}.pdf"));
+            std::fs::write(&file_path, &worker_bytes)
+                .map_err(|e| format!("Failed to write flat-edit temp PDF: {e}"))?;
+            Ok::<PathBuf, String>(file_path)
+        })
+        .await
+        .map_err(|e| format!("Flat-edit temp PDF write task failed: {e}"))??;
+        Ok(DocSource::TempFile(temp_path))
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_inspect_page(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+) -> Result<FlatPageInspectionResult, String> {
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    let shared_fut = tauri::async_runtime::spawn_blocking(move || {
+        detect_page_shared_forms(&source, page_index)
+    });
+    let worker_info = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await?;
+    let shared_info = shared_fut
+        .await
+        .unwrap_or(PageSharedFormInfo::AllFormsShared);
+
+    Ok(apply_shared_form_flags(worker_info, &shared_info))
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_transform_objects(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    ops: Vec<FlatObjectTransformOp>,
+    coalesce_key: Option<String>,
+) -> Result<FlatEditMutationResult, String> {
+    if ops.is_empty() {
+        return Err("No transform operations provided".to_string());
+    }
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    let all_target_paths: Vec<Vec<usize>> = ops
+        .iter()
+        .flat_map(|op| op.object_paths.iter().cloned())
+        .collect();
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &all_target_paths,
+    )
+    .await?;
+
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let req = WorkerRequest::FlatEditTransformObjects {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        ops,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    let rx = state.enqueue_query(doc_key.clone(), revision, 0, req)?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditTransformObjects channel".to_string());
+        }
+    };
+
+    let new_source = match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+    };
+
+    let undo_snapshot_key =
+        state.save_flat_edit_undo_snapshot(&doc_key, current_source, coalesce_key.as_deref())?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_delete_objects(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    object_paths: Vec<Vec<usize>>,
+) -> Result<FlatEditMutationResult, String> {
+    if object_paths.is_empty() {
+        return Err("No object paths provided for deletion".to_string());
+    }
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &object_paths,
+    )
+    .await?;
+
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let req = WorkerRequest::FlatEditDeleteObjects {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_paths,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    let rx = state.enqueue_query(doc_key.clone(), revision, 0, req)?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditDeleteObjects channel".to_string());
+        }
+    };
+
+    let new_source = match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+    };
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlatUpdateTextLineRequest {
+    pub object_paths: Vec<Vec<usize>>,
+    pub new_text: String,
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub font_id: Option<String>,
+    #[serde(default)]
+    pub replacement_scope: Option<String>,
+    #[serde(default)]
+    pub selection_start: Option<usize>,
+    #[serde(default)]
+    pub selection_end: Option<usize>,
+    #[serde(default)]
+    pub font_size_pt: Option<f32>,
+    #[serde(default)]
+    pub fill_color_hex: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub letter_spacing_pt: Option<f32>,
+    #[serde(default)]
+    pub coalesce_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlatJoinParagraphRequest {
+    pub line_object_paths: Vec<Vec<Vec<usize>>>,
+    pub new_text: String,
+    #[serde(default)]
+    pub max_width_pt: Option<f32>,
+    #[serde(default)]
+    pub line_height_pt: Option<f32>,
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub font_id: Option<String>,
+    #[serde(default)]
+    pub font_size_pt: Option<f32>,
+    #[serde(default)]
+    pub fill_color_hex: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub letter_spacing_pt: Option<f32>,
+}
+
+fn normalize_align_str(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("center") => "center".to_string(),
+        Some("right") => "right".to_string(),
+        _ => "left".to_string(),
+    }
+}
+
+fn parse_hex_rgb(hex: &str) -> Result<[u32; 4], String> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return Err(format!("Invalid fillColorHex '{hex}'; expected #RRGGBB"));
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16)
+        .map_err(|_| format!("Invalid red channel in '{hex}'"))?;
+    let g = u8::from_str_radix(&clean[2..4], 16)
+        .map_err(|_| format!("Invalid green channel in '{hex}'"))?;
+    let b = u8::from_str_radix(&clean[4..6], 16)
+        .map_err(|_| format!("Invalid blue channel in '{hex}'"))?;
+    Ok([r as u32, g as u32, b as u32, 255])
+}
+
+async fn run_delete_objects_internal(
+    state: &RenderEngineState,
+    doc_key: &str,
+    revision: u32,
+    page_index: usize,
+    current_source: DocSource,
+    object_paths: Vec<Vec<usize>>,
+    coalesce_key: Option<&str>,
+) -> Result<FlatEditMutationResult, String> {
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let req = WorkerRequest::FlatEditDeleteObjects {
+        doc_key: doc_key.to_string(),
+        revision,
+        page_index: page_idx_u32,
+        object_paths,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    let rx = state.enqueue_query(doc_key.to_string(), revision, 0, req)?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditDeleteObjects channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+
+    let undo_snapshot_key =
+        state.save_flat_edit_undo_snapshot(doc_key, current_source, coalesce_key)?;
+    let next_revision = state.register_doc_dirty_pages(doc_key, new_source, &[page_index])?;
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_update_text_line(
+    app: tauri::AppHandle,
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    req: FlatUpdateTextLineRequest,
+) -> Result<FlatEditMutationResult, String> {
+    if req.object_paths.is_empty() {
+        return Err("No object paths provided for text line update".to_string());
+    }
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &req.object_paths,
+    )
+    .await?;
+
+    if req.new_text.is_empty() {
+        return run_delete_objects_internal(
+            &state,
+            &doc_key,
+            revision,
+            page_index,
+            current_source,
+            req.object_paths,
+            req.coalesce_key.as_deref(),
+        )
+        .await;
+    }
+
+    let fill_color_rgba = match req.fill_color_hex.as_deref() {
+        Some(hex) if !hex.trim().is_empty() => Some(parse_hex_rgb(hex)?),
+        _ => None,
+    };
+    let letter_spacing_pt = req.letter_spacing_pt.unwrap_or(0.0);
+    let align = normalize_align_str(req.align.as_deref());
+    let scope = req
+        .replacement_scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "whole-block".to_string());
+
+    // Inspect primary text object font
+    let inspect_req = WorkerRequest::FlatEditInspectFont {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_path: req.object_paths[0].clone(),
+    };
+    let inspect_rx = state.enqueue_query(doc_key.clone(), revision, 0, inspect_req)?;
+    let raw_font_payload = inspect_rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditInspectFont channel".to_string())??;
+    let (meta, embedded_slice) = unpack_worker_font_payload(&raw_font_payload)?;
+    let embedded_bytes = embedded_slice.to_vec();
+
+    let has_font_override = req
+        .font_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_style_override = req.bold.is_some()
+        || req.italic.is_some()
+        || req.font_size_pt.is_some()
+        || letter_spacing_pt.abs() > 1e-4;
+    let allow_in_place_candidate = !has_font_override && !has_style_override;
+
+    let custom_dir = custom_fonts_dir_for_app(&app);
+    let source_for_plan = current_source.clone();
+    let new_text_for_plan = req.new_text.clone();
+    let font_id_for_plan = req.font_id.clone();
+    let bold_opt = req.bold;
+    let italic_opt = req.italic;
+    let sel_start = req.selection_start;
+    let sel_end = req.selection_end;
+    let scope_for_plan = scope.clone();
+
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        // For "missing-chars" / "selection", determine exact subset chars first by inspecting coverage
+        let mut subset_hint = new_text_for_plan.clone();
+        if scope_for_plan == "selection" {
+            if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                let chars: Vec<char> = new_text_for_plan.chars().collect();
+                let s_c = s.min(chars.len());
+                let e_c = e.min(chars.len()).max(s_c);
+                let sel_str: String = chars[s_c..e_c].iter().collect();
+                if !sel_str.is_empty() {
+                    subset_hint = sel_str;
+                }
+            }
+        }
+        plan_text_edit_fonts(
+            &source_for_plan,
+            page_index,
+            &meta,
+            &embedded_bytes,
+            custom_dir.as_deref(),
+            &new_text_for_plan,
+            &subset_hint,
+            font_id_for_plan.as_deref(),
+            bold_opt,
+            italic_opt,
+            allow_in_place_candidate,
+        )
+    })
+    .await
+    .map_err(|e| format!("Text edit font planning task failed: {e}"))??;
+
+    let runs = split_text_runs_by_scope(
+        &req.new_text,
+        &scope,
+        &plan.covered_in_original,
+        req.selection_start,
+        req.selection_end,
+    );
+    let try_in_place_fast_path = allow_in_place_candidate && plan.can_edit_in_place;
+
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let worker_req = WorkerRequest::FlatEditUpdateTextLine {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_paths: req.object_paths,
+        new_text: req.new_text,
+        align,
+        try_in_place_fast_path,
+        runs,
+        font_size_pt_override: req.font_size_pt,
+        fill_color_rgba,
+        letter_spacing_pt,
+        replacement_char_widths_em: plan.replacement_char_widths_em,
+        original_char_widths_em: plan.original_char_widths_em,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let rx = state.enqueue_query_with_payload(
+        doc_key.clone(),
+        revision,
+        0,
+        worker_req,
+        plan.subset_font_bytes,
+    )?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditUpdateTextLine channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(
+        &doc_key,
+        current_source,
+        req.coalesce_key.as_deref(),
+    )?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_join_paragraph(
+    app: tauri::AppHandle,
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    req: FlatJoinParagraphRequest,
+) -> Result<FlatEditMutationResult, String> {
+    if req.line_object_paths.len() < 2 {
+        return Err("Join into Paragraph requires at least 2 selected lines".to_string());
+    }
+    let all_paths: Vec<Vec<usize>> = req
+        .line_object_paths
+        .iter()
+        .flat_map(|line| line.iter().cloned())
+        .collect();
+    if all_paths.is_empty() {
+        return Err("No object paths provided for Join into Paragraph".to_string());
+    }
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &all_paths,
+    )
+    .await?;
+
+    if req.new_text.is_empty() {
+        return run_delete_objects_internal(
+            &state,
+            &doc_key,
+            revision,
+            page_index,
+            current_source,
+            all_paths,
+            None,
+        )
+        .await;
+    }
+
+    let fill_color_rgba = match req.fill_color_hex.as_deref() {
+        Some(hex) if !hex.trim().is_empty() => Some(parse_hex_rgb(hex)?),
+        _ => None,
+    };
+    let letter_spacing_pt = req.letter_spacing_pt.unwrap_or(0.0);
+    let align = normalize_align_str(req.align.as_deref());
+
+    let inspect_req = WorkerRequest::FlatEditInspectFont {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_path: all_paths[0].clone(),
+    };
+    let inspect_rx = state.enqueue_query(doc_key.clone(), revision, 0, inspect_req)?;
+    let raw_font_payload = inspect_rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditInspectFont channel".to_string())??;
+    let (meta, embedded_slice) = unpack_worker_font_payload(&raw_font_payload)?;
+    let embedded_bytes = embedded_slice.to_vec();
+
+    let has_font_override = req
+        .font_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_style_override = req.bold.is_some() || req.italic.is_some();
+    let allow_original_font = !has_font_override && !has_style_override;
+
+    let custom_dir = custom_fonts_dir_for_app(&app);
+    let source_for_plan = current_source.clone();
+    let new_text_for_plan = req.new_text.clone();
+    let font_id_for_plan = req.font_id.clone();
+    let bold_opt = req.bold;
+    let italic_opt = req.italic;
+
+    let plan = tauri::async_runtime::spawn_blocking(move || {
+        plan_text_edit_fonts(
+            &source_for_plan,
+            page_index,
+            &meta,
+            &embedded_bytes,
+            custom_dir.as_deref(),
+            &new_text_for_plan,
+            &new_text_for_plan,
+            font_id_for_plan.as_deref(),
+            bold_opt,
+            italic_opt,
+            allow_original_font,
+        )
+    })
+    .await
+    .map_err(|e| format!("Paragraph font planning task failed: {e}"))??;
+
+    let use_replacement_font = !plan.can_edit_in_place || !allow_original_font;
+    let char_widths_em = if use_replacement_font {
+        plan.replacement_char_widths_em
+    } else {
+        plan.original_char_widths_em
+    };
+    let font_payload = if use_replacement_font {
+        plan.subset_font_bytes
+    } else {
+        Vec::new()
+    };
+
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let worker_req = WorkerRequest::FlatEditJoinParagraph {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        line_object_paths: req.line_object_paths,
+        new_text: req.new_text,
+        max_width_pt: req.max_width_pt,
+        line_height_pt: req.line_height_pt,
+        align,
+        use_replacement_font,
+        font_size_pt_override: req.font_size_pt,
+        fill_color_rgba,
+        letter_spacing_pt,
+        char_widths_em,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let rx = state.enqueue_query_with_payload(
+        doc_key.clone(),
+        revision,
+        0,
+        worker_req,
+        font_payload,
+    )?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditJoinParagraph channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+
+    #[test]
+    fn detects_shared_vs_local_form_xobjects() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let shared_form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"q Q".to_vec(),
+        );
+        let shared_form_id = doc.add_object(shared_form);
+
+        let local_form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()],
+            },
+            b"q Q".to_vec(),
+        );
+        let local_form_id = doc.add_object(local_form);
+
+        let p1_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"/FmLocal Do\n/FmShared Do\n".to_vec(),
+        ));
+        let p2_content_id =
+            doc.add_object(Stream::new(dictionary! {}, b"/FmShared Do\n".to_vec()));
+
+        let p1_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "FmLocal" => local_form_id,
+                    "FmShared" => shared_form_id,
+                }
+            },
+            "Contents" => p1_content_id,
+        });
+        let p2_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "FmShared" => shared_form_id,
+                }
+            },
+            "Contents" => p2_content_id,
+        });
+
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![p1_id.into(), p2_id.into()],
+            "Count" => 2,
+        };
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let info_p0 = detect_page_shared_forms_in_doc(&doc, 0);
+        match &info_p0 {
+            PageSharedFormInfo::Specific {
+                shared_ordinal_paths,
+                expected_top_form_count,
+            } => {
+                assert_eq!(*expected_top_form_count, 2);
+                assert!(!shared_ordinal_paths.contains(&vec![0])); // /FmLocal
+                assert!(shared_ordinal_paths.contains(&vec![1])); // /FmShared
+            }
+            other => panic!("Expected Specific shared form info, got {other:?}"),
+        }
+        assert!(!is_form_ordinal_path_shared(&info_p0, &[0], 2));
+        assert!(is_form_ordinal_path_shared(&info_p0, &[1], 2));
+        assert!(is_form_ordinal_path_shared(&info_p0, &[1, 0], 2));
+        assert!(!is_form_ordinal_path_shared(&info_p0, &[], 2));
+        // Mismatched top-level form count falls back conservatively to shared
+        assert!(is_form_ordinal_path_shared(&info_p0, &[0], 3));
+
+        let info_p1 = detect_page_shared_forms_in_doc(&doc, 1);
+        assert!(is_form_ordinal_path_shared(&info_p1, &[0], 1));
+    }
+}
