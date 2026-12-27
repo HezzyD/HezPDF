@@ -891,11 +891,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
         if (
-          entry.cacheOp.kind === 'delete' ||
-          entry.cacheOp.kind === 'insert' ||
-          entry.cacheOp.kind === 'reorder' ||
-          entry.cacheOp.kind === 'rotate' ||
-          viewModeRef.current === 'blueprint'
+          entry.cacheOp.kind !== 'flat-edit' &&
+          (entry.cacheOp.kind === 'delete' ||
+            entry.cacheOp.kind === 'insert' ||
+            entry.cacheOp.kind === 'reorder' ||
+            entry.cacheOp.kind === 'rotate' ||
+            viewModeRef.current === 'blueprint')
         ) {
           clearBlueprintSheetMetaCache(tabId);
         }
@@ -1133,11 +1134,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       clearPageDataHubRevision(tabId, nextRev);
       invalidateDocSnapTargets(tabId);
       if (
-        entry.cacheOp.kind === 'delete' ||
-        entry.cacheOp.kind === 'insert' ||
-        entry.cacheOp.kind === 'reorder' ||
-        entry.cacheOp.kind === 'rotate' ||
-        viewModeRef.current === 'blueprint'
+        entry.cacheOp.kind !== 'flat-edit' &&
+        (entry.cacheOp.kind === 'delete' ||
+          entry.cacheOp.kind === 'insert' ||
+          entry.cacheOp.kind === 'reorder' ||
+          entry.cacheOp.kind === 'rotate' ||
+          viewModeRef.current === 'blueprint')
       ) {
         clearBlueprintSheetMetaCache(tabId);
       }
@@ -1488,11 +1490,12 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         setActiveTab('format');
       } else if (filteredIds.length > 1) {
         setActiveTab('align');
-      } else if (prevCount > 0 && lockedTool === null) {
+      } else if (prevCount > 0 && lockedTool === null && activeTool !== 'flat-edit') {
         dismissContextualTab();
       }
     },
     [
+      activeTool,
       dismissContextualTab,
       lockedTool,
       savedTextPopulatedAnnotIdRef,

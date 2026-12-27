@@ -35,6 +35,7 @@ export type MainRibbonItemId =
   | 'clipboard'
   | 'email-compress'
   | 'create-forms'
+  | 'flat-edit'
   | 'fix-form'
   // Additional "Available to Add" items
   | 'checkmark'
@@ -290,10 +291,19 @@ export const MAIN_RIBBON_ITEM_REGISTRY: Record<MainRibbonItemId, MainRibbonItemM
     id: 'create-forms',
     label: 'Create Forms',
     category: 'Forms',
-    defaultSize: 'large',
+    defaultSize: 'medium',
     supportedSizes: ['large', 'medium', 'icon'],
     visibility: 'always',
     description: 'Enter Form Mode to create, move, and configure interactive PDF form fields.',
+  },
+  'flat-edit': {
+    id: 'flat-edit',
+    label: 'Edit Flat PDF',
+    category: 'Tools',
+    defaultSize: 'medium',
+    supportedSizes: ['large', 'medium', 'icon'],
+    visibility: 'always',
+    description: 'Select, move, resize, delete, and edit native flat PDF text, images, and shapes.',
   },
   'fix-form': {
     id: 'fix-form',
@@ -432,7 +442,6 @@ export const DEFAULT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
   { type: 'item', id: 'cloud', size: 'medium' },
   { type: 'item', id: 'callout', size: 'medium' },
   { type: 'item', id: 'textbox', size: 'medium' },
-  { type: 'item', id: 'fix-scan', size: 'medium' },
   { type: 'item', id: 'distance', size: 'medium' },
   { type: 'divider' },
   { type: 'item', id: 'insert-pages', size: 'medium' },
@@ -442,7 +451,9 @@ export const DEFAULT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
   { type: 'item', id: 'clipboard', size: 'medium' },
   { type: 'item', id: 'email-compress', size: 'medium' },
   { type: 'divider' },
-  { type: 'item', id: 'create-forms', size: 'large' },
+  { type: 'item', id: 'fix-scan', size: 'medium' },
+  { type: 'item', id: 'create-forms', size: 'medium' },
+  { type: 'item', id: 'flat-edit', size: 'medium' },
   { type: 'divider' },
   { type: 'item', id: 'fix-form', size: 'large' },
 ];
@@ -465,7 +476,6 @@ export const BLUEPRINT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
   { type: 'item', id: 'cloud', size: 'medium' },
   { type: 'item', id: 'callout', size: 'medium' },
   { type: 'item', id: 'textbox', size: 'medium' },
-  { type: 'item', id: 'fix-scan', size: 'medium' },
   { type: 'divider' },
   { type: 'item', id: 'insert-pages', size: 'medium' },
   { type: 'item', id: 'delete-pages', size: 'medium' },
@@ -478,7 +488,9 @@ export const BLUEPRINT_MAIN_RIBBON_LAYOUT: readonly MainRibbonEntry[] = [
   { type: 'item', id: 'stamp', size: 'medium' },
   { type: 'item', id: 'quick-tag', size: 'medium' },
   { type: 'divider' },
-  { type: 'item', id: 'create-forms', size: 'large' },
+  { type: 'item', id: 'fix-scan', size: 'medium' },
+  { type: 'item', id: 'create-forms', size: 'medium' },
+  { type: 'item', id: 'flat-edit', size: 'medium' },
   { type: 'divider' },
   { type: 'item', id: 'fix-form', size: 'large' },
 ];

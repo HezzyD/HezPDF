@@ -594,6 +594,186 @@ export interface HezPdfDesktopBridge {
   showTabDetachGhostBitmap?: (width: number, height: number, rgba: Uint8Array) => Promise<void>;
   hideTabDetachGhost?: () => Promise<void>;
   openExternalUrl?: (url: string) => Promise<void>;
+  // Edit Flat PDF (PDFium FPDFPageObj_* Rust commands)
+  flatEditInspectPage?: (docKey: string, pageIndex: number) => Promise<FlatPageInspectionResult>;
+  flatEditTransformObjects?: (
+    docKey: string,
+    pageIndex: number,
+    ops: FlatObjectTransformOp[],
+    coalesceKey?: string | null
+  ) => Promise<FlatEditMutationResult>;
+  flatEditDeleteObjects?: (
+    docKey: string,
+    pageIndex: number,
+    objectPaths: number[][]
+  ) => Promise<FlatEditMutationResult>;
+  flatEditListSystemFonts?: () => Promise<SystemFontEntry[]>;
+  flatEditLoadFontFile?: (sourcePath: string) => Promise<SystemFontEntry>;
+  flatEditCheckGlyphs?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[],
+    newText: string
+  ) => Promise<FlatGlyphCheckResult>;
+  flatEditUpdateTextLine?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatUpdateTextLineRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditJoinParagraph?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatJoinParagraphRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
+  pickFontFileDialog?: () => Promise<string | null>;
+}
+
+export interface FlatBoundsNorm {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FlatTextLineObject {
+  id: string;
+  objectPaths: number[][];
+  text: string;
+  rawFontName: string;
+  fontName: string;
+  isEmbedded: boolean;
+  fontSizePt: number;
+  fillColorHex: string | null;
+  boundsNorm: FlatBoundsNorm;
+  rotationDeg: number;
+  inFormXObject: boolean;
+  isSharedForm: boolean;
+  isBold: boolean;
+  isItalic: boolean;
+  detectedAlign: 'left' | 'center' | 'right';
+}
+
+export interface FlatImageObject {
+  id: string;
+  objectPath: number[];
+  boundsNorm: FlatBoundsNorm;
+  matrix: [number, number, number, number, number, number];
+  pixelWidth: number;
+  pixelHeight: number;
+  inFormXObject: boolean;
+  isSharedForm: boolean;
+}
+
+export interface FlatPathObject {
+  id: string;
+  objectPath: number[];
+  boundsNorm: FlatBoundsNorm;
+  fillColorHex: string | null;
+  strokeColorHex: string | null;
+  strokeWidthPt: number;
+  inFormXObject: boolean;
+  isSharedForm: boolean;
+}
+
+export interface FlatPageClassification {
+  hasNativeText: boolean;
+  isLikelyScan: boolean;
+  fullPageImageObjectPath: number[] | null;
+}
+
+export interface FlatPageInspectionResult {
+  pageIndex: number;
+  widthPt: number;
+  heightPt: number;
+  textLines: FlatTextLineObject[];
+  images: FlatImageObject[];
+  paths: FlatPathObject[];
+  pathsTruncated: boolean;
+  totalPathCount: number;
+  pageClassification: FlatPageClassification;
+}
+
+export interface FlatObjectTransformOp {
+  objectPaths: number[][];
+  dxNorm?: number;
+  dyNorm?: number;
+  scaleX?: number;
+  scaleY?: number;
+  pivotXNorm?: number | null;
+  pivotYNorm?: number | null;
+  displayMatrix?: [number, number, number, number, number, number] | null;
+}
+
+export interface FlatEditMutationResult {
+  nextRevision: number;
+  undoSnapshotKey: string;
+}
+
+export interface SystemFontEntry {
+  id: string;
+  family: string;
+  postScriptName: string;
+  weight: number;
+  italic: boolean;
+  isMonospace: boolean;
+  isSerif: boolean;
+  source: 'system' | 'custom';
+  faceIndex: number;
+}
+
+export interface FlatFontMetrics {
+  ascent: number;
+  descent: number;
+  capHeight: number | null;
+  avgCharWidth: number | null;
+  weight: number;
+  italicAngle: number;
+  isMonospace: boolean;
+  isSerif: boolean;
+}
+
+export interface FlatGlyphCheckResult {
+  rawFontName: string;
+  fontName: string;
+  familyName: string;
+  isEmbedded: boolean;
+  canEditInPlace: boolean;
+  missingChars: string[];
+  exactLocalMatch: SystemFontEntry | null;
+  canSilentAutoMatch: boolean;
+  closestMatches: SystemFontEntry[];
+  fontMetrics: FlatFontMetrics;
+}
+
+export interface FlatUpdateTextLineRequest {
+  objectPaths: number[][];
+  newText: string;
+  align?: 'left' | 'center' | 'right';
+  fontId?: string | null;
+  replacementScope?: 'whole-block' | 'missing-chars' | 'selection';
+  selectionStart?: number | null;
+  selectionEnd?: number | null;
+  fontSizePt?: number | null;
+  fillColorHex?: string | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  letterSpacingPt?: number | null;
+  coalesceKey?: string | null;
+}
+
+export interface FlatJoinParagraphRequest {
+  lineObjectPaths: number[][][];
+  newText: string;
+  maxWidthPt?: number | null;
+  lineHeightPt?: number | null;
+  align?: 'left' | 'center' | 'right';
+  fontId?: string | null;
+  fontSizePt?: number | null;
+  fillColorHex?: string | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  letterSpacingPt?: number | null;
 }
 
 export type DesktopBridge = HezPdfDesktopBridge;
@@ -1083,6 +1263,163 @@ export async function prepareExitUpdateInstall(): Promise<DesktopPrepareExitUpda
   }
 }
 
+export async function flatEditInspectPage(
+  docKey: string,
+  pageIndex: number
+): Promise<FlatPageInspectionResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_inspect_page');
+  }
+  return invoke<FlatPageInspectionResult>('desktop_flat_edit_inspect_page', {
+    docKey,
+    pageIndex,
+  });
+}
+
+export async function flatEditTransformObjects(
+  docKey: string,
+  pageIndex: number,
+  ops: FlatObjectTransformOp[],
+  coalesceKey?: string | null
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_transform_objects');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_transform_objects', {
+    docKey,
+    pageIndex,
+    ops,
+    coalesceKey: coalesceKey ?? null,
+  });
+}
+
+export async function flatEditDeleteObjects(
+  docKey: string,
+  pageIndex: number,
+  objectPaths: number[][]
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_delete_objects');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_delete_objects', {
+    docKey,
+    pageIndex,
+    objectPaths,
+  });
+}
+
+export async function flatEditListSystemFonts(): Promise<SystemFontEntry[]> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_list_system_fonts');
+  }
+  return invoke<SystemFontEntry[]>('desktop_list_system_fonts');
+}
+
+export async function flatEditLoadFontFile(sourcePath: string): Promise<SystemFontEntry> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_load_font_file');
+  }
+  return invoke<SystemFontEntry>('desktop_flat_edit_load_font_file', { sourcePath });
+}
+
+export async function flatEditCheckGlyphs(
+  docKey: string,
+  pageIndex: number,
+  objectPath: number[],
+  newText: string
+): Promise<FlatGlyphCheckResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_check_glyphs');
+  }
+  return invoke<FlatGlyphCheckResult>('desktop_flat_edit_check_glyphs', {
+    docKey,
+    pageIndex,
+    objectPath,
+    newText,
+  });
+}
+
+export async function flatEditUpdateTextLine(
+  docKey: string,
+  pageIndex: number,
+  req: FlatUpdateTextLineRequest
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_update_text_line');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_update_text_line', {
+    docKey,
+    pageIndex,
+    req,
+  });
+}
+
+export async function flatEditJoinParagraph(
+  docKey: string,
+  pageIndex: number,
+  req: FlatJoinParagraphRequest
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_join_paragraph');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_join_paragraph', {
+    docKey,
+    pageIndex,
+    req,
+  });
+}
+
+export async function flatEditGetSubsetFontBytes(
+  fontId: string,
+  text: string
+): Promise<Uint8Array> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_get_subset_font_bytes');
+  }
+  const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+    'desktop_flat_edit_get_subset_font_bytes',
+    { fontId, text }
+  );
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return new Uint8Array(raw);
+  return new Uint8Array();
+}
+
+export async function pickFontFileDialog(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const selected = await invoke<string | string[] | null>('plugin:dialog|open', {
+      options: {
+        title: 'Load Font File',
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Font Files', extensions: ['ttf', 'otf', 'ttc'] }],
+      },
+    });
+    if (typeof selected === 'string' && selected.trim().length > 0) {
+      return selected;
+    }
+    if (Array.isArray(selected) && typeof selected[0] === 'string' && selected[0].trim().length > 0) {
+      return selected[0];
+    }
+    return null;
+  } catch (err) {
+    console.warn('[HezPDF] pickFontFileDialog failed:', err);
+    return null;
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1122,6 +1459,38 @@ export const desktopBridge: {
   setExitUpdatePhase?: (phase: DesktopExitUpdatePhase, version?: string) => Promise<void>;
   consumeExitUpdateWake?: () => Promise<DesktopExitUpdateWakeResult>;
   prepareExitUpdateInstall?: () => Promise<DesktopPrepareExitUpdateInstallResult>;
+  flatEditInspectPage?: (docKey: string, pageIndex: number) => Promise<FlatPageInspectionResult>;
+  flatEditTransformObjects?: (
+    docKey: string,
+    pageIndex: number,
+    ops: FlatObjectTransformOp[],
+    coalesceKey?: string | null
+  ) => Promise<FlatEditMutationResult>;
+  flatEditDeleteObjects?: (
+    docKey: string,
+    pageIndex: number,
+    objectPaths: number[][]
+  ) => Promise<FlatEditMutationResult>;
+  flatEditListSystemFonts?: () => Promise<SystemFontEntry[]>;
+  flatEditLoadFontFile?: (sourcePath: string) => Promise<SystemFontEntry>;
+  flatEditCheckGlyphs?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[],
+    newText: string
+  ) => Promise<FlatGlyphCheckResult>;
+  flatEditUpdateTextLine?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatUpdateTextLineRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditJoinParagraph?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatJoinParagraphRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
+  pickFontFileDialog?: () => Promise<string | null>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1144,6 +1513,16 @@ export const desktopBridge: {
   setExitUpdatePhase,
   consumeExitUpdateWake,
   prepareExitUpdateInstall,
+  flatEditInspectPage,
+  flatEditTransformObjects,
+  flatEditDeleteObjects,
+  flatEditListSystemFonts,
+  flatEditLoadFontFile,
+  flatEditCheckGlyphs,
+  flatEditUpdateTextLine,
+  flatEditJoinParagraph,
+  flatEditGetSubsetFontBytes,
+  pickFontFileDialog,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1212,6 +1591,36 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.prepareExitUpdateInstall !== 'function') {
       bridge.prepareExitUpdateInstall = prepareExitUpdateInstall;
+    }
+    if (typeof bridge.flatEditInspectPage !== 'function') {
+      bridge.flatEditInspectPage = flatEditInspectPage;
+    }
+    if (typeof bridge.flatEditTransformObjects !== 'function') {
+      bridge.flatEditTransformObjects = flatEditTransformObjects;
+    }
+    if (typeof bridge.flatEditDeleteObjects !== 'function') {
+      bridge.flatEditDeleteObjects = flatEditDeleteObjects;
+    }
+    if (typeof bridge.flatEditListSystemFonts !== 'function') {
+      bridge.flatEditListSystemFonts = flatEditListSystemFonts;
+    }
+    if (typeof bridge.flatEditLoadFontFile !== 'function') {
+      bridge.flatEditLoadFontFile = flatEditLoadFontFile;
+    }
+    if (typeof bridge.flatEditCheckGlyphs !== 'function') {
+      bridge.flatEditCheckGlyphs = flatEditCheckGlyphs;
+    }
+    if (typeof bridge.flatEditUpdateTextLine !== 'function') {
+      bridge.flatEditUpdateTextLine = flatEditUpdateTextLine;
+    }
+    if (typeof bridge.flatEditJoinParagraph !== 'function') {
+      bridge.flatEditJoinParagraph = flatEditJoinParagraph;
+    }
+    if (typeof bridge.flatEditGetSubsetFontBytes !== 'function') {
+      bridge.flatEditGetSubsetFontBytes = flatEditGetSubsetFontBytes;
+    }
+    if (typeof bridge.pickFontFileDialog !== 'function') {
+      bridge.pickFontFileDialog = pickFontFileDialog;
     }
     return bridge;
   }

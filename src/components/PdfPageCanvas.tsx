@@ -319,6 +319,25 @@ import {
   isSvgHoverGlowAnnotation,
 } from '../utils/hoverGlow';
 import { StampSymbolSvg } from './StampSymbolSvg';
+import {
+  FlatEditableItem,
+  FlatMissingGlyphsContext,
+  FlatPdfEditModalPayload,
+  FlatPdfEditOverlay,
+} from './FlatPdfEditOverlay';
+import type {
+  FlatEditMutationResult,
+  FlatPageInspectionResult,
+  FlatTextLineObject,
+} from '../utils/desktopBridge';
+import type { FlatEditFilters, FlatEditScope } from '../types/pdf';
+
+const DEFAULT_FLAT_EDIT_FILTERS: FlatEditFilters = {
+  text: true,
+  images: true,
+  shapes: true,
+};
+const EMPTY_FLAT_EDIT_IDS: string[] = [];
 
 interface ZoomTileCacheEntry {
   key: string;
@@ -586,6 +605,31 @@ export interface PdfPageCanvasProps {
   onOpenPrintMarginSettings?: () => void;
   onNavigatePdfLink?: (link: DesktopPageLink) => void;
   onLinkContextMenu?: (e: React.MouseEvent, link: DesktopPageLink) => void;
+  // Edit Flat PDF overlay props
+  flatEditScope?: FlatEditScope;
+  flatEditFilters?: FlatEditFilters;
+  flatEditSelectedItemIds?: string[];
+  flatEditHasBlockingModal?: boolean;
+  onSelectFlatEditItems?: (
+    pageNumber: number,
+    itemIds: string[],
+    selectedObjects: FlatEditableItem[]
+  ) => void;
+  onCommitFlatEditMutation?: (
+    pageNumber: number,
+    result: FlatEditMutationResult,
+    label?: string
+  ) => Promise<void>;
+  onFlatEditInspectionLoaded?: (pageNumber: number, result: FlatPageInspectionResult) => void;
+  onShowFlatEditModal?: (modal: FlatPdfEditModalPayload) => void;
+  onFlatEditMissingGlyphsError?: (
+    line: FlatTextLineObject,
+    newText: string,
+    errorMessage: string,
+    context?: FlatMissingGlyphsContext
+  ) => void;
+  onExitFlatEditToHand?: () => void;
+  onFlatEditInlineEditingChange?: (editing: boolean) => void;
 }
 
 interface TextSpanItem {
@@ -6318,6 +6362,17 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onOpenPrintMarginSettings,
   onNavigatePdfLink,
   onLinkContextMenu,
+  flatEditScope = 'flat-only',
+  flatEditFilters = DEFAULT_FLAT_EDIT_FILTERS,
+  flatEditSelectedItemIds = EMPTY_FLAT_EDIT_IDS,
+  flatEditHasBlockingModal = false,
+  onSelectFlatEditItems,
+  onCommitFlatEditMutation,
+  onFlatEditInspectionLoaded,
+  onShowFlatEditModal,
+  onFlatEditMissingGlyphsError,
+  onExitFlatEditToHand,
+  onFlatEditInlineEditingChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -7227,7 +7282,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const isArmedStampPlacement = activeTool === 'stamp' || activeTool === 'signature';
   const isArmedCursorPaste = Boolean(pendingCursorPaste);
   const isCreationOrPlacementTool =
-    activeTool !== 'hand' && activeTool !== 'annot-select' && activeTool !== 'text-select';
+    activeTool !== 'hand' &&
+    activeTool !== 'annot-select' &&
+    activeTool !== 'text-select' &&
+    activeTool !== 'flat-edit';
 
   const [hoveredFormFieldId, setHoveredFormFieldId] = useState<string | null>(null);
   const [focusedFormFieldId, setFocusedFormFieldId] = useState<string | null>(null);
@@ -7341,6 +7399,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         // while bypassing shapes/highlights/lines/stamps so text can be placed over them cleanly.
         return annot.type !== 'typewriter' && annot.type !== 'textbox';
       }
+      if (activeTool === 'flat-edit') {
+        // In 'flat-only' scope, short-circuit React annotations so FlatPdfEditOverlay owns all pointer events cleanly.
+        // In 'everything' scope, annotations remain interactive alongside flat objects (App.tsx enforces single-layer selection).
+        return flatEditScope !== 'everything';
+      }
       if (isCreationOrPlacementTool) return true;
       return false;
     },
@@ -7355,6 +7418,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       isArmedCursorPaste,
       isArmedSavedText,
       activeTool,
+      flatEditScope,
       isCreationOrPlacementTool,
     ]
   );
@@ -16852,6 +16916,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
+    if (activeTool === 'flat-edit') {
+      // FlatPdfEditOverlay owns pointer interactions for flat PDF objects and marquee selection.
+      return;
+    }
+
     if (isDocumentReadOnly) {
       return;
     }
@@ -18005,6 +18074,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       ? isHandTextModeActive
         ? 'cursor-text'
         : ''
+      : activeTool === 'flat-edit'
+      ? 'cursor-default'
       : 'cursor-crosshair';
 
   const textLayerClassNames = [
@@ -25148,14 +25219,45 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           pageTabOrderMode={pageTabOrderMode}
           tabOrderToolActive={tabOrderToolActive}
           showTabNumbers={showTabNumbers}
-          widthPx={widthPx}
-          heightPx={heightPx}
           lastAssignedTabNumber={lastAssignedTabNumber}
           onChangeLastAssignedTabNumber={(val) => onChangeLastAssignedTabNumber?.(val)}
           onEnsureManualModeAndApply={onEnsureManualModeAndApplyTabOrder}
           onBeginTabOrderEdit={onBeginAnnotationEdit}
+          widthPx={widthPx}
+          heightPx={heightPx}
         />
       )}
+      {activeTool === 'flat-edit' &&
+        !isDocumentReadOnly &&
+        !isFormMode &&
+        docKey &&
+        onSelectFlatEditItems &&
+        onCommitFlatEditMutation &&
+        onShowFlatEditModal &&
+        onExitFlatEditToHand && (
+          <FlatPdfEditOverlay
+            docKey={docKey}
+            docRevision={docRevision}
+            pageNumber={pageNumber}
+            widthPx={widthPx}
+            heightPx={heightPx}
+            scale={scale}
+            activeTool={activeTool}
+            isReadOnly={isDocumentReadOnly}
+            isFormMode={isFormMode}
+            scope={flatEditScope}
+            filters={flatEditFilters}
+            selectedItemIds={flatEditSelectedItemIds}
+            hasBlockingModal={flatEditHasBlockingModal}
+            onSelectItems={onSelectFlatEditItems}
+            onCommitMutation={onCommitFlatEditMutation}
+            onInspectionLoaded={onFlatEditInspectionLoaded}
+            onShowModal={onShowFlatEditModal}
+            onMissingGlyphsError={onFlatEditMissingGlyphsError}
+            onExitToHand={onExitFlatEditToHand}
+            onInlineEditingChange={onFlatEditInlineEditingChange}
+          />
+        )}
       {showNearTextAltHint &&
         nearTextHintVisible &&
         nearTextHintPos &&
