@@ -1501,4 +1501,40 @@ html.dark [data-scan-pill-link="true"]:active {
   color: #BFDBFE;
 }
 
+/* Inter-page & edge Page Size Pills + pointer arrows (Dark Mode contrast against #000000 viewport) */
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"]:not([aria-expanded="true"]).bg-white {
+  background-color: #242424;
+  border-color: #444444;
+  color: #E3E3E3;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+}
+
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"]:not([aria-expanded="true"]) span[data-page-size-pill-arrow="true"].bg-white {
+  background-color: #242424;
+  border-color: #444444;
+}
+
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"]:not([aria-expanded="true"]).bg-white:hover {
+  background-color: #2C2C2C;
+  border-color: #555555;
+  color: #FFFFFF;
+}
+
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"].group:not([aria-expanded="true"]):hover span[data-page-size-pill-arrow="true"].group-hover\:bg-slate-50 {
+  background-color: #2C2C2C;
+  border-color: #555555;
+}
+
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"][aria-expanded="true"].bg-blue-50 {
+  background-color: #17253D;
+  border-color: #60A5FA;
+  color: #DBEAFE;
+  filter: drop-shadow(0 1px 2px rgba(37, 99, 235, 0.35));
+}
+
+html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"][aria-expanded="true"] span[data-page-size-pill-arrow="true"].bg-blue-50 {
+  background-color: #17253D;
+  border-color: #60A5FA;
+}
+
 

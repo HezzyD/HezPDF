@@ -21406,8 +21406,8 @@ export default function App() {
                         ? pageDimensionToInches(pageDimensions[1])
                         : null;
                     const lastPageSizeIn =
-                      pageSizePillPrefs.showFirstAndLast && numPages >= 1
-                        ? pageDimensionToInches(pageDimensions[numPages])
+                      numPages >= 1
+                        ? pageDimensionToInches(pageDimensions[numPages] || pageDimensions[1])
                         : null;
                     const activeDomSel =
                       typeof window !== 'undefined' ? window.getSelection() : null;
