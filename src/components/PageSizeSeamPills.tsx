@@ -94,6 +94,7 @@ const PageSizePointerPill: React.FC<PageSizePointerPillProps> = ({
     >
       <span
         aria-hidden="true"
+        data-page-size-pill-arrow="true"
         className={`${POINTER_BASE_CLASS} ${pointerDirectionClass} ${
           isActive ? POINTER_ACTIVE_CLASS : POINTER_IDLE_CLASS
         }`}
@@ -121,7 +122,7 @@ export const PageSizeSeamRow: React.FC<PageSizeSeamRowProps> = React.memo(
         ? 'h-[24px] -my-6 items-stretch'
         : variant === 'top'
         ? 'h-0 -mb-6 items-end'
-        : 'h-0 -mt-6 items-start';
+        : 'h-[24px] -mt-6 items-start';
 
     const horizontalBleedClass = compactHorizontalPadding ? '-mx-2' : '-mx-12';
 
@@ -403,7 +404,7 @@ export const PageSizePillPopover: React.FC<PageSizePillPopoverProps> = ({
                 }
                 className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
               />
-              <span className="text-slate-700">Always show on first &amp; last page</span>
+              <span className="text-slate-700">Also show above first page</span>
             </label>
           </div>
 
