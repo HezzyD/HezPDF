@@ -2629,7 +2629,7 @@ class PageRenderCacheManager {
       return;
     }
 
-    if (op.kind === 'rotate' || op.kind === 'deskew') {
+    if (op.kind === 'rotate' || op.kind === 'deskew' || op.kind === 'flat-edit') {
       const affectedSet = new Set(
         op.pages.filter((p) => Number.isInteger(p) && p >= 1)
       );

@@ -140,7 +140,16 @@ export type ToolId =
   | 'form-button'
   | 'form-signature'
   | 'signature'
-  | 'stamp';
+  | 'stamp'
+  | 'flat-edit';
+
+export type FlatEditScope = 'flat-only' | 'everything';
+
+export interface FlatEditFilters {
+  text: boolean;
+  images: boolean;
+  shapes: boolean;
+}
 
 export type ToolType = ToolId;
 
@@ -1000,7 +1009,8 @@ export type StructuralCacheOp =
   | { kind: 'insert'; insertAtPage: number; insertedCount: number }
   | { kind: 'reorder'; newOrderFromOld: number[] }
   | { kind: 'rotate'; pages: number[] }
-  | { kind: 'deskew'; pages: number[] };
+  | { kind: 'deskew'; pages: number[] }
+  | { kind: 'flat-edit'; pages: number[] };
 
 export interface SavedWindowBounds {
   x: number;

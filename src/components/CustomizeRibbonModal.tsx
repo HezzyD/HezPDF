@@ -10,6 +10,7 @@ import {
   Clipboard,
   Cloud,
   FileOutput,
+  FilePenLine,
   FilePlus2,
   FormInput,
   GripHorizontal,
@@ -181,6 +182,8 @@ function renderItemIcon(id: MainRibbonItemId, className = 'w-3.5 h-3.5'): React.
       return <Mail className={className} />;
     case 'create-forms':
       return <FormInput className={className} />;
+    case 'flat-edit':
+      return <FilePenLine className={className} />;
     case 'fix-form':
       return <Wand2 className={className} />;
     case 'checkmark':
@@ -251,6 +254,8 @@ function getPreviewShortLabel(
       return variant === 'sub' ? 'Email' : 'Email PDF';
     case 'create-forms':
       return variant === 'sub' ? 'Forms' : 'Create Forms';
+    case 'flat-edit':
+      return variant === 'sub' ? 'Edit PDF' : 'Edit Flat PDF';
     case 'fix-form':
       return 'Fix Form';
     case 'checkmark':

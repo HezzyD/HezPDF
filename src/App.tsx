@@ -79,6 +79,8 @@ import {
   ToolActivePresetMap,
   ToolCapLinkSettingsMap,
   ToolId,
+  FlatEditFilters,
+  FlatEditScope,
   ToolLineCapListMap,
   ToolPresetsMap,
   ToolSnapSettings,
@@ -393,13 +395,31 @@ import {
   type DesktopOpenedFile,
   type DesktopPageLink,
   type DesktopRenderEngineStatus,
+  type FlatEditMutationResult,
+  type FlatPageInspectionResult,
+  type FlatTextLineObject,
+  type FlatUpdateTextLineRequest,
   type NativeDialogOverlayState,
+  type SystemFontEntry,
   dirnameFromPath,
   getDesktopBridge,
   openExternalUrl,
   prefetchDesktopPrinters,
   startCurrentWindowDragging,
 } from './utils/desktopBridge';
+import {
+  type FlatEditableItem,
+  type FlatMissingGlyphsContext,
+  type FlatPdfEditModalPayload,
+  FlatPdfEditNoticeModal,
+  clearFlatPageInspectionCache,
+} from './components/FlatPdfEditOverlay';
+import {
+  JoinParagraphModal,
+  MissingGlyphFontModal,
+  type MissingGlyphFontModalRequest,
+} from './components/FlatPdfFontModals';
+import { buildAnnotationFromFlatTextLines } from './utils/flatEditConversion';
 import {
   formatUriHoverLabel,
   getUriSchemeLabel,
@@ -1101,6 +1121,45 @@ export default function App() {
   const lockedToolRef = useRef<ToolId | null>(lockedTool);
   lockedToolRef.current = lockedTool;
   const [lastCreationTool, setLastCreationTool] = useState<ToolId | null>(null);
+  // Edit Flat PDF state hooks (ready for Prompt 4B Tool Format binding)
+  const [flatEditScope, setFlatEditScope] = useState<FlatEditScope>('flat-only');
+  const [flatEditFilters, setFlatEditFilters] = useState<FlatEditFilters>({
+    text: true,
+    images: true,
+    shapes: true,
+  });
+  const [flatEditSelection, setFlatEditSelection] = useState<{
+    pageNumber: number;
+    itemIds: string[];
+    objects: FlatEditableItem[];
+  } | null>(null);
+  const [flatEditModal, setFlatEditModal] = useState<FlatPdfEditModalPayload | null>(null);
+  const [flatEditInlineEditing, setFlatEditInlineEditing] = useState<boolean>(false);
+  const [flatEditSystemFonts, setFlatEditSystemFonts] = useState<SystemFontEntry[]>([]);
+  const flatEditSystemFontsRef = useRef<SystemFontEntry[]>(flatEditSystemFonts);
+  flatEditSystemFontsRef.current = flatEditSystemFonts;
+  const flatEditFontsLoadedRef = useRef<boolean>(false);
+  const flatEditFontsInFlightRef = useRef<Promise<SystemFontEntry[]> | null>(null);
+  const [flatEditMissingGlyphRequest, setFlatEditMissingGlyphRequest] =
+    useState<MissingGlyphFontModalRequest | null>(null);
+  const [flatEditJoinParagraphOpen, setFlatEditJoinParagraphOpen] = useState<boolean>(false);
+  const [flatEditPageMetaByKey, setFlatEditPageMetaByKey] = useState<
+    Record<
+      string,
+      {
+        pageNumber: number;
+        isLikelyScan: boolean;
+        pathsTruncated: boolean;
+        shownCount: number;
+        totalPathCount: number;
+        widthPt: number;
+        heightPt: number;
+      }
+    >
+  >({});
+  const flatEditNoticeShownByTabRef = useRef<
+    Map<string, { scanned: boolean; pathsTruncated: boolean }>
+  >(new Map());
   const TYPEWRITER_IDLE_RESET_MS = 5 * 60 * 1000;
   const buildTypewriterStylePatchForPreset = (
     presetId: string,
@@ -4618,12 +4677,15 @@ export default function App() {
       setPendingCursorPaste(null);
       setPendingTypewriterText(null);
       setSelectedSavedChunk(null);
+      setFlatEditSelection(null);
       if (resolvedIsReadOnly) {
         setLockedTool(null);
         setActiveTool((prev) =>
           prev === 'hand' || prev === 'text-select' || prev === 'annot-select' ? prev : 'hand'
         );
-      } else if (resolvedViewMode !== 'form') {
+      } else if (resolvedViewMode === 'form') {
+        setActiveTool((prev) => (prev === 'flat-edit' ? 'hand' : prev));
+      } else {
         setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
         setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
         setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
@@ -5544,8 +5606,11 @@ export default function App() {
         if (prevMode !== 'form') {
           setLockedTool((prev) => (prev && !isFormFieldType(prev) ? null : prev));
           setActiveTool((prev) =>
-            isCreationToolId(prev) && !isFormFieldType(prev) ? 'hand' : prev
+            prev === 'flat-edit' || (isCreationToolId(prev) && !isFormFieldType(prev))
+              ? 'hand'
+              : prev
           );
+          setFlatEditSelection(null);
         }
         if (formModeOtherMarkupsModeRef.current === 'locked') {
           setSelectedAnnotationIds((prev) =>
@@ -14246,6 +14311,10 @@ export default function App() {
       ) {
         return;
       }
+      if (tool === 'flat-edit' && viewModeRef.current === 'form') {
+        setActiveTool('hand');
+        return;
+      }
       if (tool !== 'typewriter') {
         resetTypewriterToLockedPreset();
       } else if (activeTool !== 'typewriter') {
@@ -14441,7 +14510,10 @@ export default function App() {
       if (!keepMenuOpen) {
         setSavedTextWidget((prev) => (prev.open ? { ...prev, open: false } : prev));
       }
-      if (!keepTab) {
+      if (tool === 'flat-edit') {
+        setFlatEditSelection(null);
+        setActiveTab('format');
+      } else if (!keepTab) {
         dismissContextualTab();
       }
     },
@@ -14458,11 +14530,618 @@ export default function App() {
       savedTextWidget.isDetached,
       savedTextPins.detached,
       savedTextPins.docked,
+      setActiveTab,
       setAnnotations,
       setSelectedAnnotationIds,
       toolStyles,
     ]
   );
+
+  // Guard 'flat-edit' whenever Read-Only or Form Mode activates
+  useEffect(() => {
+    if ((activeIsReadOnly || viewMode === 'form') && activeTool === 'flat-edit') {
+      setActiveTool('hand');
+      setFlatEditSelection(null);
+      setFlatEditInlineEditing(false);
+    }
+  }, [activeIsReadOnly, viewMode, activeTool]);
+
+  // Clear flat-edit selection whenever leaving flat-edit tool
+  useEffect(() => {
+    if (activeTool !== 'flat-edit') {
+      setFlatEditSelection(null);
+      setFlatEditInlineEditing(false);
+    }
+  }, [activeTool]);
+
+  // Single-layer mutual exclusion: selecting any React annotation clears flat PDF selection.
+  // Simultaneous mixed-layer selection across React annotations and Rust PDFium flat objects
+  // is intentionally disabled to prevent cross-engine drag and undo conflicts.
+  useEffect(() => {
+    if (selectedAnnotationIds.length > 0 && flatEditSelection !== null) {
+      setFlatEditSelection(null);
+    }
+  }, [selectedAnnotationIds.length, flatEditSelection]);
+
+  const handleSelectFlatEditItems = useCallback(
+    (pageNumber: number, itemIds: string[], selectedObjects: FlatEditableItem[]) => {
+      // Simultaneous mixed-layer selection across React annotations and Rust PDFium flat objects
+      // is intentionally disabled to prevent cross-engine drag and undo conflicts.
+      if (itemIds.length > 0 && selectedAnnotationIdsRef.current.length > 0) {
+        setSelectedAnnotationIds([]);
+      }
+      setFlatEditSelection(
+        itemIds.length > 0 ? { pageNumber, itemIds, objects: selectedObjects } : null
+      );
+    },
+    [selectedAnnotationIdsRef, setSelectedAnnotationIds]
+  );
+
+  const commitFlatEditMutation = useCallback(
+    async (
+      pageNumber: number,
+      result: FlatEditMutationResult,
+      label = 'Edit Flat PDF'
+    ): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey) return;
+
+      const snapshotKey = result.undoSnapshotKey;
+      const topUndo = undoStackRef.current[undoStackRef.current.length - 1];
+      const alreadyCoalescedTop =
+        Boolean(snapshotKey) &&
+        topUndo !== undefined &&
+        !Array.isArray(topUndo) &&
+        topUndo.kind === 'structural' &&
+        topUndo.blobKey === snapshotKey;
+
+      if (snapshotKey && !alreadyCoalescedTop) {
+        await pushStructuralUndoPoint({
+          tabId: docKey,
+          label,
+          rustSnapshotKey: snapshotKey,
+          cacheOp: { kind: 'flat-edit', pages: [pageNumber] },
+          preAnnotations: annotationsRef.current,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: pageNumber,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
+
+      releaseLazyPdfJsDocForTab(docKey, { destroyInCache: true });
+      await pageRenderCache.applyStructuralCacheTransform(
+        docKey,
+        { kind: 'flat-edit', pages: [pageNumber] },
+        'forward'
+      );
+      pageRenderCache.markPdfiumDocRegisteredExternally(docKey, result.nextRevision);
+      markTabRustDocAhead(docKey);
+      clearPageDataHubRevision(docKey, result.nextRevision);
+      invalidateDocSnapTargets(docKey);
+      clearFlatPageInspectionCache(docKey, pageNumber);
+      setPdfDoc(null);
+      setPdfDocRevision(result.nextRevision);
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) =>
+          t.id === docKey
+            ? {
+                ...t,
+                pdfDoc: null,
+                pdfDocRevision: result.nextRevision,
+              }
+            : t
+        )
+      );
+    },
+    [
+      activeDocTabIdRef,
+      activePageQueueIdRef,
+      annotationsRef,
+      detectedLinesByPageRef,
+      importedPageGroupsRef,
+      markTabRustDocAhead,
+      ocrBlocksRef,
+      ocrPageMetaRef,
+      pageDimensionsRef,
+      pageQueuesRef,
+      pushStructuralUndoPoint,
+      undoStackRef,
+    ]
+  );
+
+  const handleFlatEditInspectionLoaded = useCallback(
+    (pageNumber: number, result: FlatPageInspectionResult) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return;
+
+      const metaKey = `${tabId}::${pageNumber}`;
+      setFlatEditPageMetaByKey((prev) => {
+        const existing = prev[metaKey];
+        if (
+          existing &&
+          existing.isLikelyScan === result.pageClassification.isLikelyScan &&
+          existing.pathsTruncated === result.pathsTruncated &&
+          existing.shownCount === result.paths.length &&
+          existing.totalPathCount === result.totalPathCount &&
+          existing.widthPt === result.widthPt &&
+          existing.heightPt === result.heightPt
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [metaKey]: {
+            pageNumber,
+            isLikelyScan: result.pageClassification.isLikelyScan,
+            pathsTruncated: result.pathsTruncated,
+            shownCount: result.paths.length,
+            totalPathCount: result.totalPathCount,
+            widthPt: result.widthPt,
+            heightPt: result.heightPt,
+          },
+        };
+      });
+
+      // Keep selected flat objects freshly synced with re-inspected geometry/styles after edits
+      setFlatEditSelection((prev) => {
+        if (!prev || prev.pageNumber !== pageNumber || prev.objects.length === 0) {
+          return prev;
+        }
+        const allItems: FlatEditableItem[] = [
+          ...result.textLines.map((line) => ({
+            kind: 'text' as const,
+            id: line.id,
+            boundsNorm: line.boundsNorm,
+            objectPaths: line.objectPaths,
+            isSharedForm: line.isSharedForm,
+            inFormXObject: line.inFormXObject,
+            line,
+          })),
+          ...result.images.map((image) => ({
+            kind: 'image' as const,
+            id: image.id,
+            boundsNorm: image.boundsNorm,
+            objectPaths: [image.objectPath],
+            isSharedForm: image.isSharedForm,
+            inFormXObject: image.inFormXObject,
+            image,
+          })),
+          ...result.paths.map((path) => ({
+            kind: 'shape' as const,
+            id: path.id,
+            boundsNorm: path.boundsNorm,
+            objectPaths: [path.objectPath],
+            isSharedForm: path.isSharedForm,
+            inFormXObject: path.inFormXObject,
+            path,
+          })),
+        ];
+        const byId = new Map<string, FlatEditableItem>();
+        for (const item of allItems) byId.set(item.id, item);
+
+        const refreshed: FlatEditableItem[] = [];
+        const usedIds = new Set<string>();
+        for (const oldObj of prev.objects) {
+          let match = byId.get(oldObj.id);
+          if (!match && oldObj.kind === 'text') {
+            // Re-match rewritten text line by closest overlapping bounds of same kind
+            let best: FlatEditableItem | null = null;
+            let bestDist = 0.04;
+            for (const cand of allItems) {
+              if (cand.kind !== 'text' || usedIds.has(cand.id)) continue;
+              const dx = Math.abs(cand.boundsNorm.x - oldObj.boundsNorm.x);
+              const dy = Math.abs(cand.boundsNorm.y - oldObj.boundsNorm.y);
+              const dist = Math.hypot(dx, dy);
+              if (dist < bestDist) {
+                bestDist = dist;
+                best = cand;
+              }
+            }
+            if (best) match = best;
+          }
+          if (match && !usedIds.has(match.id)) {
+            usedIds.add(match.id);
+            refreshed.push(match);
+          }
+        }
+        if (refreshed.length === 0) return null;
+        return {
+          pageNumber,
+          itemIds: refreshed.map((o) => o.id),
+          objects: refreshed,
+        };
+      });
+
+      if (pageNumber !== currentPageRef.current) return;
+
+      let shown = flatEditNoticeShownByTabRef.current.get(tabId);
+      if (!shown) {
+        shown = { scanned: false, pathsTruncated: false };
+        flatEditNoticeShownByTabRef.current.set(tabId, shown);
+      }
+
+      if (result.pageClassification.isLikelyScan && !shown.scanned) {
+        shown.scanned = true;
+        setFlatEditModal((prev) => prev ?? { kind: 'scanned-page', pageNumber });
+      } else if (result.pathsTruncated && !shown.pathsTruncated) {
+        shown.pathsTruncated = true;
+        setFlatEditModal(
+          (prev) =>
+            prev ?? {
+              kind: 'paths-truncated',
+              pageNumber,
+              shownCount: result.paths.length,
+              totalPathCount: result.totalPathCount,
+            }
+        );
+      }
+    },
+    [activeDocTabIdRef, currentPageRef]
+  );
+
+  const ensureFlatEditSystemFonts = useCallback(
+    async (forceRefresh = false): Promise<SystemFontEntry[]> => {
+      if (!forceRefresh && flatEditFontsLoadedRef.current && flatEditSystemFontsRef.current.length > 0) {
+        return flatEditSystemFontsRef.current;
+      }
+      if (!forceRefresh && flatEditFontsInFlightRef.current) {
+        return flatEditFontsInFlightRef.current;
+      }
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditListSystemFonts) {
+        return flatEditSystemFontsRef.current;
+      }
+      const pending = desktop
+        .flatEditListSystemFonts()
+        .then((list) => {
+          const valid = Array.isArray(list) ? list : [];
+          flatEditFontsLoadedRef.current = true;
+          flatEditSystemFontsRef.current = valid;
+          setFlatEditSystemFonts(valid);
+          return valid;
+        })
+        .catch((err) => {
+          console.warn('[HezPDF] flatEditListSystemFonts failed:', err);
+          return flatEditSystemFontsRef.current;
+        })
+        .finally(() => {
+          if (flatEditFontsInFlightRef.current === pending) {
+            flatEditFontsInFlightRef.current = null;
+          }
+        });
+      flatEditFontsInFlightRef.current = pending;
+      return pending;
+    },
+    []
+  );
+
+  const handleLoadFlatEditFontFile = useCallback(async (): Promise<SystemFontEntry | null> => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.pickFontFileDialog || !desktop?.flatEditLoadFontFile) return null;
+    const pickedPath = await desktop.pickFontFileDialog();
+    if (!pickedPath) return null;
+    const loaded = await desktop.flatEditLoadFontFile(pickedPath);
+    await ensureFlatEditSystemFonts(true);
+    return loaded;
+  }, [ensureFlatEditSystemFonts]);
+
+  const handleFlatEditMissingGlyphsError = useCallback(
+    (
+      line: FlatTextLineObject,
+      newText: string,
+      errorMessage: string,
+      context?: FlatMissingGlyphsContext
+    ) => {
+      const pageNumber = context?.pageNumber ?? currentPageRef.current;
+      setFlatEditMissingGlyphRequest({
+        pageNumber,
+        line,
+        newText,
+        errorMessage,
+        selectionRange: context?.selectionRange ?? null,
+        isParagraph: context?.isParagraph ?? newText.includes('\n'),
+        paragraphRequest: context?.paragraphRequest ?? null,
+        mode: 'missing-glyphs',
+      });
+    },
+    [currentPageRef]
+  );
+
+  const handleApplyFlatTextStyle = useCallback(
+    async (patch: {
+      fontId?: string | null;
+      fontSizePt?: number | null;
+      bold?: boolean | null;
+      italic?: boolean | null;
+      fillColorHex?: string | null;
+      letterSpacingPt?: number | null;
+      align?: 'left' | 'center' | 'right';
+    }): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey || !flatEditSelection) return;
+      const textItems = flatEditSelection.objects.filter(
+        (o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text'
+      );
+      if (textItems.length === 0) return;
+
+      const shared = textItems.find((o) => o.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+        return;
+      }
+
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditUpdateTextLine) return;
+
+      const pageNumber = flatEditSelection.pageNumber;
+      const coalesceKey =
+        textItems.length > 1
+          ? `flat-style-${pageNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          : null;
+
+      let lastResult: FlatEditMutationResult | null = null;
+      for (const item of textItems) {
+        const line = item.line;
+        const req: FlatUpdateTextLineRequest = {
+          objectPaths: line.objectPaths,
+          newText: line.text,
+          align: patch.align ?? line.detectedAlign,
+          fontId: patch.fontId ?? null,
+          replacementScope: patch.fontId ? 'whole-block' : undefined,
+          fontSizePt: patch.fontSizePt ?? null,
+          fillColorHex: patch.fillColorHex ?? null,
+          bold: patch.bold ?? null,
+          italic: patch.italic ?? null,
+          letterSpacingPt: patch.letterSpacingPt ?? null,
+          coalesceKey,
+        };
+        try {
+          lastResult = await desktop.flatEditUpdateTextLine(docKey, pageNumber - 1, req);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? '');
+          if (msg.includes('SHARED_FORM_XOBJECT')) {
+            setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+            break;
+          }
+          if (msg.includes('MISSING_FONT_VARIANT')) {
+            const desiredBold = patch.bold !== undefined && patch.bold !== null ? patch.bold : line.isBold;
+            const desiredItalic =
+              patch.italic !== undefined && patch.italic !== null ? patch.italic : line.isItalic;
+            const requestedVariant =
+              desiredBold && desiredItalic
+                ? 'Bold Italic'
+                : desiredBold
+                ? 'Bold'
+                : desiredItalic
+                ? 'Italic'
+                : 'Regular';
+            setFlatEditModal({
+              kind: 'missing-font-variant',
+              fontName: line.fontName || line.rawFontName || 'PDF Font',
+              requestedVariant,
+              line,
+              pageNumber,
+              desiredBold,
+              desiredItalic,
+            });
+            break;
+          }
+          if (msg.includes('MISSING_GLYPHS')) {
+            setFlatEditMissingGlyphRequest({
+              pageNumber,
+              line,
+              newText: line.text,
+              errorMessage: msg,
+              pendingStylePatch: patch,
+              mode: 'missing-glyphs',
+            });
+            break;
+          }
+          console.error('[HezPDF] flatEditUpdateTextLine (style) failed:', err);
+          break;
+        }
+      }
+
+      if (lastResult) {
+        await commitFlatEditMutation(pageNumber, lastResult, 'Format flat PDF text');
+      }
+    },
+    [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]
+  );
+
+  const handleDeleteSelectedFlatObjects = useCallback(async (): Promise<void> => {
+    const docKey = activeDocTabIdRef.current;
+    if (!docKey || !flatEditSelection || flatEditSelection.objects.length === 0) return;
+
+    const shared = flatEditSelection.objects.find((o) => o.isSharedForm);
+    if (shared) {
+      setFlatEditModal({ kind: 'shared-form', objectLabel: shared.kind });
+      return;
+    }
+
+    const desktop = getDesktopBridge();
+    if (!desktop?.flatEditDeleteObjects) return;
+
+    const pageNumber = flatEditSelection.pageNumber;
+    const allPaths = flatEditSelection.objects.flatMap((o) => o.objectPaths);
+    if (allPaths.length === 0) return;
+
+    try {
+      const result = await desktop.flatEditDeleteObjects(docKey, pageNumber - 1, allPaths);
+      setFlatEditSelection(null);
+      await commitFlatEditMutation(pageNumber, result, 'Delete flat PDF object');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (msg.includes('SHARED_FORM_XOBJECT')) {
+        setFlatEditModal({ kind: 'shared-form' });
+      } else {
+        console.error('[HezPDF] flatEditDeleteObjects failed:', err);
+      }
+    }
+  }, [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]);
+
+  const handleConvertFlatLinesToAnnotation = useCallback(
+    async (
+      targetType: 'typewriter' | 'textbox',
+      pageNumber: number,
+      lines: FlatTextLineObject[]
+    ): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey || lines.length === 0) return;
+
+      const shared = lines.find((l) => l.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+        return;
+      }
+
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditDeleteObjects) return;
+
+      const allObjectPaths = lines.flatMap((l) => l.objectPaths);
+      if (allObjectPaths.length === 0) return;
+
+      // 1. Snapshot annotations BEFORE mutating so 1-step Ctrl+Z restores both flat text & annotation layer
+      const preAnnotations = annotationsRef.current;
+
+      let deleteResult: FlatEditMutationResult;
+      try {
+        deleteResult = await desktop.flatEditDeleteObjects(docKey, pageNumber - 1, allObjectPaths);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (msg.includes('SHARED_FORM_XOBJECT')) {
+          setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+          return;
+        }
+        console.error('[HezPDF] flatEditDeleteObjects (convert) failed:', err);
+        throw err;
+      }
+
+      // 2. Build the replacement Typewriter or Textbox annotation
+      const metaKey = `${docKey}::${pageNumber}`;
+      const pageHeightPt =
+        flatEditPageMetaByKey[metaKey]?.heightPt ||
+        pageDimensionsRef.current[pageNumber]?.height ||
+        792;
+      const newAnnot = buildAnnotationFromFlatTextLines(targetType, pageNumber, lines, pageHeightPt);
+      const nextAnnotations = [...preAnnotations, newAnnot];
+
+      // 3. Push ONE atomic structural undo entry capturing both Rust snapshot AND preAnnotations
+      const undoLabel =
+        targetType === 'typewriter'
+          ? 'Convert Flat Text to Typewriter'
+          : 'Convert Flat Text to Textbox';
+      if (deleteResult.undoSnapshotKey) {
+        await pushStructuralUndoPoint({
+          tabId: docKey,
+          label: undoLabel,
+          rustSnapshotKey: deleteResult.undoSnapshotKey,
+          cacheOp: { kind: 'flat-edit', pages: [pageNumber] },
+          preAnnotations,
+          prePageQueues: pageQueuesRef.current,
+          preActiveQueueId: activePageQueueIdRef.current,
+          focusPage: pageNumber,
+          prePageDimensions: pageDimensionsRef.current,
+          preImportedPageGroups: importedPageGroupsRef.current,
+          preOcrBlocks: ocrBlocksRef.current,
+          preOcrPageMeta: ocrPageMetaRef.current,
+          preDetectedLinesByPage: detectedLinesByPageRef.current,
+        });
+      }
+
+      // 4. Refresh PDF caches & revision atomically alongside appending the new annotation
+      releaseLazyPdfJsDocForTab(docKey, { destroyInCache: true });
+      await pageRenderCache.applyStructuralCacheTransform(
+        docKey,
+        { kind: 'flat-edit', pages: [pageNumber] },
+        'forward'
+      );
+      pageRenderCache.markPdfiumDocRegisteredExternally(docKey, deleteResult.nextRevision);
+      markTabRustDocAhead(docKey);
+      clearPageDataHubRevision(docKey, deleteResult.nextRevision);
+      invalidateDocSnapTargets(docKey);
+      clearFlatPageInspectionCache(docKey, pageNumber);
+      setPdfDoc(null);
+      setPdfDocRevision(deleteResult.nextRevision);
+      setAnnotations(nextAnnotations);
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) =>
+          t.id === docKey
+            ? {
+                ...t,
+                pdfDoc: null,
+                pdfDocRevision: deleteResult.nextRevision,
+                annotations: nextAnnotations,
+              }
+            : t
+        )
+      );
+
+      // 5. Select the new annotation & switch tool unless scope is 'everything'
+      setFlatEditSelection(null);
+      setSelectedAnnotationIds([newAnnot.id]);
+      if (flatEditScope !== 'everything') {
+        setLockedTool(null);
+        setActiveTool('annot-select');
+        setActiveTab('format');
+      }
+    },
+    [
+      activeDocTabIdRef,
+      activePageQueueIdRef,
+      annotationsRef,
+      detectedLinesByPageRef,
+      flatEditPageMetaByKey,
+      flatEditScope,
+      importedPageGroupsRef,
+      markTabRustDocAhead,
+      ocrBlocksRef,
+      ocrPageMetaRef,
+      pageDimensionsRef,
+      pageQueuesRef,
+      pushStructuralUndoPoint,
+      setActiveTab,
+      setAnnotations,
+      setSelectedAnnotationIds,
+    ]
+  );
+
+  const flatEditCurrentPageMeta = useMemo(() => {
+    if (!activeDocTabId) return null;
+    return flatEditPageMetaByKey[`${activeDocTabId}::${currentPage}`] ?? null;
+  }, [activeDocTabId, currentPage, flatEditPageMetaByKey]);
+
+  const handleOpenFlatEditPageWarning = useCallback(() => {
+    if (!flatEditCurrentPageMeta) return;
+    if (flatEditCurrentPageMeta.isLikelyScan) {
+      setFlatEditModal({
+        kind: 'scanned-page',
+        pageNumber: flatEditCurrentPageMeta.pageNumber,
+      });
+    } else if (flatEditCurrentPageMeta.pathsTruncated) {
+      setFlatEditModal({
+        kind: 'paths-truncated',
+        pageNumber: flatEditCurrentPageMeta.pageNumber,
+        shownCount: flatEditCurrentPageMeta.shownCount,
+        totalPathCount: flatEditCurrentPageMeta.totalPathCount,
+      });
+    }
+  }, [flatEditCurrentPageMeta]);
+
+  const handleExitFlatEditToHand = useCallback(() => {
+    setFlatEditSelection(null);
+    setFlatEditInlineEditing(false);
+    setFlatEditJoinParagraphOpen(false);
+    setFlatEditMissingGlyphRequest(null);
+    setLockedTool(null);
+    setActiveTool('hand');
+    setActiveTab(getNonContextualFallbackTab());
+  }, [getNonContextualFallbackTab, setActiveTab]);
 
   const handleSelectColumnMode = useCallback(
     (mode: ColumnSelectMode) => {
@@ -15226,6 +15905,7 @@ export default function App() {
     (presetId: string, patch: Partial<FormatPreset>) => {
       if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
       const bucket = getPresetTargetBucketTool(presetScopeTool);
+      if (!bucket) return;
       setToolPresets((prevMap) => {
         const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
         return {
@@ -15242,6 +15922,7 @@ export default function App() {
       if (!presetScopeTool) return;
       if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
       const bucket = getPresetTargetBucketTool(presetScopeTool);
+      if (!bucket) return;
       const existing = activePresets.find((p) => p.id === presetId);
       if (!existing || existing.isLocked || !existing.saveMoreOptions) return;
 
@@ -15333,6 +16014,7 @@ export default function App() {
   const handleAddPreset = useCallback(
     (newPreset: FormatPreset) => {
       const bucket = getPresetTargetBucketTool(presetScopeTool);
+      if (!bucket) return;
       setToolPresets((prevMap) => {
         const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
         return {
@@ -15348,6 +16030,7 @@ export default function App() {
     (presetId: string) => {
       if (getLockedPresetForTool(presetScopeTool)?.id === presetId) return;
       const bucket = getPresetTargetBucketTool(presetScopeTool);
+      if (!bucket) return;
       setToolPresets((prevMap) => {
         const list = prevMap[bucket] || DEFAULT_TOOL_PRESETS[bucket] || [];
         return {
@@ -16312,6 +16995,18 @@ export default function App() {
           setOcrOptionsModalOpen(false);
           return;
         }
+        if (flatEditMissingGlyphRequest !== null) {
+          setFlatEditMissingGlyphRequest(null);
+          return;
+        }
+        if (flatEditJoinParagraphOpen) {
+          setFlatEditJoinParagraphOpen(false);
+          return;
+        }
+        if (flatEditModal !== null) {
+          setFlatEditModal(null);
+          return;
+        }
         if (printModalOpen) {
           if (isRenderingExactPrint) {
             printAbortControllerRef.current?.abort();
@@ -16368,9 +17063,11 @@ export default function App() {
           setActiveTool('hand');
           setSelectedAnnotationIds([]);
           setActiveTab(getNonContextualFallbackTab());
+        } else if (flatEditSelection && flatEditSelection.itemIds.length > 0) {
+          setFlatEditSelection(null);
         } else if (selectedAnnotationIds.length > 0) {
           handleSelectAnnotations([]);
-          if (lockedTool === null) {
+          if (lockedTool === null && activeTool !== 'flat-edit') {
             dismissContextualTab();
           }
         } else if (lockedTool !== null || activeTool !== 'hand') {
@@ -16434,6 +17131,9 @@ export default function App() {
         readOnlyDuplicateModalOpen ||
         printModalOpen ||
         insertionModalOpen ||
+        flatEditModal !== null ||
+        flatEditMissingGlyphRequest !== null ||
+        flatEditJoinParagraphOpen ||
         commandPaletteOpen;
 
       if (isMod && lowerKey === 'k' && !e.shiftKey) {
@@ -16714,6 +17414,10 @@ export default function App() {
     isRenderingExactPrint,
     insertionModalOpen,
     readOnlyDuplicateModalOpen,
+    flatEditModal,
+    flatEditMissingGlyphRequest,
+    flatEditJoinParagraphOpen,
+    flatEditSelection,
     commandPaletteOpen,
     isBusy,
     activeDocTabId,
@@ -18695,6 +19399,36 @@ export default function App() {
         keywords: ['snapshot', 'screenshot', 'snip', 'crop copy', 'copy image', 'capture'],
         locate: locateRibbonTarget('ribbon-snapshot', { label: 'Snapshot' }),
         run: () => handleSelectTool('snapshot'),
+      },
+      {
+        id: 'tool-flat-edit',
+        title: 'Edit Flat PDF',
+        category: 'Tool',
+        location: 'Home → Edit Flat PDF',
+        disabledReason: activeIsReadOnly
+          ? 'Disabled in Read-Only mode'
+          : viewMode === 'form'
+          ? 'Exit Form Mode to edit flat PDF objects'
+          : undefined,
+        keywords: [
+          'edit',
+          'flat',
+          'pdf',
+          'native',
+          'text',
+          'image',
+          'shape',
+          'vector',
+          'move',
+          'resize',
+          'delete',
+          'modify',
+        ],
+        locate: locateRibbonTarget('ribbon-flat-edit', { label: 'Edit Flat PDF' }),
+        run: () => {
+          if (activeIsReadOnlyRef.current || viewModeRef.current === 'form') return;
+          handleSelectTool('flat-edit');
+        },
       },
       {
         id: 'action-signatures',
@@ -20922,6 +21656,21 @@ export default function App() {
         onToggleUsePrintMarginsAsDefault={handleToggleUsePrintMarginsAsDefault}
         activePrinterMarginInfo={activePrinterMarginInfo}
         onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
+        flatEditScope={flatEditScope}
+        onChangeFlatEditScope={setFlatEditScope}
+        flatEditFilters={flatEditFilters}
+        onChangeFlatEditFilters={setFlatEditFilters}
+        flatEditSelectedObjects={flatEditSelection?.objects ?? []}
+        flatEditSelectionPageNumber={flatEditSelection?.pageNumber ?? null}
+        flatEditCurrentPageWarning={flatEditCurrentPageMeta}
+        onOpenFlatEditPageWarning={handleOpenFlatEditPageWarning}
+        flatEditSystemFonts={flatEditSystemFonts}
+        onEnsureFlatEditSystemFonts={ensureFlatEditSystemFonts}
+        onLoadFlatEditFontFile={handleLoadFlatEditFontFile}
+        onApplyFlatTextStyle={handleApplyFlatTextStyle}
+        onOpenFlatJoinParagraphModal={() => setFlatEditJoinParagraphOpen(true)}
+        onConvertFlatLinesToAnnotation={handleConvertFlatLinesToAnnotation}
+        onDeleteSelectedFlatObjects={handleDeleteSelectedFlatObjects}
       />
       </div>
       )}
@@ -21678,6 +22427,26 @@ export default function App() {
                                 onOpenPrintMarginSettings={handleOpenPrintMarginSettings}
                                 onNavigatePdfLink={handleNavigatePdfLink}
                                 onLinkContextMenu={handleLinkContextMenu}
+                                flatEditScope={flatEditScope}
+                                flatEditFilters={flatEditFilters}
+                                flatEditSelectedItemIds={
+                                  flatEditSelection?.pageNumber === pageNum
+                                    ? flatEditSelection.itemIds
+                                    : undefined
+                                }
+                                flatEditHasBlockingModal={Boolean(
+                                  flatEditModal ||
+                                    flatEditMissingGlyphRequest ||
+                                    flatEditJoinParagraphOpen ||
+                                    commandPaletteOpen
+                                )}
+                                onSelectFlatEditItems={handleSelectFlatEditItems}
+                                onCommitFlatEditMutation={commitFlatEditMutation}
+                                onFlatEditInspectionLoaded={handleFlatEditInspectionLoaded}
+                                onShowFlatEditModal={setFlatEditModal}
+                                onFlatEditMissingGlyphsError={handleFlatEditMissingGlyphsError}
+                                onExitFlatEditToHand={handleExitFlatEditToHand}
+                                onFlatEditInlineEditingChange={setFlatEditInlineEditing}
                               />
                             </PdfPageErrorBoundary>
                           ) : (
@@ -23886,6 +24655,90 @@ export default function App() {
           );
         })()}
       <UiSnapSeamOverlay />
+      <FlatPdfEditNoticeModal
+        modal={flatEditModal}
+        onClose={() => setFlatEditModal(null)}
+        onOpenFixScan={
+          !activeIsReadOnly
+            ? () => {
+                setFixScanModalOpen(true);
+              }
+            : undefined
+        }
+        onOpenFontReplacementForVariant={(payload) => {
+          setFlatEditMissingGlyphRequest({
+            pageNumber: payload.pageNumber,
+            line: payload.line,
+            newText: payload.line.text,
+            mode: 'missing-font-variant',
+            requestedVariantLabel: payload.requestedVariant,
+            pendingStylePatch: {
+              bold: payload.desiredBold ?? null,
+              italic: payload.desiredItalic ?? null,
+            },
+          });
+        }}
+        onLoadCustomFontForVariant={(payload) => {
+          void handleLoadFlatEditFontFile().then((loaded) => {
+            if (loaded) {
+              void handleApplyFlatTextStyle({
+                fontId: loaded.id,
+                bold: payload.desiredBold ?? null,
+                italic: payload.desiredItalic ?? null,
+              });
+            }
+          });
+        }}
+      />
+      <MissingGlyphFontModal
+        request={flatEditMissingGlyphRequest}
+        docKey={activeDocTabId}
+        systemFonts={flatEditSystemFonts}
+        onEnsureSystemFonts={ensureFlatEditSystemFonts}
+        onLoadCustomFontFile={handleLoadFlatEditFontFile}
+        onCommitMutation={commitFlatEditMutation}
+        onSharedFormError={() =>
+          setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' })
+        }
+        onClose={() => setFlatEditMissingGlyphRequest(null)}
+      />
+      <JoinParagraphModal
+        open={flatEditJoinParagraphOpen}
+        docKey={activeDocTabId}
+        pageNumber={flatEditSelection?.pageNumber ?? currentPage}
+        selectedLines={
+          flatEditSelection
+            ? flatEditSelection.objects
+                .filter((o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text')
+                .map((o) => o.line)
+            : []
+        }
+        pageWidthPt={
+          (activeDocTabId && flatEditSelection
+            ? flatEditPageMetaByKey[`${activeDocTabId}::${flatEditSelection.pageNumber}`]?.widthPt
+            : undefined) ||
+          pageDimensions[flatEditSelection?.pageNumber ?? currentPage]?.width ||
+          612
+        }
+        pageHeightPt={
+          (activeDocTabId && flatEditSelection
+            ? flatEditPageMetaByKey[`${activeDocTabId}::${flatEditSelection.pageNumber}`]?.heightPt
+            : undefined) ||
+          pageDimensions[flatEditSelection?.pageNumber ?? currentPage]?.height ||
+          792
+        }
+        onCommitMutation={commitFlatEditMutation}
+        onConvertToRichTextbox={async (pageNumber, lines) => {
+          await handleConvertFlatLinesToAnnotation('textbox', pageNumber, lines);
+        }}
+        onMissingGlyphs={(req) => {
+          setFlatEditMissingGlyphRequest(req);
+        }}
+        onSharedFormError={() =>
+          setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' })
+        }
+        onClose={() => setFlatEditJoinParagraphOpen(false)}
+      />
       <CommandPaletteModal
         open={commandPaletteOpen}
         items={commandPaletteItems}

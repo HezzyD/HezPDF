@@ -815,8 +815,9 @@ export const DEFAULT_TOOL_PRESETS: ToolPresetsMap = {
   stamp: makeLinePresets('stamp'),
 };
 
-export function getPresetTargetBucketTool(tool: ToolId | null): ToolId {
+export function getPresetTargetBucketTool(tool: ToolId | null): ToolId | null {
   if (!tool) return 'rect';
+  if (tool === 'flat-edit') return null;
   if (tool === 'hand' || tool === 'text-select' || tool === 'annot-select' || tool === 'snapshot') {
     return 'rect';
   }
@@ -828,6 +829,7 @@ export function getPresetsForTool(
   toolPresets: ToolPresetsMap
 ): FormatPreset[] {
   const bucket = getPresetTargetBucketTool(tool);
+  if (!bucket) return [];
   const list = toolPresets[bucket] || DEFAULT_TOOL_PRESETS[bucket] || DEFAULT_FORMAT_PRESETS;
   const lockedPreset = getLockedPresetForTool(bucket);
   if (lockedPreset) {
@@ -1027,6 +1029,7 @@ export function formatToolOrTypeLabel(raw: string): string {
   if (raw === 'form-signature') return 'Signature Field';
   if (raw === 'text-select') return 'Text Select';
   if (raw === 'annot-select') return 'Annot Select';
+  if (raw === 'flat-edit') return 'Edit Flat PDF';
   if (raw === 'stamp') return 'Stamp';
   if (raw === 'signature') return 'Signature';
   if (raw === 'image-stamp') return 'Stamp / Image';
@@ -1194,7 +1197,8 @@ export function isStylePropertyValidForType(
     type === 'hand' ||
     type === 'text-select' ||
     type === 'annot-select' ||
-    type === 'snapshot'
+    type === 'snapshot' ||
+    type === 'flat-edit'
   ) {
     return false;
   }

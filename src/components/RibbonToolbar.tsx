@@ -12,6 +12,7 @@ import {
   RotateCw,
   RefreshCw,
   FilePlus2,
+  FilePenLine,
   Trash2,
   FileOutput,
   ScanText,
@@ -90,6 +91,11 @@ import {
   Eye,
   Calculator,
   Hash,
+  AlertTriangle,
+  FolderOpen,
+  Pilcrow,
+  SquarePen,
+  Loader2,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -99,6 +105,8 @@ import {
   DistanceScale,
   DistanceUnit,
   DocumentPrintMarginSettings,
+  FlatEditFilters,
+  FlatEditScope,
   FormatPreset,
   FractionPrecision,
   InspectZoomSettings,
@@ -142,6 +150,8 @@ import {
   resolvePrinterDetectedMarginsIn,
 } from '../utils/printMarginSettings';
 import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
+import { FlatTextLineObject, SystemFontEntry } from '../utils/desktopBridge';
+import { FlatEditableItem } from './FlatPdfEditOverlay';
 import {
   DEFAULT_MEASURE_SETTINGS,
   getCapLinkSettingsForTool,
@@ -246,7 +256,8 @@ export function isCreationToolId(tool: ToolId): boolean {
     tool !== 'hand' &&
     tool !== 'text-select' &&
     tool !== 'annot-select' &&
-    tool !== 'snapshot'
+    tool !== 'snapshot' &&
+    tool !== 'flat-edit'
   );
 }
 
@@ -448,6 +459,40 @@ interface RibbonToolbarProps {
   onEnterReadingMode?: () => void;
   mainRibbonLayoutPrefs?: MainRibbonLayoutPrefs;
   onOpenCustomizeRibbon?: (mode?: MainRibbonMode) => void;
+  // Edit Flat PDF Tool Format props (Prompt 4B)
+  flatEditScope?: FlatEditScope;
+  onChangeFlatEditScope?: (scope: FlatEditScope) => void;
+  flatEditFilters?: FlatEditFilters;
+  onChangeFlatEditFilters?: (filters: FlatEditFilters) => void;
+  flatEditSelectedObjects?: FlatEditableItem[];
+  flatEditSelectionPageNumber?: number | null;
+  flatEditCurrentPageWarning?: {
+    pageNumber: number;
+    isLikelyScan: boolean;
+    pathsTruncated: boolean;
+    shownCount: number;
+    totalPathCount: number;
+  } | null;
+  onOpenFlatEditPageWarning?: () => void;
+  flatEditSystemFonts?: SystemFontEntry[];
+  onEnsureFlatEditSystemFonts?: (forceRefresh?: boolean) => Promise<SystemFontEntry[]>;
+  onLoadFlatEditFontFile?: () => Promise<SystemFontEntry | null>;
+  onApplyFlatTextStyle?: (patch: {
+    fontId?: string | null;
+    fontSizePt?: number | null;
+    bold?: boolean | null;
+    italic?: boolean | null;
+    fillColorHex?: string | null;
+    letterSpacingPt?: number | null;
+    align?: 'left' | 'center' | 'right';
+  }) => Promise<void>;
+  onOpenFlatJoinParagraphModal?: () => void;
+  onConvertFlatLinesToAnnotation?: (
+    targetType: 'typewriter' | 'textbox',
+    pageNumber: number,
+    lines: FlatTextLineObject[]
+  ) => Promise<void>;
+  onDeleteSelectedFlatObjects?: () => Promise<void>;
 }
 
 interface LargeButtonProps {
@@ -1463,6 +1508,779 @@ function getContextRelevance(
   };
 }
 
+function formatFlatFontWeightLabel(font: SystemFontEntry): string {
+  const parts: string[] = [];
+  if (font.weight >= 700) parts.push('Bold');
+  else if (font.weight >= 600) parts.push('SemiBold');
+  else if (font.weight <= 300) parts.push('Light');
+  if (font.italic) parts.push('Italic');
+  return parts.length > 0 ? parts.join(' ') : 'Regular';
+}
+
+interface FlatEditToolFormatBarProps {
+  isBusy: boolean;
+  scope: FlatEditScope;
+  onChangeScope?: (scope: FlatEditScope) => void;
+  filters: FlatEditFilters;
+  onChangeFilters?: (filters: FlatEditFilters) => void;
+  selectedObjects: FlatEditableItem[];
+  selectionPageNumber: number | null;
+  currentPageWarning: {
+    pageNumber: number;
+    isLikelyScan: boolean;
+    pathsTruncated: boolean;
+    shownCount: number;
+    totalPathCount: number;
+  } | null;
+  onOpenPageWarning?: () => void;
+  systemFonts: SystemFontEntry[];
+  onEnsureSystemFonts?: (forceRefresh?: boolean) => Promise<SystemFontEntry[]>;
+  onLoadFontFile?: () => Promise<SystemFontEntry | null>;
+  onApplyTextStyle?: (patch: {
+    fontId?: string | null;
+    fontSizePt?: number | null;
+    bold?: boolean | null;
+    italic?: boolean | null;
+    fillColorHex?: string | null;
+    letterSpacingPt?: number | null;
+    align?: 'left' | 'center' | 'right';
+  }) => Promise<void>;
+  onOpenJoinParagraph?: () => void;
+  onConvertLinesToAnnotation?: (
+    targetType: 'typewriter' | 'textbox',
+    pageNumber: number,
+    lines: FlatTextLineObject[]
+  ) => Promise<void>;
+  onDeleteSelected?: () => Promise<void>;
+  onDone: () => void;
+  computeFixedPos: (el: HTMLElement, menuWidth?: number) => { top: number; left: number };
+  onToolbarMouseDownCapture: (e: React.MouseEvent<HTMLElement>) => void;
+}
+
+const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
+  isBusy,
+  scope,
+  onChangeScope,
+  filters,
+  onChangeFilters,
+  selectedObjects,
+  selectionPageNumber,
+  currentPageWarning,
+  onOpenPageWarning,
+  systemFonts,
+  onEnsureSystemFonts,
+  onLoadFontFile,
+  onApplyTextStyle,
+  onOpenJoinParagraph,
+  onConvertLinesToAnnotation,
+  onDeleteSelected,
+  onDone,
+  computeFixedPos,
+  onToolbarMouseDownCapture,
+}) => {
+  const selectedTextLines = useMemo(
+    () =>
+      selectedObjects
+        .filter((o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text')
+        .map((o) => o.line),
+    [selectedObjects]
+  );
+  const primaryLine = selectedTextLines[0] ?? null;
+  const hasTextSelection = selectedTextLines.length > 0;
+  const hasMultiTextSelection = selectedTextLines.length >= 2 && selectionPageNumber !== null;
+  const hasAnySelection = selectedObjects.length > 0;
+
+  const [fontOpen, setFontOpen] = useState(false);
+  const [fontPos, setFontPos] = useState({ top: 0, left: 0 });
+  const [fontSearch, setFontSearch] = useState('');
+  const [loadingFonts, setLoadingFonts] = useState(false);
+  const [loadingFontFile, setLoadingFontFile] = useState(false);
+  const fontTriggerRef = useRef<HTMLDivElement | null>(null);
+  const fontMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [sizeOpen, setSizeOpen] = useState(false);
+  const [sizePos, setSizePos] = useState({ top: 0, left: 0 });
+  const [sizeDraft, setSizeDraft] = useState('12');
+  const sizeTriggerRef = useRef<HTMLDivElement | null>(null);
+  const sizeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [colorOpen, setColorOpen] = useState(false);
+  const [colorPos, setColorPos] = useState({ top: 0, left: 0 });
+  const colorTriggerRef = useRef<HTMLDivElement | null>(null);
+  const colorMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [letterSpacingDraft, setLetterSpacingDraft] = useState('0');
+
+  useEffect(() => {
+    if (primaryLine) {
+      const rounded = Math.round((primaryLine.fontSizePt || 12) * 10) / 10;
+      setSizeDraft(String(rounded));
+    } else {
+      setSizeDraft('—');
+    }
+    setLetterSpacingDraft('0');
+  }, [primaryLine?.id, primaryLine?.fontSizePt]);
+
+  useEffect(() => {
+    if (!fontOpen && !sizeOpen && !colorOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        fontOpen &&
+        !fontTriggerRef.current?.contains(target) &&
+        !fontMenuRef.current?.contains(target)
+      ) {
+        setFontOpen(false);
+      }
+      if (
+        sizeOpen &&
+        !sizeTriggerRef.current?.contains(target) &&
+        !sizeMenuRef.current?.contains(target)
+      ) {
+        setSizeOpen(false);
+      }
+      if (
+        colorOpen &&
+        !colorTriggerRef.current?.contains(target) &&
+        !colorMenuRef.current?.contains(target)
+      ) {
+        setColorOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown, true);
+    return () => window.removeEventListener('mousedown', onPointerDown, true);
+  }, [fontOpen, sizeOpen, colorOpen]);
+
+  const filteredFonts = useMemo(() => {
+    const q = fontSearch.trim().toLowerCase();
+    const sorted = [...systemFonts].sort((a, b) => {
+      if (a.source !== b.source) return a.source === 'custom' ? -1 : 1;
+      const fam = a.family.localeCompare(b.family);
+      if (fam !== 0) return fam;
+      if (a.weight !== b.weight) return a.weight - b.weight;
+      return Number(a.italic) - Number(b.italic);
+    });
+    if (!q) return sorted;
+    return sorted.filter(
+      (f) =>
+        f.family.toLowerCase().includes(q) ||
+        f.postScriptName.toLowerCase().includes(q) ||
+        formatFlatFontWeightLabel(f).toLowerCase().includes(q)
+    );
+  }, [systemFonts, fontSearch]);
+
+  const textControlsDisabled = isBusy || !hasTextSelection;
+  const activeColorHex = (primaryLine?.fillColorHex || '#0F172A').toUpperCase();
+  const displayFontName = primaryLine
+    ? primaryLine.fontName || primaryLine.rawFontName || 'PDF Font'
+    : 'Select text...';
+
+  const commitSizeDraft = () => {
+    if (!primaryLine || !onApplyTextStyle) return;
+    const parsed = Number.parseFloat(sizeDraft);
+    if (!Number.isFinite(parsed)) {
+      setSizeDraft(String(Math.round((primaryLine.fontSizePt || 12) * 10) / 10));
+      return;
+    }
+    const clamped = Math.max(6, Math.min(144, Math.round(parsed * 10) / 10));
+    setSizeDraft(String(clamped));
+    if (Math.abs(clamped - primaryLine.fontSizePt) > 0.05) {
+      void onApplyTextStyle({ fontSizePt: clamped });
+    }
+  };
+
+  const commitLetterSpacingDraft = () => {
+    if (!primaryLine || !onApplyTextStyle) return;
+    const parsed = Number.parseFloat(letterSpacingDraft);
+    if (!Number.isFinite(parsed)) {
+      setLetterSpacingDraft('0');
+      return;
+    }
+    const clamped = Math.max(-10, Math.min(40, Math.round(parsed * 10) / 10));
+    setLetterSpacingDraft(String(clamped));
+    void onApplyTextStyle({ letterSpacingPt: clamped });
+  };
+
+  const handleOpenFontDropdown = (el: HTMLElement) => {
+    setFontPos(computeFixedPos(el, 256));
+    setFontOpen((prev) => {
+      const next = !prev;
+      if (next && onEnsureSystemFonts && systemFonts.length === 0) {
+        setLoadingFonts(true);
+        void onEnsureSystemFonts().finally(() => setLoadingFonts(false));
+      }
+      return next;
+    });
+  };
+
+  const handleLoadFontFromDropdown = async () => {
+    if (!onLoadFontFile || loadingFontFile) return;
+    setLoadingFontFile(true);
+    try {
+      const loaded = await onLoadFontFile();
+      if (loaded && onApplyTextStyle && hasTextSelection) {
+        setFontOpen(false);
+        await onApplyTextStyle({ fontId: loaded.id });
+      }
+    } finally {
+      setLoadingFontFile(false);
+    }
+  };
+
+  const hasPageWarning = Boolean(
+    currentPageWarning && (currentPageWarning.isLikelyScan || currentPageWarning.pathsTruncated)
+  );
+  const pageWarningLabel = currentPageWarning?.isLikelyScan
+    ? 'Scanned Page'
+    : currentPageWarning?.pathsTruncated
+    ? 'Paths Capped'
+    : '';
+
+  return (
+    <>
+      {/* Group 1: Target & Filters */}
+      <RibbonGroup label="Target & Filters">
+        <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+          {/* Top Row: Scope segmented toggle + optional page warning badge */}
+          <div className="flex items-center gap-1.5">
+            <div className="inline-flex h-[24px] rounded border border-slate-300 bg-slate-100 p-0.5 shrink-0">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onChangeScope?.('flat-only')}
+                title="Select and edit native flat PDF objects only"
+                className={`px-2 h-full rounded-[3px] text-[10.5px] font-semibold leading-none transition-colors cursor-pointer ${
+                  scope === 'flat-only'
+                    ? 'bg-blue-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Flat PDF Only
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onChangeScope?.('everything')}
+                title="Allow clicking annotations and flat PDF objects in the same mode"
+                className={`px-2 h-full rounded-[3px] text-[10.5px] font-semibold leading-none transition-colors cursor-pointer ${
+                  scope === 'everything'
+                    ? 'bg-blue-600 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Flat + Annots
+              </button>
+            </div>
+
+            {hasPageWarning && onOpenPageWarning && (
+              <button
+                type="button"
+                onClick={onOpenPageWarning}
+                title={
+                  currentPageWarning?.isLikelyScan
+                    ? `Page ${currentPageWarning.pageNumber} appears to be a scanned image — click for details`
+                    : `Page ${currentPageWarning?.pageNumber} has ${currentPageWarning?.totalPathCount.toLocaleString()} vector paths — click for details`
+                }
+                className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 text-[10px] font-semibold leading-none transition-colors cursor-pointer shrink-0"
+              >
+                <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                <span className="whitespace-nowrap">{pageWarningLabel}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Bottom Row: 3 compact object filter pills */}
+          <div className="flex items-center gap-1">
+            {(
+              [
+                { key: 'text' as const, label: 'Text' },
+                { key: 'images' as const, label: 'Images' },
+                { key: 'shapes' as const, label: 'Shapes' },
+              ] as const
+            ).map((pill) => {
+              const active = filters[pill.key];
+              return (
+                <button
+                  key={pill.key}
+                  type="button"
+                  disabled={isBusy}
+                  aria-pressed={active}
+                  onClick={() =>
+                    onChangeFilters?.({
+                      ...filters,
+                      [pill.key]: !active,
+                    })
+                  }
+                  className={`h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-50 border-blue-400 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-50 hover:text-slate-700'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </RibbonGroup>
+
+      {/* Group 2: Font */}
+      <RibbonGroup label="Font">
+        <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+          {/* Top Row: Searchable Font Dropdown + Font Size Combobox */}
+          <div className="flex items-center gap-1">
+            {/* Font Dropdown */}
+            <div ref={fontTriggerRef} className="relative">
+              <button
+                type="button"
+                disabled={textControlsDisabled}
+                title={hasTextSelection ? `Font: ${displayFontName}` : 'Select a flat PDF text line to change font'}
+                onClick={(e) => handleOpenFontDropdown(e.currentTarget)}
+                className={`flex items-center justify-between gap-1 w-[148px] h-[24px] px-2 rounded border text-[11px] transition-colors ${
+                  textControlsDisabled
+                    ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                    : fontOpen
+                    ? 'bg-blue-50 border-blue-400 text-blue-800 cursor-pointer'
+                    : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400 cursor-pointer'
+                }`}
+              >
+                <span className="truncate font-medium">{displayFontName}</span>
+                <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+              </button>
+
+              <OverlayPortal id="ribbon-flat-edit-font-menu" open={fontOpen}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={fontMenuRef}
+                    data-ribbon-popover="true"
+                    onMouseDownCapture={onToolbarMouseDownCapture}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: fontPos.top, left: fontPos.left, zIndex }}
+                    className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl overflow-hidden flex flex-col"
+                  >
+                    <div className="p-2 border-b border-slate-100">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={fontSearch}
+                          onChange={(e) => setFontSearch(e.target.value)}
+                          placeholder="Search fonts..."
+                          autoFocus
+                          className="w-full h-7 pl-7 pr-2 rounded border border-slate-300 bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+                      {loadingFonts ? (
+                        <div className="flex items-center justify-center gap-2 py-5 text-xs text-slate-500">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                          <span>Loading fonts...</span>
+                        </div>
+                      ) : filteredFonts.length === 0 ? (
+                        <div className="px-3 py-4 text-center text-xs text-slate-500">
+                          No matching fonts
+                        </div>
+                      ) : (
+                        filteredFonts.map((font) => (
+                          <button
+                            key={font.id}
+                            type="button"
+                            onClick={() => {
+                              setFontOpen(false);
+                              void onApplyTextStyle?.({ fontId: font.id });
+                            }}
+                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                          >
+                            <span className="truncate font-medium">{font.family}</span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="text-[10px] text-slate-400">
+                                {formatFlatFontWeightLabel(font)}
+                              </span>
+                              {font.source === 'custom' && (
+                                <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                  Custom
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="p-1.5 border-t border-slate-200 bg-slate-50">
+                      <button
+                        type="button"
+                        disabled={loadingFontFile}
+                        onClick={() => void handleLoadFontFromDropdown()}
+                        className="w-full flex items-center justify-center gap-1.5 h-7 px-2 rounded border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-xs font-semibold text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {loadingFontFile ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FolderOpen className="w-3.5 h-3.5 text-blue-600" />
+                        )}
+                        <span>Load .ttf / .otf File...</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
+
+            {/* Font Size Combobox (6..144 pt) */}
+            <div ref={sizeTriggerRef} className="relative">
+              <div
+                className={`flex items-center h-[24px] w-[58px] rounded border overflow-hidden ${
+                  textControlsDisabled
+                    ? 'bg-slate-50 border-slate-200 text-slate-400'
+                    : sizeOpen
+                    ? 'bg-white border-blue-400 text-slate-800'
+                    : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
+                }`}
+              >
+                <input
+                  type="text"
+                  disabled={textControlsDisabled}
+                  value={sizeDraft}
+                  onChange={(e) => setSizeDraft(e.target.value)}
+                  onBlur={commitSizeDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitSizeDraft();
+                      setSizeOpen(false);
+                    }
+                  }}
+                  title="Font Size (pt, 6–144)"
+                  className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                />
+                <button
+                  type="button"
+                  disabled={textControlsDisabled}
+                  onClick={(e) => {
+                    setSizePos(
+                      computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 88)
+                    );
+                    setSizeOpen((v) => !v);
+                  }}
+                  aria-label="Font size presets"
+                  className="h-full px-1 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-50 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <ChevronDown className="w-3 h-3" />
+                </button>
+              </div>
+
+              <OverlayPortal id="ribbon-flat-edit-font-size-menu" open={sizeOpen}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={sizeMenuRef}
+                    data-ribbon-popover="true"
+                    onMouseDownCapture={onToolbarMouseDownCapture}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: sizePos.top, left: sizePos.left, zIndex }}
+                    className="fixed w-24 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                  >
+                    {FONT_SIZE_OPTIONS.filter((sz) => sz >= 6 && sz <= 144).map((sz) => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => {
+                          setSizeDraft(String(sz));
+                          setSizeOpen(false);
+                          void onApplyTextStyle?.({ fontSizePt: sz });
+                        }}
+                        className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                          primaryLine && Math.abs(primaryLine.fontSizePt - sz) < 0.2
+                            ? 'bg-blue-50 text-blue-700 font-semibold'
+                            : 'text-slate-700'
+                        }`}
+                      >
+                        {sz} pt
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
+          </div>
+
+          {/* Bottom Row: Bold, Italic, Text Color Swatch, Letter Spacing */}
+          <div className="flex items-center gap-1">
+            <IconToggleBtn
+              icon={<Bold className="w-3.5 h-3.5" />}
+              title="Bold"
+              disabled={textControlsDisabled}
+              active={Boolean(primaryLine?.isBold)}
+              onClick={() => {
+                if (!primaryLine) return;
+                void onApplyTextStyle?.({ bold: !primaryLine.isBold });
+              }}
+            />
+            <IconToggleBtn
+              icon={<Italic className="w-3.5 h-3.5" />}
+              title="Italic"
+              disabled={textControlsDisabled}
+              active={Boolean(primaryLine?.isItalic)}
+              onClick={() => {
+                if (!primaryLine) return;
+                void onApplyTextStyle?.({ italic: !primaryLine.isItalic });
+              }}
+            />
+
+            {/* Text Color Picker */}
+            <div ref={colorTriggerRef} className="relative">
+              <button
+                type="button"
+                disabled={textControlsDisabled}
+                onClick={(e) => {
+                  setColorPos(computeFixedPos(e.currentTarget, 196));
+                  setColorOpen((v) => !v);
+                }}
+                title="Text Color"
+                className={`flex items-center gap-0.5 px-1.5 h-[24px] rounded border transition-colors ${
+                  textControlsDisabled
+                    ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                    : colorOpen
+                    ? 'bg-blue-50 border-blue-400 text-blue-700 cursor-pointer'
+                    : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-800 cursor-pointer'
+                }`}
+              >
+                <span className="relative flex flex-col items-center justify-center">
+                  <Baseline className="w-3.5 h-3.5" />
+                  <span
+                    className="w-3.5 h-[3px] rounded-full -mt-0.5"
+                    style={{ backgroundColor: activeColorHex }}
+                  />
+                </span>
+                <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+              </button>
+
+              <OverlayPortal id="ribbon-flat-edit-text-color-popover" open={colorOpen}>
+                {({ zIndex, bringToFront }) => (
+                  <div
+                    ref={colorMenuRef}
+                    data-ribbon-popover="true"
+                    onMouseDownCapture={onToolbarMouseDownCapture}
+                    onPointerDownCapture={bringToFront}
+                    style={{ top: colorPos.top, left: colorPos.left, zIndex }}
+                    className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2"
+                  >
+                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Flat Text Color
+                    </span>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {QUICK_TEXT_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => {
+                            setColorOpen(false);
+                            void onApplyTextStyle?.({ fillColorHex: hex });
+                          }}
+                          style={{ backgroundColor: hex }}
+                          className={`w-6 h-6 rounded border cursor-pointer ${
+                            activeColorHex === hex
+                              ? 'ring-2 ring-blue-600 ring-offset-1'
+                              : 'border-slate-300'
+                          }`}
+                        />
+                      ))}
+                    </div>
+                    <input
+                      type="color"
+                      aria-label="Custom Flat Text Color"
+                      value={activeColorHex}
+                      onChange={(e) =>
+                        void onApplyTextStyle?.({ fillColorHex: e.target.value.toUpperCase() })
+                      }
+                      className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                    />
+                  </div>
+                )}
+              </OverlayPortal>
+            </div>
+
+            {/* Letter Spacing compact numeric control (pt, step 0.2) */}
+            <div
+              title="Letter Spacing (pt)"
+              className={`flex items-center h-[24px] rounded border px-1 gap-1 ml-0.5 ${
+                textControlsDisabled
+                  ? 'bg-slate-50 border-slate-200 text-slate-400'
+                  : 'bg-white border-slate-300 text-slate-700'
+              }`}
+            >
+              <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-500 select-none">
+                AV
+              </span>
+              <input
+                type="number"
+                disabled={textControlsDisabled}
+                step={0.2}
+                min={-10}
+                max={40}
+                value={letterSpacingDraft}
+                onChange={(e) => setLetterSpacingDraft(e.target.value)}
+                onBlur={commitLetterSpacingDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitLetterSpacingDraft();
+                  }
+                }}
+                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+              />
+              <span className="text-[9.5px] text-slate-400 select-none">pt</span>
+            </div>
+          </div>
+        </div>
+      </RibbonGroup>
+
+      {/* Group 3: Alignment & Paragraph */}
+      <RibbonGroup label="Alignment & Paragraph">
+        <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+          {/* Top Row: Left / Center / Right Alignment */}
+          <div className="flex items-center gap-0.5">
+            <IconToggleBtn
+              icon={<AlignLeft className="w-3.5 h-3.5" />}
+              title="Align Left"
+              disabled={textControlsDisabled}
+              active={primaryLine?.detectedAlign === 'left'}
+              onClick={() => void onApplyTextStyle?.({ align: 'left' })}
+            />
+            <IconToggleBtn
+              icon={<AlignCenter className="w-3.5 h-3.5" />}
+              title="Align Center"
+              disabled={textControlsDisabled}
+              active={primaryLine?.detectedAlign === 'center'}
+              onClick={() => void onApplyTextStyle?.({ align: 'center' })}
+            />
+            <IconToggleBtn
+              icon={<AlignRight className="w-3.5 h-3.5" />}
+              title="Align Right"
+              disabled={textControlsDisabled}
+              active={primaryLine?.detectedAlign === 'right'}
+              onClick={() => void onApplyTextStyle?.({ align: 'right' })}
+            />
+          </div>
+
+          {/* Bottom Row: Join into Paragraph */}
+          <button
+            type="button"
+            disabled={isBusy || !hasMultiTextSelection}
+            onClick={() => onOpenJoinParagraph?.()}
+            title={
+              hasMultiTextSelection
+                ? `Join ${selectedTextLines.length} selected text lines into a reflowable paragraph`
+                : 'Select 2 or more flat PDF text lines on the same page to join into a paragraph'
+            }
+            className={`inline-flex items-center gap-1 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+              isBusy || !hasMultiTextSelection
+                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+            }`}
+          >
+            <Pilcrow className="w-3 h-3 shrink-0" />
+            <span>Join into Paragraph</span>
+          </button>
+        </div>
+      </RibbonGroup>
+
+      {/* Group 4: Actions */}
+      <RibbonGroup label="Actions" isLast>
+        <div className="flex items-center gap-1.5 h-[54px] px-0.5">
+          {/* Stacked Convert to Typewriter / Convert to Textbox */}
+          <div className="flex flex-col justify-center gap-1">
+            <button
+              type="button"
+              disabled={textControlsDisabled || selectionPageNumber === null}
+              onClick={() => {
+                if (selectionPageNumber !== null && selectedTextLines.length > 0) {
+                  void onConvertLinesToAnnotation?.(
+                    'typewriter',
+                    selectionPageNumber,
+                    selectedTextLines
+                  );
+                }
+              }}
+              title="Convert selected flat PDF text line(s) into a Typewriter annotation (1-step Ctrl+Z)"
+              className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                textControlsDisabled || selectionPageNumber === null
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+              }`}
+            >
+              <TextCursorInput className="w-3 h-3 shrink-0" />
+              <span>Convert to Typewriter</span>
+            </button>
+            <button
+              type="button"
+              disabled={textControlsDisabled || selectionPageNumber === null}
+              onClick={() => {
+                if (selectionPageNumber !== null && selectedTextLines.length > 0) {
+                  void onConvertLinesToAnnotation?.(
+                    'textbox',
+                    selectionPageNumber,
+                    selectedTextLines
+                  );
+                }
+              }}
+              title="Convert selected flat PDF text line(s) into a Rich Textbox annotation (1-step Ctrl+Z)"
+              className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                textControlsDisabled || selectionPageNumber === null
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+              }`}
+            >
+              <SquarePen className="w-3 h-3 shrink-0" />
+              <span>Convert to Textbox</span>
+            </button>
+          </div>
+
+          {/* Delete Selected Flat Objects */}
+          <button
+            type="button"
+            disabled={isBusy || !hasAnySelection}
+            onClick={() => void onDeleteSelected?.()}
+            title={
+              hasAnySelection
+                ? `Delete ${selectedObjects.length} selected flat PDF object(s)`
+                : 'Select a flat PDF object to delete'
+            }
+            className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border transition-colors shrink-0 ${
+              isBusy || !hasAnySelection
+                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                : 'bg-white border-red-200 text-red-600 hover:bg-red-50 hover:border-red-300 cursor-pointer'
+            }`}
+          >
+            <Trash2 className="w-4 h-4 shrink-0" />
+            <span className="text-[10.5px] font-semibold leading-none whitespace-nowrap">
+              Delete
+            </span>
+          </button>
+
+          {/* Done / Exit Edit Flat PDF */}
+          <button
+            type="button"
+            disabled={isBusy}
+            title="Finish editing flat PDF objects and return to Hand tool"
+            onClick={onDone}
+            className="flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border border-blue-300 bg-blue-600 text-white hover:bg-blue-700 active:bg-blue-800 shadow-xs transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+          >
+            <Check className="w-4 h-4 shrink-0" />
+            <span className="text-[10.5px] font-semibold leading-none whitespace-nowrap">
+              Done
+            </span>
+          </button>
+        </div>
+      </RibbonGroup>
+    </>
+  );
+};
+
 export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   activeTab,
   onTabChange,
@@ -1640,6 +2458,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onEnterReadingMode,
   mainRibbonLayoutPrefs = DEFAULT_FALLBACK_RIBBON_PREFS,
   onOpenCustomizeRibbon,
+  flatEditScope = 'flat-only',
+  onChangeFlatEditScope,
+  flatEditFilters = { text: true, images: true, shapes: true },
+  onChangeFlatEditFilters,
+  flatEditSelectedObjects = [],
+  flatEditSelectionPageNumber = null,
+  flatEditCurrentPageWarning = null,
+  onOpenFlatEditPageWarning,
+  flatEditSystemFonts = [],
+  onEnsureFlatEditSystemFonts,
+  onLoadFlatEditFontFile,
+  onApplyFlatTextStyle,
+  onOpenFlatJoinParagraphModal,
+  onConvertFlatLinesToAnnotation,
+  onDeleteSelectedFlatObjects,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -4514,6 +5347,28 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           onClick: () => onEnterFormMode?.(),
         };
 
+      case 'flat-edit': {
+        const flatEditDisabled = isBusy || isReadOnly || isFormMode;
+        return {
+          icon: <FilePenLine className={iconCls} />,
+          label: 'Edit Flat PDF',
+          subLabel: 'Edit Flat PDF',
+          subShortLabel: 'Edit PDF',
+          searchTarget: 'ribbon-flat-edit',
+          title: isReadOnly
+            ? 'Disabled in Read-Only mode'
+            : isFormMode
+            ? 'Unavailable in Form Mode — exit Form Mode to edit flat PDF objects'
+            : 'Edit Flat PDF — Click to select, move, resize, delete, or edit native PDF text, images & shapes',
+          active: !flatEditDisabled && activeTool === 'flat-edit',
+          disabled: flatEditDisabled,
+          onClick: () => {
+            if (flatEditDisabled) return;
+            onSelectTool('flat-edit');
+          },
+        };
+      }
+
       case 'fix-form': {
         const fixFormDisabled = isBusy || isReadOnly;
         return {
@@ -6199,6 +7054,30 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         {/* =================================================================== */}
         {/* TAB 2: TOOL FORMAT                                                  */}
         {/* =================================================================== */}
+        {activeTab === 'format' && activeTool === 'flat-edit' && !isFormMode && (
+          <FlatEditToolFormatBar
+            isBusy={isBusy}
+            scope={flatEditScope}
+            onChangeScope={onChangeFlatEditScope}
+            filters={flatEditFilters}
+            onChangeFilters={onChangeFlatEditFilters}
+            selectedObjects={flatEditSelectedObjects}
+            selectionPageNumber={flatEditSelectionPageNumber}
+            currentPageWarning={flatEditCurrentPageWarning}
+            onOpenPageWarning={onOpenFlatEditPageWarning}
+            systemFonts={flatEditSystemFonts}
+            onEnsureSystemFonts={onEnsureFlatEditSystemFonts}
+            onLoadFontFile={onLoadFlatEditFontFile}
+            onApplyTextStyle={onApplyFlatTextStyle}
+            onOpenJoinParagraph={onOpenFlatJoinParagraphModal}
+            onConvertLinesToAnnotation={onConvertFlatLinesToAnnotation}
+            onDeleteSelected={onDeleteSelectedFlatObjects}
+            onDone={() => onSelectTool('hand')}
+            computeFixedPos={computeFixedPos}
+            onToolbarMouseDownCapture={handleToolbarMouseDownCapture}
+          />
+        )}
+
         {activeTab === 'format' && isFormMode && tabOrderToolActive && (
           <>
             <RibbonGroup label="Tab Order">
@@ -6498,7 +7377,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </>
         )}
 
-        {activeTab === 'format' && !(isFormMode && tabOrderToolActive) && (
+        {activeTab === 'format' &&
+          !(isFormMode && tabOrderToolActive) &&
+          !(activeTool === 'flat-edit' && !isFormMode) && (
           <>
             {/* 1. ACTIVE TOOL SECTION — Typewriter stack, Signatures/Stamps + Split Typewriter + Snap, Shape + 1:1 button, or Active Tool + Snap */}
             <div
