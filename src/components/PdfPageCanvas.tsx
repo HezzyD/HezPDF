@@ -43,6 +43,7 @@ import {
   PdfAnnotation,
   PdfBlendMode,
   PendingCursorPaste,
+  PersistedFlatJoinedParagraph,
   PredefinedStamp,
   PrintMarginEdge,
   PrintMarginSidesIn,
@@ -634,6 +635,14 @@ export interface PdfPageCanvasProps {
   flatEditParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateFlatEditParagraphText?: (nextText: string) => void;
   onCommitFlatEditParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
+  flatEditAutoGrowRight?: boolean;
+  flatEditAutoGrowDown?: boolean;
+  flatEditJoinedParagraphs?: PersistedFlatJoinedParagraph[];
+  onOpenPersistedFlatParagraph?: (
+    paragraph: PersistedFlatJoinedParagraph,
+    matchingLines: FlatTextLineObject[]
+  ) => void;
+  flatEditCustomFontVersion?: number;
 }
 
 interface TextSpanItem {
@@ -6380,6 +6389,11 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   flatEditParagraphSession,
   onUpdateFlatEditParagraphText,
   onCommitFlatEditParagraph,
+  flatEditAutoGrowRight = true,
+  flatEditAutoGrowDown = true,
+  flatEditJoinedParagraphs,
+  onOpenPersistedFlatParagraph,
+  flatEditCustomFontVersion = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -25266,6 +25280,12 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             inlineParagraphSession={flatEditParagraphSession}
             onUpdateInlineParagraphText={onUpdateFlatEditParagraphText}
             onCommitInlineParagraph={onCommitFlatEditParagraph}
+            autoGrowRight={flatEditAutoGrowRight}
+            autoGrowDown={flatEditAutoGrowDown}
+            pageCanvasRef={canvasRef}
+            persistedJoinedParagraphs={flatEditJoinedParagraphs}
+            onOpenPersistedParagraph={onOpenPersistedFlatParagraph}
+            customFontVersion={flatEditCustomFontVersion}
           />
         )}
       {showNearTextAltHint &&
