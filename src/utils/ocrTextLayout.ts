@@ -1429,14 +1429,14 @@ export function buildNormalizedOcrTextSpans(params: {
   return buildNormalizedOcrTextLayout(params).ocrSpans;
 }
 
-interface LineBoxMetric {
+export interface LineBoxMetric {
   avgY: number;
   avgH: number;
   leftX: number;
   endX: number;
 }
 
-function computeLocalLineContext(
+export function computeLocalLineContext(
   lines: LineBoxMetric[],
   index: number
 ): { medianStep?: number; colLeftX?: number; colRightX?: number } {

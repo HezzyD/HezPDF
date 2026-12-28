@@ -1567,7 +1567,7 @@ export function useViewportZoomAndPan({
       }
       discardEmptyTypewriter(deadId);
       setSelectedAnnotationIds([]);
-      if (lockedTool === null) {
+      if (lockedTool === null && activeTool !== 'flat-edit') {
         setActiveTab('home');
       }
     } else if (

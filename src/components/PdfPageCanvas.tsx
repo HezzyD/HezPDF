@@ -321,6 +321,7 @@ import {
 import { StampSymbolSvg } from './StampSymbolSvg';
 import {
   FlatEditableItem,
+  FlatInlineParagraphSession,
   FlatMissingGlyphsContext,
   FlatPdfEditModalPayload,
   FlatPdfEditOverlay,
@@ -630,6 +631,9 @@ export interface PdfPageCanvasProps {
   ) => void;
   onExitFlatEditToHand?: () => void;
   onFlatEditInlineEditingChange?: (editing: boolean) => void;
+  flatEditParagraphSession?: FlatInlineParagraphSession | null;
+  onUpdateFlatEditParagraphText?: (nextText: string) => void;
+  onCommitFlatEditParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
 }
 
 interface TextSpanItem {
@@ -6373,6 +6377,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onFlatEditMissingGlyphsError,
   onExitFlatEditToHand,
   onFlatEditInlineEditingChange,
+  flatEditParagraphSession,
+  onUpdateFlatEditParagraphText,
+  onCommitFlatEditParagraph,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -25256,6 +25263,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onMissingGlyphsError={onFlatEditMissingGlyphsError}
             onExitToHand={onExitFlatEditToHand}
             onInlineEditingChange={onFlatEditInlineEditingChange}
+            inlineParagraphSession={flatEditParagraphSession}
+            onUpdateInlineParagraphText={onUpdateFlatEditParagraphText}
+            onCommitInlineParagraph={onCommitFlatEditParagraph}
           />
         )}
       {showNearTextAltHint &&

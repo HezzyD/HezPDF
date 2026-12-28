@@ -774,6 +774,7 @@ export interface FlatJoinParagraphRequest {
   bold?: boolean | null;
   italic?: boolean | null;
   letterSpacingPt?: number | null;
+  noWrap?: boolean;
 }
 
 export type DesktopBridge = HezPdfDesktopBridge;

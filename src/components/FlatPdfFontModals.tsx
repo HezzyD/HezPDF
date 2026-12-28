@@ -1,9 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
   Check,
   FolderOpen,
   Loader2,
@@ -23,11 +20,7 @@ import {
   SystemFontEntry,
   getDesktopBridge,
 } from '../utils/desktopBridge';
-import {
-  computeMedianFlatLineStepPt,
-  hasMixedFlatTextStyles,
-  sortFlatTextLinesTopToBottom,
-} from '../utils/flatEditConversion';
+import { sortFlatTextLinesTopToBottom } from '../utils/flatEditConversion';
 import { OVERLAY_TIER_Z } from '../utils/uiStacking';
 
 export interface MissingGlyphFontModalRequest {
@@ -48,6 +41,7 @@ export interface MissingGlyphFontModalRequest {
   } | null;
   mode?: 'missing-glyphs' | 'missing-font-variant';
   requestedVariantLabel?: string;
+  onCommittedSuccess?: () => void;
 }
 
 export interface MissingGlyphFontModalProps {
@@ -229,8 +223,10 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
   if (!request) return null;
 
   const originalFontLabel =
-    checkResult?.fontName || request.line.fontName || request.line.rawFontName || 'Embedded Font';
+    checkResult?.fontName || request.line.fontName || request.line.rawFontName || 'PDF Font';
   const missingChars = checkResult?.missingChars ?? [];
+  const hasMissingChars = missingChars.length > 0;
+  const isEmbeddedFont = Boolean(checkResult?.isEmbedded);
   const isVariantMode = request.mode === 'missing-font-variant';
 
   const handleLoadFontFile = async () => {
@@ -291,6 +287,7 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
         };
         result = await desktop.flatEditUpdateTextLine(docKey, request.pageNumber - 1, updateReq);
       }
+      request.onCommittedSuccess?.();
       await onCommitMutation(
         request.pageNumber,
         result,
@@ -340,10 +337,13 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
               >
                 {isVariantMode
                   ? `Choose Replacement Font (${request.requestedVariantLabel || 'Style'})`
-                  : 'Font Missing Required Characters'}
+                  : hasMissingChars
+                  ? 'Font Missing Required Characters'
+                  : 'Choose Replacement Font'}
               </h3>
               <p className="text-[11px] text-slate-600 leading-tight mt-0.5 truncate">
-                Original PDF font: <span className="font-semibold text-slate-800">{originalFontLabel}</span>
+                Original PDF font:{' '}
+                <span className="font-semibold text-slate-800">{originalFontLabel}</span>
               </p>
             </div>
           </div>
@@ -363,22 +363,38 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
           {loadingCheck ? (
             <div className="flex items-center justify-center gap-2.5 py-6 text-xs text-slate-600">
               <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
-              <span>Inspecting embedded font glyphs &amp; matching installed fonts...</span>
+              <span>Inspecting PDF font glyphs &amp; matching installed fonts...</span>
             </div>
           ) : (
             <>
-              {/* Explanation & Missing Character Chips */}
+              {/* Accurate Explanation & Missing Character Chips */}
               {!isVariantMode ? (
                 <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 space-y-2">
                   <div className="flex items-start gap-2 text-[12px] text-amber-950 leading-snug">
                     <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      The embedded subset for <strong>{originalFontLabel}</strong> does not include
-                      glyphs for {missingChars.length > 0 ? 'these characters' : 'some characters in your text'}.
-                      Choose a replacement font below to embed cleanly.
+                      {hasMissingChars && isEmbeddedFont ? (
+                        <>
+                          The embedded subset for <strong>{originalFontLabel}</strong> does not
+                          include glyphs for these characters. Choose a replacement font below to
+                          embed cleanly.
+                        </>
+                      ) : hasMissingChars ? (
+                        <>
+                          The PDF font <strong>{originalFontLabel}</strong> does not have glyphs
+                          available for these characters. Choose a replacement font below to embed
+                          cleanly.
+                        </>
+                      ) : (
+                        <>
+                          The PDF font <strong>{originalFontLabel}</strong> cannot be edited in
+                          place directly. Choose a replacement font below to apply your changes
+                          cleanly.
+                        </>
+                      )}
                     </span>
                   </div>
-                  {missingChars.length > 0 && (
+                  {hasMissingChars && (
                     <div className="flex flex-wrap gap-1.5 pl-6">
                       {missingChars.map((ch, idx) => (
                         <span
@@ -419,7 +435,7 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
                         {
                           id: 'missing-chars' as const,
                           label: 'Only missing chars',
-                          disabled: isVariantMode,
+                          disabled: isVariantMode || !hasMissingChars,
                         },
                         {
                           id: 'selection' as const,
@@ -620,82 +636,38 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
 };
 
 // ============================================================================
-// Join into Paragraph Modal
+// Compact Mixed-Style Confirmation Modal for Join into Paragraph
 // ============================================================================
 
-export interface JoinParagraphModalProps {
+export interface JoinParagraphMixedStyleModalProps {
   open: boolean;
-  docKey: string | null;
   pageNumber: number;
   selectedLines: FlatTextLineObject[];
-  pageWidthPt: number;
-  pageHeightPt: number;
-  onCommitMutation: (
-    pageNumber: number,
-    result: FlatEditMutationResult,
-    label?: string
-  ) => Promise<void>;
+  onConfirmJoinNative: () => void;
   onConvertToRichTextbox: (pageNumber: number, lines: FlatTextLineObject[]) => Promise<void>;
-  onMissingGlyphs: (req: MissingGlyphFontModalRequest) => void;
-  onSharedFormError: () => void;
   onClose: () => void;
 }
 
-export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
+export const JoinParagraphMixedStyleModal: React.FC<JoinParagraphMixedStyleModalProps> = ({
   open,
-  docKey,
   pageNumber,
   selectedLines,
-  pageWidthPt,
-  pageHeightPt,
-  onCommitMutation,
+  onConfirmJoinNative,
   onConvertToRichTextbox,
-  onMissingGlyphs,
-  onSharedFormError,
   onClose,
 }) => {
   const sortedLines = useMemo(() => sortFlatTextLinesTopToBottom(selectedLines), [selectedLines]);
   const primaryLine = sortedLines[0] ?? null;
-  const mixedStyles = useMemo(() => hasMixedFlatTextStyles(sortedLines), [sortedLines]);
-
-  const [draftText, setDraftText] = useState('');
-  const [align, setAlign] = useState<'left' | 'center' | 'right'>('left');
-  const [lineHeightPt, setLineHeightPt] = useState<string>('14');
-  const [maxWidthPt, setMaxWidthPt] = useState<number>(400);
-  const [submitting, setSubmitting] = useState(false);
   const [converting, setConverting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || sortedLines.length < 2) return;
-    const safePageW = Number.isFinite(pageWidthPt) && pageWidthPt > 0 ? pageWidthPt : 612;
-    const safePageH = Number.isFinite(pageHeightPt) && pageHeightPt > 0 ? pageHeightPt : 792;
-
-    setDraftText(sortedLines.map((l) => l.text).join('\n'));
-    setAlign(sortedLines[0].detectedAlign);
-
-    let minX = Infinity;
-    let maxX = -Infinity;
-    for (const l of sortedLines) {
-      if (l.boundsNorm.x < minX) minX = l.boundsNorm.x;
-      if (l.boundsNorm.x + l.boundsNorm.width > maxX) maxX = l.boundsNorm.x + l.boundsNorm.width;
+    if (!open) {
+      setErrorMsg(null);
+      return;
     }
-    const spanPt = Math.max(48, Math.round((maxX - minX) * safePageW * 10) / 10);
-    setMaxWidthPt(spanPt);
-
-    const medianStep = computeMedianFlatLineStepPt(sortedLines, safePageH);
-    const defaultLh =
-      medianStep !== null
-        ? Math.max(6, Math.round(medianStep * 10) / 10)
-        : Math.max(8, Math.round((sortedLines[0].fontSizePt || 12) * 1.25 * 10) / 10);
-    setLineHeightPt(String(defaultLh));
-    setErrorMsg(null);
-  }, [open, sortedLines, pageWidthPt, pageHeightPt]);
-
-  useEffect(() => {
-    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting && !converting) {
+      if (e.key === 'Escape' && !converting) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -703,7 +675,7 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, submitting, converting, onClose]);
+  }, [open, converting, onClose]);
 
   if (!open || sortedLines.length < 2 || !primaryLine) return null;
 
@@ -716,58 +688,8 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
   if (primaryLine.fillColorHex) primarySummaryParts.push(primaryLine.fillColorHex.toUpperCase());
   const primarySummary = primarySummaryParts.join(', ');
 
-  const handleJoinNative = async () => {
-    if (!docKey || submitting || converting) return;
-    const desktop = getDesktopBridge();
-    if (!desktop?.flatEditJoinParagraph) return;
-
-    const parsedLh = Number.parseFloat(lineHeightPt);
-    const effectiveLh =
-      Number.isFinite(parsedLh) && parsedLh >= 4
-        ? parsedLh
-        : Math.max(8, (primaryLine.fontSizePt || 12) * 1.25);
-
-    const req: FlatJoinParagraphRequest = {
-      lineObjectPaths: sortedLines.map((l) => l.objectPaths),
-      newText: draftText,
-      maxWidthPt: maxWidthPt > 0 ? maxWidthPt : null,
-      lineHeightPt: effectiveLh,
-      align,
-    };
-
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const result = await desktop.flatEditJoinParagraph(docKey, pageNumber - 1, req);
-      await onCommitMutation(pageNumber, result, 'Join flat PDF lines into paragraph');
-      onClose();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      if (msg.includes('SHARED_FORM_XOBJECT')) {
-        onClose();
-        onSharedFormError();
-        return;
-      }
-      if (msg.includes('MISSING_GLYPHS')) {
-        onClose();
-        onMissingGlyphs({
-          pageNumber,
-          line: primaryLine,
-          newText: draftText,
-          errorMessage: msg,
-          isParagraph: true,
-          paragraphRequest: req,
-        });
-        return;
-      }
-      setErrorMsg(msg || 'Failed to join lines into a flat PDF paragraph.');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleConvertRichTextbox = async () => {
-    if (submitting || converting) return;
+  const handleConvert = async () => {
+    if (converting) return;
     setConverting(true);
     setErrorMsg(null);
     try {
@@ -786,7 +708,7 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
       className="fixed inset-0 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
       style={{ zIndex: OVERLAY_TIER_Z.TOAST - 8 }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting && !converting) {
+        if (e.target === e.currentTarget && !converting) {
           onClose();
         }
       }}
@@ -794,31 +716,31 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="flat-join-paragraph-modal-title"
-        className="w-full max-w-[540px] max-h-[88vh] flex flex-col rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+        aria-labelledby="flat-join-mixed-style-title"
+        className="w-full max-w-[470px] rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
         onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
+        <div className="flex items-center justify-between gap-2.5 px-5 py-3.5 border-b border-amber-200/80 bg-amber-50/90">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
-              <Pilcrow className="w-4 h-4" />
+            <div className="w-8 h-8 rounded-lg border border-amber-300/70 bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
             </div>
             <div className="min-w-0">
               <h3
-                id="flat-join-paragraph-modal-title"
+                id="flat-join-mixed-style-title"
                 className="text-sm font-semibold text-slate-900 leading-tight"
               >
-                Join {sortedLines.length} Lines into Paragraph
+                Mixed Text Styles Detected
               </h3>
               <p className="text-[11px] text-slate-600 leading-tight mt-0.5 truncate">
-                Page {pageNumber} · Reflow selected flat PDF lines as one block
+                {sortedLines.length} lines selected on Page {pageNumber}
               </p>
             </div>
           </div>
           <button
             type="button"
-            disabled={submitting || converting}
+            disabled={converting}
             onClick={onClose}
             aria-label="Close"
             className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-black/5 transition-colors cursor-pointer disabled:opacity-40"
@@ -828,134 +750,15 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3.5">
-          {mixedStyles && (
-            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-3 space-y-2.5">
-              <div className="flex items-start gap-2 text-[12px] text-amber-950 leading-snug">
-                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <p>
-                    Selected lines have mixed fonts, sizes, or colors. Native flat PDF paragraphs
-                    use one unified style (<strong>{primarySummary}</strong>).
-                  </p>
-                  <p className="text-[11px] text-amber-800/90 mt-1">
-                    To keep every line&apos;s individual style, convert them to a Rich Textbox
-                    (moves the text to the annotation layer with 1-step Ctrl+Z undo).
-                  </p>
-                </div>
-              </div>
-              <div className="pl-6">
-                <button
-                  type="button"
-                  disabled={submitting || converting}
-                  onClick={() => void handleConvertRichTextbox()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-400 bg-white text-amber-900 text-xs font-semibold hover:bg-amber-100/70 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {converting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <SquarePen className="w-3.5 h-3.5 text-amber-700" />
-                  )}
-                  <span>Convert to Rich Textbox (Keep Mixed Styles)</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Paragraph Textarea */}
-          <div className="space-y-1">
-            <label
-              htmlFor="flat-join-paragraph-textarea"
-              className="text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-            >
-              Paragraph Text
-            </label>
-            <textarea
-              id="flat-join-paragraph-textarea"
-              value={draftText}
-              onChange={(e) => setDraftText(e.target.value)}
-              rows={Math.max(4, Math.min(10, sortedLines.length + 1))}
-              className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-800 focus:outline-none focus:border-blue-500 resize-y font-sans"
-            />
-          </div>
-
-          {/* Alignment & Line Height Row */}
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="space-y-1">
-              <span className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                Alignment
-              </span>
-              <div className="inline-flex rounded-md border border-slate-300 bg-slate-50 p-0.5">
-                {(
-                  [
-                    { id: 'left' as const, label: 'Left', icon: AlignLeft },
-                    { id: 'center' as const, label: 'Center', icon: AlignCenter },
-                    { id: 'right' as const, label: 'Right', icon: AlignRight },
-                  ] as const
-                ).map((item) => {
-                  const Icon = item.icon;
-                  const active = align === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      title={item.label}
-                      onClick={() => setAlign(item.id)}
-                      className={`inline-flex items-center gap-1 px-2.5 h-7 rounded text-xs font-medium transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-blue-600 text-white shadow-2xs'
-                          : 'text-slate-700 hover:bg-slate-200/70'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label
-                htmlFor="flat-join-line-height"
-                className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-              >
-                Line Height (pt)
-              </label>
-              <input
-                id="flat-join-line-height"
-                type="number"
-                min={6}
-                max={200}
-                step={0.5}
-                value={lineHeightPt}
-                onChange={(e) => setLineHeightPt(e.target.value)}
-                className="w-24 h-8 px-2.5 rounded-md border border-slate-300 bg-white text-xs font-mono tabular-nums text-slate-800 focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label
-                htmlFor="flat-join-max-width"
-                className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-              >
-                Wrap Width (pt)
-              </label>
-              <input
-                id="flat-join-max-width"
-                type="number"
-                min={48}
-                max={4000}
-                step={1}
-                value={Math.round(maxWidthPt)}
-                onChange={(e) => {
-                  const v = Number.parseFloat(e.target.value);
-                  if (Number.isFinite(v)) setMaxWidthPt(Math.max(48, v));
-                }}
-                className="w-24 h-8 px-2.5 rounded-md border border-slate-300 bg-white text-xs font-mono tabular-nums text-slate-800 focus:outline-none focus:border-blue-500"
-              />
-            </div>
-          </div>
+        <div className="px-5 py-4 space-y-3 text-[12.5px] leading-relaxed text-slate-700">
+          <p>
+            The selected lines use different fonts, sizes, weights, or colors. Native flat PDF
+            paragraphs use a single unified style (<strong>{primarySummary}</strong>).
+          </p>
+          <p className="text-[12px] text-slate-600">
+            Choose whether to unify their style and edit inline on the PDF page, or convert them to
+            a Rich Textbox annotation to preserve every line&apos;s individual formatting.
+          </p>
 
           {errorMsg && (
             <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
@@ -964,24 +767,40 @@ export const JoinParagraphModal: React.FC<JoinParagraphModalProps> = ({
           )}
         </div>
 
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-2 px-5 py-3 bg-slate-50 border-t border-slate-200/80 shrink-0">
+        {/* Actions */}
+        <div className="flex flex-col gap-2 px-5 py-3.5 bg-slate-50 border-t border-slate-200/80">
           <button
             type="button"
-            disabled={submitting || converting}
-            onClick={onClose}
-            className="px-3.5 py-1.5 rounded-md border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+            disabled={converting}
+            onClick={() => {
+              onClose();
+              onConfirmJoinNative();
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md border border-blue-600 bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
           >
-            Cancel
+            <Pilcrow className="w-3.5 h-3.5 shrink-0" />
+            <span>Join as Native Flat PDF (Unify Style)</span>
           </button>
           <button
             type="button"
-            disabled={submitting || converting}
-            onClick={() => void handleJoinNative()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md border border-blue-600 bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-50"
+            disabled={converting}
+            onClick={() => void handleConvert()}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-300 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
           >
-            {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-            <span>Join as Native Flat PDF</span>
+            {converting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <SquarePen className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            )}
+            <span>Convert to Rich Textbox (Keep Mixed Styles)</span>
+          </button>
+          <button
+            type="button"
+            disabled={converting}
+            onClick={onClose}
+            className="w-full px-3 py-1.5 rounded-md text-xs font-medium text-slate-500 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            Cancel
           </button>
         </div>
       </div>
