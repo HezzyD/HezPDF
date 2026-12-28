@@ -17,9 +17,19 @@ import {
   FlatPageInspectionResult,
   FlatPathObject,
   FlatTextLineObject,
+  SystemFontEntry,
   getDesktopBridge,
 } from '../utils/desktopBridge';
-import { FlatEditFilters, FlatEditScope, ToolId } from '../types/pdf';
+import {
+  FlatEditFilters,
+  FlatEditScope,
+  PersistedFlatJoinedParagraph,
+  ToolId,
+} from '../types/pdf';
+import {
+  LayoutTextItemInput,
+  segmentAndOrderPageTextItems,
+} from '../utils/ocrTextLayout';
 import { BASE_TIER_Z, OVERLAY_TIER_Z } from '../utils/uiStacking';
 
 export type FlatEditableItem =
@@ -162,6 +172,223 @@ interface InlineTextEditState {
   line: FlatTextLineObject;
   originalText: string;
   draftText: string;
+  sampledBgColor: string;
+}
+
+// ============================================================================
+// WYSIWYG Helpers: Custom FontFace Registry, Canvas BG Sampler & Text Measurer
+// ============================================================================
+
+const registeredCustomFontFamilies = new Map<string, string>();
+const inFlightCustomFontLoads = new Map<string, Promise<string | null>>();
+
+const BASE_FONT_PREVIEW_SAMPLE =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,;:!?-_()[]{}"\'/@#$%^&*+=<>~`|\\';
+
+export function getRegisteredCustomFontCssFamily(
+  fontId: string | null | undefined
+): string | null {
+  if (!fontId) return null;
+  return registeredCustomFontFamilies.get(fontId) ?? null;
+}
+
+export async function registerCustomFlatEditFontFace(
+  font: SystemFontEntry,
+  extraText = ''
+): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document?.fonts) {
+    return null;
+  }
+  const existing = registeredCustomFontFamilies.get(font.id);
+  if (existing && !extraText) return existing;
+
+  const inflight = inFlightCustomFontLoads.get(font.id);
+  if (inflight) return inflight;
+
+  const desktop = getDesktopBridge();
+  if (!desktop?.flatEditGetSubsetFontBytes) return null;
+
+  const safeCssName = `HezFlatFont_${font.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const sampleText = extraText ? `${BASE_FONT_PREVIEW_SAMPLE}${extraText}` : BASE_FONT_PREVIEW_SAMPLE;
+
+  const loadPromise = desktop
+    .flatEditGetSubsetFontBytes(font.id, sampleText)
+    .then(async (bytes) => {
+      if (!bytes || bytes.byteLength === 0) return null;
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const face = new FontFace(safeCssName, copy.buffer, {
+        weight: font.weight >= 600 ? '700' : '400',
+        style: font.italic ? 'italic' : 'normal',
+      });
+      await face.load();
+      document.fonts.add(face);
+      registeredCustomFontFamilies.set(font.id, safeCssName);
+      return safeCssName;
+    })
+    .catch((err) => {
+      console.warn('[HezPDF] registerCustomFlatEditFontFace skipped:', err);
+      return null;
+    })
+    .finally(() => {
+      inFlightCustomFontLoads.delete(font.id);
+    });
+
+  inFlightCustomFontLoads.set(font.id, loadPromise);
+  return loadPromise;
+}
+
+function buildWysiwygCssFontFamily(
+  fontName: string | null | undefined,
+  fontId?: string | null
+): string {
+  const customLoaded = getRegisteredCustomFontCssFamily(fontId);
+  const raw = (fontName || '').trim();
+  // Strip PDF 6-letter subset prefix (e.g., "ABCDEF+Arial-BoldMT")
+  const noPrefix = raw.replace(/^[A-Z]{6}\+/, '');
+  const cleaned = noPrefix
+    .replace(/(?:[-,](?:BoldItalic|BoldOblique|Bold|Italic|Oblique|Regular|Medium|SemiBold|Light|Roman|MT|PSMT))+$/i, '')
+    .replace(/PSMT$/i, '')
+    .replace(/MT$/i, '')
+    .trim();
+
+  const lower = (cleaned || noPrefix).toLowerCase();
+  let generic: 'monospace' | 'serif' | 'sans-serif' = 'sans-serif';
+  if (
+    lower.includes('courier') ||
+    lower.includes('consolas') ||
+    lower.includes('mono') ||
+    lower.includes('menlo') ||
+    lower.includes('monaco') ||
+    lower.includes('fixed')
+  ) {
+    generic = 'monospace';
+  } else if (
+    lower.includes('times') ||
+    lower.includes('georgia') ||
+    lower.includes('garamond') ||
+    lower.includes('cambria') ||
+    lower.includes('palatino') ||
+    lower.includes('minion') ||
+    lower.includes('baskerville') ||
+    lower.includes('serif')
+  ) {
+    generic = 'serif';
+  }
+
+  const stack: string[] = [];
+  if (customLoaded) {
+    stack.push(`"${customLoaded}"`);
+  }
+  if (cleaned) {
+    stack.push(`"${cleaned.replace(/"/g, '')}"`);
+  }
+  if (generic === 'serif') {
+    stack.push('"Times New Roman"', 'Georgia', 'serif');
+  } else if (generic === 'monospace') {
+    stack.push('"Courier New"', 'Consolas', 'monospace');
+  } else {
+    stack.push('Arial', 'Helvetica', 'sans-serif');
+  }
+  return stack.join(', ');
+}
+
+function medianChannel(values: number[]): number {
+  if (values.length === 0) return 255;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
+}
+
+function sampleCanvasBorderBackgroundColor(
+  canvas: HTMLCanvasElement | null,
+  boundsNorm: FlatBoundsNorm
+): string {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return '#FFFFFF';
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
+    if (!ctx) return '#FFFFFF';
+
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const x0 = Math.round(boundsNorm.x * cw);
+    const y0 = Math.round(boundsNorm.y * ch);
+    const x1 = Math.round((boundsNorm.x + boundsNorm.width) * cw);
+    const y1 = Math.round((boundsNorm.y + boundsNorm.height) * ch);
+    const ring = Math.max(2, Math.round(Math.min(cw, ch) * 0.0025));
+
+    const clampX = (x: number) => Math.max(0, Math.min(cw - 1, Math.round(x)));
+    const clampY = (y: number) => Math.max(0, Math.min(ch - 1, Math.round(y)));
+
+    const samplePoints: Array<[number, number]> = [];
+    const stepsH = 8;
+    const stepsV = 4;
+
+    // Top & bottom border strips just outside bbox
+    const topY = clampY(y0 - ring);
+    const botY = clampY(y1 + ring);
+    for (let i = 0; i <= stepsH; i++) {
+      const t = i / stepsH;
+      const sx = clampX(x0 + (x1 - x0) * t);
+      samplePoints.push([sx, topY]);
+      samplePoints.push([sx, botY]);
+    }
+    // Left & right border strips just outside bbox
+    const leftX = clampX(x0 - ring);
+    const rightX = clampX(x1 + ring);
+    for (let i = 1; i < stepsV; i++) {
+      const t = i / stepsV;
+      const sy = clampY(y0 + (y1 - y0) * t);
+      samplePoints.push([leftX, sy]);
+      samplePoints.push([rightX, sy]);
+    }
+
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    for (const [px, py] of samplePoints) {
+      const pixel = ctx.getImageData(px, py, 1, 1).data;
+      if (pixel[3] >= 128) {
+        rs.push(pixel[0]);
+        gs.push(pixel[1]);
+        bs.push(pixel[2]);
+      }
+    }
+    if (rs.length === 0) return '#FFFFFF';
+    return rgbToHex(medianChannel(rs), medianChannel(gs), medianChannel(bs));
+  } catch {
+    return '#FFFFFF';
+  }
+}
+
+let cachedMeasureCanvas: HTMLCanvasElement | null = null;
+
+function measureMaxTextLineWidthPx(
+  text: string,
+  cssFont: string,
+  letterSpacingPx: number
+): number {
+  if (typeof document === 'undefined') return 0;
+  if (!cachedMeasureCanvas) {
+    cachedMeasureCanvas = document.createElement('canvas');
+  }
+  const ctx = cachedMeasureCanvas.getContext('2d');
+  if (!ctx) return 0;
+  ctx.font = cssFont;
+  const lines = text.split('\n');
+  let maxW = 0;
+  for (const line of lines) {
+    const measured = ctx.measureText(line || ' ').width;
+    const extraSpacing =
+      letterSpacingPx !== 0 && line.length > 1 ? (line.length - 1) * letterSpacingPx : 0;
+    const total = measured + extraSpacing;
+    if (total > maxW) maxW = total;
+  }
+  return maxW;
 }
 
 // ============================================================================
@@ -287,59 +514,55 @@ function getHandleCursor(handle: ResizeHandleId): string {
   }
 }
 
+function pointOnHollowRectPerimeter(
+  normX: number,
+  normY: number,
+  b: FlatBoundsNorm,
+  tolX: number,
+  tolY: number
+): boolean {
+  if (
+    normX < b.x - tolX ||
+    normX > b.x + b.width + tolX ||
+    normY < b.y - tolY ||
+    normY > b.y + b.height + tolY
+  ) {
+    return false;
+  }
+  const nearLeft = Math.abs(normX - b.x) <= tolX;
+  const nearRight = Math.abs(normX - (b.x + b.width)) <= tolX;
+  const nearTop = Math.abs(normY - b.y) <= tolY;
+  const nearBottom = Math.abs(normY - (b.y + b.height)) <= tolY;
+  return nearLeft || nearRight || nearTop || nearBottom;
+}
+
 function buildReadingOrderSelectableItems(
   items: FlatEditableItem[],
-  textOnly: boolean
+  textOnly: boolean,
+  pageWidthPt: number,
+  pageHeightPt: number
 ): FlatEditableItem[] {
   const selectable = items.filter((it) => !it.isSharedForm && (!textOnly || it.kind === 'text'));
   if (selectable.length <= 1) return selectable;
 
-  // Sort top-to-bottom first, then cluster into baseline bands (~half line height tolerance)
-  // so reading order is deterministic and transitive across multi-column / same-line spans.
-  const byY = [...selectable].sort((a, b) => {
-    const dy = a.boundsNorm.y - b.boundsNorm.y;
-    if (Math.abs(dy) > 1e-5) return dy;
-    return a.boundsNorm.x - b.boundsNorm.x;
+  const safeW = Number.isFinite(pageWidthPt) && pageWidthPt > 0 ? pageWidthPt : 612;
+  const safeH = Number.isFinite(pageHeightPt) && pageHeightPt > 0 ? pageHeightPt : 792;
+
+  const layoutInputs: LayoutTextItemInput<FlatEditableItem>[] = selectable.map((it) => ({
+    x: it.boundsNorm.x * safeW,
+    y: it.boundsNorm.y * safeH,
+    width: Math.max(0.5, it.boundsNorm.width * safeW),
+    height: Math.max(2, it.boundsNorm.height * safeH),
+    text: it.kind === 'text' ? it.line.text : '',
+    angleDeg: it.kind === 'text' ? it.line.rotationDeg : 0,
+    data: it,
+  }));
+
+  const segmented = segmentAndOrderPageTextItems(layoutInputs, {
+    pageWidthPt: safeW,
+    pageHeightPt: safeH,
   });
-
-  interface RowBand {
-    items: FlatEditableItem[];
-    avgCy: number;
-    avgH: number;
-    minY: number;
-  }
-
-  const bands: RowBand[] = [];
-  for (const it of byY) {
-    const cy = it.boundsNorm.y + it.boundsNorm.height * 0.5;
-    const h = Math.max(1e-4, it.boundsNorm.height);
-    const lastBand = bands[bands.length - 1];
-    if (lastBand) {
-      const tol = Math.max(h, lastBand.avgH) * 0.5;
-      if (Math.abs(cy - lastBand.avgCy) <= tol) {
-        const count = lastBand.items.length;
-        lastBand.items.push(it);
-        lastBand.avgCy = (lastBand.avgCy * count + cy) / (count + 1);
-        lastBand.avgH = (lastBand.avgH * count + h) / (count + 1);
-        if (it.boundsNorm.y < lastBand.minY) lastBand.minY = it.boundsNorm.y;
-        continue;
-      }
-    }
-    bands.push({
-      items: [it],
-      avgCy: cy,
-      avgH: h,
-      minY: it.boundsNorm.y,
-    });
-  }
-
-  bands.sort((a, b) => a.minY - b.minY);
-  const ordered: FlatEditableItem[] = [];
-  for (const band of bands) {
-    band.items.sort((a, b) => a.boundsNorm.x - b.boundsNorm.x || a.boundsNorm.y - b.boundsNorm.y);
-    ordered.push(...band.items);
-  }
-  return ordered;
+  return segmented.items.map((entry) => entry.data);
 }
 
 function isSharedFormError(err: unknown): boolean {
@@ -392,6 +615,15 @@ export interface FlatPdfEditOverlayProps {
   inlineParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateInlineParagraphText?: (nextText: string) => void;
   onCommitInlineParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
+  autoGrowRight?: boolean;
+  autoGrowDown?: boolean;
+  pageCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  persistedJoinedParagraphs?: PersistedFlatJoinedParagraph[];
+  onOpenPersistedParagraph?: (
+    paragraph: PersistedFlatJoinedParagraph,
+    matchingLines: FlatTextLineObject[]
+  ) => void;
+  customFontVersion?: number;
 }
 
 export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
@@ -418,6 +650,12 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   inlineParagraphSession = null,
   onUpdateInlineParagraphText,
   onCommitInlineParagraph,
+  autoGrowRight = true,
+  autoGrowDown = true,
+  pageCanvasRef,
+  persistedJoinedParagraphs,
+  onOpenPersistedParagraph,
+  customFontVersion = 0,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -527,6 +765,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const items = useMemo<FlatEditableItem[]>(() => {
     if (!inspection) return [];
     const out: FlatEditableItem[] = [];
+    const showWhiteOrHidden = Boolean(filters.showWhiteOrHidden);
     if (filters.images) {
       for (const image of inspection.images) {
         out.push({
@@ -542,6 +781,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     }
     if (filters.shapes) {
       for (const path of inspection.paths) {
+        if (path.isWhiteOrHidden === true && !showWhiteOrHidden) {
+          continue;
+        }
         out.push({
           kind: 'shape',
           id: path.id,
@@ -567,7 +809,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       }
     }
     return out;
-  }, [inspection, filters.text, filters.images, filters.shapes]);
+  }, [inspection, filters.text, filters.images, filters.shapes, filters.showWhiteOrHidden]);
 
   const itemsById = useMemo(() => {
     const map = new Map<string, FlatEditableItem>();
@@ -588,28 +830,40 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
   const hoveredItem = hoveredItemId ? itemsById.get(hoveredItemId) ?? null : null;
 
-  // Hit test with priority: text > shape > image, then smallest area first
+  // Hit test with hollow-shape perimeter detection and priority:
+  // (1) text over shapes/images, (2) smaller area over larger enclosing frames
   const hitTestPoint = useCallback(
     (normX: number, normY: number): FlatEditableItem | null => {
       if (items.length === 0 || widthPx <= 0 || heightPx <= 0) return null;
       const padX = 3 / Math.max(1, widthPx);
       const padY = 3 / Math.max(1, heightPx);
+      const hollowEdgeTolX = 7 / Math.max(1, widthPx);
+      const hollowEdgeTolY = 7 / Math.max(1, heightPx);
 
       const candidates: FlatEditableItem[] = [];
       for (const it of items) {
+        if (it.kind === 'shape' && it.path.fillColorHex === null) {
+          if (pointOnHollowRectPerimeter(normX, normY, it.boundsNorm, hollowEdgeTolX, hollowEdgeTolY)) {
+            candidates.push(it);
+          }
+          continue;
+        }
         if (pointInBounds(normX, normY, it.boundsNorm, padX, padY)) {
           candidates.push(it);
         }
       }
       if (candidates.length === 0) return null;
 
-      const kindRank = (k: FlatEditableItem['kind']) => (k === 'text' ? 0 : k === 'shape' ? 1 : 2);
       candidates.sort((a, b) => {
-        const kr = kindRank(a.kind) - kindRank(b.kind);
-        if (kr !== 0) return kr;
-        const areaA = a.boundsNorm.width * a.boundsNorm.height;
-        const areaB = b.boundsNorm.width * b.boundsNorm.height;
-        return areaA - areaB;
+        const textRankA = a.kind === 'text' ? 0 : 1;
+        const textRankB = b.kind === 'text' ? 0 : 1;
+        if (textRankA !== textRankB) return textRankA - textRankB;
+        const areaA = Math.max(0, a.boundsNorm.width) * Math.max(0, a.boundsNorm.height);
+        const areaB = Math.max(0, b.boundsNorm.width) * Math.max(0, b.boundsNorm.height);
+        if (Math.abs(areaA - areaB) > 1e-7) return areaA - areaB;
+        const shapeRankA = a.kind === 'shape' ? 0 : 1;
+        const shapeRankB = b.kind === 'shape' ? 0 : 1;
+        return shapeRankA - shapeRankB;
       });
       return candidates[0];
     },
@@ -748,7 +1002,27 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     ]
   );
 
-  // Focus & auto-size inline textarea when opened
+  const resolvePageCanvas = useCallback((): HTMLCanvasElement | null => {
+    if (pageCanvasRef?.current) return pageCanvasRef.current;
+    return (overlayRef.current?.parentElement?.querySelector('canvas') as HTMLCanvasElement | null) ?? null;
+  }, [pageCanvasRef]);
+
+  const paragraphSampledBgColor = useMemo(() => {
+    if (!isParagraphEditingOnPage || !inlineParagraphSession) return '#FFFFFF';
+    return sampleCanvasBorderBackgroundColor(
+      resolvePageCanvas(),
+      inlineParagraphSession.unionBoundsNorm
+    );
+  }, [
+    isParagraphEditingOnPage,
+    inlineParagraphSession?.unionBoundsNorm.x,
+    inlineParagraphSession?.unionBoundsNorm.y,
+    inlineParagraphSession?.unionBoundsNorm.width,
+    inlineParagraphSession?.unionBoundsNorm.height,
+    resolvePageCanvas,
+  ]);
+
+  // Focus inline single-line textarea when opened
   useEffect(() => {
     if (!inlineEdit) return;
     const ta = textareaRef.current;
@@ -757,6 +1031,34 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
   }, [inlineEdit?.line.id]);
+
+  // Auto-size single-line inline textarea height cleanly (no scrollbars when Auto Grow Height is on)
+  useEffect(() => {
+    if (!inlineEdit) return;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const baseH = Math.max(
+      Math.max(8, inlineEdit.line.fontSizePt * scale * 1.1),
+      inlineEdit.line.boundsNorm.height * heightPx
+    );
+    if (autoGrowDown) {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.max(baseH, ta.scrollHeight)}px`;
+      ta.scrollTop = 0;
+    } else {
+      ta.style.height = `${baseH}px`;
+    }
+  }, [
+    inlineEdit?.line.id,
+    inlineEdit?.draftText,
+    inlineEdit?.line.fontSizePt,
+    autoGrowRight,
+    autoGrowDown,
+    scale,
+    heightPx,
+    widthPx,
+    customFontVersion,
+  ]);
 
   // Focus inline paragraph textarea when opened on this page
   useEffect(() => {
@@ -773,12 +1075,17 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!isParagraphEditingOnPage || !inlineParagraphSession) return;
     const ta = paragraphTextareaRef.current;
     if (!ta) return;
-    const minBoxH = Math.max(
-      24,
-      inlineParagraphSession.unionBoundsNorm.height * heightPx + 8
+    const baseH = Math.max(
+      Math.max(16, inlineParagraphSession.lineHeightPt * scale),
+      inlineParagraphSession.unionBoundsNorm.height * heightPx
     );
-    ta.style.height = 'auto';
-    ta.style.height = `${Math.max(minBoxH, ta.scrollHeight + 4)}px`;
+    if (autoGrowDown) {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.max(baseH, ta.scrollHeight)}px`;
+      ta.scrollTop = 0;
+    } else {
+      ta.style.height = `${baseH}px`;
+    }
   }, [
     isParagraphEditingOnPage,
     inlineParagraphSession?.draftText,
@@ -787,8 +1094,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     inlineParagraphSession?.letterSpacingPt,
     inlineParagraphSession?.isBold,
     inlineParagraphSession?.isItalic,
+    inlineParagraphSession?.fontId,
+    autoGrowRight,
+    autoGrowDown,
     scale,
     heightPx,
+    widthPx,
+    customFontVersion,
   ]);
 
   // Click-away listener while inline text editor is active
@@ -1231,13 +1543,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
       const alreadySelected = selectedSet.has(hit.id);
 
-      // True Shift+Click reading-order range selection
+      // True Shift+Click reading-order range selection (column-gutter & XY-cut order)
       if (isRangeModifier) {
         const anchorId = selectionAnchorIdRef.current;
         const anchorItem = anchorId ? itemsById.get(anchorId) : undefined;
         if (anchorItem && !anchorItem.isSharedForm) {
           const restrictToText = anchorItem.kind === 'text' && hit.kind === 'text';
-          const ordered = buildReadingOrderSelectableItems(items, restrictToText);
+          const pageW = inspection?.widthPt || widthPx / Math.max(0.01, scale) || 612;
+          const pageH = inspection?.heightPt || heightPx / Math.max(0.01, scale) || 792;
+          const ordered = buildReadingOrderSelectableItems(items, restrictToText, pageW, pageH);
           const anchorIdx = ordered.findIndex((it) => it.id === anchorItem.id);
           const hitIdx = ordered.findIndex((it) => it.id === hit.id);
           if (anchorIdx >= 0 && hitIdx >= 0) {
@@ -1301,6 +1615,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       hitTestPoint,
       items,
       itemsById,
+      inspection?.widthPt,
+      inspection?.heightPt,
+      widthPx,
+      heightPx,
+      scale,
       selectedItemIds,
       selectedSet,
       selectedItems,
@@ -1326,15 +1645,69 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         return;
       }
 
+      // Check tab-persisted joined paragraphs on this page: if the clicked line's center falls
+      // inside a remembered paragraph that still matches 2+ live text lines, reopen inline paragraph mode.
+      if (persistedJoinedParagraphs && persistedJoinedParagraphs.length > 0 && onOpenPersistedParagraph) {
+        const hitCx = hit.boundsNorm.x + hit.boundsNorm.width * 0.5;
+        const hitCy = hit.boundsNorm.y + hit.boundsNorm.height * 0.5;
+        const pageParas = persistedJoinedParagraphs.filter((p) => p.pageNumber === pageNumber);
+        for (const para of pageParas) {
+          const ub = para.unionBoundsNorm;
+          if (
+            hitCx >= ub.x &&
+            hitCx <= ub.x + ub.width &&
+            hitCy >= ub.y &&
+            hitCy <= ub.y + ub.height
+          ) {
+            const matchingLines = items
+              .filter(
+                (it): it is Extract<FlatEditableItem, { kind: 'text' }> =>
+                  it.kind === 'text' && !it.isSharedForm
+              )
+              .filter((it) => {
+                const cx = it.boundsNorm.x + it.boundsNorm.width * 0.5;
+                const cy = it.boundsNorm.y + it.boundsNorm.height * 0.5;
+                return cx >= ub.x && cx <= ub.x + ub.width && cy >= ub.y && cy <= ub.y + ub.height;
+              })
+              .map((it) => it.line);
+            if (matchingLines.length >= 2) {
+              setPointerOp(null);
+              const matchingIds = matchingLines.map((l) => l.id);
+              selectIdsWithObjects(matchingIds);
+              onOpenPersistedParagraph(para, matchingLines);
+              return;
+            }
+          }
+        }
+      }
+
+      const sampledBgColor = sampleCanvasBorderBackgroundColor(
+        resolvePageCanvas(),
+        hit.boundsNorm
+      );
+
       setPointerOp(null);
       selectIdsWithObjects([hit.id]);
       setInlineEdit({
         line: hit.line,
         originalText: hit.line.text,
         draftText: hit.line.text,
+        sampledBgColor,
       });
     },
-    [isActive, clientToNorm, hitTestPoint, selectIdsWithObjects, onShowModal]
+    [
+      isActive,
+      isParagraphEditingOnPage,
+      clientToNorm,
+      hitTestPoint,
+      persistedJoinedParagraphs,
+      onOpenPersistedParagraph,
+      pageNumber,
+      items,
+      resolvePageCanvas,
+      selectIdsWithObjects,
+      onShowModal,
+    ]
   );
 
   const startResizeHandle = useCallback(
@@ -1556,20 +1929,54 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         />
       )}
 
-      {/* White-backed inline text editor (single line) */}
+      {/* WYSIWYG inline text editor (single line) */}
       {inlineEdit && !isParagraphEditingOnPage && (() => {
         const line = inlineEdit.line;
-        const leftPx = line.boundsNorm.x * widthPx;
-        const topPx = line.boundsNorm.y * heightPx;
-        const minW = Math.max(48, line.boundsNorm.width * widthPx + 16);
-        const fontSizePx = Math.max(7, line.fontSizePt * scale);
-        const lineCount = Math.max(1, inlineEdit.draftText.split('\n').length);
-        const minH = Math.max(
-          line.boundsNorm.height * heightPx + 4,
-          lineCount * fontSizePx * 1.25 + 6
-        );
-        const rotationTransform =
-          Math.abs(line.rotationDeg) > 0.5 ? `rotate(${line.rotationDeg}deg)` : undefined;
+        const origLeftPx = line.boundsNorm.x * widthPx;
+        const origTopPx = line.boundsNorm.y * heightPx;
+        const origWidthPx = Math.max(12, line.boundsNorm.width * widthPx);
+        const fontSizePx = Math.max(6, line.fontSizePt * scale);
+        const lineHeightPx = Math.max(fontSizePx * 1.15, line.boundsNorm.height * heightPx);
+        const origHeightPx = Math.max(lineHeightPx, line.boundsNorm.height * heightPx);
+        const cssFontFamily = buildWysiwygCssFontFamily(line.fontName || line.rawFontName);
+        const fontWeight = line.isBold ? 700 : 400;
+        const fontStyle = line.isItalic ? 'italic' : 'normal';
+        const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
+
+        let finalLeftPx = origLeftPx;
+        let finalWidthPx = origWidthPx;
+        if (autoGrowRight) {
+          const measuredW =
+            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) +
+            Math.max(8, fontSizePx * 0.45);
+          const desiredW = Math.max(origWidthPx, measuredW);
+          if (line.detectedAlign === 'right') {
+            const origRightPx = origLeftPx + origWidthPx;
+            finalWidthPx = Math.min(desiredW, Math.max(origWidthPx, origRightPx));
+            finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
+          } else if (line.detectedAlign === 'center') {
+            const origCenterX = origLeftPx + origWidthPx * 0.5;
+            const maxHalf = Math.max(
+              origWidthPx * 0.5,
+              Math.min(origCenterX, widthPx - origCenterX)
+            );
+            finalWidthPx = Math.min(desiredW, maxHalf * 2);
+            finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
+          } else {
+            const maxAvail = Math.max(origWidthPx, widthPx - origLeftPx);
+            finalWidthPx = Math.min(desiredW, maxAvail);
+            finalLeftPx = origLeftPx;
+          }
+        }
+
+        const isRotated = Math.abs(line.rotationDeg) > 0.5;
+        const rotationTransform = isRotated ? `rotate(${line.rotationDeg}deg)` : undefined;
+        const transformOrigin =
+          line.detectedAlign === 'right'
+            ? 'top right'
+            : line.detectedAlign === 'center'
+            ? 'top center'
+            : 'top left';
 
         return (
           <textarea
@@ -1606,38 +2013,80 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               void commitInlineTextEdit({ exitToHand: false });
             }}
             spellCheck={false}
-            className="absolute bg-white border border-blue-500 ring-2 ring-blue-500/40 rounded-[2px] shadow-md outline-none resize-none overflow-hidden px-1 py-0.5 leading-[1.25]"
+            className="absolute"
             style={{
-              left: `${Math.max(0, leftPx - 4)}px`,
-              top: `${Math.max(0, topPx - 2)}px`,
-              minWidth: `${minW}px`,
-              width: `${Math.min(Math.max(minW, widthPx - Math.max(0, leftPx - 4) - 4), Math.max(minW, inlineEdit.draftText.length * fontSizePx * 0.65 + 24))}px`,
-              minHeight: `${minH}px`,
+              left: `${finalLeftPx}px`,
+              top: `${origTopPx}px`,
+              width: `${finalWidthPx}px`,
+              minHeight: `${origHeightPx}px`,
+              padding: 0,
+              margin: 0,
+              border: 'none',
+              borderRadius: 0,
+              boxShadow: 'none',
+              overflow: 'hidden',
+              resize: 'none',
+              outline: '1px dashed rgba(37, 99, 235, 0.75)',
+              outlineOffset: '2px',
+              backgroundColor: inlineEdit.sampledBgColor,
+              fontFamily: cssFontFamily,
               fontSize: `${fontSizePx}px`,
-              color: line.fillColorHex || '#0F172A',
-              fontWeight: line.isBold ? 700 : 400,
-              fontStyle: line.isItalic ? 'italic' : 'normal',
+              lineHeight: `${lineHeightPx}px`,
+              color: line.fillColorHex || '#000000',
+              fontWeight,
+              fontStyle,
               textAlign: line.detectedAlign,
+              whiteSpace: autoGrowRight ? 'pre' : 'pre-wrap',
               transform: rotationTransform,
-              transformOrigin: 'top left',
+              transformOrigin,
               zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 8,
             }}
           />
         );
       })()}
 
-      {/* White-backed inline multi-line paragraph editor (Join into Paragraph) */}
+      {/* WYSIWYG inline multi-line paragraph editor (Join into Paragraph) */}
       {isParagraphEditingOnPage && inlineParagraphSession && (() => {
         const s = inlineParagraphSession;
-        const leftPx = Math.max(0, s.unionBoundsNorm.x * widthPx - 4);
-        const topPx = Math.max(0, s.unionBoundsNorm.y * heightPx - 2);
-        const boxW = Math.min(
-          Math.max(64, widthPx - leftPx - 4),
-          Math.max(64, s.unionBoundsNorm.width * widthPx + 12)
-        );
-        const fontSizePx = Math.max(7, s.fontSizePt * scale);
+        const origLeftPx = s.unionBoundsNorm.x * widthPx;
+        const origTopPx = s.unionBoundsNorm.y * heightPx;
+        const origWidthPx = Math.max(24, s.unionBoundsNorm.width * widthPx);
+        const fontSizePx = Math.max(6, s.fontSizePt * scale);
         const lineHeightPx = Math.max(fontSizePx * 0.9, s.lineHeightPt * scale);
-        const minH = Math.max(s.unionBoundsNorm.height * heightPx + 8, lineHeightPx * 2 + 8);
+        const origHeightPx = Math.max(lineHeightPx, s.unionBoundsNorm.height * heightPx);
+        const cssFontFamily = buildWysiwygCssFontFamily(s.fontName, s.fontId);
+        const fontWeight = s.isBold ? 700 : 400;
+        const fontStyle = s.isItalic ? 'italic' : 'normal';
+        const letterSpacingPx = s.letterSpacingPt !== 0 ? s.letterSpacingPt * scale : 0;
+        const primaryRotation = s.lines[0]?.rotationDeg ?? 0;
+        const rotationTransform =
+          Math.abs(primaryRotation) > 0.5 ? `rotate(${primaryRotation}deg)` : undefined;
+
+        let finalLeftPx = origLeftPx;
+        let finalWidthPx = origWidthPx;
+        if (autoGrowRight && !s.draftText.includes(' ') && s.draftText.length > 0) {
+          const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
+          const measuredW =
+            measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx) +
+            Math.max(8, fontSizePx * 0.45);
+          if (measuredW > origWidthPx) {
+            if (s.align === 'right') {
+              const origRightPx = origLeftPx + origWidthPx;
+              finalWidthPx = Math.min(measuredW, Math.max(origWidthPx, origRightPx));
+              finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
+            } else if (s.align === 'center') {
+              const origCenterX = origLeftPx + origWidthPx * 0.5;
+              const maxHalf = Math.max(
+                origWidthPx * 0.5,
+                Math.min(origCenterX, widthPx - origCenterX)
+              );
+              finalWidthPx = Math.min(measuredW, maxHalf * 2);
+              finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
+            } else {
+              finalWidthPx = Math.min(measuredW, Math.max(origWidthPx, widthPx - origLeftPx));
+            }
+          }
+        }
 
         return (
           <textarea
@@ -1660,20 +2109,33 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               e.stopPropagation();
             }}
             spellCheck={false}
-            className="absolute bg-white/95 border border-blue-600 ring-2 ring-blue-500/40 rounded-[2px] shadow-lg outline-none resize-none overflow-hidden px-1 py-0.5"
+            className="absolute"
             style={{
-              left: `${leftPx}px`,
-              top: `${topPx}px`,
-              width: `${boxW}px`,
-              minHeight: `${minH}px`,
+              left: `${finalLeftPx}px`,
+              top: `${origTopPx}px`,
+              width: `${finalWidthPx}px`,
+              minHeight: `${origHeightPx}px`,
+              padding: 0,
+              margin: 0,
+              border: 'none',
+              borderRadius: 0,
+              boxShadow: 'none',
+              overflow: 'hidden',
+              resize: 'none',
+              outline: '1px dashed rgba(37, 99, 235, 0.75)',
+              outlineOffset: '2px',
+              backgroundColor: paragraphSampledBgColor,
+              fontFamily: cssFontFamily,
               fontSize: `${fontSizePx}px`,
               lineHeight: `${lineHeightPx}px`,
-              color: s.fillColorHex || '#0F172A',
-              fontWeight: s.isBold ? 700 : 400,
-              fontStyle: s.isItalic ? 'italic' : 'normal',
+              color: s.fillColorHex || '#000000',
+              fontWeight,
+              fontStyle,
               textAlign: s.align,
-              letterSpacing:
-                s.letterSpacingPt !== 0 ? `${s.letterSpacingPt * scale}px` : undefined,
+              letterSpacing: letterSpacingPx !== 0 ? `${letterSpacingPx}px` : undefined,
+              whiteSpace: 'pre-wrap',
+              transform: rotationTransform,
+              transformOrigin: 'top left',
               zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 9,
             }}
           />

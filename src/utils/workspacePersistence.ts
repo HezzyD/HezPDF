@@ -12,6 +12,7 @@ import {
   PageTabOrderMode,
   PdfAnnotation,
   PdfDocumentTab,
+  PersistedFlatJoinedParagraph,
   PrintHistoryEntry,
   VectorLineSnapTarget,
   ZoomMode,
@@ -73,6 +74,7 @@ export interface StoredTabState {
   previousViewMode?: 'default' | 'blueprint';
   isReadOnly?: boolean;
   isDuplicateReadOnlyClone?: boolean;
+  flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
   createdAt: number;
   updatedAt: number;
 }
@@ -188,6 +190,9 @@ export function extractTabStateForStorage(
       : {}),
     ...(tab.calculationOrder && tab.calculationOrder.length > 0
       ? { calculationOrder: tab.calculationOrder }
+      : {}),
+    ...(Array.isArray(tab.flatJoinedParagraphs) && tab.flatJoinedParagraphs.length > 0
+      ? { flatJoinedParagraphs: tab.flatJoinedParagraphs }
       : {}),
     ...(tab.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
     ...(tab.customJsBannerDismissed ? { customJsBannerDismissed: true } : {}),
@@ -427,6 +432,25 @@ export async function loadPersistedWorkspace(
               : {}),
             ...(Array.isArray(st.calculationOrder) && st.calculationOrder.length > 0
               ? { calculationOrder: st.calculationOrder }
+              : {}),
+            ...(Array.isArray(st.flatJoinedParagraphs) && st.flatJoinedParagraphs.length > 0
+              ? {
+                  flatJoinedParagraphs: st.flatJoinedParagraphs.filter(
+                    (p): p is PersistedFlatJoinedParagraph =>
+                      Boolean(p) &&
+                      typeof p.id === 'string' &&
+                      typeof p.pageNumber === 'number' &&
+                      p.pageNumber >= 1 &&
+                      Boolean(p.unionBoundsNorm) &&
+                      typeof p.unionBoundsNorm.x === 'number' &&
+                      typeof p.unionBoundsNorm.y === 'number' &&
+                      typeof p.unionBoundsNorm.width === 'number' &&
+                      typeof p.unionBoundsNorm.height === 'number' &&
+                      typeof p.lineHeightPt === 'number' &&
+                      typeof p.maxWidthPt === 'number' &&
+                      (p.align === 'left' || p.align === 'center' || p.align === 'right')
+                  ),
+                }
               : {}),
             ...(st.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
             ...(st.customJsBannerDismissed ? { customJsBannerDismissed: true } : {}),

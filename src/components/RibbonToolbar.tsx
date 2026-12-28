@@ -96,6 +96,11 @@ import {
   Pilcrow,
   SquarePen,
   Loader2,
+  FlipHorizontal2,
+  FlipVertical2,
+  ImagePlus,
+  PaintBucket,
+  EyeOff,
 } from 'lucide-react';
 import {
   AlignOperation,
@@ -150,7 +155,11 @@ import {
   resolvePrinterDetectedMarginsIn,
 } from '../utils/printMarginSettings';
 import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
-import { FlatTextLineObject, SystemFontEntry } from '../utils/desktopBridge';
+import {
+  FlatReorderAction,
+  FlatTextLineObject,
+  SystemFontEntry,
+} from '../utils/desktopBridge';
 import { FlatEditableItem, FlatInlineParagraphSession } from './FlatPdfEditOverlay';
 import {
   DEFAULT_MEASURE_SETTINGS,
@@ -487,14 +496,31 @@ interface RibbonToolbarProps {
     align?: 'left' | 'center' | 'right';
   }) => Promise<void>;
   onOpenFlatJoinParagraphModal?: () => void;
+  flatEditInlineEditing?: boolean;
   flatEditParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateFlatParagraphLineHeight?: (lineHeightPt: number) => void;
   onCommitFlatParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
+  flatEditAutoGrowRight?: boolean;
+  flatEditAutoGrowDown?: boolean;
+  onToggleFlatEditAutoGrowRight?: () => void;
+  onToggleFlatEditAutoGrowDown?: () => void;
   onConvertFlatLinesToAnnotation?: (
     targetType: 'typewriter' | 'textbox',
     pageNumber: number,
     lines: FlatTextLineObject[]
   ) => Promise<void>;
+  onApplyFlatPathStyle?: (patch: {
+    strokeColorHex?: string | null;
+    fillColorHex?: string | null;
+    strokeWidthPt?: number | null;
+    lineStyle?: 'solid' | 'dashed' | 'dotted' | null;
+    opacity?: number | null;
+  }) => Promise<void>;
+  onTransformSelectedFlatImages?: (
+    op: 'rotate-ccw' | 'rotate-cw' | 'flip-h' | 'flip-v'
+  ) => Promise<void>;
+  onReplaceSelectedFlatImage?: () => Promise<void>;
+  onReorderSelectedFlatObjects?: (action: FlatReorderAction) => Promise<void>;
   onDeleteSelectedFlatObjects?: () => Promise<void>;
 }
 
@@ -1549,19 +1575,50 @@ interface FlatEditToolFormatBarProps {
     align?: 'left' | 'center' | 'right';
   }) => Promise<void>;
   onOpenJoinParagraph?: () => void;
+  isInlineTextEditing?: boolean;
   paragraphSession?: FlatInlineParagraphSession | null;
   onUpdateParagraphLineHeight?: (lineHeightPt: number) => void;
   onCommitParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
+  autoGrowRight?: boolean;
+  autoGrowDown?: boolean;
+  onToggleAutoGrowRight?: () => void;
+  onToggleAutoGrowDown?: () => void;
   onConvertLinesToAnnotation?: (
     targetType: 'typewriter' | 'textbox',
     pageNumber: number,
     lines: FlatTextLineObject[]
   ) => Promise<void>;
-  onDeleteSelected?: () => Promise<void>;
-  onDone: () => void;
+  onApplyPathStyle?: (patch: {
+    strokeColorHex?: string | null;
+    fillColorHex?: string | null;
+    strokeWidthPt?: number | null;
+    lineStyle?: 'solid' | 'dashed' | 'dotted' | null;
+    opacity?: number | null;
+  }) => Promise<void>;
+  onTransformSelectedImages?: (
+    op: 'rotate-ccw' | 'rotate-cw' | 'flip-h' | 'flip-v'
+  ) => Promise<void>;
+  onReplaceSelectedImage?: () => Promise<void>;
+  onReorderSelectedObjects?: (action: FlatReorderAction) => Promise<void>;
   computeFixedPos: (el: HTMLElement, menuWidth?: number) => { top: number; left: number };
   onToolbarMouseDownCapture: (e: React.MouseEvent<HTMLElement>) => void;
 }
+
+const FLAT_SHAPE_STROKE_WIDTH_PRESETS = [0.5, 1, 1.5, 2, 3, 4, 6, 8];
+const FLAT_SHAPE_QUICK_COLORS = [
+  '#000000',
+  '#334155',
+  '#64748B',
+  '#FFFFFF',
+  '#EF4444',
+  '#F97316',
+  '#EAB308',
+  '#22C55E',
+  '#3B82F6',
+  '#6366F1',
+  '#A855F7',
+  '#EC4899',
+];
 
 const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   isBusy,
@@ -1578,12 +1635,19 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   onLoadFontFile,
   onApplyTextStyle,
   onOpenJoinParagraph,
+  isInlineTextEditing = false,
   paragraphSession = null,
   onUpdateParagraphLineHeight,
   onCommitParagraph,
+  autoGrowRight = true,
+  autoGrowDown = true,
+  onToggleAutoGrowRight,
+  onToggleAutoGrowDown,
   onConvertLinesToAnnotation,
-  onDeleteSelected,
-  onDone,
+  onApplyPathStyle,
+  onTransformSelectedImages,
+  onReplaceSelectedImage,
+  onReorderSelectedObjects,
   computeFixedPos,
   onToolbarMouseDownCapture,
 }) => {
@@ -1594,12 +1658,38 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         .map((o) => o.line),
     [selectedObjects]
   );
+  const selectedPaths = useMemo(
+    () =>
+      selectedObjects
+        .filter((o): o is Extract<FlatEditableItem, { kind: 'shape' }> => o.kind === 'shape')
+        .map((o) => o.path),
+    [selectedObjects]
+  );
+  const selectedImages = useMemo(
+    () =>
+      selectedObjects
+        .filter((o): o is Extract<FlatEditableItem, { kind: 'image' }> => o.kind === 'image')
+        .map((o) => o.image),
+    [selectedObjects]
+  );
+
   const primaryLine = selectedTextLines[0] ?? null;
+  const primaryPath = selectedPaths[0] ?? null;
   const isParagraphEditing = Boolean(paragraphSession);
   const hasTextSelection = selectedTextLines.length > 0;
-  const hasActiveTextTarget = isParagraphEditing || hasTextSelection;
+  const hasActiveTextTarget = isParagraphEditing || hasTextSelection || isInlineTextEditing;
   const hasMultiTextSelection = selectedTextLines.length >= 2 && selectionPageNumber !== null;
-  const hasAnySelection = selectedObjects.length > 0;
+  const hasTopLevelSelected = useMemo(
+    () => selectedObjects.some((o) => !o.inFormXObject && !o.isSharedForm),
+    [selectedObjects]
+  );
+
+  // Strictly contextual group visibility
+  const showTextGroups = hasActiveTextTarget;
+  const showShapeGroup = !showTextGroups && selectedPaths.length > 0;
+  const showImageGroup = !showTextGroups && selectedPaths.length === 0 && selectedImages.length > 0;
+  const showArrangeGroup =
+    hasTopLevelSelected && !isParagraphEditing && !isInlineTextEditing;
 
   const [fontOpen, setFontOpen] = useState(false);
   const [fontPos, setFontPos] = useState({ top: 0, left: 0 });
@@ -1620,6 +1710,23 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   const colorTriggerRef = useRef<HTMLDivElement | null>(null);
   const colorMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const [strokeColorOpen, setStrokeColorOpen] = useState(false);
+  const [strokeColorPos, setStrokeColorPos] = useState({ top: 0, left: 0 });
+  const strokeColorTriggerRef = useRef<HTMLDivElement | null>(null);
+  const strokeColorMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [fillColorOpen, setFillColorOpen] = useState(false);
+  const [fillColorPos, setFillColorPos] = useState({ top: 0, left: 0 });
+  const fillColorTriggerRef = useRef<HTMLDivElement | null>(null);
+  const fillColorMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [strokeWidthOpen, setStrokeWidthOpen] = useState(false);
+  const [strokeWidthPos, setStrokeWidthPos] = useState({ top: 0, left: 0 });
+  const strokeWidthTriggerRef = useRef<HTMLDivElement | null>(null);
+  const strokeWidthMenuRef = useRef<HTMLDivElement | null>(null);
+  const [strokeWidthDraft, setStrokeWidthDraft] = useState('1');
+  const [shapeOpacityDraft, setShapeOpacityDraft] = useState('100');
+
   const [letterSpacingDraft, setLetterSpacingDraft] = useState('0');
   const [lineHeightDraft, setLineHeightDraft] = useState('14');
 
@@ -1638,8 +1745,10 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     if (primaryLine) {
       const rounded = Math.round((primaryLine.fontSizePt || 12) * 10) / 10;
       setSizeDraft(String(rounded));
+      setLineHeightDraft(String(Math.round(Math.max(8, (primaryLine.fontSizePt || 12) * 1.25) * 10) / 10));
     } else {
       setSizeDraft('—');
+      setLineHeightDraft('—');
     }
     setLetterSpacingDraft('0');
   }, [
@@ -1652,7 +1761,36 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   ]);
 
   useEffect(() => {
-    if (!fontOpen && !sizeOpen && !colorOpen) return;
+    if (primaryPath) {
+      const sw = Math.round((primaryPath.strokeWidthPt || 0) * 10) / 10;
+      setStrokeWidthDraft(String(sw));
+      const rawOpacity =
+        primaryPath.fillColorHex !== null && typeof primaryPath.fillOpacity === 'number'
+          ? primaryPath.fillOpacity
+          : typeof primaryPath.strokeOpacity === 'number'
+          ? primaryPath.strokeOpacity
+          : 1;
+      setShapeOpacityDraft(String(Math.round(Math.max(0, Math.min(1, rawOpacity)) * 100)));
+    }
+  }, [
+    primaryPath?.id,
+    primaryPath?.strokeWidthPt,
+    primaryPath?.fillOpacity,
+    primaryPath?.strokeOpacity,
+    primaryPath?.fillColorHex,
+  ]);
+
+  useEffect(() => {
+    if (
+      !fontOpen &&
+      !sizeOpen &&
+      !colorOpen &&
+      !strokeColorOpen &&
+      !fillColorOpen &&
+      !strokeWidthOpen
+    ) {
+      return;
+    }
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -1677,10 +1815,31 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       ) {
         setColorOpen(false);
       }
+      if (
+        strokeColorOpen &&
+        !strokeColorTriggerRef.current?.contains(target) &&
+        !strokeColorMenuRef.current?.contains(target)
+      ) {
+        setStrokeColorOpen(false);
+      }
+      if (
+        fillColorOpen &&
+        !fillColorTriggerRef.current?.contains(target) &&
+        !fillColorMenuRef.current?.contains(target)
+      ) {
+        setFillColorOpen(false);
+      }
+      if (
+        strokeWidthOpen &&
+        !strokeWidthTriggerRef.current?.contains(target) &&
+        !strokeWidthMenuRef.current?.contains(target)
+      ) {
+        setStrokeWidthOpen(false);
+      }
     };
     window.addEventListener('mousedown', onPointerDown, true);
     return () => window.removeEventListener('mousedown', onPointerDown, true);
-  }, [fontOpen, sizeOpen, colorOpen]);
+  }, [fontOpen, sizeOpen, colorOpen, strokeColorOpen, fillColorOpen, strokeWidthOpen]);
 
   const filteredFonts = useMemo(() => {
     const q = fontSearch.trim().toLowerCase();
@@ -1712,6 +1871,14 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     : primaryLine
     ? primaryLine.fontName || primaryLine.rawFontName || 'PDF Font'
     : 'Select text...';
+
+  const activeStrokeColorHex = primaryPath?.strokeColorHex
+    ? primaryPath.strokeColorHex.toUpperCase()
+    : null;
+  const activeFillColorHex = primaryPath?.fillColorHex
+    ? primaryPath.fillColorHex.toUpperCase()
+    : null;
+  const activeLineStyle: 'solid' | 'dashed' | 'dotted' = primaryPath?.lineStyle ?? 'solid';
 
   const commitSizeDraft = () => {
     if (!hasActiveTextTarget || !onApplyTextStyle) return;
@@ -1753,6 +1920,36 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     onUpdateParagraphLineHeight(clamped);
   };
 
+  const commitStrokeWidthDraft = () => {
+    if (!primaryPath || !onApplyPathStyle) return;
+    const parsed = Number.parseFloat(strokeWidthDraft);
+    if (!Number.isFinite(parsed)) {
+      setStrokeWidthDraft(String(Math.round((primaryPath.strokeWidthPt || 0) * 10) / 10));
+      return;
+    }
+    const clamped = Math.max(0, Math.min(72, Math.round(parsed * 10) / 10));
+    setStrokeWidthDraft(String(clamped));
+    void onApplyPathStyle({ strokeWidthPt: clamped });
+  };
+
+  const commitShapeOpacityDraft = () => {
+    if (!primaryPath || !onApplyPathStyle) return;
+    const parsed = Number.parseFloat(shapeOpacityDraft);
+    if (!Number.isFinite(parsed)) {
+      const rawOpacity =
+        primaryPath.fillColorHex !== null && typeof primaryPath.fillOpacity === 'number'
+          ? primaryPath.fillOpacity
+          : typeof primaryPath.strokeOpacity === 'number'
+          ? primaryPath.strokeOpacity
+          : 1;
+      setShapeOpacityDraft(String(Math.round(Math.max(0, Math.min(1, rawOpacity)) * 100)));
+      return;
+    }
+    const clampedPct = Math.max(0, Math.min(100, Math.round(parsed)));
+    setShapeOpacityDraft(String(clampedPct));
+    void onApplyPathStyle({ opacity: clampedPct / 100 });
+  };
+
   const handleOpenFontDropdown = (el: HTMLElement) => {
     setFontPos(computeFixedPos(el, 256));
     setFontOpen((prev) => {
@@ -1788,10 +1985,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     ? 'Paths Capped'
     : '';
 
+  const hasAnyContextualGroup =
+    showTextGroups || showShapeGroup || showImageGroup || showArrangeGroup;
+
   return (
     <>
-      {/* Group 1: Target & Filters */}
-      <RibbonGroup label="Target & Filters">
+      {/* Group 1: Target & Filters (Always visible) */}
+      <RibbonGroup label="Target & Filters" isLast={!hasAnyContextualGroup}>
         <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
           {/* Top Row: Scope segmented toggle + optional page warning badge */}
           <div className="flex items-center gap-1.5">
@@ -1841,7 +2041,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             )}
           </div>
 
-          {/* Bottom Row: 3 compact object filter pills */}
+          {/* Bottom Row: Text / Images / Shapes / Hidden filter pills */}
           <div className="flex items-center gap-1">
             {(
               [
@@ -1873,12 +2073,37 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 </button>
               );
             })}
+            <button
+              type="button"
+              disabled={isBusy || !filters.shapes}
+              aria-pressed={Boolean(filters.showWhiteOrHidden)}
+              title="Show white background fills and hidden/invisible vector paths"
+              onClick={() =>
+                onChangeFilters?.({
+                  ...filters,
+                  showWhiteOrHidden: !filters.showWhiteOrHidden,
+                })
+              }
+              className={`inline-flex items-center gap-1 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors ${
+                isBusy || !filters.shapes
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : filters.showWhiteOrHidden
+                  ? 'bg-amber-50 border-amber-400 text-amber-800 cursor-pointer'
+                  : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-50 hover:text-slate-700 cursor-pointer'
+              }`}
+            >
+              <EyeOff className="w-3 h-3 shrink-0" />
+              <span>Hidden</span>
+            </button>
           </div>
         </div>
       </RibbonGroup>
 
-      {/* Group 2: Font */}
-      <RibbonGroup label="Font">
+      {/* Contextual Text Groups: Font, Paragraph, Auto Grow, Convert */}
+      {showTextGroups && (
+        <>
+          {/* Group 2: Font */}
+          <RibbonGroup label="Font">
         <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
           {/* Top Row: Searchable Font Dropdown + Font Size Combobox */}
           <div className="flex items-center gap-1">
@@ -2190,10 +2415,10 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         </div>
       </RibbonGroup>
 
-      {/* Group 3: Alignment & Paragraph */}
-      <RibbonGroup label="Alignment & Paragraph">
+      {/* Group 3: Paragraph */}
+      <RibbonGroup label="Paragraph">
         <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
-          {/* Top Row: Left / Center / Right Alignment + Live Line Height (pt) while editing joined paragraph */}
+          {/* Top Row: Left / Center / Right Alignment + Line Height (pt) */}
           <div className="flex items-center gap-1">
             <div className="flex items-center gap-0.5">
               <IconToggleBtn
@@ -2219,41 +2444,51 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               />
             </div>
 
-            {isParagraphEditing && (
-              <div
-                title="Line Height (pt) — live preview for joined paragraph"
-                className="flex items-center h-[24px] rounded border border-blue-300 bg-blue-50/40 px-1 gap-1 text-slate-700"
+            <div
+              title={
+                isParagraphEditing
+                  ? 'Line Height (pt) — live preview for joined paragraph'
+                  : 'Line Height (pt) — join 2+ lines into a paragraph to adjust line spacing'
+              }
+              className={`flex items-center h-[24px] rounded border px-1 gap-1 ${
+                isParagraphEditing
+                  ? 'border-blue-300 bg-blue-50/40 text-slate-700'
+                  : 'border-slate-200 bg-slate-50 text-slate-400'
+              }`}
+            >
+              <span
+                className={`text-[9.5px] font-semibold uppercase tracking-tight select-none ${
+                  isParagraphEditing ? 'text-blue-700' : 'text-slate-400'
+                }`}
               >
-                <span className="text-[9.5px] font-semibold uppercase tracking-tight text-blue-700 select-none">
-                  LH
-                </span>
-                <input
-                  type="number"
-                  disabled={isBusy}
-                  step={0.5}
-                  min={6}
-                  max={200}
-                  value={lineHeightDraft}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    setLineHeightDraft(nextVal);
-                    const parsed = Number.parseFloat(nextVal);
-                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 200) {
-                      onUpdateParagraphLineHeight?.(Math.round(parsed * 10) / 10);
-                    }
-                  }}
-                  onBlur={commitLineHeightDraft}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      commitLineHeightDraft();
-                    }
-                  }}
-                  className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
-                />
-                <span className="text-[9.5px] text-slate-400 select-none">pt</span>
-              </div>
-            )}
+                LH
+              </span>
+              <input
+                type="number"
+                disabled={isBusy || !isParagraphEditing}
+                step={0.5}
+                min={6}
+                max={200}
+                value={lineHeightDraft}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setLineHeightDraft(nextVal);
+                  const parsed = Number.parseFloat(nextVal);
+                  if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 200) {
+                    onUpdateParagraphLineHeight?.(Math.round(parsed * 10) / 10);
+                  }
+                }}
+                onBlur={commitLineHeightDraft}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitLineHeightDraft();
+                  }
+                }}
+                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+              />
+              <span className="text-[9.5px] text-slate-400 select-none">pt</span>
+            </div>
           </div>
 
           {/* Bottom Row: Join into Paragraph (or Commit Paragraph when editing inline) */}
@@ -2291,100 +2526,560 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         </div>
       </RibbonGroup>
 
-      {/* Group 4: Actions */}
-      <RibbonGroup label="Actions" isLast>
-        <div className="flex items-center gap-1.5 h-[54px] px-0.5">
-          {/* Stacked Convert to Typewriter / Convert to Textbox */}
-          <div className="flex flex-col justify-center gap-1">
-            <button
-              type="button"
-              disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
-              onClick={() => {
-                if (selectionPageNumber !== null && selectedTextLines.length > 0) {
-                  void onConvertLinesToAnnotation?.(
-                    'typewriter',
-                    selectionPageNumber,
-                    selectedTextLines
-                  );
-                }
-              }}
-              title="Convert selected flat PDF text line(s) into a Typewriter annotation (1-step Ctrl+Z)"
-              className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
-                isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
-                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
-              }`}
-            >
-              <TextCursorInput className="w-3 h-3 shrink-0" />
-              <span>Convert to Typewriter</span>
-            </button>
-            <button
-              type="button"
-              disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
-              onClick={() => {
-                if (selectionPageNumber !== null && selectedTextLines.length > 0) {
-                  void onConvertLinesToAnnotation?.(
-                    'textbox',
-                    selectionPageNumber,
-                    selectedTextLines
-                  );
-                }
-              }}
-              title="Convert selected flat PDF text line(s) into a Rich Textbox annotation (1-step Ctrl+Z)"
-              className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
-                isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
-                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
-              }`}
-            >
-              <SquarePen className="w-3 h-3 shrink-0" />
-              <span>Convert to Textbox</span>
-            </button>
-          </div>
-
-          {/* Delete Selected Flat Objects */}
-          <button
-            type="button"
-            disabled={isBusy || isParagraphEditing || !hasAnySelection}
-            onClick={() => void onDeleteSelected?.()}
-            title={
-              hasAnySelection
-                ? `Delete ${selectedObjects.length} selected flat PDF object(s)`
-                : 'Select a flat PDF object to delete'
-            }
-            className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border transition-colors shrink-0 ${
-              isBusy || isParagraphEditing || !hasAnySelection
-                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
-                : 'bg-white border-red-200 text-red-600 hover:bg-red-50 hover:border-red-300 cursor-pointer'
-            }`}
-          >
-            <Trash2 className="w-4 h-4 shrink-0" />
-            <span className="text-[10.5px] font-semibold leading-none whitespace-nowrap">
-              Delete
-            </span>
-          </button>
-
-          {/* Done / Exit Edit Flat PDF */}
+      {/* Group 4: Auto Grow (matches Textbox Auto Grow group styling) */}
+      <RibbonGroup label="Auto Grow">
+        <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
           <button
             type="button"
             disabled={isBusy}
-            title="Finish editing flat PDF objects and return to Hand tool"
-            onClick={() => {
-              if (isParagraphEditing && onCommitParagraph) {
-                void onCommitParagraph({ exitToHand: true });
-              } else {
-                onDone();
-              }
-            }}
-            className="flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border border-blue-300 bg-blue-600 text-white hover:bg-blue-700 active:bg-blue-800 shadow-xs transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+            aria-pressed={autoGrowRight}
+            title="Auto Grow Sides — Expands width based on horizontal text alignment while typing inline"
+            onClick={() => onToggleAutoGrowRight?.()}
+            className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              autoGrowRight
+                ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
+            }`}
           >
-            <Check className="w-4 h-4 shrink-0" />
-            <span className="text-[10.5px] font-semibold leading-none whitespace-nowrap">
-              Done
+            <span
+              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                autoGrowRight
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'bg-white border-slate-400'
+              }`}
+            >
+              {autoGrowRight && <Check className="w-2.5 h-2.5 stroke-[3]" />}
             </span>
+            <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+            <span>Auto Grow Sides</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isBusy}
+            aria-pressed={autoGrowDown}
+            title="Auto Grow Height — Expands height automatically to fit wrapped lines or Enter newlines"
+            onClick={() => onToggleAutoGrowDown?.()}
+            className={`flex items-center gap-1.5 h-[24px] px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              autoGrowDown
+                ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
+            }`}
+          >
+            <span
+              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                autoGrowDown
+                  ? 'bg-blue-600 border-blue-600 text-white'
+                  : 'bg-white border-slate-400'
+              }`}
+            >
+              {autoGrowDown && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+            </span>
+            <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+            <span>Auto Grow Height</span>
           </button>
         </div>
       </RibbonGroup>
+
+      {/* Group 5: Convert */}
+      <RibbonGroup label="Convert" isLast={!showArrangeGroup}>
+        <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+          <button
+            type="button"
+            disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
+            onClick={() => {
+              if (selectionPageNumber !== null && selectedTextLines.length > 0) {
+                void onConvertLinesToAnnotation?.(
+                  'typewriter',
+                  selectionPageNumber,
+                  selectedTextLines
+                );
+              }
+            }}
+            title="Convert selected flat PDF text line(s) into a Typewriter annotation (1-step Ctrl+Z)"
+            className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+              isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
+                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+            }`}
+          >
+            <TextCursorInput className="w-3 h-3 shrink-0" />
+            <span>To Typewriter</span>
+          </button>
+          <button
+            type="button"
+            disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
+            onClick={() => {
+              if (selectionPageNumber !== null && selectedTextLines.length > 0) {
+                void onConvertLinesToAnnotation?.(
+                  'textbox',
+                  selectionPageNumber,
+                  selectedTextLines
+                );
+              }
+            }}
+            title="Convert selected flat PDF text line(s) into a Rich Textbox annotation (1-step Ctrl+Z)"
+            className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+              isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
+                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+            }`}
+          >
+            <SquarePen className="w-3 h-3 shrink-0" />
+            <span>To Textbox</span>
+          </button>
+        </div>
+      </RibbonGroup>
+        </>
+      )}
+
+      {/* Contextual Shape Group: Shape Style */}
+      {showShapeGroup && (
+        <RibbonGroup label="Shape Style" isLast={!showArrangeGroup}>
+          <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+            {/* Top Row: Stroke Color, Fill Color, Stroke Width (pt) */}
+            <div className="flex items-center gap-1">
+              {/* Stroke Color Picker */}
+              <div ref={strokeColorTriggerRef} className="relative">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={(e) => {
+                    setStrokeColorPos(computeFixedPos(e.currentTarget, 196));
+                    setStrokeColorOpen((v) => !v);
+                  }}
+                  title={
+                    activeStrokeColorHex
+                      ? `Stroke Color: ${activeStrokeColorHex}`
+                      : 'Stroke Color: None'
+                  }
+                  className={`flex items-center gap-1 h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                    strokeColorOpen
+                      ? 'bg-blue-50 border-blue-400 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <PenTool className="w-3 h-3 text-slate-500 shrink-0" />
+                  <span
+                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    style={{
+                      backgroundColor: activeStrokeColorHex || '#FFFFFF',
+                    }}
+                  >
+                    {!activeStrokeColorHex && (
+                      <span className="absolute inset-0 bg-[linear-gradient(135deg,transparent_44%,#ef4444_45%,#ef4444_55%,transparent_56%)]" />
+                    )}
+                  </span>
+                  <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                </button>
+
+                <OverlayPortal id="ribbon-flat-edit-stroke-color-popover" open={strokeColorOpen}>
+                  {({ zIndex, bringToFront }) => (
+                    <div
+                      ref={strokeColorMenuRef}
+                      data-ribbon-popover="true"
+                      onMouseDownCapture={onToolbarMouseDownCapture}
+                      onPointerDownCapture={bringToFront}
+                      style={{ top: strokeColorPos.top, left: strokeColorPos.left, zIndex }}
+                      className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2"
+                    >
+                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Stroke Color
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStrokeColorOpen(false);
+                          void onApplyPathStyle?.({ strokeColorHex: 'none' });
+                        }}
+                        className={`w-full h-7 px-2 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                          activeStrokeColorHex === null
+                            ? 'bg-blue-50 border-blue-400 text-blue-700'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        No Stroke
+                      </button>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {FLAT_SHAPE_QUICK_COLORS.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => {
+                              setStrokeColorOpen(false);
+                              void onApplyPathStyle?.({ strokeColorHex: hex });
+                            }}
+                            style={{ backgroundColor: hex }}
+                            className={`w-6 h-6 rounded border cursor-pointer ${
+                              activeStrokeColorHex === hex
+                                ? 'ring-2 ring-blue-600 ring-offset-1'
+                                : 'border-slate-300'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <input
+                        type="color"
+                        aria-label="Custom Shape Stroke Color"
+                        value={activeStrokeColorHex || '#000000'}
+                        onChange={(e) =>
+                          void onApplyPathStyle?.({
+                            strokeColorHex: e.target.value.toUpperCase(),
+                          })
+                        }
+                        className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                      />
+                    </div>
+                  )}
+                </OverlayPortal>
+              </div>
+
+              {/* Fill Color Picker */}
+              <div ref={fillColorTriggerRef} className="relative">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={(e) => {
+                    setFillColorPos(computeFixedPos(e.currentTarget, 196));
+                    setFillColorOpen((v) => !v);
+                  }}
+                  title={
+                    activeFillColorHex
+                      ? `Fill Color: ${activeFillColorHex}`
+                      : 'Fill Color: None'
+                  }
+                  className={`flex items-center gap-1 h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors cursor-pointer ${
+                    fillColorOpen
+                      ? 'bg-blue-50 border-blue-400 text-blue-700'
+                      : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <PaintBucket className="w-3 h-3 text-slate-500 shrink-0" />
+                  <span
+                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    style={{
+                      backgroundColor: activeFillColorHex || '#FFFFFF',
+                    }}
+                  >
+                    {!activeFillColorHex && (
+                      <span className="absolute inset-0 bg-[linear-gradient(135deg,transparent_44%,#ef4444_45%,#ef4444_55%,transparent_56%)]" />
+                    )}
+                  </span>
+                  <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                </button>
+
+                <OverlayPortal id="ribbon-flat-edit-fill-color-popover" open={fillColorOpen}>
+                  {({ zIndex, bringToFront }) => (
+                    <div
+                      ref={fillColorMenuRef}
+                      data-ribbon-popover="true"
+                      onMouseDownCapture={onToolbarMouseDownCapture}
+                      onPointerDownCapture={bringToFront}
+                      style={{ top: fillColorPos.top, left: fillColorPos.left, zIndex }}
+                      className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-2xl p-3 space-y-2"
+                    >
+                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Fill Color
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFillColorOpen(false);
+                          void onApplyPathStyle?.({ fillColorHex: 'none' });
+                        }}
+                        className={`w-full h-7 px-2 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                          activeFillColorHex === null
+                            ? 'bg-blue-50 border-blue-400 text-blue-700'
+                            : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        No Fill
+                      </button>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {FLAT_SHAPE_QUICK_COLORS.map((hex) => (
+                          <button
+                            key={hex}
+                            type="button"
+                            onClick={() => {
+                              setFillColorOpen(false);
+                              void onApplyPathStyle?.({ fillColorHex: hex });
+                            }}
+                            style={{ backgroundColor: hex }}
+                            className={`w-6 h-6 rounded border cursor-pointer ${
+                              activeFillColorHex === hex
+                                ? 'ring-2 ring-blue-600 ring-offset-1'
+                                : 'border-slate-300'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <input
+                        type="color"
+                        aria-label="Custom Shape Fill Color"
+                        value={activeFillColorHex || '#3B82F6'}
+                        onChange={(e) =>
+                          void onApplyPathStyle?.({
+                            fillColorHex: e.target.value.toUpperCase(),
+                          })
+                        }
+                        className="w-full h-6 rounded border border-slate-300 cursor-pointer p-0 bg-white"
+                      />
+                    </div>
+                  )}
+                </OverlayPortal>
+              </div>
+
+              {/* Stroke Width (pt) Combobox */}
+              <div ref={strokeWidthTriggerRef} className="relative">
+                <div
+                  title="Stroke Width (pt)"
+                  className={`flex items-center h-[24px] w-[68px] rounded border overflow-hidden ${
+                    strokeWidthOpen
+                      ? 'bg-white border-blue-400 text-slate-800'
+                      : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
+                  }`}
+                >
+                  <input
+                    type="text"
+                    disabled={isBusy}
+                    value={strokeWidthDraft}
+                    onChange={(e) => setStrokeWidthDraft(e.target.value)}
+                    onBlur={commitStrokeWidthDraft}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitStrokeWidthDraft();
+                        setStrokeWidthOpen(false);
+                      }
+                    }}
+                    className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none"
+                  />
+                  <span className="text-[9.5px] text-slate-400 pr-0.5 select-none">pt</span>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={(e) => {
+                      setStrokeWidthPos(
+                        computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 84)
+                      );
+                      setStrokeWidthOpen((v) => !v);
+                    }}
+                    aria-label="Stroke width presets"
+                    className="h-full px-1 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                </div>
+
+                <OverlayPortal id="ribbon-flat-edit-stroke-width-menu" open={strokeWidthOpen}>
+                  {({ zIndex, bringToFront }) => (
+                    <div
+                      ref={strokeWidthMenuRef}
+                      data-ribbon-popover="true"
+                      onMouseDownCapture={onToolbarMouseDownCapture}
+                      onPointerDownCapture={bringToFront}
+                      style={{ top: strokeWidthPos.top, left: strokeWidthPos.left, zIndex }}
+                      className="fixed w-24 bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                    >
+                      {FLAT_SHAPE_STROKE_WIDTH_PRESETS.map((pt) => (
+                        <button
+                          key={pt}
+                          type="button"
+                          onClick={() => {
+                            setStrokeWidthDraft(String(pt));
+                            setStrokeWidthOpen(false);
+                            void onApplyPathStyle?.({ strokeWidthPt: pt });
+                          }}
+                          className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                            primaryPath && Math.abs(primaryPath.strokeWidthPt - pt) < 0.15
+                              ? 'bg-blue-50 text-blue-700 font-semibold'
+                              : 'text-slate-700'
+                          }`}
+                        >
+                          {pt} pt
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </OverlayPortal>
+              </div>
+            </div>
+
+            {/* Bottom Row: Line Style segmented toggle + Opacity (%) */}
+            <div className="flex items-center gap-1.5">
+              <div className="inline-flex h-[24px] rounded border border-slate-300 bg-slate-100 p-0.5 shrink-0">
+                {(
+                  [
+                    { id: 'solid' as const, label: 'Solid' },
+                    { id: 'dashed' as const, label: 'Dashed' },
+                    { id: 'dotted' as const, label: 'Dotted' },
+                  ] as const
+                ).map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
+                    className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors cursor-pointer ${
+                      activeLineStyle === st.id
+                        ? 'bg-blue-600 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                title="Shape Opacity (%)"
+                className="flex items-center h-[24px] rounded border border-slate-300 bg-white px-1.5 gap-1 text-slate-700"
+              >
+                <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-500 select-none">
+                  Op
+                </span>
+                <input
+                  type="number"
+                  disabled={isBusy}
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={shapeOpacityDraft}
+                  onChange={(e) => setShapeOpacityDraft(e.target.value)}
+                  onBlur={commitShapeOpacityDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitShapeOpacityDraft();
+                    }
+                  }}
+                  className="w-10 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none"
+                />
+                <span className="text-[9.5px] text-slate-400 select-none">%</span>
+              </div>
+            </div>
+          </div>
+        </RibbonGroup>
+      )}
+
+      {/* Contextual Image Group */}
+      {showImageGroup && (
+        <RibbonGroup label="Image" isLast={!showArrangeGroup}>
+          <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
+            {/* Top Row: Rotate 90 CCW, Rotate 90 CW, Flip H, Flip V */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void onTransformSelectedImages?.('rotate-ccw')}
+                title="Rotate selected image(s) 90° counter-clockwise"
+                className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="w-3 h-3 shrink-0" />
+                <span>90° CCW</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void onTransformSelectedImages?.('rotate-cw')}
+                title="Rotate selected image(s) 90° clockwise"
+                className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RotateCw className="w-3 h-3 shrink-0" />
+                <span>90° CW</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void onTransformSelectedImages?.('flip-h')}
+                title="Flip selected image(s) horizontally"
+                className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <FlipHorizontal2 className="w-3 h-3 shrink-0" />
+                <span>Flip H</span>
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void onTransformSelectedImages?.('flip-v')}
+                title="Flip selected image(s) vertically"
+                className="inline-flex items-center gap-1 h-[24px] px-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <FlipVertical2 className="w-3 h-3 shrink-0" />
+                <span>Flip V</span>
+              </button>
+            </div>
+
+            {/* Bottom Row: Replace Image... */}
+            <button
+              type="button"
+              disabled={isBusy || selectedImages.length !== 1}
+              onClick={() => void onReplaceSelectedImage?.()}
+              title={
+                selectedImages.length === 1
+                  ? 'Replace the selected PDF image with a new PNG, JPG, WebP, or BMP file'
+                  : 'Select exactly 1 image to replace'
+              }
+              className={`inline-flex items-center justify-center gap-1.5 h-[24px] px-2.5 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                isBusy || selectedImages.length !== 1
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+              }`}
+            >
+              <ImagePlus className="w-3 h-3 shrink-0 text-blue-600" />
+              <span>Replace Image...</span>
+            </button>
+          </div>
+        </RibbonGroup>
+      )}
+
+      {/* Contextual Arrange Group (shown whenever any top-level flat object is selected) */}
+      {showArrangeGroup && (
+        <RibbonGroup label="Arrange" isLast>
+          <div className="grid grid-cols-2 gap-1 h-[54px] items-center px-0.5">
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onReorderSelectedObjects?.('front')}
+              title="Bring selected flat object(s) to front"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ArrowUpToLine className="w-3 h-3 shrink-0" />
+              <span>Front</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onReorderSelectedObjects?.('forward')}
+              title="Bring selected flat object(s) forward one layer"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ArrowUp className="w-3 h-3 shrink-0" />
+              <span>Forward</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onReorderSelectedObjects?.('back')}
+              title="Send selected flat object(s) to back"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ArrowDownToLine className="w-3 h-3 shrink-0" />
+              <span>Back</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onReorderSelectedObjects?.('backward')}
+              title="Send selected flat object(s) backward one layer"
+              className="inline-flex items-center gap-1 h-[24px] px-2 rounded border border-slate-300 bg-white text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-semibold leading-none transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <ArrowDown className="w-3 h-3 shrink-0" />
+              <span>Backward</span>
+            </button>
+          </div>
+        </RibbonGroup>
+      )}
     </>
   );
 };
@@ -2579,11 +3274,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onLoadFlatEditFontFile,
   onApplyFlatTextStyle,
   onOpenFlatJoinParagraphModal,
+  flatEditInlineEditing = false,
   flatEditParagraphSession = null,
   onUpdateFlatParagraphLineHeight,
   onCommitFlatParagraph,
+  flatEditAutoGrowRight = true,
+  flatEditAutoGrowDown = true,
+  onToggleFlatEditAutoGrowRight,
+  onToggleFlatEditAutoGrowDown,
   onConvertFlatLinesToAnnotation,
-  onDeleteSelectedFlatObjects,
+  onApplyFlatPathStyle,
+  onTransformSelectedFlatImages,
+  onReplaceSelectedFlatImage,
+  onReorderSelectedFlatObjects,
 }) => {
   const [nudgeOpen, setNudgeOpen] = useState(false);
   const [nudgePos, setNudgePos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -7181,12 +7884,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             onLoadFontFile={onLoadFlatEditFontFile}
             onApplyTextStyle={onApplyFlatTextStyle}
             onOpenJoinParagraph={onOpenFlatJoinParagraphModal}
+            isInlineTextEditing={flatEditInlineEditing}
             paragraphSession={flatEditParagraphSession}
             onUpdateParagraphLineHeight={onUpdateFlatParagraphLineHeight}
             onCommitParagraph={onCommitFlatParagraph}
+            autoGrowRight={flatEditAutoGrowRight}
+            autoGrowDown={flatEditAutoGrowDown}
+            onToggleAutoGrowRight={onToggleFlatEditAutoGrowRight}
+            onToggleAutoGrowDown={onToggleFlatEditAutoGrowDown}
             onConvertLinesToAnnotation={onConvertFlatLinesToAnnotation}
-            onDeleteSelected={onDeleteSelectedFlatObjects}
-            onDone={() => onSelectTool('hand')}
+            onApplyPathStyle={onApplyFlatPathStyle}
+            onTransformSelectedImages={onTransformSelectedFlatImages}
+            onReplaceSelectedImage={onReplaceSelectedFlatImage}
+            onReorderSelectedObjects={onReorderSelectedFlatObjects}
             computeFixedPos={computeFixedPos}
             onToolbarMouseDownCapture={handleToolbarMouseDownCapture}
           />

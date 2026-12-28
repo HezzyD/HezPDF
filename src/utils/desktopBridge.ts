@@ -627,6 +627,24 @@ export interface HezPdfDesktopBridge {
   ) => Promise<FlatEditMutationResult>;
   flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
   pickFontFileDialog?: () => Promise<string | null>;
+  flatEditUpdatePathStyle?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatUpdatePathStyleRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditReplaceImage?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[],
+    imageFilePath: string
+  ) => Promise<FlatEditMutationResult>;
+  flatEditReorderObjects?: (
+    docKey: string,
+    pageIndex: number,
+    objectPaths: number[][],
+    action: FlatReorderAction
+  ) => Promise<FlatEditMutationResult>;
+  pickImageFileDialog?: () => Promise<string | null>;
 }
 
 export interface FlatBoundsNorm {
@@ -672,6 +690,10 @@ export interface FlatPathObject {
   fillColorHex: string | null;
   strokeColorHex: string | null;
   strokeWidthPt: number;
+  fillOpacity?: number;
+  strokeOpacity?: number;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+  isWhiteOrHidden?: boolean;
   inFormXObject: boolean;
   isSharedForm: boolean;
 }
@@ -776,6 +798,17 @@ export interface FlatJoinParagraphRequest {
   letterSpacingPt?: number | null;
   noWrap?: boolean;
 }
+
+export interface FlatUpdatePathStyleRequest {
+  objectPaths: number[][];
+  strokeColorHex?: string | null;
+  fillColorHex?: string | null;
+  strokeWidthPt?: number | null;
+  lineStyle?: 'solid' | 'dashed' | 'dotted' | null;
+  opacity?: number | null;
+}
+
+export type FlatReorderAction = 'front' | 'back' | 'forward' | 'backward';
 
 export type DesktopBridge = HezPdfDesktopBridge;
 
@@ -1421,6 +1454,83 @@ export async function pickFontFileDialog(): Promise<string | null> {
   }
 }
 
+export async function flatEditUpdatePathStyle(
+  docKey: string,
+  pageIndex: number,
+  req: FlatUpdatePathStyleRequest
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_update_path_style');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_update_path_style', {
+    docKey,
+    pageIndex,
+    req,
+  });
+}
+
+export async function flatEditReplaceImage(
+  docKey: string,
+  pageIndex: number,
+  objectPath: number[],
+  imageFilePath: string
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_replace_image');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_replace_image', {
+    docKey,
+    pageIndex,
+    objectPath,
+    imageFilePath,
+  });
+}
+
+export async function flatEditReorderObjects(
+  docKey: string,
+  pageIndex: number,
+  objectPaths: number[][],
+  action: FlatReorderAction
+): Promise<FlatEditMutationResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_flat_edit_reorder_objects');
+  }
+  return invoke<FlatEditMutationResult>('desktop_flat_edit_reorder_objects', {
+    docKey,
+    pageIndex,
+    objectPaths,
+    action,
+  });
+}
+
+export async function pickImageFileDialog(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const selected = await invoke<string | string[] | null>('plugin:dialog|open', {
+      options: {
+        title: 'Select Replacement Image',
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+      },
+    });
+    if (typeof selected === 'string' && selected.trim().length > 0) {
+      return selected;
+    }
+    if (Array.isArray(selected) && typeof selected[0] === 'string' && selected[0].trim().length > 0) {
+      return selected[0];
+    }
+    return null;
+  } catch (err) {
+    console.warn('[HezPDF] pickImageFileDialog failed:', err);
+    return null;
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1492,6 +1602,24 @@ export const desktopBridge: {
   ) => Promise<FlatEditMutationResult>;
   flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
   pickFontFileDialog?: () => Promise<string | null>;
+  flatEditUpdatePathStyle?: (
+    docKey: string,
+    pageIndex: number,
+    req: FlatUpdatePathStyleRequest
+  ) => Promise<FlatEditMutationResult>;
+  flatEditReplaceImage?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[],
+    imageFilePath: string
+  ) => Promise<FlatEditMutationResult>;
+  flatEditReorderObjects?: (
+    docKey: string,
+    pageIndex: number,
+    objectPaths: number[][],
+    action: FlatReorderAction
+  ) => Promise<FlatEditMutationResult>;
+  pickImageFileDialog?: () => Promise<string | null>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1524,6 +1652,10 @@ export const desktopBridge: {
   flatEditJoinParagraph,
   flatEditGetSubsetFontBytes,
   pickFontFileDialog,
+  flatEditUpdatePathStyle,
+  flatEditReplaceImage,
+  flatEditReorderObjects,
+  pickImageFileDialog,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1622,6 +1754,18 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.pickFontFileDialog !== 'function') {
       bridge.pickFontFileDialog = pickFontFileDialog;
+    }
+    if (typeof bridge.flatEditUpdatePathStyle !== 'function') {
+      bridge.flatEditUpdatePathStyle = flatEditUpdatePathStyle;
+    }
+    if (typeof bridge.flatEditReplaceImage !== 'function') {
+      bridge.flatEditReplaceImage = flatEditReplaceImage;
+    }
+    if (typeof bridge.flatEditReorderObjects !== 'function') {
+      bridge.flatEditReorderObjects = flatEditReorderObjects;
+    }
+    if (typeof bridge.pickImageFileDialog !== 'function') {
+      bridge.pickImageFileDialog = pickImageFileDialog;
     }
     return bridge;
   }

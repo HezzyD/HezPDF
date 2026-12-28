@@ -149,6 +149,16 @@ export interface FlatEditFilters {
   text: boolean;
   images: boolean;
   shapes: boolean;
+  showWhiteOrHidden?: boolean;
+}
+
+export interface PersistedFlatJoinedParagraph {
+  id: string;
+  pageNumber: number;
+  unionBoundsNorm: { x: number; y: number; width: number; height: number };
+  lineHeightPt: number;
+  align: 'left' | 'center' | 'right';
+  maxWidthPt: number;
 }
 
 export type ToolType = ToolId;
@@ -1097,6 +1107,7 @@ export interface DetachedTabStatePayload {
   previousViewMode?: 'default' | 'blueprint';
   isReadOnly?: boolean;
   isDuplicateReadOnlyClone?: boolean;
+  flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
   __insertRestoreMeta?: InsertRestoreMeta | null;
 }
 
@@ -1306,6 +1317,7 @@ export interface PdfDocumentTab {
   showTabNumbers?: boolean;
   revDateModalState?: RevDateModalState;
   fixFormState?: FixFormTabState;
+  flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
   isLoading?: boolean;
   createdAt: number;
   updatedAt: number;

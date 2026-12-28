@@ -81,6 +81,7 @@ import {
   ToolId,
   FlatEditFilters,
   FlatEditScope,
+  PersistedFlatJoinedParagraph,
   ToolLineCapListMap,
   ToolPresetsMap,
   ToolSnapSettings,
@@ -398,8 +399,11 @@ import {
   type FlatBoundsNorm,
   type FlatEditMutationResult,
   type FlatJoinParagraphRequest,
+  type FlatObjectTransformOp,
   type FlatPageInspectionResult,
+  type FlatReorderAction,
   type FlatTextLineObject,
+  type FlatUpdatePathStyleRequest,
   type FlatUpdateTextLineRequest,
   type NativeDialogOverlayState,
   type SystemFontEntry,
@@ -416,6 +420,7 @@ import {
   type FlatPdfEditModalPayload,
   FlatPdfEditNoticeModal,
   clearFlatPageInspectionCache,
+  registerCustomFlatEditFontFace,
 } from './components/FlatPdfEditOverlay';
 import {
   JoinParagraphMixedStyleModal,
@@ -1147,7 +1152,11 @@ export default function App() {
     text: true,
     images: true,
     shapes: true,
+    showWhiteOrHidden: false,
   });
+  const [flatEditAutoGrowRight, setFlatEditAutoGrowRight] = useState<boolean>(true);
+  const [flatEditAutoGrowDown, setFlatEditAutoGrowDown] = useState<boolean>(true);
+  const [flatEditCustomFontVersion, setFlatEditCustomFontVersion] = useState<number>(0);
   const [flatEditSelection, setFlatEditSelection] = useState<{
     pageNumber: number;
     itemIds: string[];
@@ -1170,7 +1179,13 @@ export default function App() {
     flatEditParagraphSession
   );
   flatEditParagraphSessionRef.current = flatEditParagraphSession;
+  const flatEditActivePersistedParagraphIdRef = useRef<string | null>(null);
   const committingFlatParagraphRef = useRef<boolean>(false);
+  const activeTabFlatJoinedParagraphs = useMemo<PersistedFlatJoinedParagraph[]>(() => {
+    if (!activeDocTabId) return [];
+    const tab = docTabs.find((t) => t.id === activeDocTabId);
+    return tab?.flatJoinedParagraphs ?? [];
+  }, [activeDocTabId, docTabs]);
   const [flatEditPageMetaByKey, setFlatEditPageMetaByKey] = useState<
     Record<
       string,
@@ -5185,6 +5200,9 @@ export default function App() {
             viewMode: tab.viewMode,
             viewModeUserOverridden: Boolean(tab.viewModeUserOverridden),
             previousViewMode: tab.previousViewMode,
+            ...(tab.flatJoinedParagraphs && tab.flatJoinedParagraphs.length > 0
+              ? { flatJoinedParagraphs: tab.flatJoinedParagraphs }
+              : {}),
           };
           const tabStateJson = serializeDetachedTabState(tabStatePayload);
           serializedFiles.push({
@@ -10359,6 +10377,10 @@ export default function App() {
           printMarginSettings: restoredTabState?.printMarginSettings
             ? sanitizeDocumentPrintMarginSettings(restoredTabState.printMarginSettings)
             : loadDefaultPrintMarginSettings(),
+          ...(Array.isArray(restoredTabState?.flatJoinedParagraphs) &&
+          restoredTabState.flatJoinedParagraphs.length > 0
+            ? { flatJoinedParagraphs: restoredTabState.flatJoinedParagraphs }
+            : {}),
           currentPage:
             typeof restoredTabState?.currentPage === 'number' &&
             Number.isFinite(restoredTabState.currentPage) &&
@@ -10659,6 +10681,10 @@ export default function App() {
                 activePageQueueId: initialFastActiveQueueId,
                 printHistory: initialFastPrintHistory,
                 printMarginSettings: initialFastPrintMargins,
+                ...(Array.isArray(restoredTabState?.flatJoinedParagraphs) &&
+                restoredTabState.flatJoinedParagraphs.length > 0
+                  ? { flatJoinedParagraphs: restoredTabState.flatJoinedParagraphs }
+                  : {}),
                 currentPage: initialFastCurrentPage,
                 scale: initialFastScale,
                 fitMode: restoredTabState?.fitMode || 'fit-width',
@@ -12373,6 +12399,11 @@ export default function App() {
             ? { calculationOrder: loaded.calculationOrder }
             : {}),
           ...(loaded.hasCustomFormJs ? { hasCustomFormJs: true } : {}),
+          ...(hasDetachedState &&
+          Array.isArray(restoredTabState?.flatJoinedParagraphs) &&
+          restoredTabState.flatJoinedParagraphs.length > 0
+            ? { flatJoinedParagraphs: restoredTabState.flatJoinedParagraphs }
+            : {}),
           currentPage: resolvedTargetCurrentPage,
           scale: restoredScale,
           fitMode: (hasDetachedState ? restoredTabState?.fitMode : undefined) || uMod?.fitMode || 'fit-width',
@@ -14825,6 +14856,35 @@ export default function App() {
         };
       });
 
+      // Prune any remembered joined paragraphs on this page whose lines have all been deleted
+      setDocTabs((prevTabs) => {
+        const targetTab = prevTabs.find((t) => t.id === tabId);
+        const existingParas = targetTab?.flatJoinedParagraphs;
+        if (!existingParas || existingParas.length === 0) return prevTabs;
+        const nextParas = existingParas.filter((para) => {
+          if (para.pageNumber !== pageNumber) return true;
+          const b = para.unionBoundsNorm;
+          const rx1 = b.x;
+          const ry1 = b.y;
+          const rx2 = b.x + b.width;
+          const ry2 = b.y + b.height;
+          return result.textLines.some((line) => {
+            const cx = line.boundsNorm.x + line.boundsNorm.width * 0.5;
+            const cy = line.boundsNorm.y + line.boundsNorm.height * 0.5;
+            return cx >= rx1 && cx <= rx2 && cy >= ry1 && cy <= ry2;
+          });
+        });
+        if (nextParas.length === existingParas.length) return prevTabs;
+        return prevTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                flatJoinedParagraphs: nextParas.length > 0 ? nextParas : undefined,
+              }
+            : t
+        );
+      });
+
       if (pageNumber !== currentPageRef.current) return;
 
       let shown = flatEditNoticeShownByTabRef.current.get(tabId);
@@ -14895,6 +14955,9 @@ export default function App() {
     if (!pickedPath) return null;
     const loaded = await desktop.flatEditLoadFontFile(pickedPath);
     await ensureFlatEditSystemFonts(true);
+    void registerCustomFlatEditFontFace(loaded).then((css) => {
+      if (css) setFlatEditCustomFontVersion((v) => v + 1);
+    });
     return loaded;
   }, [ensureFlatEditSystemFonts]);
 
@@ -14932,6 +14995,15 @@ export default function App() {
     }): Promise<void> => {
       // Live-update active inline Join-into-Paragraph session directly on canvas before commit
       if (flatEditParagraphSessionRef.current) {
+        const activeSession = flatEditParagraphSessionRef.current;
+        if (patch.fontId) {
+          const foundFont = flatEditSystemFontsRef.current.find((f) => f.id === patch.fontId);
+          if (foundFont && foundFont.source === 'custom') {
+            void registerCustomFlatEditFontFace(foundFont, activeSession.draftText).then((css) => {
+              if (css) setFlatEditCustomFontVersion((v) => v + 1);
+            });
+          }
+        }
         setFlatEditParagraphSession((prev) => {
           if (!prev) return null;
           let nextFontId = prev.fontId;
@@ -15067,8 +15139,75 @@ export default function App() {
     [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]
   );
 
+  const upsertTabFlatJoinedParagraph = useCallback(
+    (tabId: string, entry: PersistedFlatJoinedParagraph) => {
+      const margin = 0.004;
+      const x1 = Math.max(0, entry.unionBoundsNorm.x - margin);
+      const y1 = Math.max(0, entry.unionBoundsNorm.y - margin);
+      const x2 = Math.min(1, entry.unionBoundsNorm.x + entry.unionBoundsNorm.width + margin);
+      const y2 = Math.min(1, entry.unionBoundsNorm.y + entry.unionBoundsNorm.height + margin);
+      const expanded: PersistedFlatJoinedParagraph = {
+        ...entry,
+        unionBoundsNorm: {
+          x: x1,
+          y: y1,
+          width: Math.max(0.005, x2 - x1),
+          height: Math.max(0.005, y2 - y1),
+        },
+      };
+
+      const overlapsSignificantly = (
+        a: PersistedFlatJoinedParagraph['unionBoundsNorm'],
+        b: PersistedFlatJoinedParagraph['unionBoundsNorm']
+      ): boolean => {
+        const ax2 = a.x + a.width;
+        const ay2 = a.y + a.height;
+        const bx2 = b.x + b.width;
+        const by2 = b.y + b.height;
+        const iw = Math.max(0, Math.min(ax2, bx2) - Math.max(a.x, b.x));
+        const ih = Math.max(0, Math.min(ay2, by2) - Math.max(a.y, b.y));
+        const inter = iw * ih;
+        if (inter <= 0) return false;
+        const areaA = a.width * a.height;
+        const areaB = b.width * b.height;
+        const union = areaA + areaB - inter;
+        if (union > 0 && inter / union >= 0.35) return true;
+        const acx = a.x + a.width * 0.5;
+        const acy = a.y + a.height * 0.5;
+        const bcx = b.x + b.width * 0.5;
+        const bcy = b.y + b.height * 0.5;
+        return (
+          (acx >= b.x && acx <= bx2 && acy >= b.y && acy <= by2) ||
+          (bcx >= a.x && bcx <= ax2 && bcy >= a.y && bcy <= ay2)
+        );
+      };
+
+      setDocTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== tabId) return t;
+          const existing = t.flatJoinedParagraphs ?? [];
+          const filtered = existing.filter(
+            (p) =>
+              p.id !== expanded.id &&
+              (p.pageNumber !== expanded.pageNumber ||
+                !overlapsSignificantly(p.unionBoundsNorm, expanded.unionBoundsNorm))
+          );
+          return {
+            ...t,
+            flatJoinedParagraphs: [...filtered, expanded],
+          };
+        })
+      );
+    },
+    []
+  );
+
   const startFlatInlineParagraphSession = useCallback(
-    (pageNumber: number, lines: FlatTextLineObject[]) => {
+    (
+      pageNumber: number,
+      lines: FlatTextLineObject[],
+      persisted?: PersistedFlatJoinedParagraph
+    ) => {
       if (lines.length < 2) return;
       const shared = lines.find((l) => l.isSharedForm);
       if (shared) {
@@ -15111,23 +15250,31 @@ export default function App() {
         pageWidthPt,
         pageHeightPt
       );
-      const maxWidthPt = Math.max(
+      const computedMaxWidthPt = Math.max(
         48,
         Math.round(unionBoundsNorm.width * pageWidthPt * 10) / 10
       );
+      const maxWidthPt =
+        persisted && Number.isFinite(persisted.maxWidthPt) && persisted.maxWidthPt >= 24
+          ? Math.max(computedMaxWidthPt, persisted.maxWidthPt)
+          : computedMaxWidthPt;
       const medianStepPt = computeMedianFlatLineStepPt(sorted, pageHeightPt);
       const baseFontSizePt = Math.max(
         6,
         Math.min(144, Math.round((primary.fontSizePt || 12) * 10) / 10)
       );
-      const lineHeightPt = Math.max(
-        6,
-        Math.min(
-          200,
-          Math.round((medianStepPt ?? Math.max(8, baseFontSizePt * 1.25)) * 10) / 10
-        )
-      );
+      const lineHeightPt =
+        persisted && Number.isFinite(persisted.lineHeightPt) && persisted.lineHeightPt >= 6
+          ? Math.max(6, Math.min(200, Math.round(persisted.lineHeightPt * 10) / 10))
+          : Math.max(
+              6,
+              Math.min(
+                200,
+                Math.round((medianStepPt ?? Math.max(8, baseFontSizePt * 1.25)) * 10) / 10
+              )
+            );
 
+      flatEditActivePersistedParagraphIdRef.current = persisted?.id ?? null;
       setFlatEditMixedStyleConfirmOpen(false);
       setFlatEditInlineEditing(true);
       setFlatEditParagraphSession({
@@ -15138,7 +15285,7 @@ export default function App() {
         originalText: draftText,
         maxWidthPt,
         lineHeightPt,
-        align: primary.detectedAlign,
+        align: persisted?.align ?? primary.detectedAlign,
         fontId: null,
         fontName: primary.fontName || primary.rawFontName || 'PDF Font',
         fontSizePt: baseFontSizePt,
@@ -15149,6 +15296,14 @@ export default function App() {
       });
     },
     [activeDocTabIdRef, flatEditPageMetaByKey, pageDimensionsRef]
+  );
+
+  const handleOpenPersistedFlatParagraph = useCallback(
+    (paragraph: PersistedFlatJoinedParagraph, matchingLines: FlatTextLineObject[]) => {
+      if (matchingLines.length < 2) return;
+      startFlatInlineParagraphSession(paragraph.pageNumber, matchingLines, paragraph);
+    },
+    [startFlatInlineParagraphSession]
   );
 
   const handleTriggerJoinParagraph = useCallback(() => {
@@ -15378,6 +15533,7 @@ export default function App() {
     setFlatEditInlineEditing(false);
     setFlatEditMixedStyleConfirmOpen(false);
     setFlatEditParagraphSession(null);
+    flatEditActivePersistedParagraphIdRef.current = null;
     setFlatEditMissingGlyphRequest(null);
     setLockedTool(null);
     setActiveTool('hand');
@@ -15398,6 +15554,7 @@ export default function App() {
       const desktop = getDesktopBridge();
       if (!docKey || !desktop?.flatEditJoinParagraph) {
         setFlatEditParagraphSession(null);
+        flatEditActivePersistedParagraphIdRef.current = null;
         setFlatEditInlineEditing(false);
         if (exitToHand) handleExitFlatEditToHand();
         return;
@@ -15419,10 +15576,54 @@ export default function App() {
         noWrap: false,
       };
 
+      const buildPersistedParagraphEntry = (): PersistedFlatJoinedParagraph => {
+        const metaKey = `${docKey}::${session.pageNumber}`;
+        const pageWidthPt =
+          flatEditPageMetaByKey[metaKey]?.widthPt ||
+          pageDimensionsRef.current[session.pageNumber]?.width ||
+          612;
+        const pageHeightPt =
+          flatEditPageMetaByKey[metaKey]?.heightPt ||
+          pageDimensionsRef.current[session.pageNumber]?.height ||
+          792;
+        const avgCharWidthPt = Math.max(3, session.fontSizePt * 0.52);
+        const charsPerLine = Math.max(8, Math.floor(session.maxWidthPt / avgCharWidthPt));
+        const estimatedVisualLines = session.draftText
+          .split(/\r?\n/)
+          .reduce((acc, rawLine) => acc + Math.max(1, Math.ceil(rawLine.length / charsPerLine)), 0);
+        const estimatedHeightNorm = Math.min(
+          1 - session.unionBoundsNorm.y,
+          ((estimatedVisualLines * session.lineHeightPt) + session.fontSizePt * 0.4) /
+            Math.max(1, pageHeightPt)
+        );
+        const widthNorm = Math.min(
+          1 - session.unionBoundsNorm.x,
+          Math.max(session.unionBoundsNorm.width, session.maxWidthPt / Math.max(1, pageWidthPt))
+        );
+        return {
+          id:
+            flatEditActivePersistedParagraphIdRef.current ??
+            `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          pageNumber: session.pageNumber,
+          unionBoundsNorm: {
+            x: session.unionBoundsNorm.x,
+            y: session.unionBoundsNorm.y,
+            width: widthNorm,
+            height: Math.max(session.unionBoundsNorm.height, estimatedHeightNorm),
+          },
+          lineHeightPt: session.lineHeightPt,
+          align: session.align,
+          maxWidthPt: session.maxWidthPt,
+        };
+      };
+
       committingFlatParagraphRef.current = true;
       try {
         const result = await desktop.flatEditJoinParagraph(docKey, session.pageNumber - 1, req);
+        const persistedEntry = buildPersistedParagraphEntry();
+        upsertTabFlatJoinedParagraph(docKey, persistedEntry);
         setFlatEditParagraphSession(null);
+        flatEditActivePersistedParagraphIdRef.current = null;
         setFlatEditInlineEditing(false);
         setFlatEditSelection(null);
         await commitFlatEditMutation(
@@ -15438,6 +15639,7 @@ export default function App() {
         if (msg.includes('SHARED_FORM_XOBJECT')) {
           setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
         } else if (msg.includes('MISSING_GLYPHS') && primary) {
+          const persistedEntry = buildPersistedParagraphEntry();
           setFlatEditMissingGlyphRequest({
             pageNumber: session.pageNumber,
             line: primary,
@@ -15447,7 +15649,9 @@ export default function App() {
             paragraphRequest: req,
             mode: 'missing-glyphs',
             onCommittedSuccess: () => {
+              upsertTabFlatJoinedParagraph(docKey, persistedEntry);
               setFlatEditParagraphSession(null);
+              flatEditActivePersistedParagraphIdRef.current = null;
               setFlatEditInlineEditing(false);
               setFlatEditSelection(null);
               if (exitToHand) {
@@ -15486,7 +15690,268 @@ export default function App() {
         committingFlatParagraphRef.current = false;
       }
     },
-    [activeDocTabIdRef, commitFlatEditMutation, handleExitFlatEditToHand]
+    [
+      activeDocTabIdRef,
+      commitFlatEditMutation,
+      flatEditPageMetaByKey,
+      handleExitFlatEditToHand,
+      pageDimensionsRef,
+      upsertTabFlatJoinedParagraph,
+    ]
+  );
+
+  const handleApplyFlatPathStyle = useCallback(
+    async (patch: {
+      strokeColorHex?: string | null;
+      fillColorHex?: string | null;
+      strokeWidthPt?: number | null;
+      lineStyle?: 'solid' | 'dashed' | 'dotted' | null;
+      opacity?: number | null;
+    }): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey || !flatEditSelection) return;
+      const shapeItems = flatEditSelection.objects.filter(
+        (o): o is Extract<FlatEditableItem, { kind: 'shape' }> => o.kind === 'shape'
+      );
+      if (shapeItems.length === 0) return;
+
+      const shared = shapeItems.find((o) => o.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'shape' });
+        return;
+      }
+
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditUpdatePathStyle) return;
+
+      const pageNumber = flatEditSelection.pageNumber;
+      const objectPaths = shapeItems.flatMap((s) => s.objectPaths);
+      if (objectPaths.length === 0) return;
+
+      const req: FlatUpdatePathStyleRequest = {
+        objectPaths,
+        ...(patch.strokeColorHex !== undefined ? { strokeColorHex: patch.strokeColorHex } : {}),
+        ...(patch.fillColorHex !== undefined ? { fillColorHex: patch.fillColorHex } : {}),
+        ...(patch.strokeWidthPt !== undefined ? { strokeWidthPt: patch.strokeWidthPt } : {}),
+        ...(patch.lineStyle !== undefined ? { lineStyle: patch.lineStyle } : {}),
+        ...(patch.opacity !== undefined ? { opacity: patch.opacity } : {}),
+      };
+
+      try {
+        const result = await desktop.flatEditUpdatePathStyle(docKey, pageNumber - 1, req);
+        await commitFlatEditMutation(pageNumber, result, 'Format flat PDF shape');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (msg.includes('SHARED_FORM_XOBJECT')) {
+          setFlatEditModal({ kind: 'shared-form', objectLabel: 'shape' });
+        } else {
+          console.error('[HezPDF] flatEditUpdatePathStyle failed:', err);
+          setFlatEditModal({
+            kind: 'error',
+            title: 'Could Not Format PDF Shape',
+            message: msg || 'An unexpected error occurred while updating this PDF shape.',
+          });
+        }
+      }
+    },
+    [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]
+  );
+
+  const handleTransformSelectedFlatImages = useCallback(
+    async (op: 'rotate-ccw' | 'rotate-cw' | 'flip-h' | 'flip-v'): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey || !flatEditSelection) return;
+      const imageItems = flatEditSelection.objects.filter(
+        (o): o is Extract<FlatEditableItem, { kind: 'image' }> => o.kind === 'image'
+      );
+      if (imageItems.length === 0) return;
+
+      const shared = imageItems.find((o) => o.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'image' });
+        return;
+      }
+
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditTransformObjects) return;
+
+      const pageNumber = flatEditSelection.pageNumber;
+      const metaKey = `${docKey}::${pageNumber}`;
+      const pageWidthPt =
+        flatEditPageMetaByKey[metaKey]?.widthPt ||
+        pageDimensionsRef.current[pageNumber]?.width ||
+        612;
+      const pageHeightPt =
+        flatEditPageMetaByKey[metaKey]?.heightPt ||
+        pageDimensionsRef.current[pageNumber]?.height ||
+        792;
+
+      const ops: FlatObjectTransformOp[] = imageItems.map((item) => {
+        const px = (item.boundsNorm.x + item.boundsNorm.width * 0.5) * pageWidthPt;
+        const py = (item.boundsNorm.y + item.boundsNorm.height * 0.5) * pageHeightPt;
+        let a = 1;
+        let b = 0;
+        let c = 0;
+        let d = 1;
+        if (op === 'rotate-cw') {
+          // 90° clockwise in Y-down display space: (1,0)->(0,1), (0,1)->(-1,0)
+          a = 0;
+          b = 1;
+          c = -1;
+          d = 0;
+        } else if (op === 'rotate-ccw') {
+          // 90° counter-clockwise in Y-down display space: (1,0)->(0,-1), (0,1)->(1,0)
+          a = 0;
+          b = -1;
+          c = 1;
+          d = 0;
+        } else if (op === 'flip-h') {
+          a = -1;
+          b = 0;
+          c = 0;
+          d = 1;
+        } else {
+          a = 1;
+          b = 0;
+          c = 0;
+          d = -1;
+        }
+        const e = px - a * px - c * py;
+        const f = py - b * px - d * py;
+        return {
+          objectPaths: item.objectPaths,
+          displayMatrix: [a, b, c, d, e, f],
+        };
+      });
+
+      const undoLabel =
+        op === 'rotate-cw'
+          ? 'Rotate flat PDF image 90° CW'
+          : op === 'rotate-ccw'
+          ? 'Rotate flat PDF image 90° CCW'
+          : op === 'flip-h'
+          ? 'Flip flat PDF image horizontally'
+          : 'Flip flat PDF image vertically';
+
+      try {
+        const result = await desktop.flatEditTransformObjects(docKey, pageNumber - 1, ops, null);
+        await commitFlatEditMutation(pageNumber, result, undoLabel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (msg.includes('SHARED_FORM_XOBJECT')) {
+          setFlatEditModal({ kind: 'shared-form', objectLabel: 'image' });
+        } else {
+          console.error('[HezPDF] flatEditTransformObjects (image) failed:', err);
+          setFlatEditModal({
+            kind: 'error',
+            title: 'Could Not Transform PDF Image',
+            message: msg || 'An unexpected error occurred while transforming this PDF image.',
+          });
+        }
+      }
+    },
+    [
+      activeDocTabIdRef,
+      commitFlatEditMutation,
+      flatEditPageMetaByKey,
+      flatEditSelection,
+      pageDimensionsRef,
+    ]
+  );
+
+  const handleReplaceSelectedFlatImage = useCallback(async (): Promise<void> => {
+    const docKey = activeDocTabIdRef.current;
+    if (!docKey || !flatEditSelection) return;
+    const imageItems = flatEditSelection.objects.filter(
+      (o): o is Extract<FlatEditableItem, { kind: 'image' }> => o.kind === 'image'
+    );
+    if (imageItems.length !== 1) return;
+
+    const target = imageItems[0];
+    if (target.isSharedForm) {
+      setFlatEditModal({ kind: 'shared-form', objectLabel: 'image' });
+      return;
+    }
+
+    const desktop = getDesktopBridge();
+    if (!desktop?.pickImageFileDialog || !desktop?.flatEditReplaceImage) return;
+
+    const pickedPath = await desktop.pickImageFileDialog();
+    if (!pickedPath) return;
+
+    const pageNumber = flatEditSelection.pageNumber;
+    try {
+      const result = await desktop.flatEditReplaceImage(
+        docKey,
+        pageNumber - 1,
+        target.image.objectPath,
+        pickedPath
+      );
+      await commitFlatEditMutation(pageNumber, result, 'Replace flat PDF image');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (msg.includes('SHARED_FORM_XOBJECT')) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'image' });
+      } else {
+        console.error('[HezPDF] flatEditReplaceImage failed:', err);
+        setFlatEditModal({
+          kind: 'error',
+          title: 'Could Not Replace PDF Image',
+          message: msg || 'An unexpected error occurred while replacing this PDF image.',
+        });
+      }
+    }
+  }, [activeDocTabIdRef, commitFlatEditMutation, flatEditSelection]);
+
+  const handleReorderSelectedFlatObjects = useCallback(
+    async (action: FlatReorderAction): Promise<void> => {
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey || !flatEditSelection || flatEditSelection.objects.length === 0) return;
+
+      const topLevelItems = flatEditSelection.objects.filter(
+        (o) => !o.inFormXObject && !o.isSharedForm
+      );
+      if (topLevelItems.length === 0) return;
+
+      const desktop = getDesktopBridge();
+      if (!desktop?.flatEditReorderObjects) return;
+
+      const pageNumber = flatEditSelection.pageNumber;
+      const objectPaths = topLevelItems.flatMap((o) => o.objectPaths);
+      if (objectPaths.length === 0) return;
+
+      const actionLabel =
+        action === 'front'
+          ? 'Bring flat PDF object to front'
+          : action === 'back'
+          ? 'Send flat PDF object to back'
+          : action === 'forward'
+          ? 'Bring flat PDF object forward'
+          : 'Send flat PDF object backward';
+
+      try {
+        const result = await desktop.flatEditReorderObjects(
+          docKey,
+          pageNumber - 1,
+          objectPaths,
+          action
+        );
+        await commitFlatEditMutation(pageNumber, result, actionLabel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (msg.includes('SHARED_FORM_XOBJECT')) {
+          setFlatEditModal({ kind: 'shared-form' });
+        } else {
+          console.error('[HezPDF] flatEditReorderObjects failed:', err);
+          setFlatEditModal({
+            kind: 'error',
+            title: 'Could Not Reorder PDF Object',
+            message: msg || 'An unexpected error occurred while changing object layer order.',
+          });
+        }
+      }
+    },
+    [activeDocTabIdRef, commitFlatEditMutation, flatEditSelection]
   );
 
   const handleSelectColumnMode = useCallback(
@@ -22024,10 +22489,19 @@ export default function App() {
         onLoadFlatEditFontFile={handleLoadFlatEditFontFile}
         onApplyFlatTextStyle={handleApplyFlatTextStyle}
         onOpenFlatJoinParagraphModal={handleTriggerJoinParagraph}
+        flatEditInlineEditing={flatEditInlineEditing}
         flatEditParagraphSession={flatEditParagraphSession}
         onUpdateFlatParagraphLineHeight={handleUpdateFlatParagraphLineHeight}
         onCommitFlatParagraph={handleCommitFlatEditParagraph}
+        flatEditAutoGrowRight={flatEditAutoGrowRight}
+        flatEditAutoGrowDown={flatEditAutoGrowDown}
+        onToggleFlatEditAutoGrowRight={() => setFlatEditAutoGrowRight((v) => !v)}
+        onToggleFlatEditAutoGrowDown={() => setFlatEditAutoGrowDown((v) => !v)}
         onConvertFlatLinesToAnnotation={handleConvertFlatLinesToAnnotation}
+        onApplyFlatPathStyle={handleApplyFlatPathStyle}
+        onTransformSelectedFlatImages={handleTransformSelectedFlatImages}
+        onReplaceSelectedFlatImage={handleReplaceSelectedFlatImage}
+        onReorderSelectedFlatObjects={handleReorderSelectedFlatObjects}
         onDeleteSelectedFlatObjects={handleDeleteSelectedFlatObjects}
       />
       </div>
@@ -22801,6 +23275,11 @@ export default function App() {
                                 flatEditParagraphSession={flatEditParagraphSession}
                                 onUpdateFlatEditParagraphText={handleUpdateFlatEditParagraphText}
                                 onCommitFlatEditParagraph={handleCommitFlatEditParagraph}
+                                flatEditAutoGrowRight={flatEditAutoGrowRight}
+                                flatEditAutoGrowDown={flatEditAutoGrowDown}
+                                flatEditJoinedParagraphs={activeTabFlatJoinedParagraphs}
+                                onOpenPersistedFlatParagraph={handleOpenPersistedFlatParagraph}
+                                flatEditCustomFontVersion={flatEditCustomFontVersion}
                                 onSelectFlatEditItems={handleSelectFlatEditItems}
                                 onCommitFlatEditMutation={commitFlatEditMutation}
                                 onFlatEditInspectionLoaded={handleFlatEditInspectionLoaded}
