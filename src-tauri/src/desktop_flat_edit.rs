@@ -722,6 +722,8 @@ pub struct FlatJoinParagraphRequest {
     #[serde(default)]
     pub max_width_pt: Option<f32>,
     #[serde(default)]
+    pub no_wrap: Option<bool>,
+    #[serde(default)]
     pub line_height_pt: Option<f32>,
     #[serde(default)]
     pub align: Option<String>,
@@ -960,6 +962,7 @@ pub async fn desktop_flat_edit_update_text_line(
         letter_spacing_pt,
         replacement_char_widths_em: plan.replacement_char_widths_em,
         original_char_widths_em: plan.original_char_widths_em,
+        standard_font_fallback: plan.standard_font_fallback,
         output_path: output_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
@@ -1020,8 +1023,8 @@ pub async fn desktop_flat_edit_join_paragraph(
     page_index: usize,
     req: FlatJoinParagraphRequest,
 ) -> Result<FlatEditMutationResult, String> {
-    if req.line_object_paths.len() < 2 {
-        return Err("Join into Paragraph requires at least 2 selected lines".to_string());
+    if req.line_object_paths.is_empty() {
+        return Err("Join into Paragraph requires at least 1 selected line".to_string());
     }
     let all_paths: Vec<Vec<usize>> = req
         .line_object_paths
@@ -1116,11 +1119,7 @@ pub async fn desktop_flat_edit_join_paragraph(
     } else {
         plan.original_char_widths_em
     };
-    let font_payload = if use_replacement_font {
-        plan.subset_font_bytes
-    } else {
-        Vec::new()
-    };
+    let font_payload = plan.subset_font_bytes;
 
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
@@ -1131,6 +1130,7 @@ pub async fn desktop_flat_edit_join_paragraph(
         line_object_paths: req.line_object_paths,
         new_text: req.new_text,
         max_width_pt: req.max_width_pt,
+        no_wrap: req.no_wrap.unwrap_or(false),
         line_height_pt: req.line_height_pt,
         align,
         use_replacement_font,
@@ -1138,6 +1138,7 @@ pub async fn desktop_flat_edit_join_paragraph(
         fill_color_rgba,
         letter_spacing_pt,
         char_widths_em,
+        standard_font_fallback: plan.standard_font_fallback,
         output_path: output_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),

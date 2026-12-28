@@ -148,6 +148,8 @@ pub enum WorkerRequest {
         #[serde(default)]
         original_char_widths_em: HashMap<char, f32>,
         #[serde(default)]
+        standard_font_fallback: Option<String>,
+        #[serde(default)]
         output_path: Option<String>,
     },
     #[serde(rename = "FlatEditJoinParagraph", rename_all = "camelCase")]
@@ -160,6 +162,8 @@ pub enum WorkerRequest {
         #[serde(default)]
         max_width_pt: Option<f32>,
         #[serde(default)]
+        no_wrap: bool,
+        #[serde(default)]
         line_height_pt: Option<f32>,
         align: String,
         use_replacement_font: bool,
@@ -171,6 +175,8 @@ pub enum WorkerRequest {
         letter_spacing_pt: f32,
         #[serde(default)]
         char_widths_em: HashMap<char, f32>,
+        #[serde(default)]
+        standard_font_fallback: Option<String>,
         #[serde(default)]
         output_path: Option<String>,
     },
@@ -6146,6 +6152,74 @@ pub(crate) fn wrap_paragraph_lines(
     out_lines
 }
 
+pub(crate) fn split_paragraph_lines_no_wrap(text: &str) -> Vec<String> {
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<String> = norm.split('\n').map(|s| s.to_string()).collect();
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_paragraph_line_origin(
+    line0_origin: (f64, f64),
+    line0_base_proj: f64,
+    block_left_base: f64,
+    align_ref_width: f64,
+    line_width_pt: f64,
+    align: &str,
+    u_base: (f64, f64),
+    u_down: (f64, f64),
+    step_down: f64,
+) -> (f64, f64) {
+    let delta_left = block_left_base - line0_base_proj;
+    let anchor_x = line0_origin.0 + u_base.0 * delta_left;
+    let anchor_y = line0_origin.1 + u_base.1 * delta_left;
+    let align_off = match align {
+        "center" => (align_ref_width - line_width_pt) * 0.5,
+        "right" => align_ref_width - line_width_pt,
+        _ => 0.0,
+    };
+    (
+        anchor_x + u_base.0 * align_off + u_down.0 * step_down,
+        anchor_y + u_base.1 * align_off + u_down.1 * step_down,
+    )
+}
+
+fn load_standard_font_into_doc<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    doc_handle: FPDF_DOCUMENT,
+    standard_font_name: &str,
+) -> Result<RawPdfFontGuard<'a>, String> {
+    let handle = bindings.FPDFText_LoadStandardFont(doc_handle, standard_font_name);
+    if handle.is_null() {
+        return Err(format!(
+            "FPDFText_LoadStandardFont returned null for '{standard_font_name}'"
+        ));
+    }
+    Ok(RawPdfFontGuard { bindings, handle })
+}
+
+fn load_replacement_font_into_doc<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    doc_handle: FPDF_DOCUMENT,
+    replacement_font_bytes: &[u8],
+    standard_font_fallback: Option<&str>,
+) -> Result<RawPdfFontGuard<'a>, String> {
+    if !replacement_font_bytes.is_empty() {
+        return load_subset_font_into_doc(bindings, doc_handle, replacement_font_bytes);
+    }
+    if let Some(std_name) = standard_font_fallback.map(str::trim).filter(|s| !s.is_empty()) {
+        return load_standard_font_into_doc(bindings, doc_handle, std_name);
+    }
+    Err(
+        "MISSING_GLYPHS: In-place round-trip verification failed and no replacement font was provided"
+            .to_string(),
+    )
+}
+
 fn load_subset_font_into_doc<'a>(
     bindings: &'a dyn PdfiumLibraryBindings,
     doc_handle: FPDF_DOCUMENT,
@@ -6287,13 +6361,13 @@ fn capture_text_obj_style(
     }
 }
 
-fn measure_objects_span_along_axis(
+fn measure_objects_interval_along_axis(
     bindings: &dyn PdfiumLibraryBindings,
     page_handle: FPDF_PAGE,
     paths: &[Vec<usize>],
     axis_x: f64,
     axis_y: f64,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     let mut min_p = f64::INFINITY;
     let mut max_p = f64::NEG_INFINITY;
     for path in paths {
@@ -6318,10 +6392,21 @@ fn measure_objects_span_along_axis(
         }
     }
     if min_p.is_finite() && max_p.is_finite() {
-        Some((max_p - min_p).max(0.0))
+        Some((min_p, max_p))
     } else {
         None
     }
+}
+
+fn measure_objects_span_along_axis(
+    bindings: &dyn PdfiumLibraryBindings,
+    page_handle: FPDF_PAGE,
+    paths: &[Vec<usize>],
+    axis_x: f64,
+    axis_y: f64,
+) -> Option<f64> {
+    measure_objects_interval_along_axis(bindings, page_handle, paths, axis_x, axis_y)
+        .map(|(min_p, max_p)| (max_p - min_p).max(0.0))
 }
 
 fn measure_single_obj_span_along_axis(
@@ -6389,7 +6474,7 @@ fn char_advance_pt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_positioned_text_objects(
+fn create_positioned_text_objects_tracked(
     bindings: &dyn PdfiumLibraryBindings,
     doc_handle: FPDF_DOCUMENT,
     font: FPDF_FONT,
@@ -6399,7 +6484,7 @@ fn create_positioned_text_objects(
     text: &str,
     letter_spacing_pt: f32,
     widths_em: &HashMap<char, f32>,
-) -> Result<(Vec<FPDF_PAGEOBJECT>, f64), String> {
+) -> Result<(Vec<(FPDF_PAGEOBJECT, String)>, f64), String> {
     let apply_style = |obj: FPDF_PAGEOBJECT, tx: f64, ty: f64| {
         let mat = FS_MATRIX {
             a: style.unit_mat.m_xx as c_float,
@@ -6447,9 +6532,9 @@ fn create_positioned_text_objects(
             .chars()
             .map(|ch| char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt))
             .sum::<f64>();
-        Ok((vec![obj], advance))
+        Ok((vec![(obj, text.to_string())], advance))
     } else {
-        let mut objs = Vec::new();
+        let mut objs: Vec<(FPDF_PAGEOBJECT, String)> = Vec::new();
         let mut cursor = 0.0f64;
         for ch in text.chars() {
             if matches!(ch, '\r' | '\n') {
@@ -6460,7 +6545,7 @@ fn create_positioned_text_objects(
                 let obj =
                     bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
                 if obj.is_null() {
-                    for prev in objs {
+                    for (prev, _) in objs {
                         bindings.FPDFPageObj_Destroy(prev);
                     }
                     return Err("FPDFPageObj_CreateTextObj returned null".to_string());
@@ -6469,7 +6554,7 @@ fn create_positioned_text_objects(
                 let s = ch.encode_utf8(&mut s_buf);
                 if !bindings.is_true(bindings.FPDFText_SetText_str(obj, s)) {
                     bindings.FPDFPageObj_Destroy(obj);
-                    for prev in objs {
+                    for (prev, _) in objs {
                         bindings.FPDFPageObj_Destroy(prev);
                     }
                     return Err("FPDFText_SetText failed on tracked char object".to_string());
@@ -6479,12 +6564,38 @@ fn create_positioned_text_objects(
                     origin_x + style.u_base.0 * cursor,
                     origin_y + style.u_base.1 * cursor,
                 );
-                objs.push(obj);
+                objs.push((obj, s.to_string()));
             }
             cursor += adv + track;
         }
         Ok((objs, cursor.max(0.0)))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_positioned_text_objects(
+    bindings: &dyn PdfiumLibraryBindings,
+    doc_handle: FPDF_DOCUMENT,
+    font: FPDF_FONT,
+    style: &CapturedTextObjStyle,
+    origin_x: f64,
+    origin_y: f64,
+    text: &str,
+    letter_spacing_pt: f32,
+    widths_em: &HashMap<char, f32>,
+) -> Result<(Vec<FPDF_PAGEOBJECT>, f64), String> {
+    create_positioned_text_objects_tracked(
+        bindings,
+        doc_handle,
+        font,
+        style,
+        origin_x,
+        origin_y,
+        text,
+        letter_spacing_pt,
+        widths_em,
+    )
+    .map(|(pairs, adv)| (pairs.into_iter().map(|(o, _)| o).collect(), adv))
 }
 
 fn remove_paths_on_page(
@@ -6508,6 +6619,9 @@ fn remove_paths_on_page(
     Ok(())
 }
 
+// TODO(cross-platform): On Linux/macOS, resolve FPDFPage_InsertObjectAtIndex via
+// dlsym(RTLD_DEFAULT, ...) (or upgrade pdfium-render once it binds it) so edited text
+// preserves z-order on Unix.
 fn insert_page_object_at_index(
     bindings: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,
@@ -6567,6 +6681,7 @@ fn flat_edit_update_text_line_internal<'a>(
     replacement_char_widths_em: &HashMap<char, f32>,
     original_char_widths_em: &HashMap<char, f32>,
     replacement_font_bytes: &[u8],
+    standard_font_fallback: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     if object_paths.is_empty() {
@@ -6685,8 +6800,9 @@ fn flat_edit_update_text_line_internal<'a>(
         // Round-trip failed: drop mutated doc/page cleanly and fall through to replacement path
     }
 
-    // 2. Subset-embedded replacement path
+    // 2. Subset-embedded / Standard 14 replacement path
     if replacement_font_bytes.is_empty()
+        && standard_font_fallback.is_none()
         && runs.iter().any(|r| r.use_replacement_font && !r.text.is_empty())
     {
         return Err(
@@ -6744,10 +6860,11 @@ fn flat_edit_update_text_line_internal<'a>(
         .iter()
         .any(|r| r.use_replacement_font && !r.text.is_empty());
     let repl_font_guard = if needs_repl_font {
-        Some(load_subset_font_into_doc(
+        Some(load_replacement_font_into_doc(
             bindings,
             doc_guard.handle,
             replacement_font_bytes,
+            standard_font_fallback,
         )?)
     } else {
         None
@@ -6831,6 +6948,7 @@ fn flat_edit_join_paragraph_internal<'a>(
     line_object_paths: &[Vec<Vec<usize>>],
     new_text: &str,
     max_width_pt_opt: Option<f32>,
+    no_wrap: bool,
     line_height_pt_opt: Option<f32>,
     align: &str,
     use_replacement_font: bool,
@@ -6839,10 +6957,11 @@ fn flat_edit_join_paragraph_internal<'a>(
     letter_spacing_pt: f32,
     char_widths_em: &HashMap<char, f32>,
     replacement_font_bytes: &[u8],
+    standard_font_fallback: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    if line_object_paths.len() < 2 {
-        return Err("Join into Paragraph requires at least 2 selected lines".to_string());
+    if line_object_paths.is_empty() {
+        return Err("Join into Paragraph requires at least 1 selected line".to_string());
     }
     let all_paths: Vec<Vec<usize>> = line_object_paths
         .iter()
@@ -6879,18 +6998,29 @@ fn flat_edit_join_paragraph_internal<'a>(
         fill_color_rgba,
     );
 
-    let max_width_pt = max_width_pt_opt
-        .filter(|v| v.is_finite() && *v > 1.0)
-        .unwrap_or_else(|| {
-            measure_objects_span_along_axis(
-                bindings,
-                page_handle,
-                &all_paths,
-                style.u_base.0,
-                style.u_base.1,
-            )
-            .unwrap_or(style.eff_font_size_pt as f64 * 20.0) as f32
-        });
+    let line0_base_proj = style.eff_mat.tx * style.u_base.0 + style.eff_mat.ty * style.u_base.1;
+    let (block_left_base, measured_block_w) = measure_objects_interval_along_axis(
+        bindings,
+        page_handle,
+        &all_paths,
+        style.u_base.0,
+        style.u_base.1,
+    )
+    .map(|(min_p, max_p)| (min_p, (max_p - min_p).max(0.0)))
+    .unwrap_or((line0_base_proj, style.eff_font_size_pt as f64 * 20.0));
+
+    let max_width_pt = if no_wrap {
+        measured_block_w as f32
+    } else {
+        max_width_pt_opt
+            .filter(|v| v.is_finite() && *v > 1.0 && *v < 50_000.0)
+            .unwrap_or_else(|| measured_block_w.max(style.eff_font_size_pt as f64 * 4.0) as f32)
+    };
+    let align_ref_width = if no_wrap {
+        measured_block_w
+    } else {
+        max_width_pt as f64
+    };
 
     let line_height_pt = line_height_pt_opt
         .filter(|v| v.is_finite() && *v > 1.0)
@@ -6918,88 +7048,148 @@ fn flat_edit_join_paragraph_internal<'a>(
             }
         });
 
-    let repl_font_guard = if use_replacement_font {
-        Some(load_subset_font_into_doc(
+    let build_paragraph_objects = |font_handle: FPDF_FONT| -> Result<Vec<(FPDF_PAGEOBJECT, String)>, String> {
+        let wrapped_lines = if no_wrap {
+            split_paragraph_lines_no_wrap(new_text)
+        } else {
+            wrap_paragraph_lines(
+                new_text,
+                max_width_pt,
+                style.eff_font_size_pt,
+                letter_spacing_pt,
+                |ch| {
+                    char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
+                        as f32
+                        / style.eff_font_size_pt.max(1.0)
+                },
+            )
+        };
+
+        let mut built: Vec<(FPDF_PAGEOBJECT, String)> = Vec::new();
+        for (line_idx, line_str) in wrapped_lines.iter().enumerate() {
+            if line_str.is_empty() {
+                continue;
+            }
+            let line_w_pt = {
+                let mut w = 0.0f64;
+                let mut n = 0usize;
+                let track = if letter_spacing_pt.is_finite() {
+                    letter_spacing_pt as f64
+                } else {
+                    0.0
+                };
+                for ch in line_str.chars() {
+                    w += char_advance_pt(
+                        bindings,
+                        font_handle,
+                        char_widths_em,
+                        ch,
+                        style.eff_font_size_pt,
+                    );
+                    n += 1;
+                }
+                if n > 1 {
+                    w += (n - 1) as f64 * track;
+                }
+                w
+            };
+            let step_down = line_idx as f64 * line_height_pt as f64;
+            let (ox, oy) = compute_paragraph_line_origin(
+                (style.eff_mat.tx, style.eff_mat.ty),
+                line0_base_proj,
+                block_left_base,
+                align_ref_width,
+                line_w_pt,
+                align,
+                style.u_base,
+                style.u_down,
+                step_down,
+            );
+            match create_positioned_text_objects_tracked(
+                bindings,
+                doc_guard.handle,
+                font_handle,
+                &style,
+                ox,
+                oy,
+                line_str,
+                letter_spacing_pt,
+                char_widths_em,
+            ) {
+                Ok((objs, _)) => built.extend(objs),
+                Err(e) => {
+                    for (obj, _) in built {
+                        bindings.FPDFPageObj_Destroy(obj);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(built)
+    };
+
+    let mut repl_font_guard = if use_replacement_font {
+        Some(load_replacement_font_into_doc(
             bindings,
             doc_guard.handle,
             replacement_font_bytes,
+            standard_font_fallback,
         )?)
     } else {
         None
     };
-    let font_handle = repl_font_guard
-        .as_ref()
-        .map(|g| g.handle)
-        .unwrap_or(style.orig_font);
 
-    let wrapped_lines = wrap_paragraph_lines(
-        new_text,
-        max_width_pt,
-        style.eff_font_size_pt,
-        letter_spacing_pt,
-        |ch| {
-            char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
-                as f32
-                / style.eff_font_size_pt.max(1.0)
-        },
-    );
-
-    let mut new_objs: Vec<FPDF_PAGEOBJECT> = Vec::new();
-    for (line_idx, line_str) in wrapped_lines.iter().enumerate() {
-        if line_str.is_empty() {
-            continue;
+    let new_objs: Vec<FPDF_PAGEOBJECT> = if let Some(ref fg) = repl_font_guard {
+        build_paragraph_objects(fg.handle)?
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect()
+    } else {
+        // Mandatory round-trip verification when reusing borrowed style.orig_font
+        // BEFORE deleting any original lines on page_handle.
+        let candidates = build_paragraph_objects(style.orig_font)?;
+        let mut inserted_count = 0usize;
+        for (obj, _) in &candidates {
+            bindings.FPDFPage_InsertObject(page_handle, *obj);
+            inserted_count += 1;
         }
-        let line_w_pt = {
-            let mut w = 0.0f64;
-            let mut n = 0usize;
-            let track = if letter_spacing_pt.is_finite() {
-                letter_spacing_pt as f64
+        let all_verified = {
+            let verify_tp = bindings.FPDFText_LoadPage(page_handle);
+            if verify_tp.is_null() {
+                false
             } else {
-                0.0
-            };
-            for ch in line_str.chars() {
-                w += char_advance_pt(
+                let _tp_guard = RawPdfTextPageGuard {
                     bindings,
-                    font_handle,
-                    char_widths_em,
-                    ch,
-                    style.eff_font_size_pt,
-                );
-                n += 1;
+                    handle: verify_tp,
+                };
+                candidates
+                    .iter()
+                    .all(|(obj, expected)| read_text_obj_string(bindings, *obj, verify_tp) == *expected)
             }
-            if n > 1 {
-                w += (n - 1) as f64 * track;
-            }
-            w
         };
-        let align_off = match align {
-            "center" => ((max_width_pt as f64) - line_w_pt) * 0.5,
-            "right" => (max_width_pt as f64) - line_w_pt,
-            _ => 0.0,
-        };
-        let step_down = line_idx as f64 * line_height_pt as f64;
-        let ox = style.eff_mat.tx + style.u_base.0 * align_off + style.u_down.0 * step_down;
-        let oy = style.eff_mat.ty + style.u_base.1 * align_off + style.u_down.1 * step_down;
-        match create_positioned_text_objects(
-            bindings,
-            doc_guard.handle,
-            font_handle,
-            &style,
-            ox,
-            oy,
-            line_str,
-            letter_spacing_pt,
-            char_widths_em,
-        ) {
-            Ok((objs, _)) => new_objs.extend(objs),
-            Err(e) => {
-                for obj in new_objs {
-                    bindings.FPDFPageObj_Destroy(obj);
-                }
-                return Err(e);
-            }
+        for (obj, _) in candidates.iter().take(inserted_count) {
+            let _ = bindings.FPDFPage_RemoveObject(page_handle, *obj);
         }
-    }
+        if all_verified {
+            candidates.into_iter().map(|(o, _)| o).collect()
+        } else {
+            for (obj, _) in candidates {
+                bindings.FPDFPageObj_Destroy(obj);
+            }
+            let fg = load_replacement_font_into_doc(
+                bindings,
+                doc_guard.handle,
+                replacement_font_bytes,
+                standard_font_fallback,
+            )?;
+            let rebuilt = build_paragraph_objects(fg.handle)?
+                .into_iter()
+                .map(|(o, _)| o)
+                .collect();
+            repl_font_guard = Some(fg);
+            rebuilt
+        }
+    };
 
     let insert_z_index = compute_insert_z_index(&all_paths);
     remove_paths_on_page(bindings, page_handle, &all_paths)?;
@@ -7640,6 +7830,7 @@ pub fn run_pdfium_worker() -> i32 {
                 letter_spacing_pt,
                 replacement_char_widths_em,
                 original_char_widths_em,
+                standard_font_fallback,
                 output_path,
             } => match open_docs.get_mut(&doc_key) {
                 Some(entry) if entry.revision == revision => {
@@ -7660,6 +7851,7 @@ pub fn run_pdfium_worker() -> i32 {
                         &replacement_char_widths_em,
                         &original_char_widths_em,
                         &payload_bytes,
+                        standard_font_fallback.as_deref(),
                         output_path.as_deref(),
                     ) {
                         Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
@@ -7681,6 +7873,7 @@ pub fn run_pdfium_worker() -> i32 {
                 line_object_paths,
                 new_text,
                 max_width_pt,
+                no_wrap,
                 line_height_pt,
                 align,
                 use_replacement_font,
@@ -7688,6 +7881,7 @@ pub fn run_pdfium_worker() -> i32 {
                 fill_color_rgba,
                 letter_spacing_pt,
                 char_widths_em,
+                standard_font_fallback,
                 output_path,
             } => match open_docs.get_mut(&doc_key) {
                 Some(entry) if entry.revision == revision => {
@@ -7700,6 +7894,7 @@ pub fn run_pdfium_worker() -> i32 {
                         &line_object_paths,
                         &new_text,
                         max_width_pt,
+                        no_wrap,
                         line_height_pt,
                         &align,
                         use_replacement_font,
@@ -7708,6 +7903,7 @@ pub fn run_pdfium_worker() -> i32 {
                         letter_spacing_pt,
                         &char_widths_em,
                         &payload_bytes,
+                        standard_font_fallback.as_deref(),
                         output_path.as_deref(),
                     ) {
                         Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
@@ -9021,5 +9217,60 @@ mod tests {
         assert!((cx - 0.0).abs() < 1e-6 && (cy - 8.0).abs() < 1e-6);
         let (rx, ry) = compute_alignment_anchor_shift("right", 80.0, 64.0, 0.0, 1.0);
         assert!((rx - 0.0).abs() < 1e-6 && (ry - 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flat_edit_no_wrap_split_and_paragraph_origin_alignment() {
+        assert_eq!(
+            split_paragraph_lines_no_wrap("123\n456\r\n\n789"),
+            vec!["123", "456", "", "789"]
+        );
+        let long = "This is a very long single line that must never wrap automatically";
+        assert_eq!(split_paragraph_lines_no_wrap(long), vec![long]);
+
+        // Single centered line (block_left = 200, width = 100, line_w = 120):
+        // origin shifts left by 10pt to stay centered at x = 250.
+        let (cx, cy) = compute_paragraph_line_origin(
+            (200.0, 500.0),
+            200.0,
+            200.0,
+            100.0,
+            120.0,
+            "center",
+            (1.0, 0.0),
+            (0.0, -1.0),
+            0.0,
+        );
+        assert!((cx - 190.0).abs() < 1e-6 && (cy - 500.0).abs() < 1e-6);
+
+        // Multi-line block where line 0 is indented/right-shifted (line0=140, block_left=100, width=200):
+        // left-aligned lines anchor to block_left (100), not line 0 (140), stepping down by 14pt.
+        let (lx, ly) = compute_paragraph_line_origin(
+            (140.0, 500.0),
+            140.0,
+            100.0,
+            200.0,
+            80.0,
+            "left",
+            (1.0, 0.0),
+            (0.0, -1.0),
+            14.0,
+        );
+        assert!((lx - 100.0).abs() < 1e-6 && (ly - 486.0).abs() < 1e-6);
+
+        // Right-aligned line on 90-deg rotated baseline (u_base=(0,1), u_down=(1,0)):
+        // block_left=50, width=100, line_w=60, line0=70 -> anchor_y = 50, align_off = 40 -> y = 90, x = 212.
+        let (rx, ry) = compute_paragraph_line_origin(
+            (200.0, 70.0),
+            70.0,
+            50.0,
+            100.0,
+            60.0,
+            "right",
+            (0.0, 1.0),
+            (1.0, 0.0),
+            12.0,
+        );
+        assert!((rx - 212.0).abs() < 1e-6 && (ry - 90.0).abs() < 1e-6);
     }
 }

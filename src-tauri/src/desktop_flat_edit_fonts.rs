@@ -108,7 +108,16 @@ fn fnv1a_128_hex(bytes: &[u8]) -> String {
 
 fn make_stable_font_id(source: &str, path: Option<&Path>, ps_name: &str, family: &str, face_index: u32) -> String {
     let key_str = match path {
-        Some(p) => p.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+        Some(p) => {
+            #[cfg(target_os = "windows")]
+            {
+                p.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                p.to_string_lossy().into_owned()
+            }
+        }
         None => format!("mem:{ps_name}:{family}").to_ascii_lowercase(),
     };
     let hash = fnv1a_64(key_str.as_bytes());
@@ -128,11 +137,16 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     }
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
+fn is_path_inside_dir_posix(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir)
+}
+
 fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
-    let norm_p = path.to_string_lossy().replace('/', "\\");
-    let norm_d = dir.to_string_lossy().replace('/', "\\");
     #[cfg(target_os = "windows")]
     {
+        let norm_p = path.to_string_lossy().replace('/', "\\");
+        let norm_d = dir.to_string_lossy().replace('/', "\\");
         let lp = norm_p.to_ascii_lowercase();
         let mut ld = norm_d.to_ascii_lowercase();
         if !ld.ends_with('\\') {
@@ -142,11 +156,7 @@ fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut ld = norm_d;
-        if !ld.ends_with('/') {
-            ld.push('/');
-        }
-        norm_p.starts_with(&ld)
+        is_path_inside_dir_posix(path, dir)
     }
 }
 
@@ -735,51 +745,113 @@ fn parse_target_font_style(
     }
 }
 
-fn pdf_font_alias_family(base_key: &str) -> Option<&'static str> {
+fn pdf_font_alias_families(base_key: &str) -> &'static [&'static str] {
     match base_key {
-        "helvetica" | "helveticaneue" | "arial" | "liberation" | "liberationsans" | "nimbus" => {
-            Some("arial")
-        }
-        "times" | "timesroman" | "timesnewroman" | "timesnewromanps" | "liberationserif" => {
-            Some("timesnewroman")
-        }
-        "courier" | "couriernew" | "couriernewps" | "liberationmono" => Some("couriernew"),
-        "calibri" | "carlito" => Some("calibri"),
-        "cambria" | "caladea" => Some("cambria"),
-        "georgia" => Some("georgia"),
-        "verdana" => Some("verdana"),
-        "tahoma" => Some("tahoma"),
-        "segoeui" => Some("segoeui"),
-        "trebuchet" | "trebuchetms" => Some("trebuchetms"),
-        "garamond" | "ebgaramond" | "adobegaramond" => Some("garamond"),
-        "palatino" | "palatinolinotype" => Some("palatinolinotype"),
-        "symbol" => Some("symbol"),
-        "zapfdingbats" | "dingbats" => Some("wingdings"),
-        "consolas" => Some("consolas"),
-        "lucidaconsole" => Some("lucidaconsole"),
-        "impact" => Some("impact"),
-        "comicsans" | "comicsansms" => Some("comicsansms"),
-        _ => None,
+        "helvetica" | "helveticaneue" | "arial" | "liberation" | "liberationsans" | "nimbus"
+        | "nimbussans" => &[
+            "helvetica",
+            "arial",
+            "liberationsans",
+            "nimbussans",
+            "dejavusans",
+            "notosans",
+        ],
+        "times" | "timesroman" | "timesnewroman" | "timesnewromanps" | "liberationserif"
+        | "nimbusroman" => &[
+            "times",
+            "timesnewroman",
+            "liberationserif",
+            "nimbusroman",
+            "dejavuserif",
+            "notoserif",
+        ],
+        "courier" | "couriernew" | "couriernewps" | "liberationmono" | "nimbusmono" => &[
+            "courier",
+            "couriernew",
+            "liberationmono",
+            "nimbusmono",
+            "dejavusansmono",
+        ],
+        "calibri" | "carlito" => &["calibri", "carlito", "liberationsans", "arial"],
+        "cambria" | "caladea" => &["cambria", "caladea", "liberationserif", "timesnewroman"],
+        "georgia" => &["georgia", "dejavuserif", "liberationserif"],
+        "verdana" => &["verdana", "dejavusans", "liberationsans"],
+        "tahoma" => &["tahoma", "dejavusans", "liberationsans"],
+        "segoeui" => &["segoeui", "sfprotext", "ubuntu", "notosans", "dejavusans"],
+        "trebuchet" | "trebuchetms" => &["trebuchetms", "dejavusans", "liberationsans"],
+        "garamond" | "ebgaramond" | "adobegaramond" => &["garamond", "ebgaramond", "liberationserif"],
+        "palatino" | "palatinolinotype" => &["palatino", "palatinolinotype", "liberationserif"],
+        "symbol" => &["symbol"],
+        "zapfdingbats" | "dingbats" => &["zapfdingbats", "wingdings", "dejavusans"],
+        "consolas" => &["consolas", "menlo", "dejavusansmono", "liberationmono"],
+        "lucidaconsole" => &["lucidaconsole", "monaco", "dejavusansmono", "liberationmono"],
+        "impact" => &["impact"],
+        "comicsans" | "comicsansms" => &["comicsansms"],
+        _ => &[],
     }
 }
 
-fn is_standard_14_winansi(raw_font_name: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standard14Family {
+    Helvetica,
+    Times,
+    Courier,
+}
+
+pub(crate) fn canonical_standard_14_name(
+    raw_font_name: &str,
+    desired_bold: Option<bool>,
+    desired_italic: Option<bool>,
+) -> Option<&'static str> {
     let key = normalize_font_key(raw_font_name);
-    matches!(
-        key.as_str(),
-        "helvetica"
-            | "helveticabold"
-            | "helveticaoblique"
-            | "helveticaboldoblique"
-            | "timesroman"
-            | "timesbold"
-            | "timesitalic"
-            | "timesbolditalic"
-            | "courier"
-            | "courierbold"
-            | "courieroblique"
-            | "courierboldoblique"
-    )
+    let (family, orig_bold, orig_italic) = match key.as_str() {
+        "helvetica" | "arialmt" => (Standard14Family::Helvetica, false, false),
+        "helveticabold" | "arialboldmt" => (Standard14Family::Helvetica, true, false),
+        "helveticaoblique" | "helveticaitalic" | "arialitalicmt" => {
+            (Standard14Family::Helvetica, false, true)
+        }
+        "helveticaboldoblique" | "helveticabolditalic" | "arialbolditalicmt" => {
+            (Standard14Family::Helvetica, true, true)
+        }
+        "timesroman" | "times" | "timesnewromanpsmt" => (Standard14Family::Times, false, false),
+        "timesbold" | "timesnewromanpsboldmt" => (Standard14Family::Times, true, false),
+        "timesitalic" | "timesoblique" | "timesnewromanpsitalicmt" => {
+            (Standard14Family::Times, false, true)
+        }
+        "timesbolditalic" | "timesboldoblique" | "timesnewromanpsbolditalicmt" => {
+            (Standard14Family::Times, true, true)
+        }
+        "courier" | "couriernewpsmt" => (Standard14Family::Courier, false, false),
+        "courierbold" | "couriernewpsboldmt" => (Standard14Family::Courier, true, false),
+        "courieroblique" | "courieritalic" | "couriernewpsitalicmt" => {
+            (Standard14Family::Courier, false, true)
+        }
+        "courierboldoblique" | "courierbolditalic" | "couriernewpsbolditalicmt" => {
+            (Standard14Family::Courier, true, true)
+        }
+        _ => return None,
+    };
+
+    let bold = desired_bold.unwrap_or(orig_bold);
+    let italic = desired_italic.unwrap_or(orig_italic);
+    Some(match (family, bold, italic) {
+        (Standard14Family::Helvetica, false, false) => "Helvetica",
+        (Standard14Family::Helvetica, true, false) => "Helvetica-Bold",
+        (Standard14Family::Helvetica, false, true) => "Helvetica-Oblique",
+        (Standard14Family::Helvetica, true, true) => "Helvetica-BoldOblique",
+        (Standard14Family::Times, false, false) => "Times-Roman",
+        (Standard14Family::Times, true, false) => "Times-Bold",
+        (Standard14Family::Times, false, true) => "Times-Italic",
+        (Standard14Family::Times, true, true) => "Times-BoldItalic",
+        (Standard14Family::Courier, false, false) => "Courier",
+        (Standard14Family::Courier, true, false) => "Courier-Bold",
+        (Standard14Family::Courier, false, true) => "Courier-Oblique",
+        (Standard14Family::Courier, true, true) => "Courier-BoldOblique",
+    })
+}
+
+fn is_standard_14_winansi(raw_font_name: &str) -> bool {
+    canonical_standard_14_name(raw_font_name, None, None).is_some()
 }
 
 fn score_fallback_candidate(
@@ -794,16 +866,23 @@ fn score_fallback_candidate(
     let mut score: f32 = 0.0;
 
     // 1. Exact/alias family matching
+    let aliases = pdf_font_alias_families(&target.base_family);
     if !target.normalized_ps.is_empty() && cand_ps_key == target.normalized_ps {
         score += 120.0;
     } else if !target.base_family.is_empty() && cand_fam_key == target.base_family {
         score += 95.0;
-    } else if let Some(alias) = pdf_font_alias_family(&target.base_family) {
-        if cand_fam_key == alias {
-            score += 80.0;
-        } else if cand_fam_key.starts_with(alias) {
-            score += 45.0;
-        }
+    } else if let Some((idx, _)) = aliases
+        .iter()
+        .enumerate()
+        .find(|(_, &alias)| cand_fam_key == alias)
+    {
+        score += 80.0 - (idx as f32 * 2.0).min(12.0);
+    } else if let Some((idx, _)) = aliases
+        .iter()
+        .enumerate()
+        .find(|(_, &alias)| cand_fam_key.starts_with(alias))
+    {
+        score += 45.0 - (idx as f32 * 2.0).min(10.0);
     } else if !target.base_family.is_empty()
         && target.base_family.len() >= 4
         && (cand_fam_key.starts_with(&target.base_family)
@@ -1432,10 +1511,11 @@ fn evaluate_embedded_font_coverage(
                 }
             } else if !is_subset
                 && !info.has_differences
-                && matches!(
+                && (matches!(
                     info.base_encoding.as_deref(),
                     Some("WinAnsiEncoding") | Some("StandardEncoding") | Some("MacRomanEncoding")
-                )
+                ) || (info.base_encoding.is_none()
+                    && (info.subtype == "Type1" || is_standard_14_winansi(&meta.raw_font_name))))
             {
                 for &ch in required_chars {
                     let enc_ok = is_winansi_char(ch)
@@ -1885,6 +1965,7 @@ pub(crate) struct ResolvedTextEditFontPlan {
     pub can_edit_in_place: bool,
     pub covered_in_original: HashSet<char>,
     pub subset_font_bytes: Vec<u8>,
+    pub standard_font_fallback: Option<String>,
     pub replacement_char_widths_em: HashMap<char, f32>,
     pub original_char_widths_em: HashMap<char, f32>,
 }
@@ -1898,46 +1979,49 @@ fn resolve_styled_variant_font_id(
 ) -> Option<String> {
     let want_bold = desired_bold.unwrap_or(target.weight >= 600);
     let want_italic = desired_italic.unwrap_or(target.italic);
-    let alias_fam = pdf_font_alias_family(&target.base_family);
+    let aliases = pdf_font_alias_families(&target.base_family);
 
-    let mut candidates: Vec<&CachedFontRecord> = registry
+    let alias_rank = |cand_fam: &str| -> Option<usize> {
+        if !target.base_family.is_empty() && cand_fam == target.base_family {
+            return Some(0);
+        }
+        aliases
+            .iter()
+            .position(|&a| cand_fam == a)
+            .map(|idx| idx + 1)
+    };
+
+    let mut candidates: Vec<(usize, &CachedFontRecord)> = registry
         .faces_by_id
         .values()
-        .filter(|rec| {
+        .filter_map(|rec| {
             let cand_fam = normalize_font_key(&rec.entry.family);
-            let fam_match = (!target.base_family.is_empty() && cand_fam == target.base_family)
-                || alias_fam.is_some_and(|a| cand_fam == a);
+            let rank = alias_rank(&cand_fam)?;
             let cand_bold = rec.entry.weight >= 600;
-            fam_match && cand_bold == want_bold && rec.entry.italic == want_italic
+            if cand_bold == want_bold && rec.entry.italic == want_italic {
+                Some((rank, rec))
+            } else {
+                None
+            }
         })
         .collect();
 
     let desired_weight_val: i32 = if want_bold { 700 } else { 400 };
-    candidates.sort_by(|a, b| {
+    candidates.sort_by(|(rank_a, a), (rank_b, b)| {
         let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
         let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
-        let exact_a = if normalize_font_key(&a.entry.family) == target.base_family {
-            0u8
-        } else {
-            1u8
-        };
-        let exact_b = if normalize_font_key(&b.entry.family) == target.base_family {
-            0u8
-        } else {
-            1u8
-        };
         let wd_a = (a.entry.weight as i32 - desired_weight_val).abs();
         let wd_b = (b.entry.weight as i32 - desired_weight_val).abs();
         src_a
             .cmp(&src_b)
-            .then_with(|| exact_a.cmp(&exact_b))
+            .then_with(|| rank_a.cmp(rank_b))
             .then_with(|| wd_a.cmp(&wd_b))
     });
 
     candidates
         .into_iter()
-        .find(|rec| registry.face_covers_chars(rec.fontdb_id, required_chars))
-        .map(|rec| rec.entry.id.clone())
+        .find(|(_, rec)| registry.face_covers_chars(rec.fontdb_id, required_chars))
+        .map(|(_, rec)| rec.entry.id.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1997,7 +2081,17 @@ pub(crate) fn plan_text_edit_fonts(
     }
     .or(meta.pdfium_avg_char_width);
 
+    let all_winansi = required_all.iter().all(|&ch| is_winansi_char(ch));
+    let repl_winansi = replacement_required.iter().all(|&ch| is_winansi_char(ch));
+    let std14_fallback_candidate: Option<String> = if all_winansi && repl_winansi {
+        canonical_standard_14_name(&meta.raw_font_name, desired_bold, desired_italic)
+            .map(str::to_string)
+    } else {
+        None
+    };
+
     let needs_explicit_style = desired_bold.is_some() || desired_italic.is_some();
+    let mut standard_font_fallback: Option<String> = None;
     let resolved_font_id: Option<String> = {
         let mut registry = get_registry_mutex()
             .lock()
@@ -2026,10 +2120,15 @@ pub(crate) fn plan_text_edit_fonts(
             ) {
                 Some(fid) => Some(fid),
                 None => {
-                    return Err(
-                        "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
-                            .to_string(),
-                    );
+                    if let Some(std14) = std14_fallback_candidate.clone() {
+                        standard_font_fallback = Some(std14);
+                        None
+                    } else {
+                        return Err(
+                            "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         } else if !can_edit_in_place {
@@ -2043,17 +2142,27 @@ pub(crate) fn plan_text_edit_fonts(
             match exact {
                 Some(entry) => Some(entry.id),
                 None => {
-                    return Err(format!(
-                        "MISSING_GLYPHS: Missing characters [{}] and no exact local font match available",
-                        missing_chars.join(", ")
-                    ));
+                    if let Some(std14) = std14_fallback_candidate.clone() {
+                        standard_font_fallback = Some(std14);
+                        None
+                    } else {
+                        return Err(format!(
+                            "MISSING_GLYPHS: Missing characters [{}] and no exact local font match available",
+                            missing_chars.join(", ")
+                        ));
+                    }
                 }
             }
         } else {
-            // Prepare silent exact-match fallback only if available (in case PDFium round-trip fails)
+            // Prepare silent exact-match fallback (or Standard 14 fallback) if PDFium round-trip fails
             let (exact, _) =
                 find_exact_and_closest_matches(&registry, &target_style, embedded_avg_w, &required_all);
-            exact.map(|e| e.id)
+            if let Some(entry) = exact {
+                Some(entry.id)
+            } else {
+                standard_font_fallback = std14_fallback_candidate.clone();
+                None
+            }
         }
     };
 
@@ -2075,6 +2184,7 @@ pub(crate) fn plan_text_edit_fonts(
         can_edit_in_place,
         covered_in_original,
         subset_font_bytes,
+        standard_font_fallback,
         replacement_char_widths_em,
         original_char_widths_em,
     })
@@ -2264,5 +2374,90 @@ endcmap
             face.glyph_index('Z').is_none(),
             "Unrequested char 'Z' should not appear in subset cmap"
         );
+    }
+
+    #[test]
+    fn standard_14_canonical_mapping_and_omitted_encoding_coverage() {
+        assert_eq!(canonical_standard_14_name("Helvetica", None, None), Some("Helvetica"));
+        assert_eq!(
+            canonical_standard_14_name("BCDFEE+Helvetica", None, None),
+            Some("Helvetica")
+        );
+        assert_eq!(
+            canonical_standard_14_name("Helvetica", Some(true), None),
+            Some("Helvetica-Bold")
+        );
+        assert_eq!(
+            canonical_standard_14_name("Times-Roman", None, Some(true)),
+            Some("Times-Italic")
+        );
+        assert_eq!(
+            canonical_standard_14_name("Courier", Some(true), Some(true)),
+            Some("Courier-BoldOblique")
+        );
+        assert_eq!(canonical_standard_14_name("ArialMT", None, None), Some("Helvetica"));
+        assert_eq!(canonical_standard_14_name("FiraCode", None, None), None);
+
+        let meta = WorkerFlatFontInspection {
+            raw_font_name: "Helvetica".to_string(),
+            font_name: "Helvetica".to_string(),
+            family_name: "Helvetica".to_string(),
+            is_embedded: true,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+        };
+        let lopdf_info = LopdfFontDictInfo {
+            subtype: "Type1".to_string(),
+            base_encoding: None,
+            has_differences: false,
+            difference_names: HashSet::new(),
+            first_char: None,
+            last_char: None,
+            has_to_unicode: false,
+            to_unicode_chars: HashSet::new(),
+            cap_height: None,
+        };
+        let ok_chars = collect_unique_non_ws_chars("Hello 123");
+        let missing_ok = evaluate_embedded_font_coverage(&meta, Some(&lopdf_info), &[], &ok_chars);
+        assert!(missing_ok.is_empty(), "Expected WinAnsi chars covered, got {missing_ok:?}");
+
+        let cjk_chars = collect_unique_non_ws_chars("Hello 漢");
+        let missing_cjk = evaluate_embedded_font_coverage(&meta, Some(&lopdf_info), &[], &cjk_chars);
+        assert_eq!(missing_cjk, vec!["漢".to_string()]);
+    }
+
+    #[test]
+    fn posix_path_inside_dir_and_cross_platform_aliases() {
+        assert!(is_path_inside_dir_posix(
+            Path::new("/home/user/.local/share/hezpdf/custom-fonts/foo.ttf"),
+            Path::new("/home/user/.local/share/hezpdf/custom-fonts")
+        ));
+        assert!(!is_path_inside_dir_posix(
+            Path::new("/home/user/.local/share/hezpdf/other/foo.ttf"),
+            Path::new("/home/user/.local/share/hezpdf/custom-fonts")
+        ));
+
+        let helv_aliases = pdf_font_alias_families("helvetica");
+        for expected in ["helvetica", "arial", "liberationsans", "dejavusans"] {
+            assert!(
+                helv_aliases.contains(&expected),
+                "Expected '{expected}' in helvetica aliases: {helv_aliases:?}"
+            );
+        }
+
+        let target = parse_target_font_style("Helvetica", "", 0, 400, 0);
+        let linux_lib_sans = mk_entry("Liberation Sans", "LiberationSans", 400, false, false, false);
+        let mac_helv = mk_entry("Helvetica", "Helvetica", 400, false, false, false);
+        let unrelated_serif = mk_entry("Baskerville", "Baskerville", 400, false, false, true);
+
+        let s_lib = score_fallback_candidate(&target, None, &linux_lib_sans, None);
+        let s_mac = score_fallback_candidate(&target, None, &mac_helv, None);
+        let s_ser = score_fallback_candidate(&target, None, &unrelated_serif, None);
+        assert!(s_mac > s_lib && s_lib > s_ser, "scores: mac={s_mac}, lib={s_lib}, ser={s_ser}");
     }
 }
