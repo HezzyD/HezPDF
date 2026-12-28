@@ -2,6 +2,7 @@ mod desktop_compress;
 mod desktop_email;
 mod desktop_flat_edit;
 mod desktop_flat_edit_fonts;
+mod desktop_flat_edit_preserve;
 mod desktop_fs;
 mod desktop_hw;
 mod desktop_incremental_save;
@@ -3700,6 +3701,9 @@ pub fn run() {
             desktop_flat_edit::desktop_flat_edit_delete_objects,
             desktop_flat_edit::desktop_flat_edit_update_text_line,
             desktop_flat_edit::desktop_flat_edit_join_paragraph,
+            desktop_flat_edit::desktop_flat_edit_update_path_style,
+            desktop_flat_edit::desktop_flat_edit_replace_image,
+            desktop_flat_edit::desktop_flat_edit_reorder_objects,
             desktop_flat_edit_fonts::desktop_list_system_fonts,
             desktop_flat_edit_fonts::desktop_flat_edit_load_font_file,
             desktop_flat_edit_fonts::desktop_flat_edit_check_glyphs,

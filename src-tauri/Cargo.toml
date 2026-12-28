@@ -34,7 +34,7 @@ fontdb = "0.23"
 ttf-parser = "0.25"
 subsetter = "0.2"
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 fast_image_resize = "5"
 tauri-plugin-process = "2"
 tokio = { version = "1", features = ["sync", "rt"] }

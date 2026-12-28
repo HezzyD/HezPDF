@@ -1,6 +1,10 @@
 use crate::desktop_flat_edit_fonts::{
     custom_fonts_dir_for_app, plan_text_edit_fonts, unpack_worker_font_payload,
 };
+use crate::desktop_flat_edit_preserve::{
+    apply_page_preservation_to_doc_source, capture_page_preservation_snapshot,
+    PagePreservationSnapshot, PreservationEdits,
+};
 use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, INLINE_BYTES_THRESHOLD, NEXT_TEMP_DOC_ID};
 pub use crate::pdfium_worker::{
     FlatImageObject, FlatObjectTransformOp, FlatPageClassification, FlatPathObject,
@@ -479,6 +483,94 @@ fn allocate_mutation_output_path(
     Ok(Some(dir.join(format!("doc_{seq}_r{next_rev_hint}.pdf"))))
 }
 
+async fn capture_preservation_async(
+    source: &DocSource,
+    page_index: usize,
+) -> Option<PagePreservationSnapshot> {
+    let source_clone = source.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_page_preservation_snapshot(&source_clone, page_index)
+            .ok()
+            .flatten()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn apply_preservation_async(
+    new_source: DocSource,
+    snapshot: Option<PagePreservationSnapshot>,
+    edits: PreservationEdits,
+) -> Result<DocSource, String> {
+    let Some(snap) = snapshot else {
+        return Ok(new_source);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        apply_page_preservation_to_doc_source(new_source, &snap, &edits)
+    })
+    .await
+    .map_err(|e| format!("Type 3 / inline-image preservation task failed: {e}"))?
+}
+
+fn match_type3_ordinals_for_paths(
+    snapshot: &PagePreservationSnapshot,
+    worker_info: &WorkerFlatPageInspection,
+    target_paths: &[Vec<usize>],
+) -> Vec<usize> {
+    if snapshot.type3_blocks.is_empty() || target_paths.is_empty() {
+        return Vec::new();
+    }
+    let page_h = worker_info.height_pt as f64;
+    let page_w = worker_info.width_pt as f64;
+    let target_set: HashSet<&[usize]> = target_paths.iter().map(|p| p.as_slice()).collect();
+    let mut matched = Vec::new();
+
+    for line in &worker_info.text_lines {
+        if !line.item.raw_font_name.is_empty() {
+            continue;
+        }
+        let targeted = line
+            .item
+            .object_paths
+            .iter()
+            .any(|p| target_set.contains(p.as_slice()));
+        if !targeted {
+            continue;
+        }
+        let b = &line.item.bounds_norm;
+        let lx = b.x * page_w;
+        let ly_bottom = (1.0 - (b.y + b.height)) * page_h;
+        let mut best_ord: Option<usize> = None;
+        let mut best_dist = 24.0f64;
+        for blk in &snapshot.type3_blocks {
+            let d = (blk.eff_origin.0 - lx).hypot(blk.eff_origin.1 - ly_bottom);
+            if d < best_dist {
+                best_dist = d;
+                best_ord = Some(blk.ordinal);
+            }
+        }
+        if let Some(ord) = best_ord {
+            matched.push(ord);
+        }
+    }
+    matched
+}
+
+fn display_op_to_pdf_affine(op: &FlatObjectTransformOp, page_w: f64, page_h: f64) -> [f64; 6] {
+    let sx = op.scale_x;
+    let sy = op.scale_y;
+    let dx = op.dx_norm * page_w;
+    let dy = -op.dy_norm * page_h;
+    if let (Some(px), Some(py)) = (op.pivot_x_norm, op.pivot_y_norm) {
+        let p_pdf_x = px * page_w;
+        let p_pdf_y = (1.0 - py) * page_h;
+        [sx, 0.0, 0.0, sy, dx + (1.0 - sx) * p_pdf_x, dy + (1.0 - sy) * p_pdf_y]
+    } else {
+        [sx, 0.0, 0.0, sy, dx, dy]
+    }
+}
+
 async fn finalize_mutation_doc_source(
     output_path: Option<PathBuf>,
     worker_bytes: Vec<u8>,
@@ -566,6 +658,23 @@ pub async fn desktop_flat_edit_transform_objects(
     )
     .await?;
 
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let mut preservation_edits = PreservationEdits::default();
+    if let Some(ref snap) = preservation_snap {
+        if !snap.type3_blocks.is_empty() {
+            if let Ok(worker_info) = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await {
+                let page_w = (worker_info.width_pt as f64).max(1.0);
+                let page_h = (worker_info.height_pt as f64).max(1.0);
+                for op in &ops {
+                    let pdf_aff = display_op_to_pdf_affine(op, page_w, page_h);
+                    for ord in match_type3_ordinals_for_paths(snap, &worker_info, &op.object_paths) {
+                        preservation_edits.transformed_type3.insert(ord, pdf_aff);
+                    }
+                }
+            }
+        }
+    }
+
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
     let req = WorkerRequest::FlatEditTransformObjects {
@@ -603,6 +712,7 @@ pub async fn desktop_flat_edit_transform_objects(
             return Err(err);
         }
     };
+    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
 
     let undo_snapshot_key =
         state.save_flat_edit_undo_snapshot(&doc_key, current_source, coalesce_key.as_deref())?;
@@ -637,6 +747,18 @@ pub async fn desktop_flat_edit_delete_objects(
         &object_paths,
     )
     .await?;
+
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let mut preservation_edits = PreservationEdits::default();
+    if let Some(ref snap) = preservation_snap {
+        if !snap.type3_blocks.is_empty() {
+            if let Ok(worker_info) = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await {
+                for ord in match_type3_ordinals_for_paths(snap, &worker_info, &object_paths) {
+                    preservation_edits.deleted_type3_indices.insert(ord);
+                }
+            }
+        }
+    }
 
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
@@ -675,6 +797,7 @@ pub async fn desktop_flat_edit_delete_objects(
             return Err(err);
         }
     };
+    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
 
     let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
     let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
@@ -774,6 +897,18 @@ async fn run_delete_objects_internal(
 ) -> Result<FlatEditMutationResult, String> {
     let page_idx_u32 = u32::try_from(page_index)
         .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let mut preservation_edits = PreservationEdits::default();
+    if let Some(ref snap) = preservation_snap {
+        if !snap.type3_blocks.is_empty() {
+            if let Ok(worker_info) = run_worker_inspect(&state, doc_key, revision, page_idx_u32).await {
+                for ord in match_type3_ordinals_for_paths(snap, &worker_info, &object_paths) {
+                    preservation_edits.deleted_type3_indices.insert(ord);
+                }
+            }
+        }
+    }
+
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
     let req = WorkerRequest::FlatEditDeleteObjects {
@@ -812,6 +947,7 @@ async fn run_delete_objects_internal(
                 return Err(err);
             }
         };
+    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
 
     let undo_snapshot_key =
         state.save_flat_edit_undo_snapshot(doc_key, current_source, coalesce_key)?;
@@ -946,6 +1082,7 @@ pub async fn desktop_flat_edit_update_text_line(
     );
     let try_in_place_fast_path = allow_in_place_candidate && plan.can_edit_in_place;
 
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
     let worker_req = WorkerRequest::FlatEditUpdateTextLine {
@@ -1001,6 +1138,8 @@ pub async fn desktop_flat_edit_update_text_line(
                 return Err(err);
             }
         };
+    let new_source =
+        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
 
     let undo_snapshot_key = state.save_flat_edit_undo_snapshot(
         &doc_key,
@@ -1121,6 +1260,7 @@ pub async fn desktop_flat_edit_join_paragraph(
     };
     let font_payload = plan.subset_font_bytes;
 
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
     let worker_req = WorkerRequest::FlatEditJoinParagraph {
@@ -1177,6 +1317,328 @@ pub async fn desktop_flat_edit_join_paragraph(
                 return Err(err);
             }
         };
+    let new_source =
+        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlatUpdatePathStyleRequest {
+    pub object_paths: Vec<Vec<usize>>,
+    #[serde(default)]
+    pub stroke_color_hex: Option<String>,
+    #[serde(default)]
+    pub fill_color_hex: Option<String>,
+    #[serde(default)]
+    pub stroke_width_pt: Option<f32>,
+    #[serde(default)]
+    pub line_style: Option<String>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+}
+
+fn validate_optional_color_patch(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("transparent")
+    {
+        return Ok(Some("none".to_string()));
+    }
+    let _ = parse_hex_rgb(trimmed).map_err(|_| format!("Invalid {label} '{trimmed}'; expected #RRGGBB or 'none'"))?;
+    Ok(Some(trimmed.to_string()))
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_update_path_style(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    req: FlatUpdatePathStyleRequest,
+) -> Result<FlatEditMutationResult, String> {
+    if req.object_paths.is_empty() {
+        return Err("No object paths provided for path style update".to_string());
+    }
+    let stroke_color = validate_optional_color_patch(req.stroke_color_hex.as_deref(), "strokeColorHex")?;
+    let fill_color = validate_optional_color_patch(req.fill_color_hex.as_deref(), "fillColorHex")?;
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &req.object_paths,
+    )
+    .await?;
+
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let worker_req = WorkerRequest::FlatEditUpdatePathStyle {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_paths: req.object_paths,
+        stroke_color,
+        fill_color,
+        stroke_width_pt: req.stroke_width_pt,
+        line_style: req.line_style,
+        opacity: req.opacity,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let rx = state.enqueue_query(doc_key.clone(), revision, 0, worker_req)?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditUpdatePathStyle channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+    let new_source =
+        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+const MAX_REPLACE_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn desktop_flat_edit_replace_image(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    object_path: Vec<usize>,
+    image_file_path: String,
+) -> Result<FlatEditMutationResult, String> {
+    if object_path.is_empty() {
+        return Err("No object path provided for image replacement".to_string());
+    }
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        std::slice::from_ref(&object_path),
+    )
+    .await?;
+
+    let path_for_decode = image_file_path.trim().to_string();
+    let (img_width, img_height, bgra_bytes) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
+            let meta = std::fs::metadata(&path_for_decode)
+                .map_err(|e| format!("Failed to stat image file '{path_for_decode}': {e}"))?;
+            if meta.len() > MAX_REPLACE_IMAGE_FILE_BYTES {
+                return Err("Replacement image exceeds 64 MiB limit".to_string());
+            }
+            let raw = std::fs::read(&path_for_decode)
+                .map_err(|e| format!("Failed to read image file '{path_for_decode}': {e}"))?;
+            let decoded = image::load_from_memory(&raw)
+                .map_err(|e| format!("Failed to decode replacement image: {e}"))?;
+            let mut rgba = decoded.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w == 0 || h == 0 {
+                return Err("Replacement image has zero dimensions".to_string());
+            }
+            // Convert RGBA -> BGRA for PDFium FPDFBitmap_Create(..., alpha=1)
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Ok((w, h, rgba.into_raw()))
+        })
+        .await
+        .map_err(|e| format!("Image decode task failed: {e}"))??;
+
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let worker_req = WorkerRequest::FlatEditReplaceImage {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_path,
+        img_width,
+        img_height,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let rx = state.enqueue_query_with_payload(
+        doc_key.clone(),
+        revision,
+        0,
+        worker_req,
+        bgra_bytes,
+    )?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditReplaceImage channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+    let new_source =
+        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+
+    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
+    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+
+    Ok(FlatEditMutationResult {
+        next_revision,
+        undo_snapshot_key,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_reorder_objects(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    object_paths: Vec<Vec<usize>>,
+    action: String,
+) -> Result<FlatEditMutationResult, String> {
+    if object_paths.is_empty() {
+        return Err("No object paths provided for z-order reorder".to_string());
+    }
+    let norm_action = action.trim().to_ascii_lowercase();
+    if !matches!(norm_action.as_str(), "front" | "back" | "forward" | "backward") {
+        return Err(format!(
+            "Invalid reorder action '{action}'; expected front, back, forward, or backward"
+        ));
+    }
+    for p in &object_paths {
+        if p.len() != 1 {
+            return Err(
+                "Z-order reordering is only supported for top-level page objects (not inside Form XObjects)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (current_source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    ensure_targets_not_in_shared_form(
+        &state,
+        &doc_key,
+        revision,
+        page_index,
+        &current_source,
+        &object_paths,
+    )
+    .await?;
+
+    let preservation_snap = capture_preservation_async(&current_source, page_index).await;
+    let next_rev_hint = revision.saturating_add(1);
+    let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let worker_req = WorkerRequest::FlatEditReorderObjects {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_paths,
+        action: norm_action,
+        output_path: output_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let rx = state.enqueue_query(doc_key.clone(), revision, 0, worker_req)?;
+    let worker_bytes = match rx.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(ref p) = output_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("Worker dropped FlatEditReorderObjects channel".to_string());
+        }
+    };
+
+    let new_source =
+        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(ref p) = output_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+    let new_source =
+        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
 
     let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
     let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;

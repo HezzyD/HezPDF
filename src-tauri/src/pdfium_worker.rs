@@ -180,6 +180,46 @@ pub enum WorkerRequest {
         #[serde(default)]
         output_path: Option<String>,
     },
+    #[serde(rename = "FlatEditUpdatePathStyle", rename_all = "camelCase")]
+    FlatEditUpdatePathStyle {
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+        object_paths: Vec<Vec<usize>>,
+        #[serde(default)]
+        stroke_color: Option<String>,
+        #[serde(default)]
+        fill_color: Option<String>,
+        #[serde(default)]
+        stroke_width_pt: Option<f32>,
+        #[serde(default)]
+        line_style: Option<String>,
+        #[serde(default)]
+        opacity: Option<f32>,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    #[serde(rename = "FlatEditReplaceImage", rename_all = "camelCase")]
+    FlatEditReplaceImage {
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+        object_path: Vec<usize>,
+        img_width: u32,
+        img_height: u32,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    #[serde(rename = "FlatEditReorderObjects", rename_all = "camelCase")]
+    FlatEditReorderObjects {
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+        object_paths: Vec<Vec<usize>>,
+        action: String,
+        #[serde(default)]
+        output_path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,6 +302,10 @@ pub struct FlatPathObject {
     pub fill_color_hex: Option<String>,
     pub stroke_color_hex: Option<String>,
     pub stroke_width_pt: f32,
+    pub fill_opacity: f32,
+    pub stroke_opacity: f32,
+    pub line_style: String,
+    pub is_white_or_hidden: bool,
     #[serde(rename = "inFormXObject")]
     pub in_form_x_object: bool,
     pub is_shared_form: bool,
@@ -4812,6 +4856,71 @@ fn read_font_utf8_name(
 }
 
 #[inline]
+fn is_near_white(rgba: (c_uint, c_uint, c_uint, c_uint)) -> bool {
+    rgba.0 >= 252 && rgba.1 >= 252 && rgba.2 >= 252
+}
+
+/// Classifies a vector path into `(skip, is_white_or_hidden)`:
+/// - `skip = true` for hard no-op paths (no visible fill AND no visible stroke) or full-page white backgrounds.
+/// - `is_white_or_hidden = true` for sub-page pure-white stroked unfilled paths or unstroked pure-white filled paths.
+pub(crate) fn classify_flat_path_visibility(
+    bounds_norm: &FlatBoundsNorm,
+    fillmode: c_int,
+    fill_rgba: (c_uint, c_uint, c_uint, c_uint),
+    stroke: FPDF_BOOL,
+    stroke_rgba: (c_uint, c_uint, c_uint, c_uint),
+    stroke_width_pt: f32,
+) -> (bool, bool) {
+    let has_visible_fill = fillmode != 0 && fill_rgba.3 > 0;
+    let has_visible_stroke = stroke != 0 && stroke_rgba.3 > 0 && stroke_width_pt > 0.0;
+
+    if !has_visible_fill && !has_visible_stroke {
+        return (true, false);
+    }
+    if is_ignorable_background_path(
+        bounds_norm,
+        fillmode,
+        fill_rgba,
+        stroke,
+        stroke_rgba.3,
+        stroke_width_pt,
+    ) {
+        return (true, false);
+    }
+
+    let is_white_or_hidden = (!has_visible_fill && has_visible_stroke && is_near_white(stroke_rgba))
+        || (!has_visible_stroke && has_visible_fill && is_near_white(fill_rgba));
+    (false, is_white_or_hidden)
+}
+
+fn infer_path_line_style(
+    bindings: &dyn PdfiumLibraryBindings,
+    obj: FPDF_PAGEOBJECT,
+    stroke_width_pt: f32,
+) -> String {
+    let dash_count = bindings.FPDFPageObj_GetDashCount(obj);
+    if dash_count <= 0 || dash_count > 64 {
+        return "solid".to_string();
+    }
+    let mut dashes = vec![0.0 as c_float; dash_count as usize];
+    if !bindings.is_true(bindings.FPDFPageObj_GetDashArray(
+        obj,
+        dashes.as_mut_ptr(),
+        dash_count as usize,
+    )) {
+        return "solid".to_string();
+    }
+    if dashes[0] > 0.0 {
+        if dashes[0] <= stroke_width_pt.max(0.5) * 2.2 {
+            "dotted".to_string()
+        } else {
+            "dashed".to_string()
+        }
+    } else {
+        "solid".to_string()
+    }
+}
+
 fn is_ignorable_background_path(
     bounds_norm: &FlatBoundsNorm,
     fillmode: c_int,
@@ -5378,7 +5487,7 @@ fn walk_page_object_for_flat_inspect(
                 ((0, 0, 0, 0), None)
             };
 
-            let (stroke_alpha, stroke_color_hex) = if stroke != 0 {
+            let (stroke_rgba, stroke_color_hex) = if stroke != 0 {
                 let mut r: c_uint = 0;
                 let mut g: c_uint = 0;
                 let mut b: c_uint = 0;
@@ -5391,12 +5500,12 @@ fn walk_page_object_for_flat_inspect(
                     } else {
                         None
                     };
-                    (a, hex)
+                    ((r, g, b, a), hex)
                 } else {
-                    (255, None)
+                    ((0, 0, 0, 255), None)
                 }
             } else {
-                (0, None)
+                ((0, 0, 0, 0), None)
             };
 
             let mut sw: c_float = 0.0;
@@ -5410,16 +5519,33 @@ fn walk_page_object_for_flat_inspect(
                 0.0
             };
 
-            if is_ignorable_background_path(
+            let (skip, is_white_or_hidden) = classify_flat_path_visibility(
                 &bounds_norm,
                 fillmode,
                 fill_rgba,
                 stroke,
-                stroke_alpha,
+                stroke_rgba,
                 stroke_width_pt,
-            ) {
+            );
+            if skip {
                 return;
             }
+
+            let fill_opacity = if fillmode != 0 {
+                (fill_rgba.3 as f32 / 255.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let stroke_opacity = if stroke != 0 && stroke_width_pt > 0.0 {
+                (stroke_rgba.3 as f32 / 255.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let line_style = if stroke != 0 && stroke_width_pt > 0.0 {
+                infer_path_line_style(bindings, obj, stroke_width_pt)
+            } else {
+                "solid".to_string()
+            };
 
             accum.total_path_count += 1;
             if accum.paths.len() < MAX_FLAT_PATH_OBJECTS {
@@ -5432,6 +5558,10 @@ fn walk_page_object_for_flat_inspect(
                         fill_color_hex,
                         stroke_color_hex,
                         stroke_width_pt,
+                        fill_opacity,
+                        stroke_opacity,
+                        line_style,
+                        is_white_or_hidden,
                         in_form_x_object: in_form,
                         is_shared_form: false,
                     },
@@ -7208,6 +7338,487 @@ fn flat_edit_join_paragraph_internal<'a>(
     save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
 }
 
+fn parse_worker_hex_rgb(raw: &str) -> Result<(c_uint, c_uint, c_uint), String> {
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return Err(format!("Invalid hex color '{raw}'"));
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16)
+        .map_err(|_| format!("Invalid red channel in '{raw}'"))?;
+    let g = u8::from_str_radix(&clean[2..4], 16)
+        .map_err(|_| format!("Invalid green channel in '{raw}'"))?;
+    let b = u8::from_str_radix(&clean[4..6], 16)
+        .map_err(|_| format!("Invalid blue channel in '{raw}'"))?;
+    Ok((r as c_uint, g as c_uint, b as c_uint))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flat_edit_update_path_style_internal<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    entry: &CachedDoc<'a>,
+    page_index: u32,
+    object_paths: &[Vec<usize>],
+    stroke_color: Option<&str>,
+    fill_color: Option<&str>,
+    stroke_width_pt: Option<f32>,
+    line_style: Option<&str>,
+    opacity: Option<f32>,
+    output_path: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if object_paths.is_empty() {
+        return Err("No object paths provided for path style update".to_string());
+    }
+
+    let doc_guard = open_fresh_raw_doc_for_edit(bindings, &entry.raw_source)?;
+    let page_count = bindings.FPDF_GetPageCount(doc_guard.handle);
+    if page_count <= 0 || page_index as c_int >= page_count {
+        return Err(format!("Page index {page_index} out of range (count={page_count})"));
+    }
+    let page_handle = bindings.FPDF_LoadPage(doc_guard.handle, page_index as c_int);
+    if page_handle.is_null() {
+        return Err(format!("Failed to load page {page_index} for path style update"));
+    }
+    let page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+
+    const FPDF_FILLMODE_NONE: c_int = 0;
+    const FPDF_FILLMODE_WINDING: c_int = 2;
+
+    let alpha_override: Option<c_uint> =
+        opacity.map(|o| (o.clamp(0.0, 1.0) * 255.0).round() as c_uint);
+
+    for path in object_paths {
+        let (obj, _, _) = resolve_object_path(bindings, page_handle, path)?;
+        if bindings.FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_PATH_TYPE {
+            return Err(format!("Page object at path {:?} is not a path object", path));
+        }
+
+        let mut cur_fillmode: c_int = FPDF_FILLMODE_NONE;
+        let mut cur_stroke: FPDF_BOOL = 0;
+        let _ = bindings.FPDFPath_GetDrawMode(obj, &mut cur_fillmode, &mut cur_stroke);
+
+        let (mut fr, mut fg, mut fb, mut fa) = (0 as c_uint, 0 as c_uint, 0 as c_uint, 255 as c_uint);
+        let _ = bindings.FPDFPageObj_GetFillColor(obj, &mut fr, &mut fg, &mut fb, &mut fa);
+        let (mut sr, mut sg, mut sb, mut sa) = (0 as c_uint, 0 as c_uint, 0 as c_uint, 255 as c_uint);
+        let _ = bindings.FPDFPageObj_GetStrokeColor(obj, &mut sr, &mut sg, &mut sb, &mut sa);
+        let mut cur_sw: c_float = 1.0;
+        if !bindings.is_true(bindings.FPDFPageObj_GetStrokeWidth(obj, &mut cur_sw))
+            || !cur_sw.is_finite()
+            || cur_sw <= 0.0
+        {
+            cur_sw = 1.0;
+        }
+
+        let mut next_fillmode = cur_fillmode;
+        let mut next_stroke = cur_stroke;
+
+        if let Some(fc) = fill_color {
+            let trimmed = fc.trim().to_ascii_lowercase();
+            if trimmed == "none" || trimmed == "transparent" || trimmed.is_empty() {
+                next_fillmode = FPDF_FILLMODE_NONE;
+            } else {
+                let (r, g, b) = parse_worker_hex_rgb(fc)?;
+                fr = r;
+                fg = g;
+                fb = b;
+                fa = alpha_override.unwrap_or(if fa == 0 { 255 } else { fa });
+                if next_fillmode == FPDF_FILLMODE_NONE {
+                    next_fillmode = FPDF_FILLMODE_WINDING;
+                }
+                let _ = bindings.FPDFPageObj_SetFillColor(obj, fr, fg, fb, fa);
+            }
+        } else if let Some(a) = alpha_override {
+            if next_fillmode != FPDF_FILLMODE_NONE {
+                fa = a;
+                let _ = bindings.FPDFPageObj_SetFillColor(obj, fr, fg, fb, fa);
+            }
+        }
+
+        if let Some(sc) = stroke_color {
+            let trimmed = sc.trim().to_ascii_lowercase();
+            if trimmed == "none" || trimmed == "transparent" || trimmed.is_empty() {
+                next_stroke = 0;
+            } else {
+                let (r, g, b) = parse_worker_hex_rgb(sc)?;
+                sr = r;
+                sg = g;
+                sb = b;
+                sa = alpha_override.unwrap_or(if sa == 0 { 255 } else { sa });
+                next_stroke = 1;
+                let _ = bindings.FPDFPageObj_SetStrokeColor(obj, sr, sg, sb, sa);
+            }
+        } else if let Some(a) = alpha_override {
+            if next_stroke != 0 {
+                sa = a;
+                let _ = bindings.FPDFPageObj_SetStrokeColor(obj, sr, sg, sb, sa);
+            }
+        }
+
+        let effective_sw = if let Some(sw) = stroke_width_pt {
+            let clamped = sw.max(0.0);
+            if clamped <= 0.0 {
+                next_stroke = 0;
+            } else {
+                let _ = bindings.FPDFPageObj_SetStrokeWidth(obj, clamped);
+            }
+            clamped.max(0.5)
+        } else {
+            cur_sw.max(0.5)
+        };
+
+        let _ = bindings.FPDFPath_SetDrawMode(obj, next_fillmode, next_stroke);
+
+        if let Some(ls) = line_style {
+            match ls.trim().to_ascii_lowercase().as_str() {
+                "solid" => {
+                    let _ = bindings.FPDFPageObj_SetDashArray(obj, std::ptr::null(), 0, 0.0);
+                }
+                "dashed" => {
+                    let arr: [c_float; 2] = [6.0 * effective_sw, 4.0 * effective_sw];
+                    let _ = bindings.FPDFPageObj_SetDashArray(obj, arr.as_ptr(), arr.len(), 0.0);
+                }
+                "dotted" => {
+                    let arr: [c_float; 2] = [1.5 * effective_sw, 3.0 * effective_sw];
+                    let _ = bindings.FPDFPageObj_SetDashArray(obj, arr.as_ptr(), arr.len(), 0.0);
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported lineStyle '{other}'; expected solid, dashed, or dotted"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
+        return Err("FPDFPage_GenerateContent failed after path style update".to_string());
+    }
+    drop(page_guard);
+    save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
+}
+
+/// Computes a Fit-Inside + Centered affine matrix preserving aspect ratio, center point,
+/// and rotation basis vectors of `old_mat`.
+fn compute_fit_inside_centered_image_matrix(
+    old_mat: Affine2D,
+    new_img_w: u32,
+    new_img_h: u32,
+) -> Affine2D {
+    let old_w = old_mat.m_xx.hypot(old_mat.m_xy).max(1e-4);
+    let old_h = old_mat.m_yx.hypot(old_mat.m_yy).max(1e-4);
+    let cx = old_mat.tx + 0.5 * (old_mat.m_xx + old_mat.m_yx);
+    let cy = old_mat.ty + 0.5 * (old_mat.m_xy + old_mat.m_yy);
+
+    let old_aspect = old_w / old_h;
+    let new_aspect = (new_img_w.max(1) as f64) / (new_img_h.max(1) as f64);
+    let (fit_w, fit_h) = if new_aspect >= old_aspect {
+        (old_w, old_w / new_aspect)
+    } else {
+        (old_h * new_aspect, old_h)
+    };
+
+    let sx = fit_w / old_w;
+    let sy = fit_h / old_h;
+    let na = old_mat.m_xx * sx;
+    let nb = old_mat.m_xy * sx;
+    let nc = old_mat.m_yx * sy;
+    let nd = old_mat.m_yy * sy;
+    let ntx = cx - 0.5 * (na + nc);
+    let nty = cy - 0.5 * (nb + nd);
+
+    Affine2D {
+        m_xx: na,
+        m_xy: nb,
+        m_yx: nc,
+        m_yy: nd,
+        tx: ntx,
+        ty: nty,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flat_edit_replace_image_internal<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    entry: &CachedDoc<'a>,
+    page_index: u32,
+    object_path: &[usize],
+    img_width: u32,
+    img_height: u32,
+    bgra_bytes: &[u8],
+    output_path: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if img_width == 0 || img_height == 0 {
+        return Err("Replacement image has zero width or height".to_string());
+    }
+    let expected_len = (img_width as usize)
+        .checked_mul(img_height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Replacement image dimensions overflow".to_string())?;
+    if bgra_bytes.len() < expected_len {
+        return Err("Replacement image BGRA buffer is truncated".to_string());
+    }
+
+    let doc_guard = open_fresh_raw_doc_for_edit(bindings, &entry.raw_source)?;
+    let page_count = bindings.FPDF_GetPageCount(doc_guard.handle);
+    if page_count <= 0 || page_index as c_int >= page_count {
+        return Err(format!("Page index {page_index} out of range (count={page_count})"));
+    }
+    let mut page_handle = bindings.FPDF_LoadPage(doc_guard.handle, page_index as c_int);
+    if page_handle.is_null() {
+        return Err(format!("Failed to load page {page_index} for image replacement"));
+    }
+    let page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+
+    let (old_obj, parent_form_opt, parent_ctm) =
+        resolve_object_path(bindings, page_handle, object_path)?;
+    if bindings.FPDFPageObj_GetType(old_obj) != FPDF_PAGEOBJ_IMAGE_TYPE {
+        return Err(format!(
+            "Page object at path {:?} is not an image object",
+            object_path
+        ));
+    }
+
+    let old_mat = mul_matrix(parent_ctm, read_page_obj_matrix(bindings, old_obj));
+    let fit_mat = compute_fit_inside_centered_image_matrix(old_mat, img_width, img_height);
+
+    let new_obj = bindings.FPDFPageObj_NewImageObj(doc_guard.handle);
+    if new_obj.is_null() {
+        return Err("FPDFPageObj_NewImageObj returned null".to_string());
+    }
+
+    let bmp = bindings.FPDFBitmap_Create(img_width as c_int, img_height as c_int, 1);
+    if bmp.is_null() {
+        bindings.FPDFPageObj_Destroy(new_obj);
+        return Err("FPDFBitmap_Create failed for replacement image".to_string());
+    }
+    let stride = bindings.FPDFBitmap_GetStride(bmp) as usize;
+    let dst_ptr = bindings.FPDFBitmap_GetBuffer(bmp) as *mut u8;
+    let row_bytes = (img_width as usize) * 4;
+    if dst_ptr.is_null() || stride < row_bytes {
+        bindings.FPDFBitmap_Destroy(bmp);
+        bindings.FPDFPageObj_Destroy(new_obj);
+        return Err("Invalid destination bitmap buffer for replacement image".to_string());
+    }
+    unsafe {
+        for row in 0..(img_height as usize) {
+            std::ptr::copy_nonoverlapping(
+                bgra_bytes.as_ptr().add(row * row_bytes),
+                dst_ptr.add(row * stride),
+                row_bytes,
+            );
+        }
+    }
+
+    let set_ok = bindings.is_true(bindings.FPDFImageObj_SetBitmap(
+        &mut page_handle,
+        1,
+        new_obj,
+        bmp,
+    ));
+    bindings.FPDFBitmap_Destroy(bmp);
+    if !set_ok {
+        bindings.FPDFPageObj_Destroy(new_obj);
+        return Err("FPDFImageObj_SetBitmap failed for replacement image".to_string());
+    }
+
+    let fs_mat = FS_MATRIX {
+        a: fit_mat.m_xx as c_float,
+        b: fit_mat.m_xy as c_float,
+        c: fit_mat.m_yx as c_float,
+        d: fit_mat.m_yy as c_float,
+        e: fit_mat.tx as c_float,
+        f: fit_mat.ty as c_float,
+    };
+    let _ = bindings.FPDFPageObj_SetMatrix(new_obj, &fs_mat);
+
+    let insert_z_index = compute_insert_z_index(&[object_path.to_vec()]);
+    let removed = if let Some(form_obj) = parent_form_opt {
+        bindings.is_true(bindings.FPDFFormObj_RemoveObject(form_obj, old_obj))
+    } else {
+        bindings.is_true(bindings.FPDFPage_RemoveObject(page_handle, old_obj))
+    };
+    if !removed {
+        bindings.FPDFPageObj_Destroy(new_obj);
+        return Err(format!(
+            "Failed to remove old image object at path {:?}",
+            object_path
+        ));
+    }
+    bindings.FPDFPageObj_Destroy(old_obj);
+
+    let cur_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
+    insert_page_object_at_index(
+        bindings,
+        page_handle,
+        new_obj,
+        insert_z_index.min(cur_count),
+    );
+
+    if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
+        return Err("FPDFPage_GenerateContent failed after image replacement".to_string());
+    }
+    drop(page_guard);
+    save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
+}
+
+/// Computes the new z-order permutation of `0..total_count` for `"front"`, `"back"`,
+/// `"forward"`, or `"backward"`, preserving relative order among selected objects.
+pub(crate) fn compute_reordered_indices(
+    total_count: usize,
+    selected_indices: &[usize],
+    action: &str,
+) -> Vec<usize> {
+    let sel_set: HashSet<usize> = selected_indices
+        .iter()
+        .copied()
+        .filter(|&i| i < total_count)
+        .collect();
+    let mut order: Vec<usize> = (0..total_count).collect();
+    if sel_set.is_empty() || total_count <= 1 {
+        return order;
+    }
+
+    match action {
+        "front" => {
+            let mut rest = Vec::with_capacity(total_count - sel_set.len());
+            let mut sel = Vec::with_capacity(sel_set.len());
+            for idx in order {
+                if sel_set.contains(&idx) {
+                    sel.push(idx);
+                } else {
+                    rest.push(idx);
+                }
+            }
+            rest.extend(sel);
+            rest
+        }
+        "back" => {
+            let mut sel = Vec::with_capacity(sel_set.len());
+            let mut rest = Vec::with_capacity(total_count - sel_set.len());
+            for idx in order {
+                if sel_set.contains(&idx) {
+                    sel.push(idx);
+                } else {
+                    rest.push(idx);
+                }
+            }
+            sel.extend(rest);
+            sel
+        }
+        "forward" => {
+            if total_count >= 2 {
+                for i in (0..=(total_count - 2)).rev() {
+                    if sel_set.contains(&order[i]) && !sel_set.contains(&order[i + 1]) {
+                        order.swap(i, i + 1);
+                    }
+                }
+            }
+            order
+        }
+        "backward" => {
+            for i in 1..total_count {
+                if sel_set.contains(&order[i]) && !sel_set.contains(&order[i - 1]) {
+                    order.swap(i, i - 1);
+                }
+            }
+            order
+        }
+        _ => order,
+    }
+}
+
+fn flat_edit_reorder_objects_internal<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    entry: &CachedDoc<'a>,
+    page_index: u32,
+    object_paths: &[Vec<usize>],
+    action: &str,
+    output_path: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if object_paths.is_empty() {
+        return Err("No object paths provided for z-order reorder".to_string());
+    }
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(object_paths.len());
+    for p in object_paths {
+        if p.len() != 1 {
+            return Err(
+                "Z-order reordering is only supported for top-level page objects (not inside Form XObjects)"
+                    .to_string(),
+            );
+        }
+        selected_indices.push(p[0]);
+    }
+    let norm_action = action.trim().to_ascii_lowercase();
+    if !matches!(norm_action.as_str(), "front" | "back" | "forward" | "backward") {
+        return Err(format!(
+            "Invalid reorder action '{action}'; expected front, back, forward, or backward"
+        ));
+    }
+
+    let doc_guard = open_fresh_raw_doc_for_edit(bindings, &entry.raw_source)?;
+    let page_count = bindings.FPDF_GetPageCount(doc_guard.handle);
+    if page_count <= 0 || page_index as c_int >= page_count {
+        return Err(format!("Page index {page_index} out of range (count={page_count})"));
+    }
+    let page_handle = bindings.FPDF_LoadPage(doc_guard.handle, page_index as c_int);
+    if page_handle.is_null() {
+        return Err(format!("Failed to load page {page_index} for reorder"));
+    }
+    let page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+
+    let total_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
+    if total_count <= 1 {
+        drop(page_guard);
+        return save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path);
+    }
+
+    let new_order = compute_reordered_indices(total_count, &selected_indices, &norm_action);
+    let identity: Vec<usize> = (0..total_count).collect();
+    if new_order == identity {
+        drop(page_guard);
+        return save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path);
+    }
+
+    let mut handles: Vec<FPDF_PAGEOBJECT> = Vec::with_capacity(total_count);
+    for i in 0..total_count {
+        let obj = bindings.FPDFPage_GetObject(page_handle, i as c_int);
+        if obj.is_null() {
+            return Err(format!("Null top-level page object at index {i}"));
+        }
+        handles.push(obj);
+    }
+
+    // Detach all top-level objects in reverse order (without destroying handles)
+    for i in (0..total_count).rev() {
+        if !bindings.is_true(bindings.FPDFPage_RemoveObject(page_handle, handles[i])) {
+            // Re-insert any already-detached handles before aborting
+            for &h in handles.iter().skip(i + 1) {
+                bindings.FPDFPage_InsertObject(page_handle, h);
+            }
+            return Err(format!("Failed to detach page object at index {i} for reorder"));
+        }
+    }
+
+    // Re-insert all objects in the requested z-order
+    for orig_idx in new_order {
+        bindings.FPDFPage_InsertObject(page_handle, handles[orig_idx]);
+    }
+
+    if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
+        return Err("FPDFPage_GenerateContent failed after z-order reorder".to_string());
+    }
+    drop(page_guard);
+    save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
+}
+
 pub fn run_pdfium_worker() -> i32 {
     let pdfium = match bind_worker_pdfium() {
         Ok(p) => p,
@@ -7904,6 +8515,110 @@ pub fn run_pdfium_worker() -> i32 {
                         &char_widths_em,
                         &payload_bytes,
                         standard_font_fallback.as_deref(),
+                        output_path.as_deref(),
+                    ) {
+                        Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
+                        Err(e) => (WorkerResponse::err(e), Vec::new()),
+                    }
+                }
+                _ => (
+                    WorkerResponse::err_with_code(
+                        "DOC_NOT_OPEN",
+                        format!("Document '{doc_key}' rev {revision} is not open in worker"),
+                    ),
+                    Vec::new(),
+                ),
+            },
+            WorkerRequest::FlatEditUpdatePathStyle {
+                doc_key,
+                revision,
+                page_index,
+                object_paths,
+                stroke_color,
+                fill_color,
+                stroke_width_pt,
+                line_style,
+                opacity,
+                output_path,
+            } => match open_docs.get_mut(&doc_key) {
+                Some(entry) if entry.revision == revision => {
+                    access_counter = access_counter.wrapping_add(1);
+                    entry.last_used = access_counter;
+                    match flat_edit_update_path_style_internal(
+                        pdfium.bindings(),
+                        entry,
+                        page_index,
+                        &object_paths,
+                        stroke_color.as_deref(),
+                        fill_color.as_deref(),
+                        stroke_width_pt,
+                        line_style.as_deref(),
+                        opacity,
+                        output_path.as_deref(),
+                    ) {
+                        Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
+                        Err(e) => (WorkerResponse::err(e), Vec::new()),
+                    }
+                }
+                _ => (
+                    WorkerResponse::err_with_code(
+                        "DOC_NOT_OPEN",
+                        format!("Document '{doc_key}' rev {revision} is not open in worker"),
+                    ),
+                    Vec::new(),
+                ),
+            },
+            WorkerRequest::FlatEditReplaceImage {
+                doc_key,
+                revision,
+                page_index,
+                object_path,
+                img_width,
+                img_height,
+                output_path,
+            } => match open_docs.get_mut(&doc_key) {
+                Some(entry) if entry.revision == revision => {
+                    access_counter = access_counter.wrapping_add(1);
+                    entry.last_used = access_counter;
+                    match flat_edit_replace_image_internal(
+                        pdfium.bindings(),
+                        entry,
+                        page_index,
+                        &object_path,
+                        img_width,
+                        img_height,
+                        &payload_bytes,
+                        output_path.as_deref(),
+                    ) {
+                        Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
+                        Err(e) => (WorkerResponse::err(e), Vec::new()),
+                    }
+                }
+                _ => (
+                    WorkerResponse::err_with_code(
+                        "DOC_NOT_OPEN",
+                        format!("Document '{doc_key}' rev {revision} is not open in worker"),
+                    ),
+                    Vec::new(),
+                ),
+            },
+            WorkerRequest::FlatEditReorderObjects {
+                doc_key,
+                revision,
+                page_index,
+                object_paths,
+                action,
+                output_path,
+            } => match open_docs.get_mut(&doc_key) {
+                Some(entry) if entry.revision == revision => {
+                    access_counter = access_counter.wrapping_add(1);
+                    entry.last_used = access_counter;
+                    match flat_edit_reorder_objects_internal(
+                        pdfium.bindings(),
+                        entry,
+                        page_index,
+                        &object_paths,
+                        &action,
                         output_path.as_deref(),
                     ) {
                         Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
@@ -9272,5 +9987,109 @@ mod tests {
             12.0,
         );
         assert!((rx - 212.0).abs() < 1e-6 && (ry - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flat_edit_path_visibility_classifies_noops_and_white_shapes() {
+        let sub_page = FlatBoundsNorm {
+            x: 0.05,
+            y: 0.2,
+            width: 0.5,
+            height: 0.1,
+        };
+        let full_page = FlatBoundsNorm {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        // Hard no-ops
+        assert_eq!(
+            classify_flat_path_visibility(&sub_page, 0, (0, 0, 0, 255), 0, (0, 0, 0, 255), 1.0),
+            (true, false)
+        );
+        assert_eq!(
+            classify_flat_path_visibility(&sub_page, 1, (0, 0, 0, 0), 0, (0, 0, 0, 0), 0.0),
+            (true, false)
+        );
+        // Full-page white background skipped
+        assert_eq!(
+            classify_flat_path_visibility(&full_page, 1, (255, 255, 255, 255), 0, (0, 0, 0, 0), 0.0),
+            (true, false)
+        );
+        // Sub-page white-stroked unfilled (proforma path[4]) -> white/hidden
+        assert_eq!(
+            classify_flat_path_visibility(&sub_page, 0, (0, 0, 0, 255), 1, (255, 255, 255, 255), 5.0),
+            (false, true)
+        );
+        // Sub-page white-filled unstroked -> white/hidden
+        assert_eq!(
+            classify_flat_path_visibility(&sub_page, 1, (254, 254, 254, 255), 0, (0, 0, 0, 0), 0.0),
+            (false, true)
+        );
+        // Normal black stroked rect -> visible
+        assert_eq!(
+            classify_flat_path_visibility(&sub_page, 0, (0, 0, 0, 255), 1, (0, 0, 0, 255), 1.0),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn flat_edit_replace_image_fit_inside_centered_preserves_aspect_and_center() {
+        // Landscape (400x200) into portrait slot (100x200 at origin 10,20 -> center 60,120)
+        let portrait_slot = Affine2D {
+            m_xx: 100.0,
+            m_xy: 0.0,
+            m_yx: 0.0,
+            m_yy: 200.0,
+            tx: 10.0,
+            ty: 20.0,
+        };
+        let fit_lp = compute_fit_inside_centered_image_matrix(portrait_slot, 400, 200);
+        assert!((fit_lp.m_xx - 100.0).abs() < 1e-6);
+        assert!((fit_lp.m_yy - 50.0).abs() < 1e-6);
+        assert!((fit_lp.tx - 10.0).abs() < 1e-6);
+        assert!((fit_lp.ty - 95.0).abs() < 1e-6);
+
+        // Portrait (100x200) into landscape slot (200x100 at origin 50,50 -> center 150,100)
+        let landscape_slot = Affine2D {
+            m_xx: 200.0,
+            m_xy: 0.0,
+            m_yx: 0.0,
+            m_yy: 100.0,
+            tx: 50.0,
+            ty: 50.0,
+        };
+        let fit_pl = compute_fit_inside_centered_image_matrix(landscape_slot, 100, 200);
+        assert!((fit_pl.m_xx - 50.0).abs() < 1e-6);
+        assert!((fit_pl.m_yy - 100.0).abs() < 1e-6);
+        assert!((fit_pl.tx - 125.0).abs() < 1e-6);
+        assert!((fit_pl.ty - 50.0).abs() < 1e-6);
+
+        // 90-deg rotated slot keeps center invariant
+        let rot_slot = Affine2D {
+            m_xx: 0.0,
+            m_xy: 100.0,
+            m_yx: -200.0,
+            m_yy: 0.0,
+            tx: 300.0,
+            ty: 100.0,
+        };
+        let old_cx = rot_slot.tx + 0.5 * (rot_slot.m_xx + rot_slot.m_yx);
+        let old_cy = rot_slot.ty + 0.5 * (rot_slot.m_xy + rot_slot.m_yy);
+        let fit_rot = compute_fit_inside_centered_image_matrix(rot_slot, 300, 100);
+        let new_cx = fit_rot.tx + 0.5 * (fit_rot.m_xx + fit_rot.m_yx);
+        let new_cy = fit_rot.ty + 0.5 * (fit_rot.m_xy + fit_rot.m_yy);
+        assert!((new_cx - old_cx).abs() < 1e-6 && (new_cy - old_cy).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flat_edit_reorder_indices_handles_front_back_forward_backward() {
+        assert_eq!(compute_reordered_indices(5, &[1, 3], "front"), vec![0, 2, 4, 1, 3]);
+        assert_eq!(compute_reordered_indices(5, &[1, 3], "back"), vec![1, 3, 0, 2, 4]);
+        assert_eq!(compute_reordered_indices(5, &[1, 3], "forward"), vec![0, 2, 1, 4, 3]);
+        assert_eq!(compute_reordered_indices(5, &[3, 4], "forward"), vec![0, 1, 2, 3, 4]);
+        assert_eq!(compute_reordered_indices(5, &[1, 3], "backward"), vec![1, 0, 3, 2, 4]);
+        assert_eq!(compute_reordered_indices(5, &[0, 1], "backward"), vec![0, 1, 2, 3, 4]);
     }
 }
