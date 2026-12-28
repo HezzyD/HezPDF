@@ -1,5 +1,12 @@
 import { AnnotationStyle, PdfAnnotation, RichTextRun } from '../types/pdf';
 import { FlatTextLineObject } from './desktopBridge';
+import {
+  LineBoxMetric,
+  NormalizedLineJoinInput,
+  computeLocalLineContext,
+  evaluateLineBoundary,
+  joinNormalizedOcrLines,
+} from './ocrTextLayout';
 import { normalizeRuns } from './richText';
 import {
   DEFAULT_STYLE,
@@ -37,6 +44,61 @@ export function sortFlatTextLinesTopToBottom(lines: FlatTextLineObject[]): FlatT
     if (Math.abs(dy) > 1e-4) return dy;
     return a.boundsNorm.x - b.boundsNorm.x;
   });
+}
+
+function buildNormalizedJoinInputsForFlatLines(
+  sortedLines: FlatTextLineObject[],
+  pageNumber: number,
+  pageWidthPt: number,
+  pageHeightPt: number
+): { inputs: NormalizedLineJoinInput[]; metrics: LineBoxMetric[] } {
+  const safePageW = Number.isFinite(pageWidthPt) && pageWidthPt > 0 ? pageWidthPt : 612;
+  const safePageH = Number.isFinite(pageHeightPt) && pageHeightPt > 0 ? pageHeightPt : 792;
+
+  const inputs: NormalizedLineJoinInput[] = [];
+  const metrics: LineBoxMetric[] = [];
+
+  for (const line of sortedLines) {
+    const b = line.boundsNorm;
+    const leftX = b.x * safePageW;
+    const endX = (b.x + b.width) * safePageW;
+    const avgH = Math.max(1, b.height * safePageH);
+    const avgY = (b.y + b.height * 0.5) * safePageH;
+
+    inputs.push({
+      text: line.text,
+      pageNumber,
+      leftX,
+      endX,
+      avgY,
+      avgH,
+    });
+    metrics.push({ leftX, endX, avgY, avgH });
+  }
+
+  return { inputs, metrics };
+}
+
+/**
+ * Joins sorted flat PDF text lines using HezPDF's smart OCR/text line-break
+ * heuristics (soft-hyphen stripping, attached-hyphen joins, vertical-gap, indent,
+ * bullet, and heading detection).
+ */
+export function buildSmartJoinedTextFromFlatLines(
+  lines: FlatTextLineObject[],
+  pageNumber: number,
+  pageWidthPt: number,
+  pageHeightPt: number
+): string {
+  if (lines.length === 0) return '';
+  const sorted = sortFlatTextLinesTopToBottom(lines);
+  const { inputs } = buildNormalizedJoinInputsForFlatLines(
+    sorted,
+    pageNumber,
+    pageWidthPt,
+    pageHeightPt
+  );
+  return joinNormalizedOcrLines(inputs);
 }
 
 /**
@@ -98,13 +160,15 @@ export function computeMedianFlatLineStepPt(
 
 /**
  * Pure helper converting 1+ FlatTextLineObject items into a complete Typewriter or Textbox
- * PdfAnnotation, accurately preserving geometry, base style, and mixed-style RichTextRun[].
+ * PdfAnnotation, accurately preserving geometry, smart line-break unwrapping, base style,
+ * and properly nested mixed-style RichTextRun[].
  */
 export function buildAnnotationFromFlatTextLines(
   targetType: 'typewriter' | 'textbox',
   pageNumber: number,
   lines: FlatTextLineObject[],
-  pageHeightPt: number
+  pageHeightPt: number,
+  pageWidthPt = 612
 ): PdfAnnotation {
   if (lines.length === 0) {
     throw new Error('Cannot convert empty flat text line list to annotation');
@@ -132,7 +196,6 @@ export function buildAnnotationFromFlatTextLines(
   const width = Math.max(0.002, Math.min(1 - x, clampedMaxX - x));
   const height = Math.max(0.002, Math.min(1 - y, clampedMaxY - y));
 
-  const text = sorted.map((l) => l.text).join('\n');
   const primaryFontSize = Math.max(6, Math.round((primary.fontSizePt || 12) * 10) / 10);
 
   let lineHeight = 1.15;
@@ -174,19 +237,61 @@ export function buildAnnotationFromFlatTextLines(
     autoShrink: targetType === 'typewriter',
   };
 
-  let runs: RichTextRun[] | undefined;
-  if (sorted.length >= 2 || hasMixedFlatTextStyles(sorted)) {
-    const rawRuns: RichTextRun[] = sorted.map((line, index) => {
-      const isLast = index === sorted.length - 1;
-      return {
-        text: isLast ? line.text : `${line.text}\n`,
+  // Evaluate smart boundaries between consecutive lines so soft-wrapped PDF lines
+  // flow naturally while paragraph breaks, bullets, and headings stay newlines.
+  const { inputs, metrics } = buildNormalizedJoinInputsForFlatLines(
+    sorted,
+    pageNumber,
+    pageWidthPt,
+    pageHeightPt
+  );
+  const rawRuns: RichTextRun[] = [];
+  let prevTrimNextStart = false;
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const line = sorted[i];
+    let segmentText = prevTrimNextStart ? line.text.trimStart() : line.text;
+    prevTrimNextStart = false;
+
+    if (i < sorted.length - 1) {
+      const ctx = computeLocalLineContext(metrics, i);
+      const curEnriched: NormalizedLineJoinInput = {
+        ...inputs[i],
+        medianStep: ctx.medianStep,
+        colLeftX: ctx.colLeftX,
+        colRightX: ctx.colRightX,
+      };
+      const { mode } = evaluateLineBoundary(curEnriched, inputs[i + 1]);
+
+      if (mode === 'soft-hyphen-strip') {
+        segmentText = segmentText.trimEnd().replace(/[-\u2010]$/, '');
+        prevTrimNextStart = true;
+      } else if (mode === 'attached-hyphen-join') {
+        segmentText = segmentText.trimEnd();
+        prevTrimNextStart = true;
+      } else if (mode === 'newline') {
+        segmentText = `${segmentText.trimEnd()}\n`;
+      } else {
+        segmentText = `${segmentText.trimEnd()} `;
+        prevTrimNextStart = true;
+      }
+    }
+
+    rawRuns.push({
+      text: segmentText,
+      style: {
         fontFamily: normalizeToStandardPdfFontFamily(line.fontName || line.rawFontName),
         fontSize: Math.max(6, Math.round((line.fontSizePt || 12) * 10) / 10),
         fontWeight: line.isBold ? 'bold' : 'normal',
         fontStyle: line.isItalic ? 'italic' : 'normal',
         textColor: normalizeColorHex(line.fillColorHex),
-      };
+      },
     });
+  }
+
+  const text = rawRuns.map((r) => r.text).join('');
+  let runs: RichTextRun[] | undefined;
+  if (sorted.length >= 2 || hasMixedFlatTextStyles(sorted)) {
     runs = normalizeRuns(rawRuns, baseStyle);
   }
 

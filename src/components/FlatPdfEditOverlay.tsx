@@ -81,6 +81,11 @@ export type FlatPdfEditModalPayload =
       pageNumber: number;
       desiredBold?: boolean;
       desiredItalic?: boolean;
+    }
+  | {
+      kind: 'error';
+      title: string;
+      message: string;
     };
 
 export interface FlatMissingGlyphsContext {
@@ -88,6 +93,24 @@ export interface FlatMissingGlyphsContext {
   selectionRange?: { start: number; end: number } | null;
   isParagraph?: boolean;
   paragraphRequest?: FlatJoinParagraphRequest | null;
+}
+
+export interface FlatInlineParagraphSession {
+  pageNumber: number;
+  lines: FlatTextLineObject[];
+  unionBoundsNorm: FlatBoundsNorm;
+  draftText: string;
+  originalText: string;
+  maxWidthPt: number;
+  lineHeightPt: number;
+  align: 'left' | 'center' | 'right';
+  fontId: string | null;
+  fontName: string;
+  fontSizePt: number;
+  fillColorHex: string;
+  isBold: boolean;
+  isItalic: boolean;
+  letterSpacingPt: number;
 }
 
 type ResizeHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -264,6 +287,61 @@ function getHandleCursor(handle: ResizeHandleId): string {
   }
 }
 
+function buildReadingOrderSelectableItems(
+  items: FlatEditableItem[],
+  textOnly: boolean
+): FlatEditableItem[] {
+  const selectable = items.filter((it) => !it.isSharedForm && (!textOnly || it.kind === 'text'));
+  if (selectable.length <= 1) return selectable;
+
+  // Sort top-to-bottom first, then cluster into baseline bands (~half line height tolerance)
+  // so reading order is deterministic and transitive across multi-column / same-line spans.
+  const byY = [...selectable].sort((a, b) => {
+    const dy = a.boundsNorm.y - b.boundsNorm.y;
+    if (Math.abs(dy) > 1e-5) return dy;
+    return a.boundsNorm.x - b.boundsNorm.x;
+  });
+
+  interface RowBand {
+    items: FlatEditableItem[];
+    avgCy: number;
+    avgH: number;
+    minY: number;
+  }
+
+  const bands: RowBand[] = [];
+  for (const it of byY) {
+    const cy = it.boundsNorm.y + it.boundsNorm.height * 0.5;
+    const h = Math.max(1e-4, it.boundsNorm.height);
+    const lastBand = bands[bands.length - 1];
+    if (lastBand) {
+      const tol = Math.max(h, lastBand.avgH) * 0.5;
+      if (Math.abs(cy - lastBand.avgCy) <= tol) {
+        const count = lastBand.items.length;
+        lastBand.items.push(it);
+        lastBand.avgCy = (lastBand.avgCy * count + cy) / (count + 1);
+        lastBand.avgH = (lastBand.avgH * count + h) / (count + 1);
+        if (it.boundsNorm.y < lastBand.minY) lastBand.minY = it.boundsNorm.y;
+        continue;
+      }
+    }
+    bands.push({
+      items: [it],
+      avgCy: cy,
+      avgH: h,
+      minY: it.boundsNorm.y,
+    });
+  }
+
+  bands.sort((a, b) => a.minY - b.minY);
+  const ordered: FlatEditableItem[] = [];
+  for (const band of bands) {
+    band.items.sort((a, b) => a.boundsNorm.x - b.boundsNorm.x || a.boundsNorm.y - b.boundsNorm.y);
+    ordered.push(...band.items);
+  }
+  return ordered;
+}
+
 function isSharedFormError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return msg.includes('SHARED_FORM_XOBJECT');
@@ -311,6 +389,9 @@ export interface FlatPdfEditOverlayProps {
   ) => void;
   onExitToHand: () => void;
   onInlineEditingChange?: (editing: boolean) => void;
+  inlineParagraphSession?: FlatInlineParagraphSession | null;
+  onUpdateInlineParagraphText?: (nextText: string) => void;
+  onCommitInlineParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
 }
 
 export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
@@ -334,9 +415,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   onMissingGlyphsError,
   onExitToHand,
   onInlineEditingChange,
+  inlineParagraphSession = null,
+  onUpdateInlineParagraphText,
+  onCommitInlineParagraph,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const paragraphTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [inspection, setInspection] = useState<FlatPageInspectionResult | null>(() =>
     docKey ? getCachedFlatPageInspection(docKey, docRevision, pageNumber) : null
@@ -353,12 +438,29 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const isMutatingRef = useRef<boolean>(false);
   const committingInlineRef = useRef<boolean>(false);
   const nudgeSessionRef = useRef<{ key: string; ts: number } | null>(null);
+  const selectionAnchorIdRef = useRef<string | null>(null);
 
   const isActive = activeTool === 'flat-edit' && !isReadOnly && !isFormMode;
+  const isParagraphEditingOnPage = Boolean(
+    inlineParagraphSession && inlineParagraphSession.pageNumber === pageNumber
+  );
 
   useEffect(() => {
-    onInlineEditingChange?.(inlineEdit !== null);
-  }, [inlineEdit, onInlineEditingChange]);
+    onInlineEditingChange?.(inlineEdit !== null || isParagraphEditingOnPage);
+  }, [inlineEdit, isParagraphEditingOnPage, onInlineEditingChange]);
+
+  // Clear Shift+Click anchor when selection empties or page/revision changes
+  useEffect(() => {
+    if (selectedItemIds.length === 0) {
+      selectionAnchorIdRef.current = null;
+    }
+  }, [selectedItemIds.length]);
+
+  useEffect(() => {
+    selectionAnchorIdRef.current = null;
+    // Close any open single-line inline editor once the document revision advances (e.g. after modal font replacement)
+    setInlineEdit(null);
+  }, [docKey, docRevision, pageNumber]);
 
   useEffect(() => {
     return () => {
@@ -560,16 +662,22 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         ta.selectionEnd > ta.selectionStart
           ? { start: ta.selectionStart, end: ta.selectionEnd }
           : null;
-      setInlineEdit(null);
 
       let paragraphReq: FlatJoinParagraphRequest | null = null;
+      let didSucceed = false;
       try {
         if (draftText === originalText) {
           // Zero IPC call when text is unchanged
+          setInlineEdit(null);
+          didSucceed = true;
           return;
         }
         const desktop = getDesktopBridge();
-        if (!desktop) return;
+        if (!desktop) {
+          setInlineEdit(null);
+          didSucceed = true;
+          return;
+        }
 
         isMutatingRef.current = true;
         let result: FlatEditMutationResult;
@@ -585,13 +693,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           paragraphReq = {
             lineObjectPaths: [line.objectPaths],
             newText: draftText,
-            maxWidthPt: 99999,
             lineHeightPt: Math.max(6, line.fontSizePt * 1.25),
             align: line.detectedAlign,
+            noWrap: true,
           };
           result = await desktop.flatEditJoinParagraph(docKey, pageNumber - 1, paragraphReq);
         }
+        setInlineEdit(null);
         await onCommitMutation(pageNumber, result, 'Edit flat PDF text');
+        didSucceed = true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (isSharedFormError(err)) {
@@ -614,12 +724,16 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             });
           }
         } else {
-          console.error('[HezPDF] Failed to update flat PDF text:', err);
+          onShowModal({
+            kind: 'error',
+            title: 'Could Not Update PDF Text',
+            message: msg || 'An unexpected error occurred while updating flat PDF text.',
+          });
         }
       } finally {
         isMutatingRef.current = false;
         committingInlineRef.current = false;
-        if (opts.exitToHand) {
+        if (opts.exitToHand && didSucceed) {
           onExitToHand();
         }
       }
@@ -644,10 +758,44 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     ta.setSelectionRange(len, len);
   }, [inlineEdit?.line.id]);
 
+  // Focus inline paragraph textarea when opened on this page
+  useEffect(() => {
+    if (!isParagraphEditingOnPage) return;
+    const ta = paragraphTextareaRef.current;
+    if (!ta) return;
+    ta.focus();
+    const len = ta.value.length;
+    ta.setSelectionRange(len, len);
+  }, [isParagraphEditingOnPage]);
+
+  // Auto-size inline paragraph textarea height cleanly as text or lineHeight changes
+  useEffect(() => {
+    if (!isParagraphEditingOnPage || !inlineParagraphSession) return;
+    const ta = paragraphTextareaRef.current;
+    if (!ta) return;
+    const minBoxH = Math.max(
+      24,
+      inlineParagraphSession.unionBoundsNorm.height * heightPx + 8
+    );
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.max(minBoxH, ta.scrollHeight + 4)}px`;
+  }, [
+    isParagraphEditingOnPage,
+    inlineParagraphSession?.draftText,
+    inlineParagraphSession?.fontSizePt,
+    inlineParagraphSession?.lineHeightPt,
+    inlineParagraphSession?.letterSpacingPt,
+    inlineParagraphSession?.isBold,
+    inlineParagraphSession?.isItalic,
+    scale,
+    heightPx,
+  ]);
+
   // Click-away listener while inline text editor is active
   useEffect(() => {
     if (!inlineEdit) return;
     const onWindowPointerDown = (e: PointerEvent) => {
+      if (hasBlockingModal) return;
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (textareaRef.current && textareaRef.current.contains(target)) {
@@ -655,7 +803,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       }
       if (
         target.closest(
-          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"]'
+          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
         )
       ) {
         return;
@@ -664,14 +812,43 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     };
     window.addEventListener('pointerdown', onWindowPointerDown, true);
     return () => window.removeEventListener('pointerdown', onWindowPointerDown, true);
-  }, [inlineEdit, commitInlineTextEdit]);
+  }, [inlineEdit, hasBlockingModal, commitInlineTextEdit]);
+
+  // Click-away listener while inline paragraph editor is active on this page
+  useEffect(() => {
+    if (!isParagraphEditingOnPage || !onCommitInlineParagraph) return;
+    const onWindowPointerDown = (e: PointerEvent) => {
+      if (hasBlockingModal) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (paragraphTextareaRef.current && paragraphTextareaRef.current.contains(target)) {
+        return;
+      }
+      if (
+        target.closest(
+          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
+        )
+      ) {
+        return;
+      }
+      void onCommitInlineParagraph({ exitToHand: false });
+    };
+    window.addEventListener('pointerdown', onWindowPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onWindowPointerDown, true);
+  }, [isParagraphEditingOnPage, hasBlockingModal, onCommitInlineParagraph]);
 
   // ============================================================================
   // Delete / Backspace & Arrow-key Nudge for selected flat objects on this page
   // ============================================================================
 
   useEffect(() => {
-    if (!isActive || selectedItems.length === 0 || inlineEdit !== null || hasBlockingModal) {
+    if (
+      !isActive ||
+      selectedItems.length === 0 ||
+      inlineEdit !== null ||
+      isParagraphEditingOnPage ||
+      hasBlockingModal
+    ) {
       return;
     }
 
@@ -996,7 +1173,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
   const handleOverlayPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      if (pointerOpRef.current || inlineEditRef.current) return;
+      if (pointerOpRef.current || inlineEditRef.current || isParagraphEditingOnPage) return;
       const pt = clientToNorm(e.clientX, e.clientY);
       if (!pt) {
         setHoveredItemId(null);
@@ -1005,7 +1182,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       const hit = hitTestPoint(pt.normX, pt.normY);
       setHoveredItemId(hit ? hit.id : null);
     },
-    [clientToNorm, hitTestPoint]
+    [clientToNorm, hitTestPoint, isParagraphEditingOnPage]
   );
 
   const handleOverlayPointerLeave = useCallback(() => {
@@ -1017,13 +1194,14 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const handleOverlayPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isActive || e.button !== 0) return;
-      if (inlineEditRef.current) return;
+      if (inlineEditRef.current || isParagraphEditingOnPage) return;
 
       const pt = clientToNorm(e.clientX, e.clientY);
       if (!pt) return;
 
       const hit = hitTestPoint(pt.normX, pt.normY);
-      const isModifier = e.shiftKey || e.ctrlKey || e.metaKey;
+      const isToggleModifier = e.ctrlKey || e.metaKey;
+      const isRangeModifier = e.shiftKey;
 
       e.stopPropagation();
 
@@ -1036,7 +1214,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           curNormY: pt.normY,
           startClientX: e.clientX,
           startClientY: e.clientY,
-          additive: isModifier,
+          additive: isToggleModifier || isRangeModifier,
           baseSelectedIds: [...selectedItemIds],
           didDrag: false,
         });
@@ -1053,13 +1231,45 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
       const alreadySelected = selectedSet.has(hit.id);
 
-      if (isModifier) {
+      // True Shift+Click reading-order range selection
+      if (isRangeModifier) {
+        const anchorId = selectionAnchorIdRef.current;
+        const anchorItem = anchorId ? itemsById.get(anchorId) : undefined;
+        if (anchorItem && !anchorItem.isSharedForm) {
+          const restrictToText = anchorItem.kind === 'text' && hit.kind === 'text';
+          const ordered = buildReadingOrderSelectableItems(items, restrictToText);
+          const anchorIdx = ordered.findIndex((it) => it.id === anchorItem.id);
+          const hitIdx = ordered.findIndex((it) => it.id === hit.id);
+          if (anchorIdx >= 0 && hitIdx >= 0) {
+            const start = Math.min(anchorIdx, hitIdx);
+            const end = Math.max(anchorIdx, hitIdx);
+            const rangeIds = ordered.slice(start, end + 1).map((it) => it.id);
+            const nextIds = isToggleModifier ? [...selectedItemIds, ...rangeIds] : rangeIds;
+            selectIdsWithObjects(nextIds);
+            return;
+          }
+        }
+        // Fallback when no valid anchor exists yet on this page
+        selectionAnchorIdRef.current = hit.id;
+        selectIdsWithObjects(isToggleModifier ? [...selectedItemIds, hit.id] : [hit.id]);
+        return;
+      }
+
+      // Ctrl/Meta+Click individual toggle
+      if (isToggleModifier) {
         const nextIds = alreadySelected
           ? selectedItemIds.filter((id) => id !== hit.id)
           : [...selectedItemIds, hit.id];
+        if (!alreadySelected) {
+          selectionAnchorIdRef.current = hit.id;
+        } else if (selectionAnchorIdRef.current === hit.id) {
+          selectionAnchorIdRef.current = nextIds.length > 0 ? nextIds[nextIds.length - 1] : null;
+        }
         selectIdsWithObjects(nextIds);
         return;
       }
+
+      selectionAnchorIdRef.current = hit.id;
 
       let dragItems: FlatEditableItem[];
       let wasAlreadySelectedMulti = false;
@@ -1086,8 +1296,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     },
     [
       isActive,
+      isParagraphEditingOnPage,
       clientToNorm,
       hitTestPoint,
+      items,
+      itemsById,
       selectedItemIds,
       selectedSet,
       selectedItems,
@@ -1099,7 +1312,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
   const handleOverlayDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!isActive) return;
+      if (!isActive || isParagraphEditingOnPage) return;
       const pt = clientToNorm(e.clientX, e.clientY);
       if (!pt) return;
       const hit = hitTestPoint(pt.normX, pt.normY);
@@ -1218,7 +1431,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   // In 'everything' scope, sit just below annotations when idle so annotations remain clickable,
   // and elevate above annotations while actively dragging/resizing/marqueing/inline-editing.
   const overlayZIndex =
-    scope === 'flat-only' || pointerOp !== null || inlineEdit !== null
+    scope === 'flat-only' || pointerOp !== null || inlineEdit !== null || isParagraphEditingOnPage
       ? BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 4
       : BASE_TIER_Z.CANVAS.VECTOR_ANNOTATIONS - 1;
 
@@ -1254,6 +1467,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       {hoveredItem &&
         !selectedSet.has(hoveredItem.id) &&
         !pointerOp &&
+        !isParagraphEditingOnPage &&
         inlineEdit?.line.id !== hoveredItem.id && (() => {
           const box = getLiveBoxPx(hoveredItem.boundsNorm, false);
           return (
@@ -1281,25 +1495,26 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         })()}
 
       {/* Per-item selection outlines */}
-      {selectedItems.map((it) => {
-        if (inlineEdit?.line.id === it.id) return null;
-        const box = getLiveBoxPx(it.boundsNorm, true);
-        return (
-          <div
-            key={it.id}
-            className="pointer-events-none absolute box-border rounded-[2px] border border-blue-600/80 bg-blue-500/8"
-            style={{
-              left: `${box.x}px`,
-              top: `${box.y}px`,
-              width: `${box.w}px`,
-              height: `${box.h}px`,
-            }}
-          />
-        );
-      })}
+      {!isParagraphEditingOnPage &&
+        selectedItems.map((it) => {
+          if (inlineEdit?.line.id === it.id) return null;
+          const box = getLiveBoxPx(it.boundsNorm, true);
+          return (
+            <div
+              key={it.id}
+              className="pointer-events-none absolute box-border rounded-[2px] border border-blue-600/80 bg-blue-500/8"
+              style={{
+                left: `${box.x}px`,
+                top: `${box.y}px`,
+                width: `${box.w}px`,
+                height: `${box.h}px`,
+              }}
+            />
+          );
+        })}
 
       {/* Union selection bounding box + 8 resize handles */}
-      {liveUnionPx && !inlineEdit && (
+      {liveUnionPx && !inlineEdit && !isParagraphEditingOnPage && (
         <>
           <div
             className="pointer-events-none absolute box-border border-[1.5px] border-blue-600 rounded-[2px]"
@@ -1341,8 +1556,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         />
       )}
 
-      {/* White-backed inline text editor */}
-      {inlineEdit && (() => {
+      {/* White-backed inline text editor (single line) */}
+      {inlineEdit && !isParagraphEditingOnPage && (() => {
         const line = inlineEdit.line;
         const leftPx = line.boundsNorm.x * widthPx;
         const topPx = line.boundsNorm.y * heightPx;
@@ -1378,8 +1593,16 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               // Stop propagation so global canvas shortcuts never fire while typing.
               e.stopPropagation();
             }}
-            onBlur={() => {
-              // Clicking away commits and stays in flat-edit tool (committingInlineRef prevents double-commit after Escape)
+            onBlur={(e) => {
+              if (hasBlockingModal) return;
+              const related = e.relatedTarget as HTMLElement | null;
+              if (
+                related?.closest(
+                  '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
+                )
+              ) {
+                return;
+              }
               void commitInlineTextEdit({ exitToHand: false });
             }}
             spellCheck={false}
@@ -1398,6 +1621,60 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               transform: rotationTransform,
               transformOrigin: 'top left',
               zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 8,
+            }}
+          />
+        );
+      })()}
+
+      {/* White-backed inline multi-line paragraph editor (Join into Paragraph) */}
+      {isParagraphEditingOnPage && inlineParagraphSession && (() => {
+        const s = inlineParagraphSession;
+        const leftPx = Math.max(0, s.unionBoundsNorm.x * widthPx - 4);
+        const topPx = Math.max(0, s.unionBoundsNorm.y * heightPx - 2);
+        const boxW = Math.min(
+          Math.max(64, widthPx - leftPx - 4),
+          Math.max(64, s.unionBoundsNorm.width * widthPx + 12)
+        );
+        const fontSizePx = Math.max(7, s.fontSizePt * scale);
+        const lineHeightPx = Math.max(fontSizePx * 0.9, s.lineHeightPt * scale);
+        const minH = Math.max(s.unionBoundsNorm.height * heightPx + 8, lineHeightPx * 2 + 8);
+
+        return (
+          <textarea
+            ref={paragraphTextareaRef}
+            data-flat-inline-editor="true"
+            data-flat-inline-paragraph="true"
+            value={s.draftText}
+            onChange={(e) => onUpdateInlineParagraphText?.(e.target.value)}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                void onCommitInlineParagraph?.({ exitToHand: true });
+                return;
+              }
+              // Enter inserts a newline naturally inside <textarea>
+              e.stopPropagation();
+            }}
+            spellCheck={false}
+            className="absolute bg-white/95 border border-blue-600 ring-2 ring-blue-500/40 rounded-[2px] shadow-lg outline-none resize-none overflow-hidden px-1 py-0.5"
+            style={{
+              left: `${leftPx}px`,
+              top: `${topPx}px`,
+              width: `${boxW}px`,
+              minHeight: `${minH}px`,
+              fontSize: `${fontSizePx}px`,
+              lineHeight: `${lineHeightPx}px`,
+              color: s.fillColorHex || '#0F172A',
+              fontWeight: s.isBold ? 700 : 400,
+              fontStyle: s.isItalic ? 'italic' : 'normal',
+              textAlign: s.align,
+              letterSpacing:
+                s.letterSpacingPt !== 0 ? `${s.letterSpacingPt * scale}px` : undefined,
+              zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 9,
             }}
           />
         );
@@ -1585,6 +1862,20 @@ export const FlatPdfEditNoticeModal: React.FC<FlatPdfEditNoticeModalProps> = ({
             {missingDetail}
           </div>
         )}
+      </div>
+    );
+  } else if (modal.kind === 'error') {
+    title = modal.title || 'Edit Flat PDF Error';
+    subtitle = 'Flat PDF operation failed';
+    accentBg = 'bg-red-50/90 border-red-200/80';
+    iconWrap = 'bg-red-100 border-red-300/70 text-red-700';
+    icon = <AlertTriangle className="w-4 h-4" />;
+    body = (
+      <div className="space-y-2 text-[12.5px] leading-relaxed text-slate-700">
+        <p>The flat PDF edit could not be applied:</p>
+        <div className="rounded-md border border-red-200/80 bg-red-50/70 px-3 py-2 text-[11.5px] font-mono text-red-900 break-words">
+          {modal.message}
+        </div>
       </div>
     );
   } else {

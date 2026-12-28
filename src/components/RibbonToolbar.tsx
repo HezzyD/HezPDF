@@ -151,7 +151,7 @@ import {
 } from '../utils/printMarginSettings';
 import { PrintMarginInputsGrid } from './PrintMarginInputsGrid';
 import { FlatTextLineObject, SystemFontEntry } from '../utils/desktopBridge';
-import { FlatEditableItem } from './FlatPdfEditOverlay';
+import { FlatEditableItem, FlatInlineParagraphSession } from './FlatPdfEditOverlay';
 import {
   DEFAULT_MEASURE_SETTINGS,
   getCapLinkSettingsForTool,
@@ -487,6 +487,9 @@ interface RibbonToolbarProps {
     align?: 'left' | 'center' | 'right';
   }) => Promise<void>;
   onOpenFlatJoinParagraphModal?: () => void;
+  flatEditParagraphSession?: FlatInlineParagraphSession | null;
+  onUpdateFlatParagraphLineHeight?: (lineHeightPt: number) => void;
+  onCommitFlatParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
   onConvertFlatLinesToAnnotation?: (
     targetType: 'typewriter' | 'textbox',
     pageNumber: number,
@@ -1546,6 +1549,9 @@ interface FlatEditToolFormatBarProps {
     align?: 'left' | 'center' | 'right';
   }) => Promise<void>;
   onOpenJoinParagraph?: () => void;
+  paragraphSession?: FlatInlineParagraphSession | null;
+  onUpdateParagraphLineHeight?: (lineHeightPt: number) => void;
+  onCommitParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
   onConvertLinesToAnnotation?: (
     targetType: 'typewriter' | 'textbox',
     pageNumber: number,
@@ -1572,6 +1578,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   onLoadFontFile,
   onApplyTextStyle,
   onOpenJoinParagraph,
+  paragraphSession = null,
+  onUpdateParagraphLineHeight,
+  onCommitParagraph,
   onConvertLinesToAnnotation,
   onDeleteSelected,
   onDone,
@@ -1586,7 +1595,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     [selectedObjects]
   );
   const primaryLine = selectedTextLines[0] ?? null;
+  const isParagraphEditing = Boolean(paragraphSession);
   const hasTextSelection = selectedTextLines.length > 0;
+  const hasActiveTextTarget = isParagraphEditing || hasTextSelection;
   const hasMultiTextSelection = selectedTextLines.length >= 2 && selectionPageNumber !== null;
   const hasAnySelection = selectedObjects.length > 0;
 
@@ -1610,8 +1621,20 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   const colorMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [letterSpacingDraft, setLetterSpacingDraft] = useState('0');
+  const [lineHeightDraft, setLineHeightDraft] = useState('14');
+
+  const activeFontSizePt = paragraphSession
+    ? paragraphSession.fontSizePt
+    : primaryLine?.fontSizePt ?? 12;
 
   useEffect(() => {
+    if (paragraphSession) {
+      const roundedSize = Math.round((paragraphSession.fontSizePt || 12) * 10) / 10;
+      setSizeDraft(String(roundedSize));
+      setLetterSpacingDraft(String(Math.round((paragraphSession.letterSpacingPt || 0) * 10) / 10));
+      setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
+      return;
+    }
     if (primaryLine) {
       const rounded = Math.round((primaryLine.fontSizePt || 12) * 10) / 10;
       setSizeDraft(String(rounded));
@@ -1619,7 +1642,14 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       setSizeDraft('—');
     }
     setLetterSpacingDraft('0');
-  }, [primaryLine?.id, primaryLine?.fontSizePt]);
+  }, [
+    paragraphSession?.pageNumber,
+    paragraphSession?.fontSizePt,
+    paragraphSession?.letterSpacingPt,
+    paragraphSession?.lineHeightPt,
+    primaryLine?.id,
+    primaryLine?.fontSizePt,
+  ]);
 
   useEffect(() => {
     if (!fontOpen && !sizeOpen && !colorOpen) return;
@@ -1670,36 +1700,57 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     );
   }, [systemFonts, fontSearch]);
 
-  const textControlsDisabled = isBusy || !hasTextSelection;
-  const activeColorHex = (primaryLine?.fillColorHex || '#0F172A').toUpperCase();
-  const displayFontName = primaryLine
+  const textControlsDisabled = isBusy || !hasActiveTextTarget;
+  const activeColorHex = (
+    paragraphSession ? paragraphSession.fillColorHex : primaryLine?.fillColorHex || '#0F172A'
+  ).toUpperCase();
+  const activeBold = paragraphSession ? paragraphSession.isBold : Boolean(primaryLine?.isBold);
+  const activeItalic = paragraphSession ? paragraphSession.isItalic : Boolean(primaryLine?.isItalic);
+  const activeAlign = paragraphSession ? paragraphSession.align : primaryLine?.detectedAlign;
+  const displayFontName = paragraphSession
+    ? paragraphSession.fontName || 'PDF Font'
+    : primaryLine
     ? primaryLine.fontName || primaryLine.rawFontName || 'PDF Font'
     : 'Select text...';
 
   const commitSizeDraft = () => {
-    if (!primaryLine || !onApplyTextStyle) return;
+    if (!hasActiveTextTarget || !onApplyTextStyle) return;
     const parsed = Number.parseFloat(sizeDraft);
     if (!Number.isFinite(parsed)) {
-      setSizeDraft(String(Math.round((primaryLine.fontSizePt || 12) * 10) / 10));
+      setSizeDraft(String(Math.round((activeFontSizePt || 12) * 10) / 10));
       return;
     }
     const clamped = Math.max(6, Math.min(144, Math.round(parsed * 10) / 10));
     setSizeDraft(String(clamped));
-    if (Math.abs(clamped - primaryLine.fontSizePt) > 0.05) {
+    if (Math.abs(clamped - activeFontSizePt) > 0.05) {
       void onApplyTextStyle({ fontSizePt: clamped });
     }
   };
 
   const commitLetterSpacingDraft = () => {
-    if (!primaryLine || !onApplyTextStyle) return;
+    if (!hasActiveTextTarget || !onApplyTextStyle) return;
     const parsed = Number.parseFloat(letterSpacingDraft);
     if (!Number.isFinite(parsed)) {
-      setLetterSpacingDraft('0');
+      setLetterSpacingDraft(
+        paragraphSession ? String(Math.round((paragraphSession.letterSpacingPt || 0) * 10) / 10) : '0'
+      );
       return;
     }
     const clamped = Math.max(-10, Math.min(40, Math.round(parsed * 10) / 10));
     setLetterSpacingDraft(String(clamped));
     void onApplyTextStyle({ letterSpacingPt: clamped });
+  };
+
+  const commitLineHeightDraft = () => {
+    if (!paragraphSession || !onUpdateParagraphLineHeight) return;
+    const parsed = Number.parseFloat(lineHeightDraft);
+    if (!Number.isFinite(parsed)) {
+      setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
+      return;
+    }
+    const clamped = Math.max(6, Math.min(200, Math.round(parsed * 10) / 10));
+    setLineHeightDraft(String(clamped));
+    onUpdateParagraphLineHeight(clamped);
   };
 
   const handleOpenFontDropdown = (el: HTMLElement) => {
@@ -1719,7 +1770,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     setLoadingFontFile(true);
     try {
       const loaded = await onLoadFontFile();
-      if (loaded && onApplyTextStyle && hasTextSelection) {
+      if (loaded && onApplyTextStyle && hasActiveTextTarget) {
         setFontOpen(false);
         await onApplyTextStyle({ fontId: loaded.id });
       }
@@ -1836,7 +1887,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               <button
                 type="button"
                 disabled={textControlsDisabled}
-                title={hasTextSelection ? `Font: ${displayFontName}` : 'Select a flat PDF text line to change font'}
+                title={hasActiveTextTarget ? `Font: ${displayFontName}` : 'Select a flat PDF text line to change font'}
                 onClick={(e) => handleOpenFontDropdown(e.currentTarget)}
                 className={`flex items-center justify-between gap-1 w-[148px] h-[24px] px-2 rounded border text-[11px] transition-colors ${
                   textControlsDisabled
@@ -1994,7 +2045,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           void onApplyTextStyle?.({ fontSizePt: sz });
                         }}
                         className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
-                          primaryLine && Math.abs(primaryLine.fontSizePt - sz) < 0.2
+                          hasActiveTextTarget && Math.abs(activeFontSizePt - sz) < 0.2
                             ? 'bg-blue-50 text-blue-700 font-semibold'
                             : 'text-slate-700'
                         }`}
@@ -2014,20 +2065,20 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               icon={<Bold className="w-3.5 h-3.5" />}
               title="Bold"
               disabled={textControlsDisabled}
-              active={Boolean(primaryLine?.isBold)}
+              active={activeBold}
               onClick={() => {
-                if (!primaryLine) return;
-                void onApplyTextStyle?.({ bold: !primaryLine.isBold });
+                if (!hasActiveTextTarget) return;
+                void onApplyTextStyle?.({ bold: !activeBold });
               }}
             />
             <IconToggleBtn
               icon={<Italic className="w-3.5 h-3.5" />}
               title="Italic"
               disabled={textControlsDisabled}
-              active={Boolean(primaryLine?.isItalic)}
+              active={activeItalic}
               onClick={() => {
-                if (!primaryLine) return;
-                void onApplyTextStyle?.({ italic: !primaryLine.isItalic });
+                if (!hasActiveTextTarget) return;
+                void onApplyTextStyle?.({ italic: !activeItalic });
               }}
             />
 
@@ -2142,50 +2193,101 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       {/* Group 3: Alignment & Paragraph */}
       <RibbonGroup label="Alignment & Paragraph">
         <div className="flex flex-col justify-center gap-1 h-[54px] px-0.5">
-          {/* Top Row: Left / Center / Right Alignment */}
-          <div className="flex items-center gap-0.5">
-            <IconToggleBtn
-              icon={<AlignLeft className="w-3.5 h-3.5" />}
-              title="Align Left"
-              disabled={textControlsDisabled}
-              active={primaryLine?.detectedAlign === 'left'}
-              onClick={() => void onApplyTextStyle?.({ align: 'left' })}
-            />
-            <IconToggleBtn
-              icon={<AlignCenter className="w-3.5 h-3.5" />}
-              title="Align Center"
-              disabled={textControlsDisabled}
-              active={primaryLine?.detectedAlign === 'center'}
-              onClick={() => void onApplyTextStyle?.({ align: 'center' })}
-            />
-            <IconToggleBtn
-              icon={<AlignRight className="w-3.5 h-3.5" />}
-              title="Align Right"
-              disabled={textControlsDisabled}
-              active={primaryLine?.detectedAlign === 'right'}
-              onClick={() => void onApplyTextStyle?.({ align: 'right' })}
-            />
+          {/* Top Row: Left / Center / Right Alignment + Live Line Height (pt) while editing joined paragraph */}
+          <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5">
+              <IconToggleBtn
+                icon={<AlignLeft className="w-3.5 h-3.5" />}
+                title="Align Left"
+                disabled={textControlsDisabled}
+                active={activeAlign === 'left'}
+                onClick={() => void onApplyTextStyle?.({ align: 'left' })}
+              />
+              <IconToggleBtn
+                icon={<AlignCenter className="w-3.5 h-3.5" />}
+                title="Align Center"
+                disabled={textControlsDisabled}
+                active={activeAlign === 'center'}
+                onClick={() => void onApplyTextStyle?.({ align: 'center' })}
+              />
+              <IconToggleBtn
+                icon={<AlignRight className="w-3.5 h-3.5" />}
+                title="Align Right"
+                disabled={textControlsDisabled}
+                active={activeAlign === 'right'}
+                onClick={() => void onApplyTextStyle?.({ align: 'right' })}
+              />
+            </div>
+
+            {isParagraphEditing && (
+              <div
+                title="Line Height (pt) — live preview for joined paragraph"
+                className="flex items-center h-[24px] rounded border border-blue-300 bg-blue-50/40 px-1 gap-1 text-slate-700"
+              >
+                <span className="text-[9.5px] font-semibold uppercase tracking-tight text-blue-700 select-none">
+                  LH
+                </span>
+                <input
+                  type="number"
+                  disabled={isBusy}
+                  step={0.5}
+                  min={6}
+                  max={200}
+                  value={lineHeightDraft}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setLineHeightDraft(nextVal);
+                    const parsed = Number.parseFloat(nextVal);
+                    if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 200) {
+                      onUpdateParagraphLineHeight?.(Math.round(parsed * 10) / 10);
+                    }
+                  }}
+                  onBlur={commitLineHeightDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitLineHeightDraft();
+                    }
+                  }}
+                  className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                />
+                <span className="text-[9.5px] text-slate-400 select-none">pt</span>
+              </div>
+            )}
           </div>
 
-          {/* Bottom Row: Join into Paragraph */}
-          <button
-            type="button"
-            disabled={isBusy || !hasMultiTextSelection}
-            onClick={() => onOpenJoinParagraph?.()}
-            title={
-              hasMultiTextSelection
-                ? `Join ${selectedTextLines.length} selected text lines into a reflowable paragraph`
-                : 'Select 2 or more flat PDF text lines on the same page to join into a paragraph'
-            }
-            className={`inline-flex items-center gap-1 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
-              isBusy || !hasMultiTextSelection
-                ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
-                : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
-            }`}
-          >
-            <Pilcrow className="w-3 h-3 shrink-0" />
-            <span>Join into Paragraph</span>
-          </button>
+          {/* Bottom Row: Join into Paragraph (or Commit Paragraph when editing inline) */}
+          {isParagraphEditing ? (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => void onCommitParagraph?.({ exitToHand: false })}
+              title="Commit joined paragraph into the flat PDF (or click outside the text box)"
+              className="inline-flex items-center justify-center gap-1 h-[24px] px-2.5 rounded border border-blue-500 bg-blue-600 text-white hover:bg-blue-700 text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              <Check className="w-3 h-3 shrink-0" />
+              <span>Commit Paragraph</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isBusy || !hasMultiTextSelection}
+              onClick={() => onOpenJoinParagraph?.()}
+              title={
+                hasMultiTextSelection
+                  ? `Join ${selectedTextLines.length} selected text lines into a reflowable paragraph`
+                  : 'Select 2 or more flat PDF text lines on the same page to join into a paragraph'
+              }
+              className={`inline-flex items-center gap-1 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                isBusy || !hasMultiTextSelection
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
+              }`}
+            >
+              <Pilcrow className="w-3 h-3 shrink-0" />
+              <span>Join into Paragraph</span>
+            </button>
+          )}
         </div>
       </RibbonGroup>
 
@@ -2196,7 +2298,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
           <div className="flex flex-col justify-center gap-1">
             <button
               type="button"
-              disabled={textControlsDisabled || selectionPageNumber === null}
+              disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
               onClick={() => {
                 if (selectionPageNumber !== null && selectedTextLines.length > 0) {
                   void onConvertLinesToAnnotation?.(
@@ -2208,7 +2310,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               }}
               title="Convert selected flat PDF text line(s) into a Typewriter annotation (1-step Ctrl+Z)"
               className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
-                textControlsDisabled || selectionPageNumber === null
+                isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
                   ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
                   : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
               }`}
@@ -2218,7 +2320,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             </button>
             <button
               type="button"
-              disabled={textControlsDisabled || selectionPageNumber === null}
+              disabled={isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null}
               onClick={() => {
                 if (selectionPageNumber !== null && selectedTextLines.length > 0) {
                   void onConvertLinesToAnnotation?.(
@@ -2230,7 +2332,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               }}
               title="Convert selected flat PDF text line(s) into a Rich Textbox annotation (1-step Ctrl+Z)"
               className={`inline-flex items-center gap-1.5 h-[24px] px-2 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
-                textControlsDisabled || selectionPageNumber === null
+                isBusy || isParagraphEditing || !hasTextSelection || selectionPageNumber === null
                   ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
                   : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 cursor-pointer'
               }`}
@@ -2243,7 +2345,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
           {/* Delete Selected Flat Objects */}
           <button
             type="button"
-            disabled={isBusy || !hasAnySelection}
+            disabled={isBusy || isParagraphEditing || !hasAnySelection}
             onClick={() => void onDeleteSelected?.()}
             title={
               hasAnySelection
@@ -2251,7 +2353,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 : 'Select a flat PDF object to delete'
             }
             className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border transition-colors shrink-0 ${
-              isBusy || !hasAnySelection
+              isBusy || isParagraphEditing || !hasAnySelection
                 ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
                 : 'bg-white border-red-200 text-red-600 hover:bg-red-50 hover:border-red-300 cursor-pointer'
             }`}
@@ -2267,7 +2369,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             type="button"
             disabled={isBusy}
             title="Finish editing flat PDF objects and return to Hand tool"
-            onClick={onDone}
+            onClick={() => {
+              if (isParagraphEditing && onCommitParagraph) {
+                void onCommitParagraph({ exitToHand: true });
+              } else {
+                onDone();
+              }
+            }}
             className="flex flex-col items-center justify-center gap-1 px-2.5 h-[52px] rounded-md border border-blue-300 bg-blue-600 text-white hover:bg-blue-700 active:bg-blue-800 shadow-xs transition-colors cursor-pointer shrink-0 disabled:opacity-50"
           >
             <Check className="w-4 h-4 shrink-0" />
@@ -2471,6 +2579,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onLoadFlatEditFontFile,
   onApplyFlatTextStyle,
   onOpenFlatJoinParagraphModal,
+  flatEditParagraphSession = null,
+  onUpdateFlatParagraphLineHeight,
+  onCommitFlatParagraph,
   onConvertFlatLinesToAnnotation,
   onDeleteSelectedFlatObjects,
 }) => {
@@ -7070,6 +7181,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             onLoadFontFile={onLoadFlatEditFontFile}
             onApplyTextStyle={onApplyFlatTextStyle}
             onOpenJoinParagraph={onOpenFlatJoinParagraphModal}
+            paragraphSession={flatEditParagraphSession}
+            onUpdateParagraphLineHeight={onUpdateFlatParagraphLineHeight}
+            onCommitParagraph={onCommitFlatParagraph}
             onConvertLinesToAnnotation={onConvertFlatLinesToAnnotation}
             onDeleteSelected={onDeleteSelectedFlatObjects}
             onDone={() => onSelectTool('hand')}
