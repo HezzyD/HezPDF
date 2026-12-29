@@ -121,6 +121,9 @@ export interface FlatInlineParagraphSession {
   isBold: boolean;
   isItalic: boolean;
   letterSpacingPt: number;
+  boldEdited?: boolean;
+  italicEdited?: boolean;
+  lineHeightEdited?: boolean;
 }
 
 type ResizeHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -366,6 +369,87 @@ function sampleCanvasBorderBackgroundColor(
 }
 
 let cachedMeasureCanvas: HTMLCanvasElement | null = null;
+
+interface CachedCssFontMetrics {
+  fontBoundingBoxAscent: number;
+  actualBoundingBoxAscent: number;
+  topLeadingPx: number;
+  leftSideBearingPx: number;
+}
+
+const MAX_FONT_METRICS_CACHE = 256;
+const cssFontMetricsCache = new Map<string, CachedCssFontMetrics>();
+
+function measureCssFontMetrics(cssFont: string, fontSizePx: number): CachedCssFontMetrics {
+  const cacheKey = `${cssFont}::${Math.round(fontSizePx * 10)}`;
+  const hit = cssFontMetricsCache.get(cacheKey);
+  if (hit) return hit;
+
+  const fallbackFontAscent = fontSizePx * 0.9;
+  const fallbackActualAscent = fontSizePx * 0.68;
+  const fallbackTopLeading = fontSizePx * 0.22;
+  const fallbackLeftBearing = Math.max(1, Math.min(2, fontSizePx * 0.08));
+
+  let result: CachedCssFontMetrics = {
+    fontBoundingBoxAscent: fallbackFontAscent,
+    actualBoundingBoxAscent: fallbackActualAscent,
+    topLeadingPx: fallbackTopLeading,
+    leftSideBearingPx: fallbackLeftBearing,
+  };
+
+  if (typeof document !== 'undefined') {
+    if (!cachedMeasureCanvas) {
+      cachedMeasureCanvas = document.createElement('canvas');
+    }
+    const ctx = cachedMeasureCanvas.getContext('2d');
+    if (ctx) {
+      ctx.font = cssFont;
+      const m = ctx.measureText('Hg');
+      const hasFontAscent =
+        typeof m.fontBoundingBoxAscent === 'number' &&
+        Number.isFinite(m.fontBoundingBoxAscent) &&
+        m.fontBoundingBoxAscent > 0;
+      const hasActualAscent =
+        typeof m.actualBoundingBoxAscent === 'number' &&
+        Number.isFinite(m.actualBoundingBoxAscent) &&
+        m.actualBoundingBoxAscent > 0;
+
+      const fontBoundingBoxAscent = hasFontAscent ? m.fontBoundingBoxAscent : fallbackFontAscent;
+      const actualBoundingBoxAscent = hasActualAscent
+        ? m.actualBoundingBoxAscent
+        : fallbackActualAscent;
+      const topLeadingPx =
+        hasFontAscent && hasActualAscent
+          ? Math.max(0, m.fontBoundingBoxAscent - m.actualBoundingBoxAscent)
+          : fallbackTopLeading;
+
+      const mLeft = ctx.measureText('H');
+      const rawLeftBearing =
+        typeof mLeft.actualBoundingBoxLeft === 'number' &&
+        Number.isFinite(mLeft.actualBoundingBoxLeft)
+          ? -mLeft.actualBoundingBoxLeft
+          : fallbackLeftBearing;
+      const leftSideBearingPx = Math.max(
+        1,
+        Math.min(2.5, rawLeftBearing > 0 ? rawLeftBearing : fallbackLeftBearing)
+      );
+
+      result = {
+        fontBoundingBoxAscent,
+        actualBoundingBoxAscent,
+        topLeadingPx,
+        leftSideBearingPx,
+      };
+    }
+  }
+
+  if (cssFontMetricsCache.size >= MAX_FONT_METRICS_CACHE) {
+    const firstKey = cssFontMetricsCache.keys().next().value;
+    if (firstKey !== undefined) cssFontMetricsCache.delete(firstKey);
+  }
+  cssFontMetricsCache.set(cacheKey, result);
+  return result;
+}
 
 function measureMaxTextLineWidthPx(
   text: string,
@@ -752,15 +836,6 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     };
   }, [isActive, docKey, docRevision, pageNumber, onInspectionLoaded]);
 
-  // Clear local transient interaction states if tool turns off
-  useEffect(() => {
-    if (!isActive) {
-      setHoveredItemId(null);
-      setPointerOp(null);
-      setInlineEdit(null);
-    }
-  }, [isActive]);
-
   // Flatten filtered editable items from inspection
   const items = useMemo<FlatEditableItem[]>(() => {
     if (!inspection) return [];
@@ -1001,6 +1076,20 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       onExitToHand,
     ]
   );
+
+  // Clear local transient interaction states if tool turns off (auto-committing dirty single-line edit)
+  useEffect(() => {
+    if (!isActive) {
+      setHoveredItemId(null);
+      setPointerOp(null);
+      const currentInline = inlineEditRef.current;
+      if (currentInline && currentInline.draftText !== currentInline.originalText) {
+        void commitInlineTextEdit({ exitToHand: false });
+      } else {
+        setInlineEdit(null);
+      }
+    }
+  }, [isActive, commitInlineTextEdit]);
 
   const resolvePageCanvas = useCallback((): HTMLCanvasElement | null => {
     if (pageCanvasRef?.current) return pageCanvasRef.current;
@@ -1943,15 +2032,26 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const fontStyle = line.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
 
-        let finalLeftPx = origLeftPx;
+        const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
+        const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
+        const finalTopPx =
+          typeof line.baselineYNorm === 'number' && Number.isFinite(line.baselineYNorm)
+            ? line.baselineYNorm * heightPx - fontMetrics.fontBoundingBoxAscent - halfLeadingPx
+            : origTopPx - fontMetrics.topLeadingPx - halfLeadingPx;
+
+        const leftCompPx = line.detectedAlign === 'left' ? fontMetrics.leftSideBearingPx : 0;
+        const baseLeftPx = Math.max(0, origLeftPx - leftCompPx);
+        const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
+
+        let finalLeftPx = baseLeftPx;
         let finalWidthPx = origWidthPx;
         if (autoGrowRight) {
+          const growBufferPx = Math.max(12, fontSizePx * 0.6);
           const measuredW =
-            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) +
-            Math.max(8, fontSizePx * 0.45);
-          const desiredW = Math.max(origWidthPx, measuredW);
+            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) + growBufferPx;
           if (line.detectedAlign === 'right') {
             const origRightPx = origLeftPx + origWidthPx;
+            const desiredW = Math.max(origWidthPx, measuredW);
             finalWidthPx = Math.min(desiredW, Math.max(origWidthPx, origRightPx));
             finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
           } else if (line.detectedAlign === 'center') {
@@ -1960,12 +2060,32 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               origWidthPx * 0.5,
               Math.min(origCenterX, widthPx - origCenterX)
             );
+            const desiredW = Math.max(origWidthPx, measuredW);
             finalWidthPx = Math.min(desiredW, maxHalf * 2);
             finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
           } else {
-            const maxAvail = Math.max(origWidthPx, widthPx - origLeftPx);
+            const maxAvail = Math.max(origWidthPx + leftCompPx, widthPx - baseLeftPx);
+            const desiredW = Math.max(origWidthPx + leftCompPx + growBufferPx, measuredW);
             finalWidthPx = Math.min(desiredW, maxAvail);
-            finalLeftPx = origLeftPx;
+            finalLeftPx = baseLeftPx;
+          }
+        } else {
+          if (line.detectedAlign === 'right') {
+            const origRightPx = origLeftPx + origWidthPx;
+            finalWidthPx = Math.min(origWidthPx + metricTolerancePx, Math.max(origWidthPx, origRightPx));
+            finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
+          } else if (line.detectedAlign === 'center') {
+            const origCenterX = origLeftPx + origWidthPx * 0.5;
+            const maxHalf = Math.max(
+              origWidthPx * 0.5,
+              Math.min(origCenterX, widthPx - origCenterX)
+            );
+            finalWidthPx = Math.min(origWidthPx + metricTolerancePx, maxHalf * 2);
+            finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
+          } else {
+            const maxAvail = Math.max(origWidthPx + leftCompPx, widthPx - baseLeftPx);
+            finalWidthPx = Math.min(origWidthPx + leftCompPx + metricTolerancePx, maxAvail);
+            finalLeftPx = baseLeftPx;
           }
         }
 
@@ -2016,7 +2136,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             className="absolute"
             style={{
               left: `${finalLeftPx}px`,
-              top: `${origTopPx}px`,
+              top: `${finalTopPx}px`,
               width: `${finalWidthPx}px`,
               minHeight: `${origHeightPx}px`,
               padding: 0,
@@ -2048,6 +2168,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       {/* WYSIWYG inline multi-line paragraph editor (Join into Paragraph) */}
       {isParagraphEditingOnPage && inlineParagraphSession && (() => {
         const s = inlineParagraphSession;
+        const primaryLine = s.lines[0];
         const origLeftPx = s.unionBoundsNorm.x * widthPx;
         const origTopPx = s.unionBoundsNorm.y * heightPx;
         const origWidthPx = Math.max(24, s.unionBoundsNorm.width * widthPx);
@@ -2057,34 +2178,70 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const cssFontFamily = buildWysiwygCssFontFamily(s.fontName, s.fontId);
         const fontWeight = s.isBold ? 700 : 400;
         const fontStyle = s.isItalic ? 'italic' : 'normal';
+        const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
         const letterSpacingPx = s.letterSpacingPt !== 0 ? s.letterSpacingPt * scale : 0;
-        const primaryRotation = s.lines[0]?.rotationDeg ?? 0;
+        const primaryRotation = primaryLine?.rotationDeg ?? 0;
         const rotationTransform =
           Math.abs(primaryRotation) > 0.5 ? `rotate(${primaryRotation}deg)` : undefined;
 
-        let finalLeftPx = origLeftPx;
+        const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
+        const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
+        const finalTopPx =
+          primaryLine &&
+          typeof primaryLine.baselineYNorm === 'number' &&
+          Number.isFinite(primaryLine.baselineYNorm)
+            ? primaryLine.baselineYNorm * heightPx - fontMetrics.fontBoundingBoxAscent - halfLeadingPx
+            : origTopPx - fontMetrics.topLeadingPx - halfLeadingPx;
+
+        const leftCompPx = s.align === 'left' ? fontMetrics.leftSideBearingPx : 0;
+        const baseLeftPx = Math.max(0, origLeftPx - leftCompPx);
+        const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
+
+        let finalLeftPx = baseLeftPx;
         let finalWidthPx = origWidthPx;
-        if (autoGrowRight && !s.draftText.includes(' ') && s.draftText.length > 0) {
-          const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
+        if (autoGrowRight) {
+          const growBufferPx = Math.max(12, fontSizePx * 0.6);
           const measuredW =
-            measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx) +
-            Math.max(8, fontSizePx * 0.45);
-          if (measuredW > origWidthPx) {
-            if (s.align === 'right') {
-              const origRightPx = origLeftPx + origWidthPx;
-              finalWidthPx = Math.min(measuredW, Math.max(origWidthPx, origRightPx));
-              finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
-            } else if (s.align === 'center') {
-              const origCenterX = origLeftPx + origWidthPx * 0.5;
-              const maxHalf = Math.max(
-                origWidthPx * 0.5,
-                Math.min(origCenterX, widthPx - origCenterX)
-              );
-              finalWidthPx = Math.min(measuredW, maxHalf * 2);
-              finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
-            } else {
-              finalWidthPx = Math.min(measuredW, Math.max(origWidthPx, widthPx - origLeftPx));
-            }
+            s.draftText.length > 0
+              ? measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx) + growBufferPx
+              : origWidthPx;
+          if (s.align === 'right') {
+            const origRightPx = origLeftPx + origWidthPx;
+            const desiredW = Math.max(origWidthPx + metricTolerancePx, measuredW);
+            finalWidthPx = Math.min(desiredW, Math.max(origWidthPx, origRightPx));
+            finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
+          } else if (s.align === 'center') {
+            const origCenterX = origLeftPx + origWidthPx * 0.5;
+            const maxHalf = Math.max(
+              origWidthPx * 0.5,
+              Math.min(origCenterX, widthPx - origCenterX)
+            );
+            const desiredW = Math.max(origWidthPx + metricTolerancePx, measuredW);
+            finalWidthPx = Math.min(desiredW, maxHalf * 2);
+            finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
+          } else {
+            const maxAvail = Math.max(origWidthPx + leftCompPx, widthPx - baseLeftPx);
+            const desiredW = Math.max(origWidthPx + leftCompPx + metricTolerancePx, measuredW);
+            finalWidthPx = Math.min(desiredW, maxAvail);
+            finalLeftPx = baseLeftPx;
+          }
+        } else {
+          if (s.align === 'right') {
+            const origRightPx = origLeftPx + origWidthPx;
+            finalWidthPx = Math.min(origWidthPx + metricTolerancePx, Math.max(origWidthPx, origRightPx));
+            finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
+          } else if (s.align === 'center') {
+            const origCenterX = origLeftPx + origWidthPx * 0.5;
+            const maxHalf = Math.max(
+              origWidthPx * 0.5,
+              Math.min(origCenterX, widthPx - origCenterX)
+            );
+            finalWidthPx = Math.min(origWidthPx + metricTolerancePx, maxHalf * 2);
+            finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
+          } else {
+            const maxAvail = Math.max(origWidthPx + leftCompPx, widthPx - baseLeftPx);
+            finalWidthPx = Math.min(origWidthPx + leftCompPx + metricTolerancePx, maxAvail);
+            finalLeftPx = baseLeftPx;
           }
         }
 
@@ -2112,7 +2269,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             className="absolute"
             style={{
               left: `${finalLeftPx}px`,
-              top: `${origTopPx}px`,
+              top: `${finalTopPx}px`,
               width: `${finalWidthPx}px`,
               minHeight: `${origHeightPx}px`,
               padding: 0,

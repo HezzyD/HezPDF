@@ -1843,20 +1843,31 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
 
   const filteredFonts = useMemo(() => {
     const q = fontSearch.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, '');
     const sorted = [...systemFonts].sort((a, b) => {
       if (a.source !== b.source) return a.source === 'custom' ? -1 : 1;
-      const fam = a.family.localeCompare(b.family);
+      const aLabel = a.displayName || a.family;
+      const bLabel = b.displayName || b.family;
+      const fam = aLabel.localeCompare(bLabel);
       if (fam !== 0) return fam;
       if (a.weight !== b.weight) return a.weight - b.weight;
       return Number(a.italic) - Number(b.italic);
     });
     if (!q) return sorted;
-    return sorted.filter(
-      (f) =>
-        f.family.toLowerCase().includes(q) ||
-        f.postScriptName.toLowerCase().includes(q) ||
-        formatFlatFontWeightLabel(f).toLowerCase().includes(q)
-    );
+    return sorted.filter((f) => {
+      const candidates = [
+        f.displayName || '',
+        f.family,
+        f.stretch || '',
+        f.postScriptName,
+        formatFlatFontWeightLabel(f),
+      ];
+      return candidates.some((val) => {
+        if (!val) return false;
+        const lower = val.toLowerCase();
+        return lower.includes(q) || lower.replace(/\s+/g, '').includes(qCompact);
+      });
+    });
   }, [systemFonts, fontSearch]);
 
   const textControlsDisabled = isBusy || !hasActiveTextTarget;
@@ -2161,29 +2172,43 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           No matching fonts
                         </div>
                       ) : (
-                        filteredFonts.map((font) => (
-                          <button
-                            key={font.id}
-                            type="button"
-                            onClick={() => {
-                              setFontOpen(false);
-                              void onApplyTextStyle?.({ fontId: font.id });
-                            }}
-                            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
-                          >
-                            <span className="truncate font-medium">{font.family}</span>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <span className="text-[10px] text-slate-400">
-                                {formatFlatFontWeightLabel(font)}
-                              </span>
-                              {font.source === 'custom' && (
-                                <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
-                                  Custom
+                        filteredFonts.map((font) => {
+                          const primaryLabel = font.displayName || font.family;
+                          const stretchBadge =
+                            font.stretch &&
+                            font.stretch.toLowerCase() !== 'normal' &&
+                            !primaryLabel.toLowerCase().includes(font.stretch.toLowerCase())
+                              ? font.stretch
+                              : null;
+                          return (
+                            <button
+                              key={font.id}
+                              type="button"
+                              onClick={() => {
+                                setFontOpen(false);
+                                void onApplyTextStyle?.({ fontId: font.id });
+                              }}
+                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                            >
+                              <span className="truncate font-medium">{primaryLabel}</span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {stretchBadge && (
+                                  <span className="text-[9.5px] px-1 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                                    {stretchBadge}
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-slate-400">
+                                  {formatFlatFontWeightLabel(font)}
                                 </span>
-                              )}
-                            </div>
-                          </button>
-                        ))
+                                {font.source === 'custom' && (
+                                  <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                    Custom
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })
                       )}
                     </div>
 

@@ -1,4 +1,4 @@
-import { PdfAnnotation } from '../types/pdf';
+import { PdfAnnotation, UndoHistoryEntry, isStructuralUndoPayload } from '../types/pdf';
 import { formatToolOrTypeLabel } from './styleCapabilities';
 
 export interface HistoryActionItem {
@@ -149,14 +149,29 @@ export function describeAnnotationTransition(
   return 'Edit annotations';
 }
 
+function extractEntryAnnotations(entry: UndoHistoryEntry): PdfAnnotation[] {
+  return isStructuralUndoPayload(entry) ? entry.annotations : entry;
+}
+
 export function buildUndoHistoryItems(
-  undoStack: PdfAnnotation[][],
+  undoStack: UndoHistoryEntry[],
   currentAnnotations: PdfAnnotation[]
 ): HistoryActionItem[] {
   const items: HistoryActionItem[] = [];
   for (let i = 0; i < undoStack.length; i += 1) {
-    const before = undoStack[undoStack.length - 1 - i];
-    const after = i === 0 ? currentAnnotations : undoStack[undoStack.length - i];
+    const entry = undoStack[undoStack.length - 1 - i];
+    if (isStructuralUndoPayload(entry) && entry.label?.trim()) {
+      items.push({
+        steps: i + 1,
+        label: entry.label,
+      });
+      continue;
+    }
+    const before = extractEntryAnnotations(entry);
+    const after =
+      i === 0
+        ? currentAnnotations
+        : extractEntryAnnotations(undoStack[undoStack.length - i]);
     items.push({
       steps: i + 1,
       label: describeAnnotationTransition(before, after),
@@ -166,13 +181,22 @@ export function buildUndoHistoryItems(
 }
 
 export function buildRedoHistoryItems(
-  redoStack: PdfAnnotation[][],
+  redoStack: UndoHistoryEntry[],
   currentAnnotations: PdfAnnotation[]
 ): HistoryActionItem[] {
   const items: HistoryActionItem[] = [];
   for (let i = 0; i < redoStack.length; i += 1) {
-    const before = i === 0 ? currentAnnotations : redoStack[i - 1];
-    const after = redoStack[i];
+    const entry = redoStack[i];
+    if (isStructuralUndoPayload(entry) && entry.label?.trim()) {
+      items.push({
+        steps: i + 1,
+        label: entry.label,
+      });
+      continue;
+    }
+    const before =
+      i === 0 ? currentAnnotations : extractEntryAnnotations(redoStack[i - 1]);
+    const after = extractEntryAnnotations(entry);
     items.push({
       steps: i + 1,
       label: describeAnnotationTransition(before, after),

@@ -136,12 +136,18 @@ export function computeMedianFlatLineStepPt(
   const steps: number[] = [];
 
   for (let i = 0; i < sortedLines.length - 1; i += 1) {
-    const a = sortedLines[i].boundsNorm;
-    const b = sortedLines[i + 1].boundsNorm;
-    // Approximate baseline near bottom of line bounding box (~82% down)
-    const aBaseline = a.y + a.height * 0.82;
-    const bBaseline = b.y + b.height * 0.82;
-    const stepPt = (bBaseline - aBaseline) * safePageH;
+    const lineA = sortedLines[i];
+    const lineB = sortedLines[i + 1];
+    const a = lineA.boundsNorm;
+    const b = lineB.boundsNorm;
+    const hasExactBaselines =
+      typeof lineA.baselineYNorm === 'number' &&
+      Number.isFinite(lineA.baselineYNorm) &&
+      typeof lineB.baselineYNorm === 'number' &&
+      Number.isFinite(lineB.baselineYNorm);
+    const stepPt = hasExactBaselines
+      ? (lineB.baselineYNorm! - lineA.baselineYNorm!) * safePageH
+      : (b.y + b.height * 0.82 - (a.y + a.height * 0.82)) * safePageH;
     if (Number.isFinite(stepPt) && stepPt > 1) {
       steps.push(stepPt);
     } else {

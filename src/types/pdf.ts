@@ -1064,6 +1064,7 @@ export interface StructuralUndoPayload {
   ocrPageMeta?: Record<number, OcrPageState>;
   detectedLinesByPage?: Record<number, VectorLineSnapTarget[]>;
   detachedSourceRestore?: DetachedSourceRestoreInfo | null;
+  flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
 }
 
 export type UndoHistoryEntry = PdfAnnotation[] | StructuralUndoPayload;

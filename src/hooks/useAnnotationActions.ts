@@ -17,6 +17,7 @@ import {
   PdfAnnotation,
   PdfDocumentTab,
   PendingCursorPaste,
+  PersistedFlatJoinedParagraph,
   RibbonTab,
   RichTextRun,
   RichTextSelectionRange,
@@ -171,6 +172,7 @@ export interface AnnotationActionsDelegates {
 export interface UseAnnotationActionsParams {
   activeDocTabId: string | null;
   activeDocTabIdRef: React.MutableRefObject<string | null>;
+  docTabsRef: React.MutableRefObject<PdfDocumentTab[]>;
   setDocTabs: React.Dispatch<React.SetStateAction<PdfDocumentTab[]>>;
   pdfDocRevision: number;
   pdfBytesRef: React.MutableRefObject<Uint8Array | null>;
@@ -243,6 +245,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   const {
     activeDocTabId,
     activeDocTabIdRef,
+    docTabsRef,
     setDocTabs,
     pdfDocRevision,
     pdfBytesRef,
@@ -669,6 +672,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         }
       }
 
+      const cloneFlatJoinedParagraphs = (
+        list?: PersistedFlatJoinedParagraph[]
+      ): PersistedFlatJoinedParagraph[] =>
+        Array.isArray(list)
+          ? list.map((p) => ({
+              ...p,
+              unionBoundsNorm: { ...p.unionBoundsNorm },
+            }))
+          : [];
+      const currentTabFlatJoinedParagraphs = cloneFlatJoinedParagraphs(
+        docTabsRef.current.find((t) => t.id === tabId)?.flatJoinedParagraphs
+      );
+
       const payload: StructuralUndoPayload = {
         kind: 'structural',
         label,
@@ -686,6 +702,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ocrPageMeta: preOcrPageMeta ? { ...preOcrPageMeta } : undefined,
         detectedLinesByPage: preDetectedLinesByPage ? { ...preDetectedLinesByPage } : undefined,
         detachedSourceRestore: detachedSourceRestore ?? null,
+        flatJoinedParagraphs: currentTabFlatJoinedParagraphs,
       };
 
       const cleanupTransferPaths = (paths: string[]) => {
@@ -902,6 +919,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         }
         getOcrGeometryEngine().clearDocCache(tabId);
 
+        const cloneFlatJoinedParagraphs = (
+          list?: PersistedFlatJoinedParagraph[]
+        ): PersistedFlatJoinedParagraph[] =>
+          Array.isArray(list)
+            ? list.map((p) => ({
+                ...p,
+                unionBoundsNorm: { ...p.unionBoundsNorm },
+              }))
+            : [];
+        const currentFlatJoinedParagraphs = cloneFlatJoinedParagraphs(
+          docTabsRef.current.find((t) => t.id === tabId)?.flatJoinedParagraphs
+        );
+
         const oppositePayload: StructuralUndoPayload = {
           kind: 'structural',
           label: entry.label,
@@ -917,6 +947,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           ocrPageMeta: { ...delegates.ocrPageMetaRef.current },
           detectedLinesByPage: { ...delegates.detectedLinesByPageRef.current },
           detachedSourceRestore: null,
+          flatJoinedParagraphs: currentFlatJoinedParagraphs,
         };
 
         if (isUndo) {
@@ -1017,6 +1048,10 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         }
         delegates.setSearchMatches([]);
 
+        const restoredFlatJoinedParagraphs =
+          entry.flatJoinedParagraphs !== undefined
+            ? cloneFlatJoinedParagraphs(entry.flatJoinedParagraphs)
+            : undefined;
         setDocTabs((prevTabs) =>
           prevTabs.map((t) =>
             t.id === tabId
@@ -1034,6 +1069,14 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                   ...(entry.ocrPageMeta ? { ocrPageMeta: { ...entry.ocrPageMeta } } : {}),
                   ...(entry.detectedLinesByPage
                     ? { detectedLinesByPage: { ...entry.detectedLinesByPage } }
+                    : {}),
+                  ...(restoredFlatJoinedParagraphs !== undefined
+                    ? {
+                        flatJoinedParagraphs:
+                          restoredFlatJoinedParagraphs.length > 0
+                            ? restoredFlatJoinedParagraphs
+                            : undefined,
+                      }
                     : {}),
                   searchMatches: [],
                 }
@@ -1151,6 +1194,19 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         entry.detachedSourceRestore = null;
       }
 
+      const cloneFlatJoinedParagraphsFallback = (
+        list?: PersistedFlatJoinedParagraph[]
+      ): PersistedFlatJoinedParagraph[] =>
+        Array.isArray(list)
+          ? list.map((p) => ({
+              ...p,
+              unionBoundsNorm: { ...p.unionBoundsNorm },
+            }))
+          : [];
+      const currentFlatJoinedParagraphsFallback = cloneFlatJoinedParagraphsFallback(
+        docTabsRef.current.find((t) => t.id === tabId)?.flatJoinedParagraphs
+      );
+
       const oppositePayload: StructuralUndoPayload = {
         kind: 'structural',
         label: entry.label,
@@ -1166,6 +1222,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         ocrPageMeta: { ...delegates.ocrPageMetaRef.current },
         detectedLinesByPage: { ...delegates.detectedLinesByPageRef.current },
         detachedSourceRestore: null,
+        flatJoinedParagraphs: currentFlatJoinedParagraphsFallback,
       };
 
       if (isUndo) {
@@ -1284,6 +1341,20 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       if (entry.detectedLinesByPage) {
         delegates.setDetectedLinesByPage({ ...entry.detectedLinesByPage });
       }
+      if (entry.flatJoinedParagraphs !== undefined) {
+        const restoredFallbackParas = cloneFlatJoinedParagraphsFallback(entry.flatJoinedParagraphs);
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  flatJoinedParagraphs:
+                    restoredFallbackParas.length > 0 ? restoredFallbackParas : undefined,
+                }
+              : t
+          )
+        );
+      }
       delegates.setSearchMatches([]);
 
       if (needsJump) {
@@ -1344,6 +1415,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       applyRestoredAnnotationsState,
       currentPageRef,
       delegatesRef,
+      docTabsRef,
       fileNameRef,
       importedPageGroupsRef,
       isPageVisibleInViewport,
@@ -1454,14 +1526,8 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   handleUndoRef.current = handleUndo;
   const handleRedo = useCallback(() => handleRedoSteps(1), [handleRedoSteps]);
 
-  const undoStackForControls = useMemo<PdfAnnotation[][]>(
-    () => undoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
-    [undoStack]
-  );
-  const redoStackForControls = useMemo<PdfAnnotation[][]>(
-    () => redoStack.map((entry) => (isStructuralUndoPayload(entry) ? entry.annotations : entry)),
-    [redoStack]
-  );
+  const undoStackForControls = useMemo<UndoHistoryEntry[]>(() => undoStack, [undoStack]);
+  const redoStackForControls = useMemo<UndoHistoryEntry[]>(() => redoStack, [redoStack]);
 
   const selectedAnnotations = useMemo(
     () => annotations.filter((a) => selectedAnnotationIds.includes(a.id)),
