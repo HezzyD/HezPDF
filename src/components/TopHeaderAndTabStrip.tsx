@@ -23,6 +23,7 @@ import {
   GeneralAppSettings,
   PdfAnnotation,
   PdfDocumentTab,
+  UndoHistoryEntry,
 } from '../types/pdf';
 import { getDesktopBridge } from '../utils/desktopBridge';
 import { isDesktopPdfiumActiveForDoc } from '../utils/pdfJsLazyLoader';
@@ -110,8 +111,8 @@ export interface TopHeaderAndTabStripProps {
   pdfBytes: Uint8Array | null;
   hasActiveDoc?: boolean;
   annotations: PdfAnnotation[];
-  undoStackForControls: PdfAnnotation[][];
-  redoStackForControls: PdfAnnotation[][];
+  undoStackForControls: UndoHistoryEntry[];
+  redoStackForControls: UndoHistoryEntry[];
   handleUndoSteps: (steps: number) => void;
   handleRedoSteps: (steps: number) => void;
   handleSavePdf: () => void | Promise<unknown>;

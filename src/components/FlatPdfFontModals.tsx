@@ -69,6 +69,17 @@ function formatWeightBadge(font: SystemFontEntry): string {
   return parts.join(' ');
 }
 
+function getFontDisplayName(font: SystemFontEntry): string {
+  return font.displayName || font.family;
+}
+
+function getCompactStretchBadge(font: SystemFontEntry): string | null {
+  if (!font.stretch || font.stretch.toLowerCase() === 'normal') return null;
+  const label = getFontDisplayName(font).toLowerCase();
+  if (label.includes(font.stretch.toLowerCase())) return null;
+  return font.stretch;
+}
+
 function formatMissingCharLabel(ch: string): string {
   if (ch === ' ') return 'Space';
   if (ch === '\t') return 'Tab';
@@ -195,20 +206,29 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
 
   const filteredFonts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, '');
     const sorted = [...systemFonts].sort((a, b) => {
       if (a.source !== b.source) return a.source === 'custom' ? -1 : 1;
-      const fam = a.family.localeCompare(b.family);
+      const fam = getFontDisplayName(a).localeCompare(getFontDisplayName(b));
       if (fam !== 0) return fam;
       if (a.weight !== b.weight) return a.weight - b.weight;
       return Number(a.italic) - Number(b.italic);
     });
     if (!q) return sorted;
-    return sorted.filter(
-      (f) =>
-        f.family.toLowerCase().includes(q) ||
-        f.postScriptName.toLowerCase().includes(q) ||
-        formatWeightBadge(f).toLowerCase().includes(q)
-    );
+    return sorted.filter((f) => {
+      const candidates = [
+        f.displayName || '',
+        f.family,
+        f.stretch || '',
+        f.postScriptName,
+        formatWeightBadge(f),
+      ];
+      return candidates.some((val) => {
+        if (!val) return false;
+        const lower = val.toLowerCase();
+        return lower.includes(q) || lower.replace(/\s+/g, '').includes(qCompact);
+      });
+    });
   }, [systemFonts, searchQuery]);
 
   const selectedFont = useMemo(() => {
@@ -287,12 +307,16 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
         };
         result = await desktop.flatEditUpdateTextLine(docKey, request.pageNumber - 1, updateReq);
       }
-      request.onCommittedSuccess?.();
       await onCommitMutation(
         request.pageNumber,
         result,
-        isVariantMode ? 'Apply replacement font style' : 'Replace flat PDF font'
+        request.isParagraph
+          ? 'Join flat PDF lines into paragraph'
+          : isVariantMode
+          ? 'Apply replacement font style'
+          : 'Replace flat PDF font'
       );
+      request.onCommittedSuccess?.();
       onClose();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -484,6 +508,7 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
                   <div className="grid grid-cols-1 gap-1">
                     {closestMatches.slice(0, 5).map((font) => {
                       const active = selectedFontId === font.id;
+                      const stretchBadge = getCompactStretchBadge(font);
                       return (
                         <button
                           key={font.id}
@@ -496,7 +521,14 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
                           }`}
                         >
                           <div className="min-w-0 flex items-center gap-2">
-                            <span className="text-xs font-semibold truncate">{font.family}</span>
+                            <span className="text-xs font-semibold truncate">
+                              {getFontDisplayName(font)}
+                            </span>
+                            {stretchBadge && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
+                                {stretchBadge}
+                              </span>
+                            )}
                             <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
                               {formatWeightBadge(font)}
                             </span>
@@ -554,6 +586,7 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
                   ) : (
                     filteredFonts.map((font) => {
                       const active = selectedFontId === font.id;
+                      const stretchBadge = getCompactStretchBadge(font);
                       return (
                         <button
                           key={font.id}
@@ -566,7 +599,12 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
                           }`}
                         >
                           <div className="min-w-0 flex items-center gap-1.5">
-                            <span className="truncate">{font.family}</span>
+                            <span className="truncate">{getFontDisplayName(font)}</span>
+                            {stretchBadge && (
+                              <span className="text-[9.5px] px-1 py-0.5 rounded bg-slate-100 text-slate-600 font-medium shrink-0">
+                                {stretchBadge}
+                              </span>
+                            )}
                             <span className="text-[10.5px] text-slate-500 shrink-0">
                               ({formatWeightBadge(font)})
                             </span>
@@ -603,7 +641,10 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
           <div className="text-[11px] text-slate-500 truncate min-w-0">
             {selectedFont ? (
               <>
-                Selected: <span className="font-semibold text-slate-700">{selectedFont.family}</span>{' '}
+                Selected:{' '}
+                <span className="font-semibold text-slate-700">
+                  {getFontDisplayName(selectedFont)}
+                </span>{' '}
                 <span>({formatWeightBadge(selectedFont)})</span>
               </>
             ) : (

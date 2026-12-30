@@ -670,6 +670,7 @@ export interface FlatTextLineObject {
   isBold: boolean;
   isItalic: boolean;
   detectedAlign: 'left' | 'center' | 'right';
+  baselineYNorm?: number;
 }
 
 export interface FlatImageObject {
@@ -742,6 +743,8 @@ export interface SystemFontEntry {
   isSerif: boolean;
   source: 'system' | 'custom';
   faceIndex: number;
+  stretch?: string;
+  displayName?: string;
 }
 
 export interface FlatFontMetrics {

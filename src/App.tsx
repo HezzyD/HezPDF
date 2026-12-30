@@ -1181,6 +1181,9 @@ export default function App() {
   flatEditParagraphSessionRef.current = flatEditParagraphSession;
   const flatEditActivePersistedParagraphIdRef = useRef<string | null>(null);
   const committingFlatParagraphRef = useRef<boolean>(false);
+  const handleCommitFlatEditParagraphRef = useRef<
+    ((options?: { exitToHand?: boolean }) => Promise<void>) | null
+  >(null);
   const activeTabFlatJoinedParagraphs = useMemo<PersistedFlatJoinedParagraph[]>(() => {
     if (!activeDocTabId) return [];
     const tab = docTabs.find((t) => t.id === activeDocTabId);
@@ -3818,6 +3821,7 @@ export default function App() {
   } = useAnnotationActions({
     activeDocTabId,
     activeDocTabIdRef,
+    docTabsRef,
     setDocTabs,
     pdfDocRevision,
     pdfBytesRef,
@@ -14374,6 +14378,27 @@ export default function App() {
         setActiveTool('hand');
         return;
       }
+      if (activeToolRef.current === 'flat-edit' && tool !== 'flat-edit') {
+        const activePara = flatEditParagraphSessionRef.current;
+        if (activePara && !committingFlatParagraphRef.current) {
+          const primaryLine = activePara.lines[0];
+          const isDirty =
+            activePara.draftText !== activePara.originalText ||
+            activePara.fontId !== null ||
+            Boolean(activePara.boldEdited) ||
+            Boolean(activePara.italicEdited) ||
+            Boolean(activePara.lineHeightEdited) ||
+            activePara.letterSpacingPt !== 0 ||
+            (primaryLine !== undefined &&
+              (activePara.align !== primaryLine.detectedAlign ||
+                Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
+                activePara.fillColorHex.toUpperCase() !==
+                  (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
+          if (isDirty) {
+            void handleCommitFlatEditParagraphRef.current?.({ exitToHand: false });
+          }
+        }
+      }
       if (tool !== 'typewriter') {
         resetTypewriterToLockedPreset();
       } else if (activeTool !== 'typewriter') {
@@ -14608,13 +14633,36 @@ export default function App() {
     }
   }, [activeIsReadOnly, viewMode, activeTool, getNonContextualFallbackTab, setActiveTab, setActiveTool]);
 
-  // Clear flat-edit selection whenever leaving flat-edit tool
+  // Clear flat-edit selection whenever leaving flat-edit tool (committing dirty inline paragraph edits)
   useEffect(() => {
     if (activeTool !== 'flat-edit') {
       setFlatEditSelection(null);
-      setFlatEditInlineEditing(false);
       setFlatEditMixedStyleConfirmOpen(false);
-      setFlatEditParagraphSession(null);
+      const activePara = flatEditParagraphSessionRef.current;
+      if (activePara && !committingFlatParagraphRef.current) {
+        const primaryLine = activePara.lines[0];
+        const isDirty =
+          activePara.draftText !== activePara.originalText ||
+          activePara.fontId !== null ||
+          Boolean(activePara.boldEdited) ||
+          Boolean(activePara.italicEdited) ||
+          Boolean(activePara.lineHeightEdited) ||
+          activePara.letterSpacingPt !== 0 ||
+          (primaryLine !== undefined &&
+            (activePara.align !== primaryLine.detectedAlign ||
+              Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
+              activePara.fillColorHex.toUpperCase() !==
+                (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
+        if (isDirty) {
+          void handleCommitFlatEditParagraphRef.current?.({ exitToHand: false });
+          return;
+        }
+      }
+      if (!committingFlatParagraphRef.current) {
+        setFlatEditInlineEditing(false);
+        setFlatEditParagraphSession(null);
+        flatEditActivePersistedParagraphIdRef.current = null;
+      }
     }
   }, [activeTool]);
 
@@ -15013,10 +15061,12 @@ export default function App() {
             if (patch.fontId) {
               const foundFont = flatEditSystemFontsRef.current.find((f) => f.id === patch.fontId);
               if (foundFont) {
-                nextFontName = foundFont.family;
+                nextFontName = foundFont.displayName || foundFont.family;
               }
             }
           }
+          const hasBoldPatch = patch.bold !== undefined && patch.bold !== null;
+          const hasItalicPatch = patch.italic !== undefined && patch.italic !== null;
           return {
             ...prev,
             fontId: nextFontId,
@@ -15029,9 +15079,10 @@ export default function App() {
               patch.fillColorHex !== undefined && patch.fillColorHex !== null
                 ? patch.fillColorHex
                 : prev.fillColorHex,
-            isBold: patch.bold !== undefined && patch.bold !== null ? patch.bold : prev.isBold,
-            isItalic:
-              patch.italic !== undefined && patch.italic !== null ? patch.italic : prev.isItalic,
+            isBold: hasBoldPatch ? patch.bold! : prev.isBold,
+            isItalic: hasItalicPatch ? patch.italic! : prev.isItalic,
+            boldEdited: Boolean(prev.boldEdited) || hasBoldPatch,
+            italicEdited: Boolean(prev.italicEdited) || hasItalicPatch,
             letterSpacingPt:
               patch.letterSpacingPt !== undefined && patch.letterSpacingPt !== null
                 ? patch.letterSpacingPt
@@ -15293,6 +15344,9 @@ export default function App() {
         isBold: Boolean(primary.isBold),
         isItalic: Boolean(primary.isItalic),
         letterSpacingPt: 0,
+        boldEdited: false,
+        italicEdited: false,
+        lineHeightEdited: false,
       });
     },
     [activeDocTabIdRef, flatEditPageMetaByKey, pageDimensionsRef]
@@ -15330,7 +15384,9 @@ export default function App() {
 
   const handleUpdateFlatParagraphLineHeight = useCallback((lineHeightPt: number) => {
     const clamped = Math.max(6, Math.min(200, Math.round(lineHeightPt * 10) / 10));
-    setFlatEditParagraphSession((prev) => (prev ? { ...prev, lineHeightPt: clamped } : null));
+    setFlatEditParagraphSession((prev) =>
+      prev ? { ...prev, lineHeightPt: clamped, lineHeightEdited: true } : null
+    );
   }, []);
 
   const handleDeleteSelectedFlatObjects = useCallback(async (): Promise<void> => {
@@ -15565,13 +15621,13 @@ export default function App() {
         lineObjectPaths: session.lines.map((l) => l.objectPaths),
         newText: session.draftText,
         maxWidthPt: session.maxWidthPt,
-        lineHeightPt: session.lineHeightPt,
+        lineHeightPt: session.lineHeightEdited ? session.lineHeightPt : null,
         align: session.align,
         fontId: session.fontId,
         fontSizePt: session.fontSizePt,
         fillColorHex: session.fillColorHex,
-        bold: session.isBold,
-        italic: session.isItalic,
+        bold: session.boldEdited ? session.isBold : null,
+        italic: session.italicEdited ? session.isItalic : null,
         letterSpacingPt: session.letterSpacingPt !== 0 ? session.letterSpacingPt : null,
         noWrap: false,
       };
@@ -15621,16 +15677,17 @@ export default function App() {
       try {
         const result = await desktop.flatEditJoinParagraph(docKey, session.pageNumber - 1, req);
         const persistedEntry = buildPersistedParagraphEntry();
-        upsertTabFlatJoinedParagraph(docKey, persistedEntry);
-        setFlatEditParagraphSession(null);
-        flatEditActivePersistedParagraphIdRef.current = null;
-        setFlatEditInlineEditing(false);
-        setFlatEditSelection(null);
+        // Push structural undo point BEFORE updating flatJoinedParagraphs so Undo restores pre-join state
         await commitFlatEditMutation(
           session.pageNumber,
           result,
           'Join flat PDF lines into paragraph'
         );
+        upsertTabFlatJoinedParagraph(docKey, persistedEntry);
+        setFlatEditParagraphSession(null);
+        flatEditActivePersistedParagraphIdRef.current = null;
+        setFlatEditInlineEditing(false);
+        setFlatEditSelection(null);
         if (exitToHand) {
           handleExitFlatEditToHand();
         }
@@ -15699,6 +15756,7 @@ export default function App() {
       upsertTabFlatJoinedParagraph,
     ]
   );
+  handleCommitFlatEditParagraphRef.current = handleCommitFlatEditParagraph;
 
   const handleApplyFlatPathStyle = useCallback(
     async (patch: {

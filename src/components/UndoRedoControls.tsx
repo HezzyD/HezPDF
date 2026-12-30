@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Redo2, Undo2 } from 'lucide-react';
-import { PdfAnnotation } from '../types/pdf';
+import { PdfAnnotation, UndoHistoryEntry } from '../types/pdf';
 import { OverlayPortal } from '../utils/uiStacking';
 import { buildRedoHistoryItems, buildUndoHistoryItems } from '../utils/undoHistory';
 
 interface UndoRedoControlsProps {
-  undoStack: PdfAnnotation[][];
-  redoStack: PdfAnnotation[][];
+  undoStack: UndoHistoryEntry[];
+  redoStack: UndoHistoryEntry[];
   currentAnnotations: PdfAnnotation[];
   disabled?: boolean;
   onUndoSteps: (steps: number) => void;
