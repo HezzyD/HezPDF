@@ -6539,6 +6539,44 @@ fn measure_objects_interval_along_axis(
     }
 }
 
+fn normalize_roundtrip_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\u{00A0}' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn flat_edit_roundtrip_text_matches(readback: &str, expected: &str) -> bool {
+    normalize_roundtrip_whitespace(readback) == normalize_roundtrip_whitespace(expected)
+}
+
+fn median_f64_step(diffs: &mut [f64]) -> Option<f32> {
+    if diffs.is_empty() {
+        return None;
+    }
+    diffs.sort_by(|a, b| a.total_cmp(b));
+    let mid = diffs.len() / 2;
+    let val = if diffs.len() % 2 == 1 {
+        diffs[mid]
+    } else {
+        (diffs[mid - 1] + diffs[mid]) * 0.5
+    };
+    Some(val as f32)
+}
+
 fn measure_objects_span_along_axis(
     bindings: &dyn PdfiumLibraryBindings,
     page_handle: FPDF_PAGE,
@@ -6878,7 +6916,7 @@ fn flat_edit_update_text_line_internal<'a>(
                     String::new()
                 };
 
-                if readback == new_text {
+                if flat_edit_roundtrip_text_matches(&readback, new_text) {
                     if let Some([r, g, b, a]) = fill_color_rgba {
                         let _ = bindings.FPDFPageObj_SetFillColor(
                             primary_obj,
@@ -7181,12 +7219,7 @@ fn flat_edit_join_paragraph_internal<'a>(
                 .map(|w| w[1] - w[0])
                 .filter(|&d| d > style.eff_font_size_pt as f64 * 0.5 && d < style.eff_font_size_pt as f64 * 4.0)
                 .collect();
-            if diffs.is_empty() {
-                style.eff_font_size_pt * 1.25
-            } else {
-                diffs.sort_by(|a, b| a.total_cmp(b));
-                diffs[diffs.len() / 2] as f32
-            }
+            median_f64_step(&mut diffs).unwrap_or(style.eff_font_size_pt * 1.25)
         });
 
     let build_paragraph_objects = |font_handle: FPDF_FONT| -> Result<Vec<(FPDF_PAGEOBJECT, String)>, String> {
@@ -7305,7 +7338,12 @@ fn flat_edit_join_paragraph_internal<'a>(
                 };
                 candidates
                     .iter()
-                    .all(|(obj, expected)| read_text_obj_string(bindings, *obj, verify_tp) == *expected)
+                    .all(|(obj, expected)| {
+                        flat_edit_roundtrip_text_matches(
+                            &read_text_obj_string(bindings, *obj, verify_tp),
+                            expected,
+                        )
+                    })
             }
         };
         for (obj, _) in candidates.iter().take(inserted_count) {
@@ -10104,5 +10142,22 @@ mod tests {
         assert_eq!(compute_reordered_indices(5, &[3, 4], "forward"), vec![0, 1, 2, 3, 4]);
         assert_eq!(compute_reordered_indices(5, &[1, 3], "backward"), vec![1, 0, 3, 2, 4]);
         assert_eq!(compute_reordered_indices(5, &[0, 1], "backward"), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn flat_edit_roundtrip_whitespace_matching_and_even_median() {
+        assert!(flat_edit_roundtrip_text_matches("Hello World", "Hello  World   "));
+        assert!(flat_edit_roundtrip_text_matches("Hello  World", "Hello\u{00A0}World"));
+        assert!(flat_edit_roundtrip_text_matches("Morgan’s  file", "Morgan’s file "));
+        assert!(!flat_edit_roundtrip_text_matches("Morgan?s", "Morgan’s"));
+        assert!(!flat_edit_roundtrip_text_matches("Morgans", "Morgan’s"));
+        assert!(!flat_edit_roundtrip_text_matches("Hello\u{FFFD}World", "Hello World"));
+
+        let mut odd = [12.0, 9.0, 10.0];
+        assert_eq!(median_f64_step(&mut odd), Some(10.0));
+        let mut even = [12.0, 9.0, 10.0, 11.0];
+        assert_eq!(median_f64_step(&mut even), Some(10.5));
+        let mut empty: [f64; 0] = [];
+        assert_eq!(median_f64_step(&mut empty), None);
     }
 }

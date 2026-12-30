@@ -1233,40 +1233,45 @@ fn find_exact_and_closest_matches(
 // WinAnsi & lopdf /ToUnicode CMap Inspection
 // =========================================================================
 
-fn is_winansi_char(ch: char) -> bool {
+fn winansi_byte_for_char(ch: char) -> Option<u8> {
     let cp = ch as u32;
     if (0x20..=0x7E).contains(&cp) || (0xA0..=0xFF).contains(&cp) {
-        return true;
+        return Some(cp as u8);
     }
-    matches!(
-        ch,
-        '€' | '‚'
-            | 'ƒ'
-            | '„'
-            | '…'
-            | '†'
-            | '‡'
-            | 'ˆ'
-            | '‰'
-            | 'Š'
-            | '‹'
-            | 'Œ'
-            | 'Ž'
-            | '‘'
-            | '’'
-            | '“'
-            | '”'
-            | '•'
-            | '–'
-            | '—'
-            | '˜'
-            | '™'
-            | 'š'
-            | '›'
-            | 'œ'
-            | 'ž'
-            | 'Ÿ'
-    )
+    match ch {
+        '\u{20AC}' => Some(0x80), // €
+        '\u{201A}' => Some(0x82), // ‚
+        '\u{0192}' => Some(0x83), // ƒ
+        '\u{201E}' => Some(0x84), // „
+        '\u{2026}' => Some(0x85), // …
+        '\u{2020}' => Some(0x86), // †
+        '\u{2021}' => Some(0x87), // ‡
+        '\u{02C6}' => Some(0x88), // ˆ
+        '\u{2030}' => Some(0x89), // ‰
+        '\u{0160}' => Some(0x8A), // Š
+        '\u{2039}' => Some(0x8B), // ‹
+        '\u{0152}' => Some(0x8C), // Œ
+        '\u{017D}' => Some(0x8E), // Ž
+        '\u{2018}' => Some(0x91), // ‘
+        '\u{2019}' => Some(0x92), // ’
+        '\u{201C}' => Some(0x93), // “
+        '\u{201D}' => Some(0x94), // ”
+        '\u{2022}' => Some(0x95), // •
+        '\u{2013}' => Some(0x96), // –
+        '\u{2014}' => Some(0x97), // —
+        '\u{02DC}' => Some(0x98), // ˜
+        '\u{2122}' => Some(0x99), // ™
+        '\u{0161}' => Some(0x9A), // š
+        '\u{203A}' => Some(0x9B), // ›
+        '\u{0153}' => Some(0x9C), // œ
+        '\u{017E}' => Some(0x9E), // ž
+        '\u{0178}' => Some(0x9F), // Ÿ
+        _ => None,
+    }
+}
+
+fn is_winansi_char(ch: char) -> bool {
+    winansi_byte_for_char(ch).is_some()
 }
 
 #[derive(Debug, Default)]
@@ -1736,14 +1741,16 @@ fn evaluate_embedded_font_coverage(
                     && (info.subtype == "Type1" || is_standard_14_winansi(&meta.raw_font_name))))
             {
                 for &ch in required_chars {
-                    let enc_ok = is_winansi_char(ch)
-                        && match (info.first_char, info.last_char) {
+                    let enc_ok = match winansi_byte_for_char(ch) {
+                        Some(byte) => match (info.first_char, info.last_char) {
                             (Some(lo), Some(hi)) => {
-                                let cp = ch as u32;
-                                cp >= lo && cp <= hi
+                                let code = u32::from(byte);
+                                code >= lo && code <= hi
                             }
                             _ => true,
-                        };
+                        },
+                        None => false,
+                    };
                     let ttf_ok = match &parsed_face {
                         Some(face) => face.glyph_index(ch).is_some_and(|g| g.0 != 0),
                         None => true,
@@ -2847,5 +2854,77 @@ endcmap
         assert!(plan.can_edit_in_place);
         assert!(plan.subset_font_bytes.is_empty());
         assert_eq!(plan.standard_font_fallback.as_deref(), Some("Helvetica"));
+    }
+
+    #[test]
+    fn winansi_byte_mapping_and_first_last_char_coverage() {
+        assert_eq!(winansi_byte_for_char('’'), Some(0x92));
+        assert_eq!(winansi_byte_for_char('‘'), Some(0x91));
+        assert_eq!(winansi_byte_for_char('“'), Some(0x93));
+        assert_eq!(winansi_byte_for_char('”'), Some(0x94));
+        assert_eq!(winansi_byte_for_char('–'), Some(0x96));
+        assert_eq!(winansi_byte_for_char('—'), Some(0x97));
+        assert_eq!(winansi_byte_for_char('…'), Some(0x85));
+        assert_eq!(winansi_byte_for_char('€'), Some(0x80));
+        assert_eq!(winansi_byte_for_char('A'), Some(0x41));
+        assert_eq!(winansi_byte_for_char('漢'), None);
+
+        let meta = WorkerFlatFontInspection {
+            raw_font_name: "Helvetica".to_string(),
+            font_name: "Helvetica".to_string(),
+            family_name: "Helvetica".to_string(),
+            is_embedded: true,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+        };
+        let winansi_full = LopdfFontDictInfo {
+            subtype: "Type1".to_string(),
+            base_encoding: Some("WinAnsiEncoding".to_string()),
+            has_differences: false,
+            difference_names: HashSet::new(),
+            first_char: Some(32),
+            last_char: Some(255),
+            has_to_unicode: false,
+            to_unicode_chars: HashSet::new(),
+            cap_height: None,
+        };
+        let punct_chars = collect_unique_non_ws_chars("Morgan’s “quote” — test");
+        let missing = evaluate_embedded_font_coverage(&meta, Some(&winansi_full), &[], &punct_chars);
+        assert!(
+            missing.is_empty(),
+            "Expected Windows-1252 punctuation inside 32..=255, got missing: {missing:?}"
+        );
+
+        let ascii_only = LopdfFontDictInfo {
+            last_char: Some(127),
+            ..winansi_full
+        };
+        let missing_curly =
+            evaluate_embedded_font_coverage(&meta, Some(&ascii_only), &[], &collect_unique_non_ws_chars("Morgan’s"));
+        assert_eq!(missing_curly, vec!["’".to_string()]);
+
+        let winansi_with_cjk = LopdfFontDictInfo {
+            subtype: "Type1".to_string(),
+            base_encoding: Some("WinAnsiEncoding".to_string()),
+            has_differences: false,
+            difference_names: HashSet::new(),
+            first_char: Some(32),
+            last_char: Some(255),
+            has_to_unicode: false,
+            to_unicode_chars: HashSet::new(),
+            cap_height: None,
+        };
+        let missing_cjk = evaluate_embedded_font_coverage(
+            &meta,
+            Some(&winansi_with_cjk),
+            &[],
+            &collect_unique_non_ws_chars("Morgan’s 漢"),
+        );
+        assert_eq!(missing_cjk, vec!["漢".to_string()]);
     }
 }
