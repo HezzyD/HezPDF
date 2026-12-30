@@ -1154,7 +1154,7 @@ export default function App() {
     shapes: true,
     showWhiteOrHidden: false,
   });
-  const [flatEditAutoGrowRight, setFlatEditAutoGrowRight] = useState<boolean>(true);
+  const [flatEditAutoGrowRight, setFlatEditAutoGrowRight] = useState<boolean>(false);
   const [flatEditAutoGrowDown, setFlatEditAutoGrowDown] = useState<boolean>(true);
   const [flatEditCustomFontVersion, setFlatEditCustomFontVersion] = useState<number>(0);
   const [flatEditSelection, setFlatEditSelection] = useState<{
@@ -15567,6 +15567,22 @@ export default function App() {
     return flatEditPageMetaByKey[`${activeDocTabId}::${currentPage}`] ?? null;
   }, [activeDocTabId, currentPage, flatEditPageMetaByKey]);
 
+  const flatEditSelectionPageHeightPt = useMemo(() => {
+    const p = flatEditSelection?.pageNumber ?? currentPage;
+    const metaKey = activeDocTabId ? `${activeDocTabId}::${p}` : '';
+    return (
+      (metaKey ? flatEditPageMetaByKey[metaKey]?.heightPt : undefined) ||
+      pageDimensions[p]?.height ||
+      792
+    );
+  }, [
+    activeDocTabId,
+    currentPage,
+    flatEditPageMetaByKey,
+    flatEditSelection?.pageNumber,
+    pageDimensions,
+  ]);
+
   const handleOpenFlatEditPageWarning = useCallback(() => {
     if (!flatEditCurrentPageMeta) return;
     if (flatEditCurrentPageMeta.isLikelyScan) {
@@ -22540,6 +22556,7 @@ export default function App() {
         onChangeFlatEditFilters={setFlatEditFilters}
         flatEditSelectedObjects={flatEditSelection?.objects ?? []}
         flatEditSelectionPageNumber={flatEditSelection?.pageNumber ?? null}
+        flatEditSelectionPageHeightPt={flatEditSelectionPageHeightPt}
         flatEditCurrentPageWarning={flatEditCurrentPageMeta}
         onOpenFlatEditPageWarning={handleOpenFlatEditPageWarning}
         flatEditSystemFonts={flatEditSystemFonts}
