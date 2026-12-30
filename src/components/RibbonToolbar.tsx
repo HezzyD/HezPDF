@@ -162,6 +162,10 @@ import {
 } from '../utils/desktopBridge';
 import { FlatEditableItem, FlatInlineParagraphSession } from './FlatPdfEditOverlay';
 import {
+  computeMedianFlatLineStepPt,
+  sortFlatTextLinesTopToBottom,
+} from '../utils/flatEditConversion';
+import {
   DEFAULT_MEASURE_SETTINGS,
   getCapLinkSettingsForTool,
   getDefaultCapAlign,
@@ -475,6 +479,7 @@ interface RibbonToolbarProps {
   onChangeFlatEditFilters?: (filters: FlatEditFilters) => void;
   flatEditSelectedObjects?: FlatEditableItem[];
   flatEditSelectionPageNumber?: number | null;
+  flatEditSelectionPageHeightPt?: number | null;
   flatEditCurrentPageWarning?: {
     pageNumber: number;
     isLikelyScan: boolean;
@@ -1554,6 +1559,7 @@ interface FlatEditToolFormatBarProps {
   onChangeFilters?: (filters: FlatEditFilters) => void;
   selectedObjects: FlatEditableItem[];
   selectionPageNumber: number | null;
+  selectionPageHeightPt?: number | null;
   currentPageWarning: {
     pageNumber: number;
     isLikelyScan: boolean;
@@ -1628,6 +1634,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   onChangeFilters,
   selectedObjects,
   selectionPageNumber,
+  selectionPageHeightPt = null,
   currentPageWarning,
   onOpenPageWarning,
   systemFonts,
@@ -1639,7 +1646,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   paragraphSession = null,
   onUpdateParagraphLineHeight,
   onCommitParagraph,
-  autoGrowRight = true,
+  autoGrowRight = false,
   autoGrowDown = true,
   onToggleAutoGrowRight,
   onToggleAutoGrowDown,
@@ -1734,6 +1741,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     ? paragraphSession.fontSizePt
     : primaryLine?.fontSizePt ?? 12;
 
+  const selectedTextLineIdsKey = useMemo(
+    () => selectedTextLines.map((l) => l.id).join('|'),
+    [selectedTextLines]
+  );
+
   useEffect(() => {
     if (paragraphSession) {
       const roundedSize = Math.round((paragraphSession.fontSizePt || 12) * 10) / 10;
@@ -1745,7 +1757,19 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     if (primaryLine) {
       const rounded = Math.round((primaryLine.fontSizePt || 12) * 10) / 10;
       setSizeDraft(String(rounded));
-      setLineHeightDraft(String(Math.round(Math.max(8, (primaryLine.fontSizePt || 12) * 1.25) * 10) / 10));
+      const fallbackLineHeight = Math.max(8, (primaryLine.fontSizePt || 12) * 1.25);
+      const measuredLineStep =
+        selectedTextLines.length >= 2
+          ? computeMedianFlatLineStepPt(
+              sortFlatTextLinesTopToBottom(selectedTextLines),
+              selectionPageHeightPt && selectionPageHeightPt > 0 ? selectionPageHeightPt : 792
+            )
+          : null;
+      const resolvedLineHeight =
+        measuredLineStep !== null && Number.isFinite(measuredLineStep)
+          ? Math.max(6, Math.min(200, measuredLineStep))
+          : fallbackLineHeight;
+      setLineHeightDraft(String(Math.round(resolvedLineHeight * 10) / 10));
     } else {
       setSizeDraft('—');
       setLineHeightDraft('—');
@@ -1758,6 +1782,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     paragraphSession?.lineHeightPt,
     primaryLine?.id,
     primaryLine?.fontSizePt,
+    selectedTextLineIdsKey,
+    selectedTextLines,
+    selectionPageHeightPt,
   ]);
 
   useEffect(() => {
@@ -3292,6 +3319,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onChangeFlatEditFilters,
   flatEditSelectedObjects = [],
   flatEditSelectionPageNumber = null,
+  flatEditSelectionPageHeightPt = null,
   flatEditCurrentPageWarning = null,
   onOpenFlatEditPageWarning,
   flatEditSystemFonts = [],
@@ -3303,7 +3331,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   flatEditParagraphSession = null,
   onUpdateFlatParagraphLineHeight,
   onCommitFlatParagraph,
-  flatEditAutoGrowRight = true,
+  flatEditAutoGrowRight = false,
   flatEditAutoGrowDown = true,
   onToggleFlatEditAutoGrowRight,
   onToggleFlatEditAutoGrowDown,
@@ -7902,6 +7930,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             onChangeFilters={onChangeFlatEditFilters}
             selectedObjects={flatEditSelectedObjects}
             selectionPageNumber={flatEditSelectionPageNumber}
+            selectionPageHeightPt={flatEditSelectionPageHeightPt}
             currentPageWarning={flatEditCurrentPageWarning}
             onOpenPageWarning={onOpenFlatEditPageWarning}
             systemFonts={flatEditSystemFonts}

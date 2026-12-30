@@ -6389,7 +6389,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   flatEditParagraphSession,
   onUpdateFlatEditParagraphText,
   onCommitFlatEditParagraph,
-  flatEditAutoGrowRight = true,
+  flatEditAutoGrowRight = false,
   flatEditAutoGrowDown = true,
   flatEditJoinedParagraphs,
   onOpenPersistedFlatParagraph,
