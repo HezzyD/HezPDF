@@ -414,6 +414,7 @@ pub(crate) enum DocSource {
 #[derive(Clone)]
 struct RegisteredDoc {
     revision: u32,
+    generation: u64,
     source: DocSource,
     page_count: Option<u32>,
 }
@@ -662,6 +663,7 @@ impl RenderJob {
 struct InspectJob {
     doc_key: String,
     revision: u32,
+    generation: u64,
     path: String,
     reply: oneshot::Sender<Result<WorkerInspectResult, String>>,
 }
@@ -734,7 +736,7 @@ struct WorkerProcess {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    synced_docs: HashMap<String, u32>,
+    synced_docs: HashMap<String, (u32, u64)>,
 }
 
 impl WorkerProcess {
@@ -814,7 +816,7 @@ impl WorkerProcess {
     }
 
     fn ensure_doc_open(&mut self, doc_key: &str, doc: &RegisteredDoc) -> Result<(), String> {
-        if self.synced_docs.get(doc_key) == Some(&doc.revision) {
+        if self.synced_docs.get(doc_key) == Some(&(doc.revision, doc.generation)) {
             return Ok(());
         }
 
@@ -842,7 +844,8 @@ impl WorkerProcess {
                 .unwrap_or_else(|| "Worker failed to open document".to_string()));
         }
 
-        self.synced_docs.insert(doc_key.to_string(), doc.revision);
+        self.synced_docs
+            .insert(doc_key.to_string(), (doc.revision, doc.generation));
         Ok(())
     }
 
@@ -1167,7 +1170,8 @@ impl WorkerRuntime {
                 Ok((resp, payload)) if resp.ok => {
                     let info: WorkerInspectResult = serde_json::from_slice(&payload)
                         .map_err(|e| format!("Invalid worker inspect payload JSON: {e}"))?;
-                    proc.synced_docs.insert(job.doc_key.clone(), job.revision);
+                    proc.synced_docs
+                        .insert(job.doc_key.clone(), (job.revision, job.generation));
                     return Ok(info);
                 }
                 Ok((resp, _)) => {
@@ -1437,6 +1441,7 @@ pub struct RenderEngineState {
     foreground_workers: u32,
     background_workers: u32,
     docs: Arc<RwLock<HashMap<String, RegisteredDoc>>>,
+    next_doc_generation: Arc<AtomicU64>,
     undo_snapshots: Arc<Mutex<HashMap<String, UndoSnapshotEntry>>>,
     next_undo_seq: AtomicU64,
     cache: Arc<Mutex<RustRenderCache>>,
@@ -1461,6 +1466,7 @@ impl RenderEngineState {
             (hw.total_ram_bytes / 4).clamp(MIN_CACHE_BUDGET_BYTES, MAX_CACHE_BUDGET_BYTES);
 
         let docs = Arc::new(RwLock::new(HashMap::new()));
+        let next_doc_generation = Arc::new(AtomicU64::new(1));
         let undo_snapshots = Arc::new(Mutex::new(HashMap::new()));
         let cache = Arc::new(Mutex::new(RustRenderCache::new(cache_budget_bytes)));
         let search_index_cache = Arc::new(Mutex::new(HashMap::new()));
@@ -1490,6 +1496,7 @@ impl RenderEngineState {
                     foreground_workers: 0,
                     background_workers: 0,
                     docs,
+                    next_doc_generation,
                     undo_snapshots,
                     next_undo_seq: AtomicU64::new(1),
                     cache,
@@ -1576,6 +1583,7 @@ impl RenderEngineState {
             foreground_workers,
             background_workers,
             docs,
+            next_doc_generation,
             undo_snapshots,
             next_undo_seq: AtomicU64::new(1),
             cache,
@@ -1936,10 +1944,12 @@ impl RenderEngineState {
                 .checked_add(1)
                 .ok_or_else(|| "Document revision overflow".to_string())?;
             let page_count = existing.page_count;
+            let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
             let prev = guard.insert(
                 doc_key.to_string(),
                 RegisteredDoc {
                     revision: next_rev,
+                    generation,
                     source: new_source,
                     page_count,
                 },
@@ -2011,6 +2021,7 @@ impl RenderEngineState {
                 .docs
                 .write()
                 .map_err(|_| "Document registry lock poisoned".to_string())?;
+            let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
             if let Some(existing) = guard.get(&doc_key) {
                 if revision < existing.revision {
                     (Some(source), None)
@@ -2019,6 +2030,7 @@ impl RenderEngineState {
                         doc_key.clone(),
                         RegisteredDoc {
                             revision,
+                            generation,
                             source,
                             page_count: None,
                         },
@@ -2030,6 +2042,7 @@ impl RenderEngineState {
                     doc_key.clone(),
                     RegisteredDoc {
                         revision,
+                        generation,
                         source,
                         page_count: None,
                     },
@@ -2070,6 +2083,56 @@ impl RenderEngineState {
         if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
             scan_cache.retain(|(k, rev), _| !(k == &doc_key && *rev != revision as u64));
         }
+
+        Ok(())
+    }
+
+    pub(crate) fn force_register_doc_snapshot(
+        &self,
+        doc_key: String,
+        revision: u32,
+        source: DocSource,
+    ) -> Result<(), String> {
+        let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
+        let old_doc = {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| "Document registry lock poisoned".to_string())?;
+            guard.insert(
+                doc_key.clone(),
+                RegisteredDoc {
+                    revision,
+                    generation,
+                    source,
+                    page_count: None,
+                },
+            )
+        };
+
+        if let Some(prev) = old_doc {
+            if let DocSource::TempFile(old_path) = prev.source {
+                if !self.is_temp_path_referenced(&old_path) {
+                    remove_temp_file_best_effort(old_path);
+                }
+            }
+        }
+
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove_doc(&doc_key);
+        }
+        if let Ok(mut idx_cache) = self.search_index_cache.lock() {
+            idx_cache.retain(|(k, _), _| k != &doc_key);
+        }
+        if let Ok(mut in_flight) = self.search_prewarm_in_flight.lock() {
+            in_flight.retain(|(k, _)| k != &doc_key);
+        }
+        if let Ok(mut scan_cache) = self.print_scan_cache.lock() {
+            scan_cache.retain(|(k, _), _| k != &doc_key);
+        }
+
+        self.cancel_prefetch(&doc_key);
+        self.cancel_queries_for_doc(&doc_key);
 
         Ok(())
     }
@@ -2189,6 +2252,13 @@ impl RenderEngineState {
             return Err(err);
         }
 
+        let generation = self
+            .docs
+            .read()
+            .ok()
+            .and_then(|g| g.get(&doc_key).map(|d| d.generation))
+            .unwrap_or(0);
+
         let (tx, rx) = oneshot::channel();
         let (lock, cvar) = &*self.queues;
         let mut state = lock
@@ -2198,6 +2268,7 @@ impl RenderEngineState {
         state.fg_inspect_queue.push_back(InspectJob {
             doc_key,
             revision,
+            generation,
             path,
             reply: tx,
         });
@@ -4583,6 +4654,7 @@ pub async fn desktop_extract_hez_project_fast(
 
     let path_buf = PathBuf::from(&trimmed);
     let docs_arc = Arc::clone(&state.docs);
+    let next_doc_generation_arc = Arc::clone(&state.next_doc_generation);
     let cache_arc = Arc::clone(&state.cache);
     let search_index_cache_arc = Arc::clone(&state.search_index_cache);
     let search_prewarm_arc = Arc::clone(&state.search_prewarm_in_flight);
@@ -4816,6 +4888,7 @@ pub async fn desktop_extract_hez_project_fast(
                     doc_key.clone(),
                     RegisteredDoc {
                         revision: clean_revision,
+                        generation: next_doc_generation_arc.fetch_add(1, Ordering::Relaxed),
                         source: DocSource::Path(path_buf.clone()),
                         page_count: Some(page_count),
                     },
@@ -4936,6 +5009,7 @@ pub async fn desktop_extract_hez_project_fast(
                 doc_key.clone(),
                 RegisteredDoc {
                     revision: clean_revision,
+                    generation: next_doc_generation_arc.fetch_add(1, Ordering::Relaxed),
                     source: DocSource::Path(clean_pdf_path.clone()),
                     page_count: Some(page_count),
                 },
@@ -5001,6 +5075,7 @@ mod tests {
             foreground_workers: 0,
             background_workers: 0,
             docs: Arc::new(RwLock::new(HashMap::new())),
+            next_doc_generation: Arc::new(AtomicU64::new(1)),
             cache: Arc::new(Mutex::new(RustRenderCache::new(MIN_CACHE_BUDGET_BYTES))),
             search_index_cache: Arc::new(Mutex::new(HashMap::new())),
             search_prewarm_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -6068,5 +6143,79 @@ mod tests {
 
         state.clear_undo_snapshots_for_doc("doc-prune");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn force_register_doc_snapshot_replaces_even_when_existing_revision_is_ahead() {
+        let state = make_headless_state();
+        state
+            .register_doc(
+                "doc-undo-desync".to_string(),
+                2,
+                DocSource::InlineBytes(Arc::new(b"%PDF-rev2".to_vec())),
+            )
+            .unwrap();
+        for n in 3..=5u8 {
+            let bumped = state
+                .register_doc_dirty_pages(
+                    "doc-undo-desync",
+                    DocSource::InlineBytes(Arc::new(format!("%PDF-rev{n}").into_bytes())),
+                    &[0],
+                )
+                .unwrap();
+            assert_eq!(bumped, n as u64);
+        }
+
+        let gen_before = {
+            let guard = state.docs.read().unwrap();
+            let entry = guard.get("doc-undo-desync").unwrap();
+            assert_eq!(entry.revision, 5);
+            entry.generation
+        };
+
+        let mk_key = |doc: &str, rev: u32, page: u32| RenderCacheKey {
+            doc_key: doc.to_string(),
+            revision: rev,
+            page_index: page,
+            width_px: 100,
+            height_px: 100,
+            clip: None,
+        };
+        {
+            let mut cache = state.cache.lock().unwrap();
+            cache.insert(mk_key("doc-undo-desync", 3, 0), Arc::new(vec![1; 16]));
+            cache.insert(mk_key("doc-undo-desync", 5, 0), Arc::new(vec![2; 16]));
+            assert!(cache.contains(&mk_key("doc-undo-desync", 3, 0)));
+            assert!(cache.contains(&mk_key("doc-undo-desync", 5, 0)));
+        }
+
+        state
+            .force_register_doc_snapshot(
+                "doc-undo-desync".to_string(),
+                3,
+                DocSource::InlineBytes(Arc::new(b"%PDF-restored".to_vec())),
+            )
+            .unwrap();
+
+        {
+            let guard = state.docs.read().unwrap();
+            let entry = guard.get("doc-undo-desync").unwrap();
+            assert_eq!(entry.revision, 3);
+            assert!(
+                entry.generation > gen_before,
+                "Expected generation to advance: before={gen_before}, after={}",
+                entry.generation
+            );
+            match &entry.source {
+                DocSource::InlineBytes(bytes) => assert_eq!(bytes.as_slice(), b"%PDF-restored"),
+                _ => panic!("Expected restored InlineBytes source"),
+            }
+        }
+
+        {
+            let cache = state.cache.lock().unwrap();
+            assert!(!cache.contains(&mk_key("doc-undo-desync", 3, 0)));
+            assert!(!cache.contains(&mk_key("doc-undo-desync", 5, 0)));
+        }
     }
 }

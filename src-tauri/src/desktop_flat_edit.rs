@@ -1,5 +1,6 @@
 use crate::desktop_flat_edit_fonts::{
-    custom_fonts_dir_for_app, plan_text_edit_fonts, unpack_worker_font_payload,
+    custom_fonts_dir_for_app, infer_source_bold_italic, plan_text_edit_fonts,
+    unpack_worker_font_payload,
 };
 use crate::desktop_flat_edit_preserve::{
     apply_page_preservation_to_doc_source, capture_page_preservation_snapshot,
@@ -1026,8 +1027,11 @@ pub async fn desktop_flat_edit_update_text_line(
         .font_id
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let has_style_override = req.bold.is_some()
-        || req.italic.is_some()
+    let (src_bold, src_italic) = infer_source_bold_italic(&meta);
+    let effective_bold = req.bold.filter(|&b| b != src_bold);
+    let effective_italic = req.italic.filter(|&i| i != src_italic);
+    let has_style_override = effective_bold.is_some()
+        || effective_italic.is_some()
         || req.font_size_pt.is_some()
         || letter_spacing_pt.abs() > 1e-4;
     let allow_in_place_candidate = !has_font_override && !has_style_override;
@@ -1036,8 +1040,8 @@ pub async fn desktop_flat_edit_update_text_line(
     let source_for_plan = current_source.clone();
     let new_text_for_plan = req.new_text.clone();
     let font_id_for_plan = req.font_id.clone();
-    let bold_opt = req.bold;
-    let italic_opt = req.italic;
+    let bold_opt = effective_bold;
+    let italic_opt = effective_italic;
     let sel_start = req.selection_start;
     let sel_end = req.selection_end;
     let scope_for_plan = scope.clone();
@@ -1224,15 +1228,18 @@ pub async fn desktop_flat_edit_join_paragraph(
         .font_id
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let has_style_override = req.bold.is_some() || req.italic.is_some();
+    let (src_bold, src_italic) = infer_source_bold_italic(&meta);
+    let effective_bold = req.bold.filter(|&b| b != src_bold);
+    let effective_italic = req.italic.filter(|&i| i != src_italic);
+    let has_style_override = effective_bold.is_some() || effective_italic.is_some();
     let allow_original_font = !has_font_override && !has_style_override;
 
     let custom_dir = custom_fonts_dir_for_app(&app);
     let source_for_plan = current_source.clone();
     let new_text_for_plan = req.new_text.clone();
     let font_id_for_plan = req.font_id.clone();
-    let bold_opt = req.bold;
-    let italic_opt = req.italic;
+    let bold_opt = effective_bold;
+    let italic_opt = effective_italic;
 
     let plan = tauri::async_runtime::spawn_blocking(move || {
         plan_text_edit_fonts(

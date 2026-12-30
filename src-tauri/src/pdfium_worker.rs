@@ -273,6 +273,7 @@ pub struct FlatTextLineObject {
     pub font_size_pt: f32,
     pub fill_color_hex: Option<String>,
     pub bounds_norm: FlatBoundsNorm,
+    pub baseline_y_norm: f32,
     pub rotation_deg: f32,
     #[serde(rename = "inFormXObject")]
     pub in_form_x_object: bool,
@@ -4951,6 +4952,7 @@ struct RawFlatTextFragment {
     font_size_pt: f32,
     fill_color_hex: Option<String>,
     bounds_norm: FlatBoundsNorm,
+    baseline_y_norm: f32,
     rotation_deg: f32,
     origin_vx: f64,
     origin_vy: f64,
@@ -5100,6 +5102,7 @@ fn merge_flat_text_fragments(
         font_size_pt: f32,
         fill_color_hex: Option<String>,
         bounds_norm: FlatBoundsNorm,
+        baseline_y_norm: f32,
         rotation_deg: f32,
         origin_vx: f64,
         origin_vy: f64,
@@ -5176,6 +5179,7 @@ fn merge_flat_text_fragments(
             font_size_pt: cur.font_size_pt,
             fill_color_hex: cur.fill_color_hex,
             bounds_norm: cur.bounds_norm,
+            baseline_y_norm: cur.baseline_y_norm,
             rotation_deg: cur.rotation_deg,
             origin_vx: cur.origin_vx,
             origin_vy: cur.origin_vy,
@@ -5200,6 +5204,7 @@ fn merge_flat_text_fragments(
                 font_size_pt: m.font_size_pt,
                 fill_color_hex: m.fill_color_hex,
                 bounds_norm: m.bounds_norm,
+                baseline_y_norm: m.baseline_y_norm,
                 rotation_deg: m.rotation_deg,
                 in_form_x_object: m.in_form_x_object,
                 is_shared_form: false,
@@ -5376,6 +5381,11 @@ fn walk_page_object_for_flat_inspect(
             };
 
             let (origin_vx, origin_vy) = display.transform_point(eff_mat.tx, eff_mat.ty);
+            let baseline_y_norm = if origin_vy.is_finite() {
+                (origin_vy / safe_h).clamp(0.0, 1.0) as f32
+            } else {
+                (bounds_norm.y + bounds_norm.height * 0.82).clamp(0.0, 1.0) as f32
+            };
             let (dir_x, dir_y) = display.transform_vector(eff_mat.m_xx, eff_mat.m_xy);
             let rotation_deg = if dir_x.hypot(dir_y) > 1e-6 {
                 normalize_angle_deg(dir_y.atan2(dir_x).to_degrees() as f32)
@@ -5399,6 +5409,7 @@ fn walk_page_object_for_flat_inspect(
                 font_size_pt,
                 fill_color_hex,
                 bounds_norm,
+                baseline_y_norm,
                 rotation_deg,
                 origin_vx,
                 origin_vy,
@@ -9717,6 +9728,7 @@ mod tests {
                 width: adv as f64 / 600.0,
                 height: 12.0 / 800.0,
             },
+            baseline_y_norm: (vy / 800.0) as f32,
             rotation_deg: 0.0,
             origin_vx: vx,
             origin_vy: vy,
@@ -9829,6 +9841,7 @@ mod tests {
                     width: w_pt / 600.0,
                     height: 12.0 / 800.0,
                 },
+                baseline_y_norm: ((y_pt + 10.0) / 800.0) as f32,
                 rotation_deg: 0.0,
                 in_form_x_object: false,
                 is_shared_form: false,

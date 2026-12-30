@@ -1677,7 +1677,7 @@ pub async fn desktop_structural_restore_snapshot(
         state.save_undo_snapshot(current_key, doc_key.clone(), current_source)?;
     }
 
-    state.register_doc(doc_key, next_revision, restored_source)?;
+    state.force_register_doc_snapshot(doc_key, next_revision, restored_source)?;
 
     #[cfg(debug_assertions)]
     eprintln!(
