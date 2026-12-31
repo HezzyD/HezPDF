@@ -29,12 +29,15 @@ import {
 } from '../utils/formFieldFormatters';
 import { getFormFieldDisplayLabel } from '../utils/savedText';
 import { isFormFieldType } from '../utils/styleCapabilities';
+import { summarizeValues } from '../utils/mixedSelectionState';
 
 export interface FormFormatCalcControlsProps {
   /** Qualified /T name of the field currently being edited */
   fieldName?: string;
   /** Current FormFieldConfig for the field */
   formField?: FormFieldConfig;
+  /** All selected form fields when editing multi-select format/validation in the ribbon */
+  selectedFormFields?: PdfAnnotation[];
   /** All document annotations (for source field picker and /CO ordering) */
   allAnnotations: PdfAnnotation[];
   /** Current document /AcroForm /CO order */
@@ -181,6 +184,7 @@ function parseOptionalNumber(raw: string): number | undefined {
 export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
   fieldName = '',
   formField,
+  selectedFormFields,
   allAnnotations,
   calculationOrder,
   onChangeFormField,
@@ -191,52 +195,199 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
   const showFormat = section === 'all' || section === 'both' || section === 'format';
   const showCalculate = section === 'all' || section === 'both' || section === 'calculate';
 
+  const formatTargetConfigs: FormFieldConfig[] = useMemo(() => {
+    if (selectedFormFields && selectedFormFields.length > 0) {
+      return selectedFormFields.map((a) => a.formField || {});
+    }
+    return [formField || {}];
+  }, [selectedFormFields, formField]);
+
+  const formatKindLabels: Record<FormFormatRule['kind'], string> = {
+    none: 'None',
+    number: 'Number / Currency',
+    percent: 'Percentage',
+    date: 'Date',
+    special: 'Special',
+  };
+  const formatKindSummary = summarizeValues(
+    formatTargetConfigs,
+    (cfg) => cfg.formatRule?.kind ?? 'none',
+    { formatLabel: (k) => formatKindLabels[k] || k }
+  );
+  const isFormatKindMixed = formatKindSummary.isMixed;
+
   const formatRule: FormFormatRule = formField?.formatRule ?? { kind: 'none' };
   const validationRule = formField?.validationRule;
   const calculationRule = formField?.calculationRule;
   const rawAaScripts = formField?.rawAaScripts;
   const trimmedSelfName = fieldName.trim();
 
+  // Sub-option mixed summaries when all selected fields share the same Format Category
+  const numDecimalsSummary = summarizeValues(
+    !isFormatKindMixed && (formatRule.kind === 'number' || formatRule.kind === 'percent')
+      ? formatTargetConfigs
+      : [],
+    (cfg) => {
+      const r = cfg.formatRule;
+      const d = r && (r.kind === 'number' || r.kind === 'percent') ? r.decimals : 2;
+      return Math.max(0, Math.min(4, d));
+    },
+    { formatLabel: (d) => `${d} decimal${d === 1 ? '' : 's'}`, sort: (a, b) => a - b }
+  );
+  const numSepSummary = summarizeValues(
+    !isFormatKindMixed && (formatRule.kind === 'number' || formatRule.kind === 'percent')
+      ? formatTargetConfigs
+      : [],
+    (cfg) => {
+      const r = cfg.formatRule;
+      const s = r && (r.kind === 'number' || r.kind === 'percent') ? r.sepStyle : 0;
+      return Math.max(0, Math.min(3, s));
+    },
+    { formatLabel: (s) => SEP_STYLE_OPTIONS.find((o) => o.value === s)?.label || String(s) }
+  );
+  const numCurrencySummary = summarizeValues(
+    !isFormatKindMixed && formatRule.kind === 'number' ? formatTargetConfigs : [],
+    (cfg) => (cfg.formatRule?.kind === 'number' ? cfg.formatRule.currency : ''),
+    { formatLabel: (c) => (c ? c : 'None') }
+  );
+  const numNegSummary = summarizeValues(
+    !isFormatKindMixed && formatRule.kind === 'number' ? formatTargetConfigs : [],
+    (cfg) => {
+      const n = cfg.formatRule?.kind === 'number' ? cfg.formatRule.negStyle : 0;
+      return n === 2 || n === 3 ? 2 : 0;
+    },
+    { formatLabel: (n) => (n === 2 ? '(123)' : '-123') }
+  );
+  const numPrependSummary = summarizeValues(
+    !isFormatKindMixed && formatRule.kind === 'number' ? formatTargetConfigs : [],
+    (cfg) => (cfg.formatRule?.kind === 'number' ? cfg.formatRule.currencyPrepend !== false : true),
+    { formatLabel: (b) => (b ? 'Before' : 'After') }
+  );
+  const dateFormatSummary = summarizeValues(
+    !isFormatKindMixed && formatRule.kind === 'date' ? formatTargetConfigs : [],
+    (cfg) => (cfg.formatRule?.kind === 'date' ? cfg.formatRule.format : 'mm/dd/yyyy')
+  );
+  const specialSubtypeSummary = summarizeValues(
+    !isFormatKindMixed && formatRule.kind === 'special' ? formatTargetConfigs : [],
+    (cfg) => (cfg.formatRule?.kind === 'special' ? cfg.formatRule.subtype : 'zip'),
+    {
+      formatLabel: (s) =>
+        SPECIAL_SUBTYPE_OPTIONS.find((o) => o.value === s)?.label || s.toUpperCase(),
+    }
+  );
+  const minValSummary = summarizeValues(
+    !isFormatKindMixed && (formatRule.kind === 'number' || formatRule.kind === 'percent')
+      ? formatTargetConfigs
+      : [],
+    (cfg) => cfg.validationRule?.min,
+    {
+      normalizeKey: (v) => (v === undefined ? '__none__' : String(v)),
+      formatLabel: (v) => (v === undefined ? 'None' : String(v)),
+    }
+  );
+  const maxValSummary = summarizeValues(
+    !isFormatKindMixed && (formatRule.kind === 'number' || formatRule.kind === 'percent')
+      ? formatTargetConfigs
+      : [],
+    (cfg) => cfg.validationRule?.max,
+    {
+      normalizeKey: (v) => (v === undefined ? '__none__' : String(v)),
+      formatLabel: (v) => (v === undefined ? 'None' : String(v)),
+    }
+  );
+  const hasAnyRangeValidation = formatTargetConfigs.some(
+    (cfg) => cfg.validationRule?.min !== undefined || cfg.validationRule?.max !== undefined
+  );
+  const hasAnySubOptionMixed =
+    isFormatKindMixed ||
+    numDecimalsSummary.isMixed ||
+    numSepSummary.isMixed ||
+    numCurrencySummary.isMixed ||
+    numNegSummary.isMixed ||
+    numPrependSummary.isMixed ||
+    dateFormatSummary.isMixed ||
+    specialSubtypeSummary.isMixed;
+
   // Detect custom (non-standard) PDF JS in the relevant /AA slots
   const hasCustomJs = useMemo(() => {
-    if (!rawAaScripts) return false;
-    const scriptsToCheck: Array<string | undefined> = [];
-    if (showFormat) {
-      scriptsToCheck.push(rawAaScripts.F, rawAaScripts.K, rawAaScripts.V);
-    }
-    if (showCalculate) {
-      scriptsToCheck.push(rawAaScripts.C);
-    }
-    return scriptsToCheck.some((s) => Boolean(s && s.trim()) && !isStandardAcrobatScript(s));
-  }, [rawAaScripts, showCalculate, showFormat]);
+    const configs = formatTargetConfigs;
+    return configs.some((cfg) => {
+      const scripts = cfg.rawAaScripts;
+      if (!scripts) return false;
+      const scriptsToCheck: Array<string | undefined> = [];
+      if (showFormat) {
+        scriptsToCheck.push(scripts.F, scripts.K, scripts.V);
+      }
+      if (showCalculate) {
+        scriptsToCheck.push(scripts.C);
+      }
+      return scriptsToCheck.some((s) => Boolean(s && s.trim()) && !isStandardAcrobatScript(s));
+    });
+  }, [formatTargetConfigs, showCalculate, showFormat]);
 
   // Custom currency selector UI state
-  const currentCurrency = formatRule.kind === 'number' ? formatRule.currency : '';
+  const currentCurrency =
+    !numCurrencySummary.isMixed && formatRule.kind === 'number'
+      ? numCurrencySummary.value ?? formatRule.currency
+      : '';
   const isPresetCurrency = (CURRENCY_PRESETS as readonly string[]).includes(currentCurrency);
   const [customCurrencyMode, setCustomCurrencyMode] = useState(
-    () => formatRule.kind === 'number' && !isPresetCurrency
+    () => formatRule.kind === 'number' && !numCurrencySummary.isMixed && !isPresetCurrency
   );
 
   useEffect(() => {
-    if (formatRule.kind === 'number' && !isPresetCurrency) {
+    if (formatRule.kind === 'number' && !numCurrencySummary.isMixed && !isPresetCurrency) {
       setCustomCurrencyMode(true);
+    } else if (numCurrencySummary.isMixed) {
+      setCustomCurrencyMode(false);
     }
-  }, [formatRule.kind, isPresetCurrency]);
+  }, [formatRule.kind, isPresetCurrency, numCurrencySummary.isMixed]);
 
-  // Min/Max validation draft inputs so typing "-" or "0." feels smooth
+  // Custom date pattern draft (Enter/blur with untouched blank-on-blur no-op guard)
+  const [datePatternDraft, setDatePatternDraft] = useState<string>(() =>
+    formatRule.kind === 'date' && !dateFormatSummary.isMixed ? formatRule.format : ''
+  );
+  const [datePatternFocused, setDatePatternFocused] = useState(false);
+  const datePatternDirtyRef = useRef(false);
+  useEffect(() => {
+    if (!datePatternFocused) {
+      setDatePatternDraft(
+        formatRule.kind === 'date' && !dateFormatSummary.isMixed ? formatRule.format : ''
+      );
+    }
+  }, [formatRule, dateFormatSummary.isMixed, datePatternFocused]);
+
+  // Min/Max validation draft inputs (Enter/blur commit + untouched blank-on-blur no-op guard)
   const [minDraft, setMinDraft] = useState<string>(() =>
-    validationRule?.min !== undefined ? String(validationRule.min) : ''
+    !minValSummary.isMixed && minValSummary.value !== undefined ? String(minValSummary.value) : ''
   );
+  const [minFocused, setMinFocused] = useState(false);
+  const minDirtyRef = useRef(false);
   const [maxDraft, setMaxDraft] = useState<string>(() =>
-    validationRule?.max !== undefined ? String(validationRule.max) : ''
+    !maxValSummary.isMixed && maxValSummary.value !== undefined ? String(maxValSummary.value) : ''
   );
+  const [maxFocused, setMaxFocused] = useState(false);
+  const maxDirtyRef = useRef(false);
 
   useEffect(() => {
-    const extMin = validationRule?.min !== undefined ? String(validationRule.min) : '';
-    const extMax = validationRule?.max !== undefined ? String(validationRule.max) : '';
-    setMinDraft((prev) => (parseOptionalNumber(prev) === validationRule?.min ? prev : extMin));
-    setMaxDraft((prev) => (parseOptionalNumber(prev) === validationRule?.max ? prev : extMax));
-  }, [validationRule?.min, validationRule?.max]);
+    if (!minFocused) {
+      setMinDraft(
+        !minValSummary.isMixed && minValSummary.value !== undefined
+          ? String(minValSummary.value)
+          : ''
+      );
+    }
+  }, [minValSummary.isMixed, minValSummary.value, minFocused]);
+
+  useEffect(() => {
+    if (!maxFocused) {
+      setMaxDraft(
+        !maxValSummary.isMixed && maxValSummary.value !== undefined
+          ? String(maxValSummary.value)
+          : ''
+      );
+    }
+  }, [maxValSummary.isMixed, maxValSummary.value, maxFocused]);
 
   // Source field search, simplified formula draft, & /CO disclosure state
   const [fieldSearch, setFieldSearch] = useState('');
@@ -308,8 +459,9 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
     });
   };
 
-  // Format live preview string
+  // Format live preview string (omitted when multi-selected fields have differing format rules)
   const formatPreview = useMemo(() => {
+    if (hasAnySubOptionMixed) return null;
     if (formatRule.kind === 'none') return null;
     if (formatRule.kind === 'number') {
       const pos = formatFormFieldValue('1234.5', formatRule);
@@ -327,7 +479,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
       return formatFormFieldValue(entry?.sample || '12345', formatRule);
     }
     return null;
-  }, [formatRule]);
+  }, [formatRule, hasAnySubOptionMixed]);
 
   // Unique named value-bearing form fields for source picker (excluding self)
   const availableSourceFields = useMemo(() => {
@@ -572,13 +724,21 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
 
           {/* Category selector + compact live preview chip */}
           <div className="flex items-end gap-2">
-            <label className="flex-1 min-w-0 space-y-1">
+            <label
+              title={
+                isFormatKindMixed
+                  ? `Mixed format categories: ${formatKindSummary.tooltipList}`
+                  : 'Format Category'
+              }
+              className="flex-1 min-w-0 space-y-1"
+            >
               <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                 Format Category
               </span>
               <select
-                value={formatRule.kind}
+                value={isFormatKindMixed ? '__mixed__' : formatRule.kind}
                 onChange={(e) => {
+                  if (e.target.value === '__mixed__') return;
                   const kind = e.target.value as FormFormatRule['kind'];
                   if (kind === 'none') {
                     commitFormatRule({ kind: 'none' });
@@ -610,8 +770,15 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                     });
                   }
                 }}
-                className="w-full h-[28px] px-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                className={`w-full h-[28px] px-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                  isFormatKindMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                }`}
               >
+                {isFormatKindMixed && (
+                  <option value="__mixed__" disabled>
+                    Mixed
+                  </option>
+                )}
                 <option value="none">None</option>
                 <option value="number">Number / Currency</option>
                 <option value="percent">Percentage</option>
@@ -635,19 +802,44 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
             )}
           </div>
 
+          {isFormatKindMixed && (
+            <div className="px-2 py-1.5 rounded bg-slate-50 border border-slate-200 text-[10.5px] text-slate-500 leading-snug">
+              Selected fields use different formats — pick a format above to unify them.
+            </div>
+          )}
+
           {/* Number / Currency Options */}
-          {formatRule.kind === 'number' && (
+          {!isFormatKindMixed && formatRule.kind === 'number' && (
             <div className="space-y-2 pt-0.5">
               <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
+                <label
+                  title={
+                    numDecimalsSummary.isMixed
+                      ? `Mixed decimal places: ${numDecimalsSummary.tooltipList}`
+                      : 'Decimal places'
+                  }
+                  className="space-y-1"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Decimals</span>
                   <select
-                    value={Math.max(0, Math.min(4, formatRule.decimals))}
-                    onChange={(e) =>
-                      commitFormatRule({ ...formatRule, decimals: Number(e.target.value) })
+                    value={
+                      numDecimalsSummary.isMixed
+                        ? '__mixed__'
+                        : Math.max(0, Math.min(4, formatRule.decimals))
                     }
-                    className="w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    onChange={(e) => {
+                      if (e.target.value === '__mixed__') return;
+                      commitFormatRule({ ...formatRule, decimals: Number(e.target.value) });
+                    }}
+                    className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                      numDecimalsSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                    }`}
                   >
+                    {numDecimalsSummary.isMixed && (
+                      <option value="__mixed__" disabled>
+                        Mixed
+                      </option>
+                    )}
                     {[0, 1, 2, 3, 4].map((d) => (
                       <option key={d} value={d}>
                         {d} decimal{d === 1 ? '' : 's'}
@@ -656,15 +848,34 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                   </select>
                 </label>
 
-                <label className="space-y-1">
+                <label
+                  title={
+                    numSepSummary.isMixed
+                      ? `Mixed separator styles: ${numSepSummary.tooltipList}`
+                      : 'Separator Style'
+                  }
+                  className="space-y-1"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Separator Style</span>
                   <select
-                    value={Math.max(0, Math.min(3, formatRule.sepStyle))}
-                    onChange={(e) =>
-                      commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) })
+                    value={
+                      numSepSummary.isMixed
+                        ? '__mixed__'
+                        : Math.max(0, Math.min(3, formatRule.sepStyle))
                     }
-                    className="w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    onChange={(e) => {
+                      if (e.target.value === '__mixed__') return;
+                      commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) });
+                    }}
+                    className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                      numSepSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                    }`}
                   >
+                    {numSepSummary.isMixed && (
+                      <option value="__mixed__" disabled>
+                        Mixed
+                      </option>
+                    )}
                     {SEP_STYLE_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
@@ -675,12 +886,26 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
               </div>
 
               <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
+                <label
+                  title={
+                    numCurrencySummary.isMixed
+                      ? `Mixed currency symbols: ${numCurrencySummary.tooltipList}`
+                      : 'Currency Symbol'
+                  }
+                  className="space-y-1"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Currency Symbol</span>
                   <select
-                    value={customCurrencyMode ? '__custom__' : currentCurrency}
+                    value={
+                      numCurrencySummary.isMixed
+                        ? '__mixed__'
+                        : customCurrencyMode
+                        ? '__custom__'
+                        : currentCurrency
+                    }
                     onChange={(e) => {
                       const val = e.target.value;
+                      if (val === '__mixed__') return;
                       if (val === '__custom__') {
                         setCustomCurrencyMode(true);
                         if (!formatRule.currency) {
@@ -691,8 +916,15 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                         commitFormatRule({ ...formatRule, currency: val });
                       }
                     }}
-                    className="w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                      numCurrencySummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                    }`}
                   >
+                    {numCurrencySummary.isMixed && (
+                      <option value="__mixed__" disabled>
+                        Mixed
+                      </option>
+                    )}
                     <option value="">None</option>
                     <option value="$">$ (USD)</option>
                     <option value="€">€ (EUR)</option>
@@ -702,22 +934,43 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                   </select>
                 </label>
 
-                <label className="space-y-1">
+                <label
+                  title={
+                    numNegSummary.isMixed
+                      ? `Mixed negative styles: ${numNegSummary.tooltipList}`
+                      : 'Negative Style'
+                  }
+                  className="space-y-1"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Negative Style</span>
                   <select
-                    value={formatRule.negStyle === 2 || formatRule.negStyle === 3 ? 2 : 0}
-                    onChange={(e) =>
-                      commitFormatRule({ ...formatRule, negStyle: Number(e.target.value) })
+                    value={
+                      numNegSummary.isMixed
+                        ? '__mixed__'
+                        : formatRule.negStyle === 2 || formatRule.negStyle === 3
+                        ? 2
+                        : 0
                     }
-                    className="w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    onChange={(e) => {
+                      if (e.target.value === '__mixed__') return;
+                      commitFormatRule({ ...formatRule, negStyle: Number(e.target.value) });
+                    }}
+                    className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                      numNegSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                    }`}
                   >
+                    {numNegSummary.isMixed && (
+                      <option value="__mixed__" disabled>
+                        Mixed
+                      </option>
+                    )}
                     <option value={0}>-123</option>
                     <option value={2}>(123)</option>
                   </select>
                 </label>
               </div>
 
-              {(customCurrencyMode || formatRule.currency) && (
+              {!numCurrencySummary.isMixed && (customCurrencyMode || formatRule.currency) && (
                 <div className="grid grid-cols-2 gap-2">
                   {customCurrencyMode ? (
                     <label className="space-y-1">
@@ -736,16 +989,28 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                   ) : (
                     <div />
                   )}
-                  <div className="space-y-1">
+                  <div
+                    title={
+                      numPrependSummary.isMixed
+                        ? `Mixed symbol positions: ${numPrependSummary.tooltipList}`
+                        : 'Symbol Position'
+                    }
+                    className="space-y-1"
+                  >
                     <span className="block text-[10px] font-medium text-slate-600">
                       Symbol Position
                     </span>
                     <div className="grid grid-cols-2 rounded border border-slate-300 overflow-hidden bg-white">
                       <button
                         type="button"
+                        aria-pressed={
+                          numPrependSummary.isMixed ? 'mixed' : formatRule.currencyPrepend
+                        }
                         onClick={() => commitFormatRule({ ...formatRule, currencyPrepend: true })}
                         className={`h-[24px] text-[11px] font-medium transition-colors ${
-                          formatRule.currencyPrepend
+                          numPrependSummary.isMixed
+                            ? 'ribbon-mixed-toggle'
+                            : formatRule.currencyPrepend
                             ? 'bg-blue-600 text-white'
                             : 'text-slate-600 hover:bg-slate-50'
                         }`}
@@ -754,9 +1019,14 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                       </button>
                       <button
                         type="button"
+                        aria-pressed={
+                          numPrependSummary.isMixed ? 'mixed' : !formatRule.currencyPrepend
+                        }
                         onClick={() => commitFormatRule({ ...formatRule, currencyPrepend: false })}
                         className={`h-[24px] text-[11px] font-medium transition-colors border-l border-slate-300 ${
-                          !formatRule.currencyPrepend
+                          numPrependSummary.isMixed
+                            ? 'ribbon-mixed-toggle'
+                            : !formatRule.currencyPrepend
                             ? 'bg-blue-600 text-white'
                             : 'text-slate-600 hover:bg-slate-50'
                         }`}
@@ -771,17 +1041,36 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
           )}
 
           {/* Percentage Options */}
-          {formatRule.kind === 'percent' && (
+          {!isFormatKindMixed && formatRule.kind === 'percent' && (
             <div className="grid grid-cols-2 gap-2 pt-0.5">
-              <label className="space-y-1">
+              <label
+                title={
+                  numDecimalsSummary.isMixed
+                    ? `Mixed decimal places: ${numDecimalsSummary.tooltipList}`
+                    : 'Decimal places'
+                }
+                className="space-y-1"
+              >
                 <span className="text-[10px] font-medium text-slate-600">Decimals</span>
                 <select
-                  value={Math.max(0, Math.min(4, formatRule.decimals))}
-                  onChange={(e) =>
-                    commitFormatRule({ ...formatRule, decimals: Number(e.target.value) })
+                  value={
+                    numDecimalsSummary.isMixed
+                      ? '__mixed__'
+                      : Math.max(0, Math.min(4, formatRule.decimals))
                   }
-                  className="w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  onChange={(e) => {
+                    if (e.target.value === '__mixed__') return;
+                    commitFormatRule({ ...formatRule, decimals: Number(e.target.value) });
+                  }}
+                  className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                    numDecimalsSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                  }`}
                 >
+                  {numDecimalsSummary.isMixed && (
+                    <option value="__mixed__" disabled>
+                      Mixed
+                    </option>
+                  )}
                   {[0, 1, 2, 3, 4].map((d) => (
                     <option key={d} value={d}>
                       {d} decimal{d === 1 ? '' : 's'}
@@ -790,15 +1079,34 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                 </select>
               </label>
 
-              <label className="space-y-1">
+              <label
+                title={
+                  numSepSummary.isMixed
+                    ? `Mixed separator styles: ${numSepSummary.tooltipList}`
+                    : 'Separator Style'
+                }
+                className="space-y-1"
+              >
                 <span className="text-[10px] font-medium text-slate-600">Separator Style</span>
                 <select
-                  value={Math.max(0, Math.min(3, formatRule.sepStyle))}
-                  onChange={(e) =>
-                    commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) })
+                  value={
+                    numSepSummary.isMixed
+                      ? '__mixed__'
+                      : Math.max(0, Math.min(3, formatRule.sepStyle))
                   }
-                  className="w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  onChange={(e) => {
+                    if (e.target.value === '__mixed__') return;
+                    commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) });
+                  }}
+                  className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                    numSepSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                  }`}
                 >
+                  {numSepSummary.isMixed && (
+                    <option value="__mixed__" disabled>
+                      Mixed
+                    </option>
+                  )}
                   {SEP_STYLE_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
@@ -810,59 +1118,136 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
           )}
 
           {/* Date Options */}
-          {formatRule.kind === 'date' && (
+          {!isFormatKindMixed && formatRule.kind === 'date' && (
             <div className="space-y-2 pt-0.5">
-              <label className="block space-y-1">
+              <label
+                title={
+                  dateFormatSummary.isMixed
+                    ? `Mixed date formats: ${dateFormatSummary.tooltipList}`
+                    : 'Date Format Preset'
+                }
+                className="block space-y-1"
+              >
                 <span className="text-[10px] font-medium text-slate-600">Date Format Preset</span>
                 <select
-                  value={isDatePreset ? formatRule.format : '__custom__'}
+                  value={
+                    dateFormatSummary.isMixed
+                      ? '__mixed__'
+                      : isDatePreset
+                      ? formatRule.format
+                      : '__custom__'
+                  }
                   onChange={(e) => {
-                    if (e.target.value !== '__custom__') {
+                    if (e.target.value !== '__custom__' && e.target.value !== '__mixed__') {
                       commitFormatRule({ kind: 'date', format: e.target.value });
                     }
                   }}
-                  className="w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                    dateFormatSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                  }`}
                 >
+                  {dateFormatSummary.isMixed && (
+                    <option value="__mixed__" disabled>
+                      Mixed
+                    </option>
+                  )}
                   {DATE_PRESETS.map((p) => (
                     <option key={p.value} value={p.value}>
                       {p.label}
                     </option>
                   ))}
-                  {!isDatePreset && <option value="__custom__">Custom ({formatRule.format})</option>}
+                  {!dateFormatSummary.isMixed && !isDatePreset && (
+                    <option value="__custom__">Custom ({formatRule.format})</option>
+                  )}
                 </select>
               </label>
 
-              <label className="block space-y-1">
+              <label
+                title={
+                  dateFormatSummary.isMixed
+                    ? `Mixed date patterns: ${dateFormatSummary.tooltipList}`
+                    : 'Custom Date Pattern'
+                }
+                className="block space-y-1"
+              >
                 <span className="text-[10px] font-medium text-slate-600">
                   Custom Date Pattern
                 </span>
                 <input
                   type="text"
-                  value={formatRule.format}
-                  onChange={(e) =>
-                    commitFormatRule({ kind: 'date', format: e.target.value })
+                  value={
+                    datePatternFocused
+                      ? datePatternDraft
+                      : dateFormatSummary.isMixed
+                      ? ''
+                      : formatRule.format
                   }
-                  placeholder="e.g. mm/dd/yyyy"
-                  className="w-full h-[26px] px-2 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  onFocus={() => {
+                    datePatternDirtyRef.current = false;
+                    setDatePatternDraft(dateFormatSummary.isMixed ? '' : formatRule.format);
+                    setDatePatternFocused(true);
+                  }}
+                  onChange={(e) => {
+                    datePatternDirtyRef.current = true;
+                    setDatePatternDraft(e.target.value);
+                  }}
+                  onBlur={() => {
+                    setDatePatternFocused(false);
+                    if (!datePatternDirtyRef.current) return;
+                    const trimmed = datePatternDraft.trim();
+                    if (!trimmed) {
+                      setDatePatternDraft(dateFormatSummary.isMixed ? '' : formatRule.format);
+                      return;
+                    }
+                    commitFormatRule({ kind: 'date', format: trimmed });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      (e.currentTarget as HTMLInputElement).blur();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      datePatternDirtyRef.current = false;
+                      setDatePatternDraft(dateFormatSummary.isMixed ? '' : formatRule.format);
+                      (e.currentTarget as HTMLInputElement).blur();
+                    }
+                  }}
+                  placeholder={dateFormatSummary.isMixed ? '—' : 'e.g. mm/dd/yyyy'}
+                  className="w-full h-[26px] px-2 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 placeholder:text-slate-400"
                 />
               </label>
             </div>
           )}
 
           {/* Special Format Options */}
-          {formatRule.kind === 'special' && (
-            <label className="block space-y-1 pt-0.5">
+          {!isFormatKindMixed && formatRule.kind === 'special' && (
+            <label
+              title={
+                specialSubtypeSummary.isMixed
+                  ? `Mixed special formats: ${specialSubtypeSummary.tooltipList}`
+                  : 'Special Mask'
+              }
+              className="block space-y-1 pt-0.5"
+            >
               <span className="text-[10px] font-medium text-slate-600">Special Mask</span>
               <select
-                value={formatRule.subtype}
-                onChange={(e) =>
+                value={specialSubtypeSummary.isMixed ? '__mixed__' : formatRule.subtype}
+                onChange={(e) => {
+                  if (e.target.value === '__mixed__') return;
                   commitFormatRule({
                     kind: 'special',
                     subtype: e.target.value as 'zip' | 'zip4' | 'phone' | 'ssn',
-                  })
-                }
-                className="w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                  });
+                }}
+                className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                  specialSubtypeSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                }`}
               >
+                {specialSubtypeSummary.isMixed && (
+                  <option value="__mixed__" disabled>
+                    Mixed
+                  </option>
+                )}
                 {SPECIAL_SUBTYPE_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
@@ -873,16 +1258,18 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
           )}
 
           {/* Range Validation Section (Number & Percentage only) */}
-          {(formatRule.kind === 'number' || formatRule.kind === 'percent') && (
+          {!isFormatKindMixed && (formatRule.kind === 'number' || formatRule.kind === 'percent') && (
             <div className="pt-2 border-t border-slate-200/80 space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                   Range Validation (Optional)
                 </span>
-                {(validationRule?.min !== undefined || validationRule?.max !== undefined) && (
+                {hasAnyRangeValidation && (
                   <button
                     type="button"
                     onClick={() => {
+                      minDirtyRef.current = false;
+                      maxDirtyRef.current = false;
                       setMinDraft('');
                       setMaxDraft('');
                       commitValidationRule(undefined, undefined);
@@ -894,49 +1281,153 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                 )}
               </div>
               <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-0.5">
+                <label
+                  title={
+                    minValSummary.isMixed
+                      ? `Mixed minimum values: ${minValSummary.tooltipList}`
+                      : 'Minimum allowed value'
+                  }
+                  className="space-y-0.5"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Min</span>
                   <input
-                    type="number"
-                    step="any"
-                    value={minDraft}
-                    placeholder="No min"
+                    type="text"
+                    inputMode="decimal"
+                    value={
+                      minFocused
+                        ? minDraft
+                        : minValSummary.isMixed
+                        ? ''
+                        : minValSummary.value !== undefined
+                        ? String(minValSummary.value)
+                        : ''
+                    }
+                    placeholder={minValSummary.isMixed ? '—' : 'No min'}
+                    onFocus={() => {
+                      minDirtyRef.current = false;
+                      setMinDraft(
+                        !minValSummary.isMixed && minValSummary.value !== undefined
+                          ? String(minValSummary.value)
+                          : ''
+                      );
+                      setMinFocused(true);
+                    }}
                     onChange={(e) => {
-                      const raw = e.target.value;
-                      setMinDraft(raw);
-                      if (raw.trim() === '') {
-                        commitValidationRule(undefined, validationRule?.max);
-                      } else {
-                        const parsed = parseOptionalNumber(raw);
-                        if (parsed !== undefined) {
-                          commitValidationRule(parsed, validationRule?.max);
+                      minDirtyRef.current = true;
+                      setMinDraft(e.target.value);
+                    }}
+                    onBlur={() => {
+                      setMinFocused(false);
+                      if (!minDirtyRef.current) return;
+                      const trimmed = minDraft.trim();
+                      if (trimmed === '') {
+                        if (!minValSummary.isMixed) {
+                          commitValidationRule(undefined, maxValSummary.value);
                         }
+                        return;
+                      }
+                      const parsed = parseOptionalNumber(trimmed);
+                      if (parsed !== undefined) {
+                        commitValidationRule(parsed, maxValSummary.value);
+                      } else {
+                        setMinDraft(
+                          !minValSummary.isMixed && minValSummary.value !== undefined
+                            ? String(minValSummary.value)
+                            : ''
+                        );
                       }
                     }}
-                    className="w-full h-[26px] px-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        (e.currentTarget as HTMLInputElement).blur();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        minDirtyRef.current = false;
+                        setMinDraft(
+                          !minValSummary.isMixed && minValSummary.value !== undefined
+                            ? String(minValSummary.value)
+                            : ''
+                        );
+                        (e.currentTarget as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-full h-[26px] px-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 placeholder:text-slate-400"
                   />
                 </label>
 
-                <label className="space-y-0.5">
+                <label
+                  title={
+                    maxValSummary.isMixed
+                      ? `Mixed maximum values: ${maxValSummary.tooltipList}`
+                      : 'Maximum allowed value'
+                  }
+                  className="space-y-0.5"
+                >
                   <span className="text-[10px] font-medium text-slate-600">Max</span>
                   <input
-                    type="number"
-                    step="any"
-                    value={maxDraft}
-                    placeholder="No max"
+                    type="text"
+                    inputMode="decimal"
+                    value={
+                      maxFocused
+                        ? maxDraft
+                        : maxValSummary.isMixed
+                        ? ''
+                        : maxValSummary.value !== undefined
+                        ? String(maxValSummary.value)
+                        : ''
+                    }
+                    placeholder={maxValSummary.isMixed ? '—' : 'No max'}
+                    onFocus={() => {
+                      maxDirtyRef.current = false;
+                      setMaxDraft(
+                        !maxValSummary.isMixed && maxValSummary.value !== undefined
+                          ? String(maxValSummary.value)
+                          : ''
+                      );
+                      setMaxFocused(true);
+                    }}
                     onChange={(e) => {
-                      const raw = e.target.value;
-                      setMaxDraft(raw);
-                      if (raw.trim() === '') {
-                        commitValidationRule(validationRule?.min, undefined);
-                      } else {
-                        const parsed = parseOptionalNumber(raw);
-                        if (parsed !== undefined) {
-                          commitValidationRule(validationRule?.min, parsed);
+                      maxDirtyRef.current = true;
+                      setMaxDraft(e.target.value);
+                    }}
+                    onBlur={() => {
+                      setMaxFocused(false);
+                      if (!maxDirtyRef.current) return;
+                      const trimmed = maxDraft.trim();
+                      if (trimmed === '') {
+                        if (!maxValSummary.isMixed) {
+                          commitValidationRule(minValSummary.value, undefined);
                         }
+                        return;
+                      }
+                      const parsed = parseOptionalNumber(trimmed);
+                      if (parsed !== undefined) {
+                        commitValidationRule(minValSummary.value, parsed);
+                      } else {
+                        setMaxDraft(
+                          !maxValSummary.isMixed && maxValSummary.value !== undefined
+                            ? String(maxValSummary.value)
+                            : ''
+                        );
                       }
                     }}
-                    className="w-full h-[26px] px-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        (e.currentTarget as HTMLInputElement).blur();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        maxDirtyRef.current = false;
+                        setMaxDraft(
+                          !maxValSummary.isMixed && maxValSummary.value !== undefined
+                            ? String(maxValSummary.value)
+                            : ''
+                        );
+                        (e.currentTarget as HTMLInputElement).blur();
+                      }
+                    }}
+                    className="w-full h-[26px] px-2 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 placeholder:text-slate-400"
                   />
                 </label>
               </div>

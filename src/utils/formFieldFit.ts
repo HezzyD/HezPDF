@@ -1,4 +1,7 @@
-import { STANDARD_PDF_FONT_COURIER, STANDARD_PDF_FONT_HELVETICA, STANDARD_PDF_FONT_TIMES } from './styleCapabilities';
+import {
+  resolveAnnotationCssFontFamily,
+  STANDARD_PDF_FONT_HELVETICA,
+} from './styleCapabilities';
 
 let measureCtx: CanvasRenderingContext2D | null = null;
 
@@ -12,16 +15,7 @@ function getMeasureCtx(): CanvasRenderingContext2D | null {
 }
 
 export function resolveCanvasFontFamily(fontFamily?: string): string {
-  const fam = (fontFamily || '').toLowerCase();
-  if (fam.includes('times') || fam.includes('georgia') || fam.includes('serif')) {
-    if (!fam.includes('sans-serif') && !fam.includes('sans serif')) {
-      return 'Times New Roman, Times, serif';
-    }
-  }
-  if (fam.includes('courier') || fam.includes('mono')) {
-    return 'Courier New, Courier, monospace';
-  }
-  return 'Helvetica, Arial, sans-serif';
+  return resolveAnnotationCssFontFamily(fontFamily);
 }
 
 export function measureTextWidthPt(
@@ -218,7 +212,7 @@ export function doesFormFieldTextFitPt({
   fontSizePt,
   multiline = false,
   lineHeight = 1.15,
-  fontFamily = STANDARD_PDF_FONT_HELVETICA || STANDARD_PDF_FONT_TIMES || STANDARD_PDF_FONT_COURIER,
+  fontFamily = STANDARD_PDF_FONT_HELVETICA,
   fontWeight = 'normal',
   fontStyle = 'normal',
 }: CheckFormFieldTextFitParams): boolean {
@@ -253,7 +247,7 @@ export function computeFormFieldFontSizePt({
   multiline = false,
   borderWidthPt = 0,
   lineHeight,
-  fontFamily = STANDARD_PDF_FONT_HELVETICA || STANDARD_PDF_FONT_TIMES || STANDARD_PDF_FONT_COURIER,
+  fontFamily = STANDARD_PDF_FONT_HELVETICA,
   fontWeight = 'normal',
   fontStyle = 'normal',
   customMeasureWidth,

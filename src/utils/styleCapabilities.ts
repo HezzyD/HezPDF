@@ -31,6 +31,68 @@ export function normalizeToStandardPdfFontFamily(fontFamily?: string): string {
   return STANDARD_PDF_FONT_HELVETICA;
 }
 
+export function extractPrimaryFontFamilyName(fontFamily?: string): string {
+  if (!fontFamily) return '';
+  const first = fontFamily.split(',')[0]?.trim() || '';
+  return first.replace(/^["']+/, '').replace(/["']+$/, '').trim();
+}
+
+export function isStandardPdfFontFamily(fontFamily?: string): boolean {
+  const raw = (fontFamily || '').trim();
+  if (!raw) return true;
+  if (
+    raw === STANDARD_PDF_FONT_HELVETICA ||
+    raw === STANDARD_PDF_FONT_TIMES ||
+    raw === STANDARD_PDF_FONT_COURIER
+  ) {
+    return true;
+  }
+  const primary = extractPrimaryFontFamilyName(raw).toLowerCase();
+  return (
+    primary === 'helvetica' ||
+    primary === 'times' ||
+    primary === 'times new roman' ||
+    primary === 'times-roman' ||
+    primary === 'courier' ||
+    primary === 'courier new'
+  );
+}
+
+export function resolveAnnotationCssFontFamily(fontFamily?: string): string {
+  const raw = (fontFamily || '').trim();
+  if (!raw) return STANDARD_PDF_FONT_HELVETICA;
+  if (isStandardPdfFontFamily(raw)) {
+    return normalizeToStandardPdfFontFamily(raw);
+  }
+  const primary = extractPrimaryFontFamilyName(raw).replace(/"/g, '').trim();
+  if (!primary) return STANDARD_PDF_FONT_HELVETICA;
+  const lower = primary.toLowerCase();
+  const isMono =
+    /\bmono\b|monospace|consolas|menlo|fira code|jetbrains|lucida console|cascadia|source code|inconsolata|\bhack\b|sf mono|monaco|andale|fixedsys/i.test(
+      lower
+    );
+  const isSerif =
+    !isMono &&
+    !/sans[- ]?serif/i.test(lower) &&
+    /times|georgia|garamond|cambria|palatino|baskerville|book antiqua|century|didot|bodoni|constantia|minion|caslon|goudy|charter|hoefler|rockwell|slab|merriweather|\blora\b|playfair|pt serif|noto serif|source serif|liberation serif|dejavu serif|\bserif\b/i.test(
+      lower
+    );
+  const fallback = isMono ? 'monospace' : isSerif ? 'serif' : 'sans-serif';
+  return `"${primary}", ${fallback}`;
+}
+
+export function formatFontFamilyDisplayLabel(fontFamily?: string): string {
+  const raw = (fontFamily || '').trim();
+  if (!raw) return 'Helvetica';
+  if (isStandardPdfFontFamily(raw)) {
+    const norm = normalizeToStandardPdfFontFamily(raw);
+    if (norm === STANDARD_PDF_FONT_TIMES) return 'Times New Roman';
+    if (norm === STANDARD_PDF_FONT_COURIER) return 'Courier';
+    return 'Helvetica';
+  }
+  return extractPrimaryFontFamilyName(raw) || 'Helvetica';
+}
+
 export const DEFAULT_STYLE: AnnotationStyle = {
   strokeColor: '#2563EB',
   fillColor: 'transparent',

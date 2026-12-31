@@ -31,6 +31,12 @@ import {
   segmentAndOrderPageTextItems,
 } from '../utils/ocrTextLayout';
 import { BASE_TIER_Z, OVERLAY_TIER_Z } from '../utils/uiStacking';
+import {
+  getRegisteredCustomFontCssFamily,
+  registerCustomFlatEditFontFace,
+} from '../utils/customFontRegistry';
+
+export { getRegisteredCustomFontCssFamily, registerCustomFlatEditFontFace };
 
 export type FlatEditableItem =
   | {
@@ -181,65 +187,6 @@ interface InlineTextEditState {
 // ============================================================================
 // WYSIWYG Helpers: Custom FontFace Registry, Canvas BG Sampler & Text Measurer
 // ============================================================================
-
-const registeredCustomFontFamilies = new Map<string, string>();
-const inFlightCustomFontLoads = new Map<string, Promise<string | null>>();
-
-const BASE_FONT_PREVIEW_SAMPLE =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,;:!?-_()[]{}"\'/@#$%^&*+=<>~`|\\';
-
-export function getRegisteredCustomFontCssFamily(
-  fontId: string | null | undefined
-): string | null {
-  if (!fontId) return null;
-  return registeredCustomFontFamilies.get(fontId) ?? null;
-}
-
-export async function registerCustomFlatEditFontFace(
-  font: SystemFontEntry,
-  extraText = ''
-): Promise<string | null> {
-  if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document?.fonts) {
-    return null;
-  }
-  const existing = registeredCustomFontFamilies.get(font.id);
-  if (existing && !extraText) return existing;
-
-  const inflight = inFlightCustomFontLoads.get(font.id);
-  if (inflight) return inflight;
-
-  const desktop = getDesktopBridge();
-  if (!desktop?.flatEditGetSubsetFontBytes) return null;
-
-  const safeCssName = `HezFlatFont_${font.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-  const sampleText = extraText ? `${BASE_FONT_PREVIEW_SAMPLE}${extraText}` : BASE_FONT_PREVIEW_SAMPLE;
-
-  const loadPromise = desktop
-    .flatEditGetSubsetFontBytes(font.id, sampleText)
-    .then(async (bytes) => {
-      if (!bytes || bytes.byteLength === 0) return null;
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const face = new FontFace(safeCssName, copy.buffer, {
-        weight: font.weight >= 600 ? '700' : '400',
-        style: font.italic ? 'italic' : 'normal',
-      });
-      await face.load();
-      document.fonts.add(face);
-      registeredCustomFontFamilies.set(font.id, safeCssName);
-      return safeCssName;
-    })
-    .catch((err) => {
-      console.warn('[HezPDF] registerCustomFlatEditFontFace skipped:', err);
-      return null;
-    })
-    .finally(() => {
-      inFlightCustomFontLoads.delete(font.id);
-    });
-
-  inFlightCustomFontLoads.set(font.id, loadPromise);
-  return loadPromise;
-}
 
 function buildWysiwygCssFontFamily(
   fontName: string | null | undefined,

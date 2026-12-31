@@ -2406,6 +2406,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
   const richTextRangeMeta = useMemo<{
     style: AnnotationStyle;
     mixedKeys: Array<keyof AnnotationStyle>;
+    resolvedRunStyles: AnnotationStyle[];
   } | null>(() => {
     if (!richTextSelection) return null;
     const validForSelected =
@@ -2427,6 +2428,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
 
   const richTextRangeStyle = richTextRangeMeta?.style ?? null;
   const richTextMixedKeys = richTextRangeMeta?.mixedKeys ?? [];
+  const richTextResolvedRunStyles = richTextRangeMeta?.resolvedRunStyles ?? null;
 
   const handleApplyFillFormFieldStyle = useCallback(
     (
@@ -3701,6 +3703,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     setRichTextSelection,
     richTextRangeStyle,
     richTextMixedKeys,
+    richTextResolvedRunStyles,
     pendingUndoRedoQueueRef,
     jumpToPageRef,
     recordHistory,

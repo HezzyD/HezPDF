@@ -197,6 +197,55 @@ export function applyStylePatchToRuns(
 export interface ExtractedRangeStyle {
   style: AnnotationStyle;
   mixedKeys: Array<keyof AnnotationStyle>;
+  resolvedRunStyles: AnnotationStyle[];
+}
+
+export function collectResolvedRunStyles(
+  annot: PdfAnnotation,
+  range?: { start: number; end: number } | null
+): AnnotationStyle[] {
+  const runs = getAnnotationRuns(annot);
+  if (runs.length === 0) {
+    return [{ ...annot.style }];
+  }
+
+  if (range) {
+    const totalLen = runs.reduce((acc, r) => acc + r.text.length, 0);
+    if (totalLen === 0) return [{ ...annot.style }];
+
+    let lo = Math.max(0, Math.min(totalLen, Math.min(range.start, range.end)));
+    let hi = Math.max(0, Math.min(totalLen, Math.max(range.start, range.end)));
+    if (lo === hi) {
+      if (lo > 0) {
+        lo = lo - 1;
+      } else {
+        hi = Math.min(totalLen, 1);
+      }
+    }
+
+    const resolved: AnnotationStyle[] = [];
+    let cursor = 0;
+    for (const run of runs) {
+      const rStart = cursor;
+      const rEnd = cursor + run.text.length;
+      cursor = rEnd;
+      if (rEnd <= lo || rStart >= hi) continue;
+      resolved.push({
+        ...annot.style,
+        ...(run.style || {}),
+      });
+    }
+    return resolved.length > 0 ? resolved : [{ ...annot.style }];
+  }
+
+  const nonEmpty = runs.filter((r) => r.text.length > 0);
+  if (nonEmpty.length === 0) {
+    return [{ ...annot.style }];
+  }
+  return nonEmpty.map((run) => ({
+    ...annot.style,
+    ...(run.style || {}),
+  }));
 }
 
 export function extractRangeStyleWithMeta(
@@ -207,7 +256,7 @@ export function extractRangeStyleWithMeta(
 ): ExtractedRangeStyle {
   const totalLen = runs.reduce((acc, r) => acc + r.text.length, 0);
   if (totalLen === 0 || runs.length === 0) {
-    return { style: { ...baseStyle }, mixedKeys: [] };
+    return { style: { ...baseStyle }, mixedKeys: [], resolvedRunStyles: [{ ...baseStyle }] };
   }
 
   let lo = Math.max(0, Math.min(totalLen, Math.min(start, end)));
@@ -224,6 +273,7 @@ export function extractRangeStyleWithMeta(
 
   let cursor = 0;
   let firstResolved: AnnotationStyle | null = null;
+  const resolvedRunStyles: AnnotationStyle[] = [];
   const mixedSet = new Set<keyof AnnotationStyle>();
 
   for (const run of runs) {
@@ -235,8 +285,9 @@ export function extractRangeStyleWithMeta(
       ...baseStyle,
       ...(run.style || {}),
     };
+    resolvedRunStyles.push(resolved);
     if (!firstResolved) {
-      firstResolved = resolved;
+      firstResolved = { ...resolved };
     } else {
       for (const k of INLINE_STYLE_KEYS) {
         const aVal = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
@@ -256,6 +307,7 @@ export function extractRangeStyleWithMeta(
   return {
     style: firstResolved || { ...baseStyle },
     mixedKeys: Array.from(mixedSet),
+    resolvedRunStyles: resolvedRunStyles.length > 0 ? resolvedRunStyles : [{ ...baseStyle }],
   };
 }
 
@@ -903,12 +955,158 @@ export function formatSanitizationToast(result: SanitizeWinAnsiResult): string |
 }
 
 /**
+ * Sanitizes text for an embedded TrueType/OpenType custom PDFFont (via @pdf-lib/fontkit).
+ * Preserves Unicode characters supported by the embedded font subset and only falls back or strips
+ * control characters or glyphs reported missing / rejected by font.encodeText().
+ */
+export function sanitizeTextForCustomFontDetailed(
+  input: string,
+  options?: {
+    font?: PDFFont;
+    missingChars?: ReadonlySet<string>;
+    preserveTabs?: boolean;
+  }
+): SanitizeWinAnsiResult {
+  const font = options?.font;
+  const missingChars = options?.missingChars;
+  const preserveTabs = options?.preserveTabs ?? true;
+
+  let s = (input || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').normalize('NFC');
+  if (!preserveTabs) {
+    s = expandTabsInString(s, 4);
+  }
+
+  const isSupported = (chunk: string): boolean => {
+    if (!chunk) return false;
+    if (missingChars && missingChars.size > 0) {
+      for (const ch of Array.from(chunk)) {
+        if (missingChars.has(ch)) return false;
+      }
+    }
+    if (font) {
+      try {
+        font.encodeText(chunk);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  let out = '';
+  let typographicNormalizedCount = 0;
+  let strippedControlCount = 0;
+  const diacriticFallbacks: DiacriticFallbackEntry[] = [];
+  const seenFallbacks = new Set<string>();
+  const strippedOutliers: string[] = [];
+  const seenOutliers = new Set<string>();
+
+  const recordFallback = (from: string, to: string) => {
+    const key = `${from}->${to}`;
+    if (!seenFallbacks.has(key)) {
+      seenFallbacks.add(key);
+      diacriticFallbacks.push({ from, to });
+    }
+  };
+
+  const recordOutlier = (raw: string) => {
+    const cleanDisplay = raw.replace(/[\uFE0E\uFE0F]/g, '').trim() || raw;
+    if (cleanDisplay && !seenOutliers.has(cleanDisplay)) {
+      seenOutliers.add(cleanDisplay);
+      strippedOutliers.push(cleanDisplay);
+    }
+  };
+
+  const graphemes = segmentGraphemes(s);
+  for (const g of graphemes) {
+    if (g === '\n' || (preserveTabs && g === '\t')) {
+      out += g;
+      continue;
+    }
+
+    if (SILENT_STRIP_FORMAT_CHARS.has(g)) {
+      continue;
+    }
+
+    const firstCode = g.codePointAt(0);
+    if (
+      firstCode !== undefined &&
+      ((firstCode < 0x20 && g !== '\n' && g !== '\t') || firstCode === 0x7f)
+    ) {
+      strippedControlCount++;
+      continue;
+    }
+
+    if (isSupported(g)) {
+      out += g;
+      continue;
+    }
+
+    if (TYPOGRAPHIC_NORMALIZATIONS[g] !== undefined) {
+      const repl = TYPOGRAPHIC_NORMALIZATIONS[g];
+      if (isSupported(repl)) {
+        out += repl;
+        typographicNormalizedCount++;
+        continue;
+      }
+    }
+
+    const strippedCluster = stripCombiningAndSelectors(g);
+    if (strippedCluster && strippedCluster !== g) {
+      if (isSupported(strippedCluster)) {
+        out += strippedCluster;
+        continue;
+      }
+      if (TYPOGRAPHIC_NORMALIZATIONS[strippedCluster] !== undefined) {
+        const repl = TYPOGRAPHIC_NORMALIZATIONS[strippedCluster];
+        if (isSupported(repl)) {
+          out += repl;
+          typographicNormalizedCount++;
+          continue;
+        }
+      }
+    }
+
+    const mappedDirect = NON_NFD_LATIN_FALLBACKS[g];
+    if (mappedDirect && isSupported(mappedDirect)) {
+      out += mappedDirect;
+      recordFallback(g, mappedDirect);
+      continue;
+    }
+
+    const nfdStripped = g.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const candidate = Array.from(nfdStripped || g)
+      .map((c) => NON_NFD_LATIN_FALLBACKS[c] ?? c)
+      .join('');
+    if (candidate && candidate !== g && isSupported(candidate)) {
+      out += candidate;
+      recordFallback(g, candidate);
+      continue;
+    }
+
+    recordOutlier(g);
+  }
+
+  return {
+    text: out,
+    changed: out !== (input || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
+    typographicNormalizedCount,
+    diacriticFallbacks,
+    strippedOutliers,
+    strippedControlCount,
+  };
+}
+
+/**
  * Sanitizes an annotation's text and inline RichTextRun[] while preserving formatting overrides
  * across runs and aggregating outlier/fallback statistics.
  */
 export function sanitizeAnnotationContent(
   annot: PdfAnnotation,
-  pickFontFn?: (style: AnnotationStyle) => PDFFont | undefined
+  pickFontFn?: (style: AnnotationStyle) => PDFFont | undefined,
+  getCustomFontMeta?: (
+    style: AnnotationStyle
+  ) => { font: PDFFont; missingChars: ReadonlySet<string> } | null
 ): {
   text: string;
   runs?: RichTextRun[];
@@ -940,6 +1138,19 @@ export function sanitizeAnnotationContent(
     }
   };
 
+  const sanitizeForStyle = (raw: string, style: AnnotationStyle): SanitizeWinAnsiResult => {
+    const customMeta = getCustomFontMeta ? getCustomFontMeta(style) : null;
+    if (customMeta) {
+      return sanitizeTextForCustomFontDetailed(raw, {
+        font: customMeta.font,
+        missingChars: customMeta.missingChars,
+        preserveTabs: true,
+      });
+    }
+    const font = pickFontFn ? pickFontFn(style) : undefined;
+    return sanitizeTextForWinAnsiDetailed(raw, { font, preserveTabs: true });
+  };
+
   const consistentRuns =
     annot.runs &&
     annot.runs.length > 0 &&
@@ -951,8 +1162,7 @@ export function sanitizeAnnotationContent(
     const nextRuns: RichTextRun[] = [];
     for (const run of consistentRuns) {
       const mergedStyle = { ...annot.style, ...(run.style || {}) };
-      const font = pickFontFn ? pickFontFn(mergedStyle) : undefined;
-      const res = sanitizeTextForWinAnsiDetailed(run.text, { font, preserveTabs: true });
+      const res = sanitizeForStyle(run.text, mergedStyle);
       mergeReport(res);
       if (res.text.length > 0) {
         nextRuns.push(run.style ? { text: res.text, style: run.style } : { text: res.text });
@@ -978,8 +1188,7 @@ export function sanitizeAnnotationContent(
     };
   }
 
-  const font = pickFontFn ? pickFontFn(annot.style) : undefined;
-  const res = sanitizeTextForWinAnsiDetailed(annot.text || '', { font, preserveTabs: true });
+  const res = sanitizeForStyle(annot.text || '', annot.style);
   return {
     text: res.text,
     runs: undefined,

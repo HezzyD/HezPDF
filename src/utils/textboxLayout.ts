@@ -6,7 +6,7 @@ import {
   PrintMarginSidesIn,
 } from '../types/pdf';
 import { getAnnotationRuns, splitRunsIntoLines } from './richText';
-import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
+import { resolveAnnotationCssFontFamily } from './styleCapabilities';
 import {
   getTypewriterDescenderBufferPt,
   getTypewriterTopTrimPt,
@@ -27,7 +27,7 @@ let sharedMeasureHost: HTMLDivElement | null = null;
 let sharedCanvasCtx: CanvasRenderingContext2D | null = null;
 
 function resolveLayoutFontFamily(fontFamily?: string): string {
-  return normalizeToStandardPdfFontFamily(fontFamily);
+  return resolveAnnotationCssFontFamily(fontFamily);
 }
 
 export function normalizeAngleDeg(deg: number): number {

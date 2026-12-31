@@ -11,7 +11,7 @@ import { normalizeRuns } from './richText';
 import {
   DEFAULT_STYLE,
   INITIAL_TOOL_STYLES,
-  normalizeToStandardPdfFontFamily,
+  resolveAnnotationCssFontFamily,
 } from './styleCapabilities';
 
 function clamp01(value: number): number {
@@ -222,7 +222,7 @@ export function buildAnnotationFromFlatTextLines(
     paddingPt: 1,
     baselinePaddingPct: 0,
     ...(targetType === 'textbox' ? { strokeWidth: 0 } : {}),
-    fontFamily: normalizeToStandardPdfFontFamily(primary.fontName || primary.rawFontName),
+    fontFamily: resolveAnnotationCssFontFamily(primary.fontName || primary.rawFontName),
     fontSize: primaryFontSize,
     fontWeight: primary.isBold ? 'bold' : 'normal',
     fontStyle: primary.isItalic ? 'italic' : 'normal',
@@ -286,7 +286,7 @@ export function buildAnnotationFromFlatTextLines(
     rawRuns.push({
       text: segmentText,
       style: {
-        fontFamily: normalizeToStandardPdfFontFamily(line.fontName || line.rawFontName),
+        fontFamily: resolveAnnotationCssFontFamily(line.fontName || line.rawFontName),
         fontSize: Math.max(6, Math.round((line.fontSizePt || 12) * 10) / 10),
         fontWeight: line.isBold ? 'bold' : 'normal',
         fontStyle: line.isItalic ? 'italic' : 'normal',

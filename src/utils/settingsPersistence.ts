@@ -56,8 +56,10 @@ import {
   LEGACY_STOCK_PRESET_NAMES,
   generatePresetAutoName,
   getLockedPresetForTool,
+  isFormFieldType,
   isTextOrMarkColorCapable,
   normalizeToStandardPdfFontFamily,
+  resolveAnnotationCssFontFamily,
 } from './styleCapabilities';
 import { DEFAULT_BLUEPRINT_CACHE_SORT_ORDER } from './blueprintSheetIndex';
 import {
@@ -562,7 +564,9 @@ export function loadToolStyles(defaults: ToolStyleMap): ToolStyleMap {
     if (stored && typeof stored === 'object') {
       const combined = base ? { ...base, ...stored } : { ...stored };
       if (combined.fontFamily) {
-        combined.fontFamily = normalizeToStandardPdfFontFamily(combined.fontFamily);
+        combined.fontFamily = isFormFieldType(k)
+          ? normalizeToStandardPdfFontFamily(combined.fontFamily)
+          : resolveAnnotationCssFontFamily(combined.fontFamily);
       }
       if (migrateV2) {
         if (k === 'rect') {
@@ -856,7 +860,9 @@ export function loadToolPresets(defaults: ToolPresetsMap): ToolPresetsMap {
         const overrideValues =
           p.overrideValues && typeof p.overrideValues === 'object' ? { ...p.overrideValues } : {};
         if (overrideValues.fontFamily) {
-          overrideValues.fontFamily = normalizeToStandardPdfFontFamily(overrideValues.fontFamily);
+          overrideValues.fontFamily = isFormFieldType(k)
+            ? normalizeToStandardPdfFontFamily(overrideValues.fontFamily)
+            : resolveAnnotationCssFontFamily(overrideValues.fontFamily);
         }
         const resolvedTextColor =
           typeof p.textColor === 'string' && p.textColor.trim()

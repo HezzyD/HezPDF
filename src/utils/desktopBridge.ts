@@ -645,6 +645,10 @@ export interface HezPdfDesktopBridge {
     action: FlatReorderAction
   ) => Promise<FlatEditMutationResult>;
   pickImageFileDialog?: () => Promise<string | null>;
+  saveDocSourceToPath?: (docKey: string, targetPath: string) => Promise<number>;
+  resolveAnnotationFontSubset?: (
+    req: AnnotationFontSubsetRequest
+  ) => Promise<AnnotationFontSubsetResult>;
 }
 
 export interface FlatBoundsNorm {
@@ -812,6 +816,24 @@ export interface FlatUpdatePathStyleRequest {
 }
 
 export type FlatReorderAction = 'front' | 'back' | 'forward' | 'backward';
+
+export interface AnnotationFontSubsetRequest {
+  family: string;
+  fontId?: string | null;
+  bold: boolean;
+  italic: boolean;
+  text: string;
+  allowPartial?: boolean;
+}
+
+export interface AnnotationFontSubsetResult {
+  fontBytes: number[];
+  resolvedFontId: string;
+  resolvedFamily: string;
+  postScriptName: string;
+  missingChars: string[];
+  isSubset: boolean;
+}
 
 export type DesktopBridge = HezPdfDesktopBridge;
 
@@ -1534,6 +1556,27 @@ export async function pickImageFileDialog(): Promise<string | null> {
   }
 }
 
+export async function saveDocSourceToPath(
+  docKey: string,
+  targetPath: string
+): Promise<number> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_save_doc_source_to_path');
+  }
+  return invoke<number>('desktop_save_doc_source_to_path', { docKey, targetPath });
+}
+
+export async function resolveAnnotationFontSubset(
+  req: AnnotationFontSubsetRequest
+): Promise<AnnotationFontSubsetResult> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Tauri invoke unavailable for desktop_resolve_annotation_font_subset');
+  }
+  return invoke<AnnotationFontSubsetResult>('desktop_resolve_annotation_font_subset', { req });
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1623,6 +1666,10 @@ export const desktopBridge: {
     action: FlatReorderAction
   ) => Promise<FlatEditMutationResult>;
   pickImageFileDialog?: () => Promise<string | null>;
+  saveDocSourceToPath?: (docKey: string, targetPath: string) => Promise<number>;
+  resolveAnnotationFontSubset?: (
+    req: AnnotationFontSubsetRequest
+  ) => Promise<AnnotationFontSubsetResult>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1659,6 +1706,8 @@ export const desktopBridge: {
   flatEditReplaceImage,
   flatEditReorderObjects,
   pickImageFileDialog,
+  saveDocSourceToPath,
+  resolveAnnotationFontSubset,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1769,6 +1818,12 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.pickImageFileDialog !== 'function') {
       bridge.pickImageFileDialog = pickImageFileDialog;
+    }
+    if (typeof bridge.saveDocSourceToPath !== 'function') {
+      bridge.saveDocSourceToPath = saveDocSourceToPath;
+    }
+    if (typeof bridge.resolveAnnotationFontSubset !== 'function') {
+      bridge.resolveAnnotationFontSubset = resolveAnnotationFontSubset;
     }
     return bridge;
   }

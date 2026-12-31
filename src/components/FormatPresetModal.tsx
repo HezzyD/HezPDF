@@ -33,12 +33,15 @@ import {
   LINE_STYLE_OPTIONS,
   LINE_THICKNESS_OPTIONS,
   PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
+  formatFontFamilyDisplayLabel,
   formatToolOrTypeLabel,
   generatePresetAutoName,
   getAvailableStyleDescriptorsForTool,
   isFormFieldType,
+  isStandardPdfFontFamily,
   isTextOrMarkColorCapable,
   normalizeToStandardPdfFontFamily,
+  resolveAnnotationCssFontFamily,
 } from '../utils/styleCapabilities';
 import { PresetShapePreview } from './PresetShapePreview';
 import { InlineEditableNumber, formatTrimmedNumber } from './InlineEditableNumber';
@@ -1168,14 +1171,25 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             <option value="edge">Right Edge</option>
           </select>
         );
-      case 'fontFamily':
+      case 'fontFamily': {
+        const rawFam = String(val || '');
+        const resolvedFam = isFormTool
+          ? normalizeToStandardPdfFontFamily(rawFam)
+          : resolveAnnotationCssFontFamily(rawFam);
+        const hasCustomOption =
+          !isFormTool &&
+          Boolean(rawFam.trim()) &&
+          !isStandardPdfFontFamily(rawFam);
         return (
           <select
             disabled={isLockedPreset}
-            value={normalizeToStandardPdfFontFamily(String(val || ''))}
+            value={resolvedFam}
             onChange={(e) => setOverrideValue('fontFamily', e.target.value)}
             className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded max-w-[130px] disabled:opacity-60 disabled:cursor-not-allowed"
           >
+            {hasCustomOption && (
+              <option value={resolvedFam}>{formatFontFamilyDisplayLabel(resolvedFam)}</option>
+            )}
             {FONT_FAMILY_OPTIONS.map((f) => (
               <option key={f.label} value={f.value}>
                 {f.label}
@@ -1183,6 +1197,7 @@ export const FormatPresetModal: React.FC<FormatPresetModalProps> = ({
             ))}
           </select>
         );
+      }
       case 'fontSize': {
         const currentFs = Number.isFinite(Number(val)) && Number(val) > 0 ? Number(val) : 12;
         return (
