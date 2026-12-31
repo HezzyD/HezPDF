@@ -1051,18 +1051,13 @@ const IconToggleBtn: React.FC<{
       title={title}
       aria-pressed={isMixed ? 'mixed' : active}
       onClick={onClick}
-      style={
-        isMixed
-          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
-          : undefined
-      }
       className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
         disabled
           ? 'opacity-40 cursor-not-allowed text-slate-400'
           : active
           ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
           : isMixed
-          ? 'border border-blue-300 text-slate-800 hover:border-blue-400'
+          ? 'ribbon-toggle-mixed border border-blue-300 text-slate-800 hover:border-blue-400'
           : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
       }`}
     >
@@ -1636,9 +1631,6 @@ const FLAT_SHAPE_QUICK_COLORS = [
   '#A855F7',
   '#EC4899',
 ];
-
-const FLAT_MIXED_SWATCH_GRADIENT =
-  'linear-gradient(135deg, #EF4444 0%, #F59E0B 35%, #3B82F6 70%, #8B5CF6 100%)';
 
 const FLAT_ALIGN_LABELS: Record<'left' | 'center' | 'right', string> = {
   left: 'Left',
@@ -2439,7 +2431,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               >
                 <span
                   className={`truncate font-medium ${
-                    isFontMixed && !textControlsDisabled ? 'text-slate-400 italic' : ''
+                    isFontMixed && !textControlsDisabled ? 'text-slate-500 italic' : ''
                   }`}
                 >
                   {displayFontName}
@@ -2577,7 +2569,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       ? `Mixed font sizes: ${formatMixedListTooltip(uniqueFontSizes.map(String))} pt`
                       : 'Font Size (pt, 6–144)'
                   }
-                  className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                  className="ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
                 />
                 <button
                   type="button"
@@ -2679,11 +2671,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 <span className="relative flex flex-col items-center justify-center">
                   <Baseline className="w-3.5 h-3.5" />
                   <span
-                    className="w-3.5 h-[3px] rounded-full -mt-0.5"
+                    className={`w-3.5 h-[3px] rounded-full -mt-0.5 ${
+                      isTextColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
-                      isTextColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
-                        : { backgroundColor: activeColorHex }
+                      isTextColorMixed ? undefined : { backgroundColor: activeColorHex }
                     }
                   />
                 </span>
@@ -2762,7 +2754,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     commitLetterSpacingDraft();
                   }
                 }}
-                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                className="ribbon-seamless-input w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
               />
               <span className="text-[9.5px] text-slate-400 select-none">pt</span>
             </div>
@@ -2825,7 +2817,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 isParagraphEditing
                   ? 'border-blue-300 bg-blue-50/40 text-slate-700'
                   : isLineHeightNotApplicable
-                  ? 'border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed'
+                  ? 'ribbon-na-control border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed'
                   : 'border-slate-200 bg-slate-50 text-slate-500'
               }`}
             >
@@ -2859,7 +2851,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     commitLineHeightDraft();
                   }
                 }}
-                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                className="ribbon-seamless-input w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
               />
               <span className="text-[9.5px] text-slate-400 select-none">pt</span>
             </div>
@@ -3037,10 +3029,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 >
                   <PenTool className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
-                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    className={`w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden ${
+                      isStrokeColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
                       isStrokeColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        ? undefined
                         : { backgroundColor: activeStrokeColorHex || '#FFFFFF' }
                     }
                   >
@@ -3136,10 +3130,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 >
                   <PaintBucket className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
-                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    className={`w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden ${
+                      isFillColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
                       isFillColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        ? undefined
                         : { backgroundColor: activeFillColorHex || '#FFFFFF' }
                     }
                   >
@@ -3225,7 +3221,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   }
                   className={`flex items-center h-[24px] w-[68px] rounded border overflow-hidden ${
                     isStrokePropsNotApplicable
-                      ? 'bg-slate-100 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
+                      ? 'ribbon-na-control bg-slate-100 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
                       : strokeWidthOpen
                       ? 'bg-white border-blue-400 text-slate-800'
                       : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
@@ -3245,7 +3241,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                         setStrokeWidthOpen(false);
                       }
                     }}
-                    className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                    className="ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
                   />
                   <span className="text-[9.5px] text-slate-400 pr-0.5 select-none">pt</span>
                   <button
@@ -3317,7 +3313,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 }
                 className={`inline-flex h-[24px] rounded border p-0.5 shrink-0 ${
                   isStrokePropsNotApplicable
-                    ? 'border-slate-200 bg-slate-100 opacity-50 cursor-not-allowed'
+                    ? 'ribbon-na-control border-slate-200 bg-slate-100 opacity-50 cursor-not-allowed'
                     : 'border-slate-300 bg-slate-100'
                 }`}
               >
@@ -3350,18 +3346,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           : `Line Style: ${st.label}`
                       }
                       onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
-                      style={
-                        isStyleMixedBtn
-                          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
-                          : undefined
-                      }
                       className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors ${
                         isStrokePropsNotApplicable || isBusy
                           ? 'text-slate-400 cursor-not-allowed'
                           : isStyleActive
                           ? 'bg-blue-600 text-white shadow-2xs cursor-pointer'
                           : isStyleMixedBtn
-                          ? 'border border-blue-300 text-slate-800 hover:border-blue-400 cursor-pointer'
+                          ? 'ribbon-toggle-mixed border border-blue-300 text-slate-800 hover:border-blue-400 cursor-pointer'
                           : 'text-slate-600 hover:text-slate-900 cursor-pointer'
                       }`}
                     >
@@ -3400,7 +3391,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       commitShapeOpacityDraft();
                     }
                   }}
-                  className="w-10 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none"
+                  className="ribbon-seamless-input w-10 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none"
                 />
                 <span className="text-[9.5px] text-slate-400 select-none">%</span>
               </div>

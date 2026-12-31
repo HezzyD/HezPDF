@@ -1537,4 +1537,42 @@ html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"][aria-exp
   border-color: #60A5FA;
 }
 
+/* Diagonal half-on / half-off mixed toggle state (IconToggleBtn & FlatEdit Line Style) */
+.ribbon-toggle-mixed {
+  background-image: linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%);
+}
 
+html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-color: transparent;
+  background-image: linear-gradient(135deg, #1D4ED8 50%, #1E293B 50%);
+  border-color: rgba(59, 130, 246, 0.6);
+  color: #F8FAFC;
+}
+
+html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+  border-color: rgba(96, 165, 250, 0.85);
+  color: #FFFFFF;
+}
+
+/* Disabled N/A ribbon controls (e.g., Line Height <2 lines, unstroked Stroke Width / Line Style) */
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-color: #141414;
+  border-color: #262626;
+  color: #666666;
+  opacity: 0.55;
+}
+
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) .ribbon-seamless-input,
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) .ribbon-seamless-input::placeholder {
+  color: #666666;
+}
+
+/* Mixed multi-color swatch / text-color underline indicator */
+.flat-mixed-swatch {
+  background-image: linear-gradient(135deg, #EF4444 0%, #F59E0B 35%, #3B82F6 70%, #8B5CF6 100%);
+}
+
+html.dark .flat-mixed-swatch:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-image: linear-gradient(135deg, #F87171 0%, #FBBF24 35%, #60A5FA 70%, #A78BFA 100%);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.25);
+}
