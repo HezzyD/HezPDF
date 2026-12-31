@@ -1102,12 +1102,15 @@ export default function App() {
 
   // Ribbon & tool state (per-tool independent settings memory + double-click sticky lock + persistence)
   const [activeTab, setActiveTabState] = useState<RibbonTab>('home');
+  const activeTabRef = useRef<RibbonTab>(activeTab);
+  activeTabRef.current = activeTab;
   const lastNonContextualTabRef = useRef<RibbonTab>('home');
   const setActiveTab: React.Dispatch<React.SetStateAction<RibbonTab>> = useCallback(
     (nextOrUpdater) => {
       setActiveTabState((prev) => {
         const next =
           typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+        activeTabRef.current = next;
         if (next !== 'format' && next !== 'align') {
           lastNonContextualTabRef.current = next;
         }
@@ -4725,25 +4728,96 @@ export default function App() {
       setPendingTypewriterText(null);
       setSelectedSavedChunk(null);
       setFlatEditSelection(null);
+
+      // Restore per-tab tool, locked tool, and ribbon tab state while enforcing all 5 mode invariants in order.
+      let nextTool: ToolId = tab.activeTool ?? 'hand';
+      let nextLocked: ToolId | null = tab.lockedTool ?? null;
+      const rawLastNonCtx = tab.lastNonContextualTab ?? 'home';
+      let nextLastNonCtx: RibbonTab =
+        rawLastNonCtx !== 'format' && rawLastNonCtx !== 'align' ? rawLastNonCtx : 'home';
+      let nextTab: RibbonTab = tab.activeTab ?? 'home';
+
+      // 1. Read-Only invariant
       if (resolvedIsReadOnly) {
-        setLockedTool(null);
-        setActiveTool((prev) =>
-          prev === 'hand' || prev === 'text-select' || prev === 'annot-select' ? prev : 'hand'
-        );
-      } else if (resolvedViewMode === 'form') {
-        setActiveTool((prev) => (prev === 'flat-edit' ? 'hand' : prev));
-      } else {
-        setActiveTab((prev) => (prev === 'forms' ? 'home' : prev));
-        setLockedTool((prev) => (isFormFieldType(prev) ? null : prev));
-        setActiveTool((prev) => (isFormFieldType(prev) ? 'hand' : prev));
+        nextLocked = null;
+        if (
+          nextTool !== 'hand' &&
+          nextTool !== 'text-select' &&
+          nextTool !== 'annot-select'
+        ) {
+          nextTool = 'hand';
+        }
+        if (nextLastNonCtx === 'forms') {
+          nextLastNonCtx = 'home';
+        }
+        if (nextTab === 'forms' || nextTab === 'format' || nextTab === 'align') {
+          nextTab = nextLastNonCtx || 'home';
+        }
       }
-      if (!tab.pdfBytes && !(tab.numPages && tab.numPages > 0) && lockedToolRef.current === null) {
-        setActiveTab((prev) =>
-          prev === 'format' || prev === 'align' || (prev === 'forms' && resolvedViewMode !== 'form')
-            ? 'home'
-            : prev
-        );
+
+      // 2. Form Mode invariant
+      if (resolvedViewMode === 'form') {
+        if (
+          nextTool === 'flat-edit' ||
+          (isCreationToolId(nextTool) && !isFormFieldType(nextTool))
+        ) {
+          nextTool = 'hand';
+        }
+        if (nextLocked !== null && !isFormFieldType(nextLocked)) {
+          nextLocked = null;
+        }
+        if (nextTab === 'format' || nextTab === 'align') {
+          nextTab = 'forms';
+        }
       }
+
+      // 3. Non-Form Mode invariant
+      if (resolvedViewMode !== 'form') {
+        if (nextLastNonCtx === 'forms') {
+          nextLastNonCtx = 'home';
+        }
+        if (nextTab === 'forms') {
+          nextTab = 'home';
+        }
+        if (isFormFieldType(nextLocked)) {
+          nextLocked = null;
+        }
+        if (isFormFieldType(nextTool)) {
+          nextTool = 'hand';
+        }
+      }
+
+      // 4. Flat-Edit / Contextual Ribbon invariant
+      if (nextTool === 'flat-edit') {
+        if (nextTab === 'align') {
+          nextTab = 'format';
+        }
+      } else if (nextLocked === null && (nextTab === 'format' || nextTab === 'align')) {
+        nextTab = nextLastNonCtx || 'home';
+      }
+
+      // 5. Blank tab invariant
+      if (!tab.pdfBytes && !(tab.numPages && tab.numPages > 0) && nextLocked === null) {
+        if (
+          nextTab === 'format' ||
+          nextTab === 'align' ||
+          (nextTab === 'forms' && resolvedViewMode !== 'form')
+        ) {
+          nextTab = 'home';
+        }
+      }
+
+      // Sync refs BEFORE isHydratingTabRef clears so effects never fight hydration
+      const resolvedLastNonCtx: RibbonTab =
+        nextTab !== 'format' && nextTab !== 'align' ? nextTab : nextLastNonCtx;
+      activeToolRef.current = nextTool;
+      lockedToolRef.current = nextLocked;
+      lastNonContextualTabRef.current = resolvedLastNonCtx;
+      activeTabRef.current = nextTab;
+      setActiveTool(nextTool);
+      setLockedTool(nextLocked);
+      setActiveTabState(nextTab);
+
       queueMicrotask(() => {
         isHydratingTabRef.current = false;
       });
@@ -4754,6 +4828,7 @@ export default function App() {
       syncActiveTabViewHistoryState,
       applyTypewriterSessionToWorkspace,
       loadMeasureBundleForMode,
+      setActiveTool,
       setAnnotations,
       setUndoStack,
       setRedoStack,
@@ -4808,6 +4883,10 @@ export default function App() {
               formModeOtherMarkupsMode,
               isReadOnly: activeIsReadOnly,
               isDuplicateReadOnlyClone: activeIsDuplicateReadOnlyClone,
+              activeTool: activeToolRef.current,
+              lockedTool: lockedToolRef.current,
+              activeTab: activeTabRef.current,
+              lastNonContextualTab: lastNonContextualTabRef.current,
               updatedAt: Date.now(),
             }
           : tab
@@ -5204,6 +5283,10 @@ export default function App() {
             viewMode: tab.viewMode,
             viewModeUserOverridden: Boolean(tab.viewModeUserOverridden),
             previousViewMode: tab.previousViewMode,
+            activeTool: tab.activeTool,
+            lockedTool: tab.lockedTool,
+            activeTab: tab.activeTab,
+            lastNonContextualTab: tab.lastNonContextualTab,
             ...(tab.flatJoinedParagraphs && tab.flatJoinedParagraphs.length > 0
               ? { flatJoinedParagraphs: tab.flatJoinedParagraphs }
               : {}),
@@ -7655,6 +7738,10 @@ export default function App() {
       scrollTop: 0,
       distanceScale: loadDistanceScale(DEFAULT_DISTANCE_SCALE),
       measureSettings: loadMeasureSettings(DEFAULT_MEASURE_SETTINGS),
+      activeTool: 'hand',
+      lockedTool: null,
+      activeTab: 'home',
+      lastNonContextualTab: 'home',
       createdAt: now,
       updatedAt: now,
     };
@@ -10414,6 +10501,10 @@ export default function App() {
           isDuplicateReadOnlyClone: Boolean(
             source.isDuplicateReadOnlyClone || restoredTabState?.isDuplicateReadOnlyClone
           ),
+          activeTool: restoredTabState?.activeTool ?? 'hand',
+          lockedTool: restoredTabState?.lockedTool ?? null,
+          activeTab: restoredTabState?.activeTab ?? 'home',
+          lastNonContextualTab: restoredTabState?.lastNonContextualTab ?? 'home',
           isLoading: true,
           createdAt: batchNow + idx,
           updatedAt: batchNow + idx,
@@ -10727,6 +10818,10 @@ export default function App() {
                 previousViewMode: restoredTabState?.previousViewMode,
                 isReadOnly: resolvedFastReadOnly,
                 isDuplicateReadOnlyClone: resolvedFastDuplicateClone,
+                activeTool: restoredTabState?.activeTool ?? 'hand',
+                lockedTool: restoredTabState?.lockedTool ?? null,
+                activeTab: restoredTabState?.activeTab ?? 'home',
+                lastNonContextualTab: restoredTabState?.lastNonContextualTab ?? 'home',
                 isLoading: false,
                 createdAt: nowFast,
                 updatedAt: nowFast,
@@ -12440,6 +12535,11 @@ export default function App() {
           isDuplicateReadOnlyClone: resolvedTabDuplicateClone,
           hasXfaForm: Boolean(loaded.hasXfaForm),
           xfaBannerDismissed: false,
+          activeTool: (hasDetachedState ? restoredTabState?.activeTool : undefined) ?? 'hand',
+          lockedTool: (hasDetachedState ? restoredTabState?.lockedTool : undefined) ?? null,
+          activeTab: (hasDetachedState ? restoredTabState?.activeTab : undefined) ?? 'home',
+          lastNonContextualTab:
+            (hasDetachedState ? restoredTabState?.lastNonContextualTab : undefined) ?? 'home',
           isLoading: false,
           createdAt: now,
           updatedAt: now,
@@ -13024,6 +13124,10 @@ export default function App() {
     markTabRustDocAhead,
     rustStructuralDirtySinceSaveRef,
     isReadOnlyRef: activeIsReadOnlyRef,
+    activeToolRef,
+    lockedToolRef,
+    activeTabRef,
+    lastNonContextualTabRef,
     setNativeDialogOverlay,
     showToast,
   });

@@ -1109,6 +1109,10 @@ export interface DetachedTabStatePayload {
   isReadOnly?: boolean;
   isDuplicateReadOnlyClone?: boolean;
   flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
+  activeTool?: ToolId;
+  lockedTool?: ToolId | null;
+  activeTab?: RibbonTab;
+  lastNonContextualTab?: RibbonTab;
   __insertRestoreMeta?: InsertRestoreMeta | null;
 }
 
@@ -1319,6 +1323,10 @@ export interface PdfDocumentTab {
   revDateModalState?: RevDateModalState;
   fixFormState?: FixFormTabState;
   flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
+  activeTool?: ToolId;
+  lockedTool?: ToolId | null;
+  activeTab?: RibbonTab;
+  lastNonContextualTab?: RibbonTab;
   isLoading?: boolean;
   createdAt: number;
   updatedAt: number;
