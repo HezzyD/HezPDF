@@ -20,6 +20,8 @@ import {
   type PdfAnnotation,
   type PdfDocumentTab,
   type PrintHistoryEntry,
+  type RibbonTab,
+  type ToolId,
   type UndoHistoryEntry,
   type VectorLineSnapTarget,
   type ZoomMode,
@@ -153,6 +155,10 @@ export interface UseSaveExportAndEmailParams {
   markTabRustDocAhead?: (tabId: string) => void;
   rustStructuralDirtySinceSaveRef?: React.MutableRefObject<Set<string>>;
   isReadOnlyRef?: React.MutableRefObject<boolean>;
+  activeToolRef?: React.MutableRefObject<ToolId>;
+  lockedToolRef?: React.MutableRefObject<ToolId | null>;
+  activeTabRef?: React.MutableRefObject<RibbonTab>;
+  lastNonContextualTabRef?: React.MutableRefObject<RibbonTab>;
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
@@ -289,6 +295,10 @@ export function useSaveExportAndEmail({
   ensureTabBytesSyncedFromRust,
   rustStructuralDirtySinceSaveRef,
   isReadOnlyRef,
+  activeToolRef,
+  lockedToolRef,
+  activeTabRef,
+  lastNonContextualTabRef,
   setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
@@ -769,6 +779,13 @@ export function useSaveExportAndEmail({
         previousViewMode: isActiveTab
           ? previousViewModeRef?.current ?? previousViewMode
           : tab.previousViewMode,
+        activeTool: isActiveTab && activeToolRef ? activeToolRef.current : tab.activeTool,
+        lockedTool: isActiveTab && lockedToolRef ? lockedToolRef.current : tab.lockedTool,
+        activeTab: isActiveTab && activeTabRef ? activeTabRef.current : tab.activeTab,
+        lastNonContextualTab:
+          isActiveTab && lastNonContextualTabRef
+            ? lastNonContextualTabRef.current
+            : tab.lastNonContextualTab,
       };
 
       if (targetLabel) {

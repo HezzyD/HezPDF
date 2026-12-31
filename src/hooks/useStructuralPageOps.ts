@@ -3434,6 +3434,10 @@ export function useStructuralPageOps(params: UseStructuralPageOpsParams) {
           distanceScale: { ...distanceScale },
           measureSettings: { ...measureSettings },
           hasEmbeddedHez: false,
+          activeTool: 'hand',
+          lockedTool: null,
+          activeTab: 'home',
+          lastNonContextualTab: 'home',
           createdAt: now,
           updatedAt: now,
         };

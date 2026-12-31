@@ -470,6 +470,10 @@ export async function loadPersistedWorkspace(
                 : undefined,
             ...(st.isReadOnly ? { isReadOnly: true } : {}),
             ...(st.isDuplicateReadOnlyClone ? { isDuplicateReadOnlyClone: true } : {}),
+            activeTool: 'hand',
+            lockedTool: null,
+            activeTab: 'home',
+            lastNonContextualTab: 'home',
             createdAt: st.createdAt || Date.now(),
             updatedAt: st.updatedAt || Date.now(),
           });

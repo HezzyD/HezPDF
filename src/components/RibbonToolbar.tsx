@@ -1039,26 +1039,37 @@ const IconToggleBtn: React.FC<{
   icon: React.ReactNode;
   title: string;
   active?: boolean;
+  mixed?: boolean;
   disabled?: boolean;
   onClick: () => void;
-}> = ({ icon, title, active, disabled, onClick }) => (
-  <button
-    type="button"
-    disabled={disabled}
-    title={title}
-    aria-pressed={active}
-    onClick={onClick}
-    className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
-      disabled
-        ? 'opacity-40 cursor-not-allowed text-slate-400'
-        : active
-        ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
-        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-    }`}
-  >
-    {icon}
-  </button>
-);
+}> = ({ icon, title, active, mixed, disabled, onClick }) => {
+  const isMixed = Boolean(mixed && !active && !disabled);
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      title={title}
+      aria-pressed={isMixed ? 'mixed' : active}
+      onClick={onClick}
+      style={
+        isMixed
+          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
+          : undefined
+      }
+      className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
+        disabled
+          ? 'opacity-40 cursor-not-allowed text-slate-400'
+          : active
+          ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
+          : isMixed
+          ? 'border border-blue-300 text-slate-800 hover:border-blue-400'
+          : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
+      }`}
+    >
+      {icon}
+    </button>
+  );
+};
 
 const RibbonGroup: React.FC<{
   label: string;
@@ -1626,6 +1637,40 @@ const FLAT_SHAPE_QUICK_COLORS = [
   '#EC4899',
 ];
 
+const FLAT_MIXED_SWATCH_GRADIENT =
+  'linear-gradient(135deg, #EF4444 0%, #F59E0B 35%, #3B82F6 70%, #8B5CF6 100%)';
+
+const FLAT_ALIGN_LABELS: Record<'left' | 'center' | 'right', string> = {
+  left: 'Left',
+  center: 'Center',
+  right: 'Right',
+};
+
+const FLAT_LINE_STYLE_LABELS: Record<'solid' | 'dashed' | 'dotted', string> = {
+  solid: 'Solid',
+  dashed: 'Dashed',
+  dotted: 'Dotted',
+};
+
+function formatMixedListTooltip(values: string[], maxShown = 10): string {
+  if (values.length <= maxShown) return values.join(', ');
+  return `${values.slice(0, maxShown).join(', ')}, +${values.length - maxShown} more`;
+}
+
+function getFlatPathEffectiveOpacityPct(path: {
+  fillColorHex: string | null;
+  fillOpacity?: number;
+  strokeOpacity?: number;
+}): number {
+  const rawOpacity =
+    path.fillColorHex !== null && typeof path.fillOpacity === 'number'
+      ? path.fillOpacity
+      : typeof path.strokeOpacity === 'number'
+      ? path.strokeOpacity
+      : 1;
+  return Math.round(Math.max(0, Math.min(1, rawOpacity)) * 100);
+}
+
 const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   isBusy,
   scope,
@@ -1737,14 +1782,216 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   const [letterSpacingDraft, setLetterSpacingDraft] = useState('0');
   const [lineHeightDraft, setLineHeightDraft] = useState('14');
 
-  const activeFontSizePt = paragraphSession
-    ? paragraphSession.fontSizePt
-    : primaryLine?.fontSizePt ?? 12;
-
-  const selectedTextLineIdsKey = useMemo(
-    () => selectedTextLines.map((l) => l.id).join('|'),
+  const selectedTextLinesKey = useMemo(
+    () =>
+      selectedTextLines
+        .map(
+          (l) =>
+            `${l.id}:${l.fontName}:${l.rawFontName}:${l.fontSizePt}:${l.isBold ? 1 : 0}:${
+              l.isItalic ? 1 : 0
+            }:${l.fillColorHex}:${l.detectedAlign}`
+        )
+        .join('|'),
     [selectedTextLines]
   );
+
+  const selectedPathsKey = useMemo(
+    () =>
+      selectedPaths
+        .map(
+          (p) =>
+            `${p.id}:${p.strokeColorHex ?? ''}:${p.fillColorHex ?? ''}:${p.strokeWidthPt}:${
+              p.lineStyle ?? ''
+            }:${p.fillOpacity ?? ''}:${p.strokeOpacity ?? ''}`
+        )
+        .join('|'),
+    [selectedPaths]
+  );
+
+  // Honest multi-select text style derivation (when not editing a single unified paragraph)
+  const uniqueFontNames = useMemo(() => {
+    if (paragraphSession) {
+      return [paragraphSession.fontName || 'PDF Font'];
+    }
+    const seen = new Map<string, string>();
+    for (const line of selectedTextLines) {
+      const label = (line.fontName || line.rawFontName || 'PDF Font').trim() || 'PDF Font';
+      const normKey = label.toLowerCase();
+      if (!seen.has(normKey)) {
+        seen.set(normKey, label);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b));
+  }, [paragraphSession, selectedTextLines]);
+  const isFontMixed = !paragraphSession && uniqueFontNames.length > 1;
+
+  const uniqueFontSizes = useMemo(() => {
+    if (paragraphSession) {
+      return [Math.round((paragraphSession.fontSizePt || 12) * 10) / 10];
+    }
+    const seen = new Set<number>();
+    for (const line of selectedTextLines) {
+      seen.add(Math.round((line.fontSizePt || 12) * 10) / 10);
+    }
+    return Array.from(seen).sort((a, b) => a - b);
+  }, [paragraphSession, selectedTextLines]);
+  const isSizeMixed = !paragraphSession && uniqueFontSizes.length > 1;
+
+  const activeFontSizePt = paragraphSession
+    ? paragraphSession.fontSizePt
+    : uniqueFontSizes.length === 1
+    ? uniqueFontSizes[0]
+    : primaryLine?.fontSizePt ?? 12;
+
+  const allBold = paragraphSession
+    ? Boolean(paragraphSession.isBold)
+    : selectedTextLines.length > 0 && selectedTextLines.every((l) => Boolean(l.isBold));
+  const someBold = paragraphSession
+    ? Boolean(paragraphSession.isBold)
+    : selectedTextLines.some((l) => Boolean(l.isBold));
+  const isBoldMixed = !paragraphSession && !allBold && someBold;
+
+  const allItalic = paragraphSession
+    ? Boolean(paragraphSession.isItalic)
+    : selectedTextLines.length > 0 && selectedTextLines.every((l) => Boolean(l.isItalic));
+  const someItalic = paragraphSession
+    ? Boolean(paragraphSession.isItalic)
+    : selectedTextLines.some((l) => Boolean(l.isItalic));
+  const isItalicMixed = !paragraphSession && !allItalic && someItalic;
+
+  const uniqueTextColors = useMemo(() => {
+    if (paragraphSession) {
+      return [(paragraphSession.fillColorHex || '#0F172A').toUpperCase()];
+    }
+    const seen = new Set<string>();
+    for (const line of selectedTextLines) {
+      seen.add((line.fillColorHex || '#0F172A').toUpperCase());
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [paragraphSession, selectedTextLines]);
+  const isTextColorMixed = !paragraphSession && uniqueTextColors.length > 1;
+  const activeColorHex = (
+    paragraphSession
+      ? paragraphSession.fillColorHex || '#0F172A'
+      : uniqueTextColors[0] || '#0F172A'
+  ).toUpperCase();
+
+  const representedAligns = useMemo(() => {
+    if (paragraphSession) {
+      return [paragraphSession.align];
+    }
+    const present = new Set<'left' | 'center' | 'right'>();
+    for (const line of selectedTextLines) {
+      if (line.detectedAlign === 'left' || line.detectedAlign === 'center' || line.detectedAlign === 'right') {
+        present.add(line.detectedAlign);
+      }
+    }
+    return (['left', 'center', 'right'] as const).filter((a) => present.has(a));
+  }, [paragraphSession, selectedTextLines]);
+  const isAlignMixed = !paragraphSession && representedAligns.length > 1;
+  const activeAlign =
+    paragraphSession
+      ? paragraphSession.align
+      : !isAlignMixed && representedAligns.length === 1
+      ? representedAligns[0]
+      : undefined;
+
+  const isLineHeightNotApplicable = !isParagraphEditing && selectedTextLines.length < 2;
+
+  // Honest multi-select shape style derivation
+  const {
+    uniqueStrokeColorLabels,
+    isStrokeColorMixed,
+    activeStrokeColorHex,
+    uniqueFillColorLabels,
+    isFillColorMixed,
+    activeFillColorHex,
+    isStrokePropsNotApplicable,
+    uniqueStrokeWidths,
+    isStrokeWidthMixed,
+    uniformStrokeWidthPt,
+    representedLineStyles,
+    isLineStyleMixed,
+    activeLineStyle,
+    uniqueShapeOpacities,
+    isShapeOpacityMixed,
+    uniformShapeOpacityPct,
+  } = useMemo(() => {
+    const strokeHexSet = new Set<string>();
+    let hasNoStroke = false;
+    const fillHexSet = new Set<string>();
+    let hasNoFill = false;
+    const strokedPaths: typeof selectedPaths = [];
+    const opacitySet = new Set<number>();
+
+    for (const p of selectedPaths) {
+      if (p.strokeColorHex) {
+        strokeHexSet.add(p.strokeColorHex.toUpperCase());
+        strokedPaths.push(p);
+      } else {
+        hasNoStroke = true;
+      }
+      if (p.fillColorHex) {
+        fillHexSet.add(p.fillColorHex.toUpperCase());
+      } else {
+        hasNoFill = true;
+      }
+      opacitySet.add(getFlatPathEffectiveOpacityPct(p));
+    }
+
+    const strokeLabels = Array.from(strokeHexSet).sort((a, b) => a.localeCompare(b));
+    if (hasNoStroke && selectedPaths.length > 0) strokeLabels.push('None');
+    const strokeMixed = strokeLabels.length > 1;
+    const singleStrokeHex =
+      !strokeMixed && strokeLabels.length === 1 && strokeLabels[0] !== 'None'
+        ? strokeLabels[0]
+        : null;
+
+    const fillLabels = Array.from(fillHexSet).sort((a, b) => a.localeCompare(b));
+    if (hasNoFill && selectedPaths.length > 0) fillLabels.push('None');
+    const fillMixed = fillLabels.length > 1;
+    const singleFillHex =
+      !fillMixed && fillLabels.length === 1 && fillLabels[0] !== 'None' ? fillLabels[0] : null;
+
+    const strokeNA = selectedPaths.length > 0 && strokedPaths.length === 0;
+
+    const widthSet = new Set<number>();
+    const styleSet = new Set<'solid' | 'dashed' | 'dotted'>();
+    for (const p of strokedPaths) {
+      widthSet.add(Math.round((p.strokeWidthPt || 0) * 10) / 10);
+      styleSet.add(p.lineStyle ?? 'solid');
+    }
+    const sortedWidths = Array.from(widthSet).sort((a, b) => a - b);
+    const widthMixed = !strokeNA && sortedWidths.length > 1;
+    const singleWidthPt = !strokeNA && sortedWidths.length === 1 ? sortedWidths[0] : null;
+
+    const repStyles = (['solid', 'dashed', 'dotted'] as const).filter((s) => styleSet.has(s));
+    const styleMixed = !strokeNA && repStyles.length > 1;
+    const singleStyle = !strokeNA && repStyles.length === 1 ? repStyles[0] : null;
+
+    const sortedOpacities = Array.from(opacitySet).sort((a, b) => a - b);
+    const opacityMixed = sortedOpacities.length > 1;
+    const singleOpacity = sortedOpacities.length === 1 ? sortedOpacities[0] : null;
+
+    return {
+      uniqueStrokeColorLabels: strokeLabels,
+      isStrokeColorMixed: strokeMixed,
+      activeStrokeColorHex: singleStrokeHex,
+      uniqueFillColorLabels: fillLabels,
+      isFillColorMixed: fillMixed,
+      activeFillColorHex: singleFillHex,
+      isStrokePropsNotApplicable: strokeNA,
+      uniqueStrokeWidths: sortedWidths,
+      isStrokeWidthMixed: widthMixed,
+      uniformStrokeWidthPt: singleWidthPt,
+      representedLineStyles: repStyles,
+      isLineStyleMixed: styleMixed,
+      activeLineStyle: singleStyle,
+      uniqueShapeOpacities: sortedOpacities,
+      isShapeOpacityMixed: opacityMixed,
+      uniformShapeOpacityPct: singleOpacity,
+    };
+  }, [selectedPaths]);
 
   useEffect(() => {
     if (paragraphSession) {
@@ -1754,25 +2001,30 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
       return;
     }
-    if (primaryLine) {
-      const rounded = Math.round((primaryLine.fontSizePt || 12) * 10) / 10;
-      setSizeDraft(String(rounded));
-      const fallbackLineHeight = Math.max(8, (primaryLine.fontSizePt || 12) * 1.25);
-      const measuredLineStep =
-        selectedTextLines.length >= 2
-          ? computeMedianFlatLineStepPt(
-              sortFlatTextLinesTopToBottom(selectedTextLines),
-              selectionPageHeightPt && selectionPageHeightPt > 0 ? selectionPageHeightPt : 792
-            )
-          : null;
-      const resolvedLineHeight =
-        measuredLineStep !== null && Number.isFinite(measuredLineStep)
-          ? Math.max(6, Math.min(200, measuredLineStep))
-          : fallbackLineHeight;
-      setLineHeightDraft(String(Math.round(resolvedLineHeight * 10) / 10));
+    if (selectedTextLines.length > 0) {
+      if (isSizeMixed) {
+        setSizeDraft('');
+      } else {
+        const rounded = Math.round((uniqueFontSizes[0] ?? primaryLine?.fontSizePt ?? 12) * 10) / 10;
+        setSizeDraft(String(rounded));
+      }
+      if (selectedTextLines.length >= 2) {
+        const measuredLineStep = computeMedianFlatLineStepPt(
+          sortFlatTextLinesTopToBottom(selectedTextLines),
+          selectionPageHeightPt && selectionPageHeightPt > 0 ? selectionPageHeightPt : 792
+        );
+        if (measuredLineStep !== null && Number.isFinite(measuredLineStep)) {
+          const clampedStep = Math.max(6, Math.min(200, measuredLineStep));
+          setLineHeightDraft(String(Math.round(clampedStep * 10) / 10));
+        } else {
+          setLineHeightDraft('');
+        }
+      } else {
+        setLineHeightDraft('');
+      }
     } else {
-      setSizeDraft('—');
-      setLineHeightDraft('—');
+      setSizeDraft('');
+      setLineHeightDraft('');
     }
     setLetterSpacingDraft('0');
   }, [
@@ -1782,29 +2034,37 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     paragraphSession?.lineHeightPt,
     primaryLine?.id,
     primaryLine?.fontSizePt,
-    selectedTextLineIdsKey,
+    selectedTextLinesKey,
     selectedTextLines,
+    isSizeMixed,
+    uniqueFontSizes,
     selectionPageHeightPt,
   ]);
 
   useEffect(() => {
-    if (primaryPath) {
-      const sw = Math.round((primaryPath.strokeWidthPt || 0) * 10) / 10;
-      setStrokeWidthDraft(String(sw));
-      const rawOpacity =
-        primaryPath.fillColorHex !== null && typeof primaryPath.fillOpacity === 'number'
-          ? primaryPath.fillOpacity
-          : typeof primaryPath.strokeOpacity === 'number'
-          ? primaryPath.strokeOpacity
-          : 1;
-      setShapeOpacityDraft(String(Math.round(Math.max(0, Math.min(1, rawOpacity)) * 100)));
+    if (selectedPaths.length === 0) {
+      setStrokeWidthDraft('');
+      setShapeOpacityDraft('');
+      return;
+    }
+    if (isStrokePropsNotApplicable || isStrokeWidthMixed || uniformStrokeWidthPt === null) {
+      setStrokeWidthDraft('');
+    } else {
+      setStrokeWidthDraft(String(uniformStrokeWidthPt));
+    }
+    if (isShapeOpacityMixed || uniformShapeOpacityPct === null) {
+      setShapeOpacityDraft('');
+    } else {
+      setShapeOpacityDraft(String(uniformShapeOpacityPct));
     }
   }, [
-    primaryPath?.id,
-    primaryPath?.strokeWidthPt,
-    primaryPath?.fillOpacity,
-    primaryPath?.strokeOpacity,
-    primaryPath?.fillColorHex,
+    selectedPathsKey,
+    selectedPaths.length,
+    isStrokePropsNotApplicable,
+    isStrokeWidthMixed,
+    uniformStrokeWidthPt,
+    isShapeOpacityMixed,
+    uniformShapeOpacityPct,
   ]);
 
   useEffect(() => {
@@ -1898,42 +2158,37 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   }, [systemFonts, fontSearch]);
 
   const textControlsDisabled = isBusy || !hasActiveTextTarget;
-  const activeColorHex = (
-    paragraphSession ? paragraphSession.fillColorHex : primaryLine?.fillColorHex || '#0F172A'
-  ).toUpperCase();
-  const activeBold = paragraphSession ? paragraphSession.isBold : Boolean(primaryLine?.isBold);
-  const activeItalic = paragraphSession ? paragraphSession.isItalic : Boolean(primaryLine?.isItalic);
-  const activeAlign = paragraphSession ? paragraphSession.align : primaryLine?.detectedAlign;
   const displayFontName = paragraphSession
     ? paragraphSession.fontName || 'PDF Font'
-    : primaryLine
-    ? primaryLine.fontName || primaryLine.rawFontName || 'PDF Font'
-    : 'Select text...';
-
-  const activeStrokeColorHex = primaryPath?.strokeColorHex
-    ? primaryPath.strokeColorHex.toUpperCase()
-    : null;
-  const activeFillColorHex = primaryPath?.fillColorHex
-    ? primaryPath.fillColorHex.toUpperCase()
-    : null;
-  const activeLineStyle: 'solid' | 'dashed' | 'dotted' = primaryPath?.lineStyle ?? 'solid';
+    : isFontMixed
+    ? 'Mixed'
+    : uniqueFontNames[0] || 'Select text...';
 
   const commitSizeDraft = () => {
     if (!hasActiveTextTarget || !onApplyTextStyle) return;
+    if (sizeDraft.trim() === '') {
+      if (!isSizeMixed) {
+        setSizeDraft(String(Math.round((activeFontSizePt || 12) * 10) / 10));
+      }
+      return;
+    }
     const parsed = Number.parseFloat(sizeDraft);
     if (!Number.isFinite(parsed)) {
-      setSizeDraft(String(Math.round((activeFontSizePt || 12) * 10) / 10));
+      setSizeDraft(isSizeMixed ? '' : String(Math.round((activeFontSizePt || 12) * 10) / 10));
       return;
     }
     const clamped = Math.max(6, Math.min(144, Math.round(parsed * 10) / 10));
     setSizeDraft(String(clamped));
-    if (Math.abs(clamped - activeFontSizePt) > 0.05) {
+    if (isSizeMixed || Math.abs(clamped - activeFontSizePt) > 0.05) {
       void onApplyTextStyle({ fontSizePt: clamped });
     }
   };
 
   const commitLetterSpacingDraft = () => {
     if (!hasActiveTextTarget || !onApplyTextStyle) return;
+    if (letterSpacingDraft.trim() === '') {
+      return;
+    }
     const parsed = Number.parseFloat(letterSpacingDraft);
     if (!Number.isFinite(parsed)) {
       setLetterSpacingDraft(
@@ -1948,6 +2203,10 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
 
   const commitLineHeightDraft = () => {
     if (!paragraphSession || !onUpdateParagraphLineHeight) return;
+    if (lineHeightDraft.trim() === '') {
+      setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
+      return;
+    }
     const parsed = Number.parseFloat(lineHeightDraft);
     if (!Number.isFinite(parsed)) {
       setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
@@ -1959,10 +2218,18 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   };
 
   const commitStrokeWidthDraft = () => {
-    if (!primaryPath || !onApplyPathStyle) return;
+    if (!primaryPath || isStrokePropsNotApplicable || !onApplyPathStyle) return;
+    if (strokeWidthDraft.trim() === '') {
+      if (!isStrokeWidthMixed && uniformStrokeWidthPt !== null) {
+        setStrokeWidthDraft(String(uniformStrokeWidthPt));
+      }
+      return;
+    }
     const parsed = Number.parseFloat(strokeWidthDraft);
     if (!Number.isFinite(parsed)) {
-      setStrokeWidthDraft(String(Math.round((primaryPath.strokeWidthPt || 0) * 10) / 10));
+      setStrokeWidthDraft(
+        isStrokeWidthMixed || uniformStrokeWidthPt === null ? '' : String(uniformStrokeWidthPt)
+      );
       return;
     }
     const clamped = Math.max(0, Math.min(72, Math.round(parsed * 10) / 10));
@@ -1972,15 +2239,19 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
 
   const commitShapeOpacityDraft = () => {
     if (!primaryPath || !onApplyPathStyle) return;
+    if (shapeOpacityDraft.trim() === '') {
+      if (!isShapeOpacityMixed && uniformShapeOpacityPct !== null) {
+        setShapeOpacityDraft(String(uniformShapeOpacityPct));
+      }
+      return;
+    }
     const parsed = Number.parseFloat(shapeOpacityDraft);
     if (!Number.isFinite(parsed)) {
-      const rawOpacity =
-        primaryPath.fillColorHex !== null && typeof primaryPath.fillOpacity === 'number'
-          ? primaryPath.fillOpacity
-          : typeof primaryPath.strokeOpacity === 'number'
-          ? primaryPath.strokeOpacity
-          : 1;
-      setShapeOpacityDraft(String(Math.round(Math.max(0, Math.min(1, rawOpacity)) * 100)));
+      setShapeOpacityDraft(
+        isShapeOpacityMixed || uniformShapeOpacityPct === null
+          ? ''
+          : String(uniformShapeOpacityPct)
+      );
       return;
     }
     const clampedPct = Math.max(0, Math.min(100, Math.round(parsed)));
@@ -2150,7 +2421,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               <button
                 type="button"
                 disabled={textControlsDisabled}
-                title={hasActiveTextTarget ? `Font: ${displayFontName}` : 'Select a flat PDF text line to change font'}
+                title={
+                  !hasActiveTextTarget
+                    ? 'Select a flat PDF text line to change font'
+                    : isFontMixed
+                    ? `Mixed fonts: ${formatMixedListTooltip(uniqueFontNames)}`
+                    : `Font: ${displayFontName}`
+                }
                 onClick={(e) => handleOpenFontDropdown(e.currentTarget)}
                 className={`flex items-center justify-between gap-1 w-[148px] h-[24px] px-2 rounded border text-[11px] transition-colors ${
                   textControlsDisabled
@@ -2160,7 +2437,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400 cursor-pointer'
                 }`}
               >
-                <span className="truncate font-medium">{displayFontName}</span>
+                <span
+                  className={`truncate font-medium ${
+                    isFontMixed && !textControlsDisabled ? 'text-slate-400 italic' : ''
+                  }`}
+                >
+                  {displayFontName}
+                </span>
                 <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
               </button>
 
@@ -2262,6 +2545,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             {/* Font Size Combobox (6..144 pt) */}
             <div ref={sizeTriggerRef} className="relative">
               <div
+                title={
+                  isSizeMixed
+                    ? `Mixed font sizes: ${formatMixedListTooltip(uniqueFontSizes.map(String))} pt`
+                    : 'Font Size (pt, 6–144)'
+                }
                 className={`flex items-center h-[24px] w-[58px] rounded border overflow-hidden ${
                   textControlsDisabled
                     ? 'bg-slate-50 border-slate-200 text-slate-400'
@@ -2274,6 +2562,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   type="text"
                   disabled={textControlsDisabled}
                   value={sizeDraft}
+                  placeholder="—"
                   onChange={(e) => setSizeDraft(e.target.value)}
                   onBlur={commitSizeDraft}
                   onKeyDown={(e) => {
@@ -2283,8 +2572,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       setSizeOpen(false);
                     }
                   }}
-                  title="Font Size (pt, 6–144)"
-                  className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                  title={
+                    isSizeMixed
+                      ? `Mixed font sizes: ${formatMixedListTooltip(uniqueFontSizes.map(String))} pt`
+                      : 'Font Size (pt, 6–144)'
+                  }
+                  className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
                 />
                 <button
                   type="button"
@@ -2322,7 +2615,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           void onApplyTextStyle?.({ fontSizePt: sz });
                         }}
                         className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
-                          hasActiveTextTarget && Math.abs(activeFontSizePt - sz) < 0.2
+                          !isSizeMixed && hasActiveTextTarget && Math.abs(activeFontSizePt - sz) < 0.2
                             ? 'bg-blue-50 text-blue-700 font-semibold'
                             : 'text-slate-700'
                         }`}
@@ -2340,22 +2633,24 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
           <div className="flex items-center gap-1">
             <IconToggleBtn
               icon={<Bold className="w-3.5 h-3.5" />}
-              title="Bold"
+              title={isBoldMixed ? 'Bold (Mixed — some selected lines are bold)' : 'Bold'}
               disabled={textControlsDisabled}
-              active={activeBold}
+              active={allBold}
+              mixed={isBoldMixed}
               onClick={() => {
                 if (!hasActiveTextTarget) return;
-                void onApplyTextStyle?.({ bold: !activeBold });
+                void onApplyTextStyle?.({ bold: !allBold });
               }}
             />
             <IconToggleBtn
               icon={<Italic className="w-3.5 h-3.5" />}
-              title="Italic"
+              title={isItalicMixed ? 'Italic (Mixed — some selected lines are italic)' : 'Italic'}
               disabled={textControlsDisabled}
-              active={activeItalic}
+              active={allItalic}
+              mixed={isItalicMixed}
               onClick={() => {
                 if (!hasActiveTextTarget) return;
-                void onApplyTextStyle?.({ italic: !activeItalic });
+                void onApplyTextStyle?.({ italic: !allItalic });
               }}
             />
 
@@ -2368,7 +2663,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   setColorPos(computeFixedPos(e.currentTarget, 196));
                   setColorOpen((v) => !v);
                 }}
-                title="Text Color"
+                title={
+                  isTextColorMixed
+                    ? `Mixed text colors: ${formatMixedListTooltip(uniqueTextColors)}`
+                    : `Text Color: ${activeColorHex}`
+                }
                 className={`flex items-center gap-0.5 px-1.5 h-[24px] rounded border transition-colors ${
                   textControlsDisabled
                     ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
@@ -2381,7 +2680,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   <Baseline className="w-3.5 h-3.5" />
                   <span
                     className="w-3.5 h-[3px] rounded-full -mt-0.5"
-                    style={{ backgroundColor: activeColorHex }}
+                    style={
+                      isTextColorMixed
+                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        : { backgroundColor: activeColorHex }
+                    }
                   />
                 </span>
                 <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
@@ -2411,7 +2714,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           }}
                           style={{ backgroundColor: hex }}
                           className={`w-6 h-6 rounded border cursor-pointer ${
-                            activeColorHex === hex
+                            !isTextColorMixed && activeColorHex === hex
                               ? 'ring-2 ring-blue-600 ring-offset-1'
                               : 'border-slate-300'
                           }`}
@@ -2473,39 +2776,57 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
           {/* Top Row: Left / Center / Right Alignment + Line Height (pt) */}
           <div className="flex items-center gap-1">
             <div className="flex items-center gap-0.5">
-              <IconToggleBtn
-                icon={<AlignLeft className="w-3.5 h-3.5" />}
-                title="Align Left"
-                disabled={textControlsDisabled}
-                active={activeAlign === 'left'}
-                onClick={() => void onApplyTextStyle?.({ align: 'left' })}
-              />
-              <IconToggleBtn
-                icon={<AlignCenter className="w-3.5 h-3.5" />}
-                title="Align Center"
-                disabled={textControlsDisabled}
-                active={activeAlign === 'center'}
-                onClick={() => void onApplyTextStyle?.({ align: 'center' })}
-              />
-              <IconToggleBtn
-                icon={<AlignRight className="w-3.5 h-3.5" />}
-                title="Align Right"
-                disabled={textControlsDisabled}
-                active={activeAlign === 'right'}
-                onClick={() => void onApplyTextStyle?.({ align: 'right' })}
-              />
+              {(() => {
+                const mixedAlignTooltip = isAlignMixed
+                  ? `Mixed alignments: ${formatMixedListTooltip(
+                      representedAligns.map((a) => FLAT_ALIGN_LABELS[a])
+                    )}`
+                  : null;
+                return (
+                  <>
+                    <IconToggleBtn
+                      icon={<AlignLeft className="w-3.5 h-3.5" />}
+                      title={mixedAlignTooltip ?? 'Align Left'}
+                      disabled={textControlsDisabled}
+                      active={!isAlignMixed && activeAlign === 'left'}
+                      mixed={isAlignMixed && representedAligns.includes('left')}
+                      onClick={() => void onApplyTextStyle?.({ align: 'left' })}
+                    />
+                    <IconToggleBtn
+                      icon={<AlignCenter className="w-3.5 h-3.5" />}
+                      title={mixedAlignTooltip ?? 'Align Center'}
+                      disabled={textControlsDisabled}
+                      active={!isAlignMixed && activeAlign === 'center'}
+                      mixed={isAlignMixed && representedAligns.includes('center')}
+                      onClick={() => void onApplyTextStyle?.({ align: 'center' })}
+                    />
+                    <IconToggleBtn
+                      icon={<AlignRight className="w-3.5 h-3.5" />}
+                      title={mixedAlignTooltip ?? 'Align Right'}
+                      disabled={textControlsDisabled}
+                      active={!isAlignMixed && activeAlign === 'right'}
+                      mixed={isAlignMixed && representedAligns.includes('right')}
+                      onClick={() => void onApplyTextStyle?.({ align: 'right' })}
+                    />
+                  </>
+                );
+              })()}
             </div>
 
             <div
               title={
                 isParagraphEditing
                   ? 'Line Height (pt) — live preview for joined paragraph'
-                  : 'Line Height (pt) — join 2+ lines into a paragraph to adjust line spacing'
+                  : isLineHeightNotApplicable
+                  ? 'Line Height — Select 2+ lines or join into a paragraph to adjust line height'
+                  : 'Line Height (pt) — measured line spacing preview; join into a paragraph to edit'
               }
               className={`flex items-center h-[24px] rounded border px-1 gap-1 ${
                 isParagraphEditing
                   ? 'border-blue-300 bg-blue-50/40 text-slate-700'
-                  : 'border-slate-200 bg-slate-50 text-slate-400'
+                  : isLineHeightNotApplicable
+                  ? 'border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed'
+                  : 'border-slate-200 bg-slate-50 text-slate-500'
               }`}
             >
               <span
@@ -2521,7 +2842,8 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 step={0.5}
                 min={6}
                 max={200}
-                value={lineHeightDraft}
+                value={isLineHeightNotApplicable ? '' : lineHeightDraft}
+                placeholder="—"
                 onChange={(e) => {
                   const nextVal = e.target.value;
                   setLineHeightDraft(nextVal);
@@ -2537,7 +2859,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     commitLineHeightDraft();
                   }
                 }}
-                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
               />
               <span className="text-[9.5px] text-slate-400 select-none">pt</span>
             </div>
@@ -2701,7 +3023,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     setStrokeColorOpen((v) => !v);
                   }}
                   title={
-                    activeStrokeColorHex
+                    isStrokeColorMixed
+                      ? `Mixed stroke colors: ${formatMixedListTooltip(uniqueStrokeColorLabels)}`
+                      : activeStrokeColorHex
                       ? `Stroke Color: ${activeStrokeColorHex}`
                       : 'Stroke Color: None'
                   }
@@ -2714,11 +3038,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   <PenTool className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
                     className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
-                    style={{
-                      backgroundColor: activeStrokeColorHex || '#FFFFFF',
-                    }}
+                    style={
+                      isStrokeColorMixed
+                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        : { backgroundColor: activeStrokeColorHex || '#FFFFFF' }
+                    }
                   >
-                    {!activeStrokeColorHex && (
+                    {!isStrokeColorMixed && !activeStrokeColorHex && (
                       <span className="absolute inset-0 bg-[linear-gradient(135deg,transparent_44%,#ef4444_45%,#ef4444_55%,transparent_56%)]" />
                     )}
                   </span>
@@ -2745,7 +3071,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           void onApplyPathStyle?.({ strokeColorHex: 'none' });
                         }}
                         className={`w-full h-7 px-2 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
-                          activeStrokeColorHex === null
+                          !isStrokeColorMixed && activeStrokeColorHex === null
                             ? 'bg-blue-50 border-blue-400 text-blue-700'
                             : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                         }`}
@@ -2763,7 +3089,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                             }}
                             style={{ backgroundColor: hex }}
                             className={`w-6 h-6 rounded border cursor-pointer ${
-                              activeStrokeColorHex === hex
+                              !isStrokeColorMixed && activeStrokeColorHex === hex
                                 ? 'ring-2 ring-blue-600 ring-offset-1'
                                 : 'border-slate-300'
                             }`}
@@ -2796,7 +3122,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     setFillColorOpen((v) => !v);
                   }}
                   title={
-                    activeFillColorHex
+                    isFillColorMixed
+                      ? `Mixed fill colors: ${formatMixedListTooltip(uniqueFillColorLabels)}`
+                      : activeFillColorHex
                       ? `Fill Color: ${activeFillColorHex}`
                       : 'Fill Color: None'
                   }
@@ -2809,11 +3137,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   <PaintBucket className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
                     className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
-                    style={{
-                      backgroundColor: activeFillColorHex || '#FFFFFF',
-                    }}
+                    style={
+                      isFillColorMixed
+                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        : { backgroundColor: activeFillColorHex || '#FFFFFF' }
+                    }
                   >
-                    {!activeFillColorHex && (
+                    {!isFillColorMixed && !activeFillColorHex && (
                       <span className="absolute inset-0 bg-[linear-gradient(135deg,transparent_44%,#ef4444_45%,#ef4444_55%,transparent_56%)]" />
                     )}
                   </span>
@@ -2840,7 +3170,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           void onApplyPathStyle?.({ fillColorHex: 'none' });
                         }}
                         className={`w-full h-7 px-2 rounded border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
-                          activeFillColorHex === null
+                          !isFillColorMixed && activeFillColorHex === null
                             ? 'bg-blue-50 border-blue-400 text-blue-700'
                             : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                         }`}
@@ -2858,7 +3188,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                             }}
                             style={{ backgroundColor: hex }}
                             className={`w-6 h-6 rounded border cursor-pointer ${
-                              activeFillColorHex === hex
+                              !isFillColorMixed && activeFillColorHex === hex
                                 ? 'ring-2 ring-blue-600 ring-offset-1'
                                 : 'border-slate-300'
                             }`}
@@ -2884,17 +3214,28 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               {/* Stroke Width (pt) Combobox */}
               <div ref={strokeWidthTriggerRef} className="relative">
                 <div
-                  title="Stroke Width (pt)"
+                  title={
+                    isStrokePropsNotApplicable
+                      ? 'Stroke Width — Not applicable (no selected shape has a stroke)'
+                      : isStrokeWidthMixed
+                      ? `Mixed stroke widths: ${formatMixedListTooltip(
+                          uniqueStrokeWidths.map(String)
+                        )} pt`
+                      : 'Stroke Width (pt)'
+                  }
                   className={`flex items-center h-[24px] w-[68px] rounded border overflow-hidden ${
-                    strokeWidthOpen
+                    isStrokePropsNotApplicable
+                      ? 'bg-slate-100 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
+                      : strokeWidthOpen
                       ? 'bg-white border-blue-400 text-slate-800'
                       : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
                   }`}
                 >
                   <input
                     type="text"
-                    disabled={isBusy}
-                    value={strokeWidthDraft}
+                    disabled={isBusy || isStrokePropsNotApplicable}
+                    value={isStrokePropsNotApplicable ? '' : strokeWidthDraft}
+                    placeholder="—"
                     onChange={(e) => setStrokeWidthDraft(e.target.value)}
                     onBlur={commitStrokeWidthDraft}
                     onKeyDown={(e) => {
@@ -2904,12 +3245,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                         setStrokeWidthOpen(false);
                       }
                     }}
-                    className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none"
+                    className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
                   />
                   <span className="text-[9.5px] text-slate-400 pr-0.5 select-none">pt</span>
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || isStrokePropsNotApplicable}
                     onClick={(e) => {
                       setStrokeWidthPos(
                         computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 84)
@@ -2917,13 +3258,16 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       setStrokeWidthOpen((v) => !v);
                     }}
                     aria-label="Stroke width presets"
-                    className="h-full px-1 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="h-full px-1 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-50 cursor-pointer disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-400"
                   >
                     <ChevronDown className="w-3 h-3" />
                   </button>
                 </div>
 
-                <OverlayPortal id="ribbon-flat-edit-stroke-width-menu" open={strokeWidthOpen}>
+                <OverlayPortal
+                  id="ribbon-flat-edit-stroke-width-menu"
+                  open={strokeWidthOpen && !isStrokePropsNotApplicable}
+                >
                   {({ zIndex, bringToFront }) => (
                     <div
                       ref={strokeWidthMenuRef}
@@ -2943,7 +3287,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                             void onApplyPathStyle?.({ strokeWidthPt: pt });
                           }}
                           className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
-                            primaryPath && Math.abs(primaryPath.strokeWidthPt - pt) < 0.15
+                            !isStrokeWidthMixed &&
+                            uniformStrokeWidthPt !== null &&
+                            Math.abs(uniformStrokeWidthPt - pt) < 0.15
                               ? 'bg-blue-50 text-blue-700 font-semibold'
                               : 'text-slate-700'
                           }`}
@@ -2959,32 +3305,80 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
 
             {/* Bottom Row: Line Style segmented toggle + Opacity (%) */}
             <div className="flex items-center gap-1.5">
-              <div className="inline-flex h-[24px] rounded border border-slate-300 bg-slate-100 p-0.5 shrink-0">
+              <div
+                title={
+                  isStrokePropsNotApplicable
+                    ? 'Line Style — Not applicable (no selected shape has a stroke)'
+                    : isLineStyleMixed
+                    ? `Mixed line styles: ${formatMixedListTooltip(
+                        representedLineStyles.map((s) => FLAT_LINE_STYLE_LABELS[s])
+                      )}`
+                    : 'Line Style'
+                }
+                className={`inline-flex h-[24px] rounded border p-0.5 shrink-0 ${
+                  isStrokePropsNotApplicable
+                    ? 'border-slate-200 bg-slate-100 opacity-50 cursor-not-allowed'
+                    : 'border-slate-300 bg-slate-100'
+                }`}
+              >
                 {(
                   [
                     { id: 'solid' as const, label: 'Solid' },
                     { id: 'dashed' as const, label: 'Dashed' },
                     { id: 'dotted' as const, label: 'Dotted' },
                   ] as const
-                ).map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
-                    className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors cursor-pointer ${
-                      activeLineStyle === st.id
-                        ? 'bg-blue-600 text-white shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {st.label}
-                  </button>
-                ))}
+                ).map((st) => {
+                  const isStyleActive =
+                    !isStrokePropsNotApplicable && !isLineStyleMixed && activeLineStyle === st.id;
+                  const isStyleMixedBtn =
+                    !isStrokePropsNotApplicable &&
+                    isLineStyleMixed &&
+                    representedLineStyles.includes(st.id);
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      disabled={isBusy || isStrokePropsNotApplicable}
+                      aria-pressed={isStyleMixedBtn ? 'mixed' : isStyleActive}
+                      title={
+                        isStrokePropsNotApplicable
+                          ? 'Line Style — Not applicable (no selected shape has a stroke)'
+                          : isLineStyleMixed
+                          ? `Mixed line styles: ${formatMixedListTooltip(
+                              representedLineStyles.map((s) => FLAT_LINE_STYLE_LABELS[s])
+                            )}`
+                          : `Line Style: ${st.label}`
+                      }
+                      onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
+                      style={
+                        isStyleMixedBtn
+                          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
+                          : undefined
+                      }
+                      className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors ${
+                        isStrokePropsNotApplicable || isBusy
+                          ? 'text-slate-400 cursor-not-allowed'
+                          : isStyleActive
+                          ? 'bg-blue-600 text-white shadow-2xs cursor-pointer'
+                          : isStyleMixedBtn
+                          ? 'border border-blue-300 text-slate-800 hover:border-blue-400 cursor-pointer'
+                          : 'text-slate-600 hover:text-slate-900 cursor-pointer'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div
-                title="Shape Opacity (%)"
+                title={
+                  isShapeOpacityMixed
+                    ? `Mixed opacities: ${formatMixedListTooltip(
+                        uniqueShapeOpacities.map(String)
+                      )}%`
+                    : 'Shape Opacity (%)'
+                }
                 className="flex items-center h-[24px] rounded border border-slate-300 bg-white px-1.5 gap-1 text-slate-700"
               >
                 <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-500 select-none">
@@ -2997,6 +3391,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   max={100}
                   step={5}
                   value={shapeOpacityDraft}
+                  placeholder="—"
                   onChange={(e) => setShapeOpacityDraft(e.target.value)}
                   onBlur={commitShapeOpacityDraft}
                   onKeyDown={(e) => {
@@ -3005,7 +3400,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       commitShapeOpacityDraft();
                     }
                   }}
-                  className="w-10 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none"
+                  className="w-10 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none"
                 />
                 <span className="text-[9.5px] text-slate-400 select-none">%</span>
               </div>
