@@ -610,18 +610,19 @@ class PageRenderCacheManager {
 
   public markPdfiumDocRegisteredExternally(docKey: string, revision: number): void {
     if (!docKey || !Number.isFinite(revision) || revision <= 0) return;
+    const normalizedRev = Math.round(revision);
     this.pdfiumAvailable = true;
     const currentRev = this.tabRevisionById.get(docKey) ?? 0;
-    if (revision >= currentRev) {
-      this.tabRevisionById.set(docKey, revision);
+    if (normalizedRev !== currentRev) {
+      this.tabRevisionById.set(docKey, normalizedRev);
     }
     this.pdfiumRegisteredDocs.set(docKey, {
-      revision,
+      revision: normalizedRev,
       mode: 'external',
       ready: true,
       promise: Promise.resolve(true),
     });
-    this.notifyPdfiumDocReady(docKey, revision);
+    this.notifyPdfiumDocReady(docKey, normalizedRev);
   }
 
   public unregisterPdfiumDocument(docKey: string): void {
@@ -2236,11 +2237,18 @@ class PageRenderCacheManager {
   private rekeyTabCache(
     tabId: string,
     mapPage: (oldPage: number) => number | null,
-    options?: { deferOpfsDelete?: boolean }
+    options?: { deferOpfsDelete?: boolean; targetRevision?: number }
   ): string[] {
     this.invalidationEpoch += 1;
     const oldRev = this.getTabRevision(tabId);
-    const nextRev = oldRev + 1;
+    const requestedTarget = options?.targetRevision;
+    const nextRev =
+      typeof requestedTarget === 'number' &&
+      Number.isFinite(requestedTarget) &&
+      requestedTarget > 0 &&
+      Math.round(requestedTarget) !== oldRev
+        ? Math.round(requestedTarget)
+        : oldRev + 1;
     this.tabRevisionById.set(tabId, nextRev);
 
     if (this.activeRenderTabId === tabId) {
@@ -2514,15 +2522,37 @@ class PageRenderCacheManager {
   public async applyStructuralCacheTransform(
     docCacheKey: string,
     op: StructuralCacheOp,
-    direction: 'forward' | 'reverse'
+    direction: 'forward' | 'reverse',
+    targetRevision?: number
   ): Promise<void> {
     if (!docCacheKey) return;
+
+    const rekeyIdentityIfTargetProvided = async () => {
+      if (
+        typeof targetRevision === 'number' &&
+        Number.isFinite(targetRevision) &&
+        targetRevision > 0 &&
+        Math.round(targetRevision) !== this.getTabRevision(docCacheKey)
+      ) {
+        const opfsToDelete = this.rekeyTabCache(
+          docCacheKey,
+          (oldPage) => oldPage,
+          { deferOpfsDelete: true, targetRevision }
+        );
+        if (opfsToDelete.length > 0) {
+          await this.deleteOpfsFiles(opfsToDelete);
+        }
+      }
+    };
 
     if (op.kind === 'delete') {
       const sortedDeleted = Array.from(
         new Set(op.deletedPages.filter((p) => Number.isInteger(p) && p >= 1))
       ).sort((a, b) => a - b);
-      if (sortedDeleted.length === 0) return;
+      if (sortedDeleted.length === 0) {
+        await rekeyIdentityIfTargetProvided();
+        return;
+      }
 
       if (direction === 'forward') {
         const deletedSet = new Set(sortedDeleted);
@@ -2541,7 +2571,7 @@ class PageRenderCacheManager {
             const next = oldPage - removedBefore;
             return next >= 1 ? next : null;
           },
-          { deferOpfsDelete: true }
+          { deferOpfsDelete: true, targetRevision }
         );
         if (opfsToDelete.length > 0) {
           await this.deleteOpfsFiles(opfsToDelete);
@@ -2562,7 +2592,7 @@ class PageRenderCacheManager {
             }
             return restored;
           },
-          { deferOpfsDelete: true }
+          { deferOpfsDelete: true, targetRevision }
         );
         if (opfsToDelete.length > 0) {
           await this.deleteOpfsFiles(opfsToDelete);
@@ -2572,7 +2602,10 @@ class PageRenderCacheManager {
     }
 
     if (op.kind === 'insert') {
-      if (!Number.isFinite(op.insertedCount) || op.insertedCount <= 0) return;
+      if (!Number.isFinite(op.insertedCount) || op.insertedCount <= 0) {
+        await rekeyIdentityIfTargetProvided();
+        return;
+      }
       const insertAt = Math.max(1, Math.round(op.insertAtPage));
       const count = Math.round(op.insertedCount);
 
@@ -2580,7 +2613,7 @@ class PageRenderCacheManager {
         const opfsToDelete = this.rekeyTabCache(
           docCacheKey,
           (oldPage) => (oldPage >= insertAt ? oldPage + count : oldPage),
-          { deferOpfsDelete: true }
+          { deferOpfsDelete: true, targetRevision }
         );
         if (opfsToDelete.length > 0) {
           await this.deleteOpfsFiles(opfsToDelete);
@@ -2596,7 +2629,7 @@ class PageRenderCacheManager {
             if (curPage >= endExclusive) return curPage - count;
             return curPage;
           },
-          { deferOpfsDelete: true }
+          { deferOpfsDelete: true, targetRevision }
         );
         if (opfsToDelete.length > 0) {
           await this.deleteOpfsFiles(opfsToDelete);
@@ -2607,7 +2640,10 @@ class PageRenderCacheManager {
 
     if (op.kind === 'reorder') {
       const order = op.newOrderFromOld;
-      if (!Array.isArray(order) || order.length === 0) return;
+      if (!Array.isArray(order) || order.length === 0) {
+        await rekeyIdentityIfTargetProvided();
+        return;
+      }
       const pageMap = new Map<number, number>();
       if (direction === 'forward') {
         for (let i = 0; i < order.length; i++) {
@@ -2621,7 +2657,7 @@ class PageRenderCacheManager {
       const opfsToDelete = this.rekeyTabCache(
         docCacheKey,
         (page) => pageMap.get(page) ?? null,
-        { deferOpfsDelete: true }
+        { deferOpfsDelete: true, targetRevision }
       );
       if (opfsToDelete.length > 0) {
         await this.deleteOpfsFiles(opfsToDelete);
@@ -2633,15 +2669,18 @@ class PageRenderCacheManager {
       const affectedSet = new Set(
         op.pages.filter((p) => Number.isInteger(p) && p >= 1)
       );
-      if (affectedSet.size === 0) return;
+      if (affectedSet.size === 0) {
+        await rekeyIdentityIfTargetProvided();
+        return;
+      }
 
-      // Re-key untouched pages to the next revision (zero redraw / zero disk rewrites)
+      // Re-key untouched pages directly to the target/next revision (zero redraw / zero disk rewrites)
       // while completely evicting L1, L2, L3 OPFS, and warm zoom tiles for affected pages
-      // and incrementing tabRevisionById so PageDataHub, thumbnails, and mounted canvases refresh.
+      // and updating tabRevisionById so PageDataHub, thumbnails, and mounted canvases refresh.
       const opfsToDelete = this.rekeyTabCache(
         docCacheKey,
         (oldPage) => (affectedSet.has(oldPage) ? null : oldPage),
-        { deferOpfsDelete: true }
+        { deferOpfsDelete: true, targetRevision }
       );
       if (opfsToDelete.length > 0) {
         await this.deleteOpfsFiles(opfsToDelete);

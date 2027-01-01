@@ -620,7 +620,8 @@ export interface PdfPageCanvasProps {
   onCommitFlatEditMutation?: (
     pageNumber: number,
     result: FlatEditMutationResult,
-    label?: string
+    label?: string,
+    targetDocKey?: string
   ) => Promise<void>;
   onFlatEditInspectionLoaded?: (pageNumber: number, result: FlatPageInspectionResult) => void;
   onShowFlatEditModal?: (modal: FlatPdfEditModalPayload) => void;
@@ -634,9 +635,13 @@ export interface PdfPageCanvasProps {
   onFlatEditInlineEditingChange?: (editing: boolean) => void;
   flatEditParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateFlatEditParagraphText?: (nextText: string) => void;
-  onCommitFlatEditParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
+  onCommitFlatEditParagraph?: (opts: {
+    exitToHand: boolean;
+    maxWidthPtOverride?: number;
+  }) => Promise<void>;
   flatEditAutoGrowRight?: boolean;
   flatEditAutoGrowDown?: boolean;
+  onSpotlightFlatEditAutoGrowHeight?: () => void;
   flatEditJoinedParagraphs?: PersistedFlatJoinedParagraph[];
   onOpenPersistedFlatParagraph?: (
     paragraph: PersistedFlatJoinedParagraph,
@@ -6426,6 +6431,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onCommitFlatEditParagraph,
   flatEditAutoGrowRight = false,
   flatEditAutoGrowDown = true,
+  onSpotlightFlatEditAutoGrowHeight,
   flatEditJoinedParagraphs,
   onOpenPersistedFlatParagraph,
   flatEditCustomFontVersion = 0,
@@ -25317,6 +25323,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onCommitInlineParagraph={onCommitFlatEditParagraph}
             autoGrowRight={flatEditAutoGrowRight}
             autoGrowDown={flatEditAutoGrowDown}
+            onSpotlightAutoGrowHeight={onSpotlightFlatEditAutoGrowHeight}
             pageCanvasRef={canvasRef}
             persistedJoinedParagraphs={flatEditJoinedParagraphs}
             onOpenPersistedParagraph={onOpenPersistedFlatParagraph}

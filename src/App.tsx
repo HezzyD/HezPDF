@@ -99,6 +99,11 @@ import {
   serializeDetachedTabState,
   stripInsertRestoreMetaFromTabStateJson,
 } from './types/pdf';
+import {
+  flushDirtyFlatInlineEdits,
+  getActiveFlatParagraphEffectiveWidthPt,
+  runFlatEditSerialized,
+} from './utils/flatEditMutex';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import {
   getOrderedFocusableFormFields,
@@ -240,6 +245,7 @@ import {
   INITIAL_TOOL_STYLES,
   LOCKED_TYPEWRITER_PRESET,
   PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
+  extractPrimaryFontFamilyName,
   filterStylePatchForType,
   generatePresetAutoName,
   getLockedPresetForTool,
@@ -248,6 +254,7 @@ import {
   getPresetsForTool,
   isFormFieldType,
   isLineCapToolOrType,
+  isStandardPdfFontFamily,
   isTextCapableFormFieldType,
   isTextOrMarkColorCapable,
   resolveAnnotationPresetId,
@@ -422,6 +429,7 @@ import {
   clearFlatPageInspectionCache,
   registerCustomFlatEditFontFace,
 } from './components/FlatPdfEditOverlay';
+import { registerCustomFontFamilyVariants } from './utils/customFontRegistry';
 import {
   JoinParagraphMixedStyleModal,
   MissingGlyphFontModal,
@@ -1185,8 +1193,45 @@ export default function App() {
   const flatEditActivePersistedParagraphIdRef = useRef<string | null>(null);
   const committingFlatParagraphRef = useRef<boolean>(false);
   const handleCommitFlatEditParagraphRef = useRef<
-    ((options?: { exitToHand?: boolean }) => Promise<void>) | null
+    ((options?: {
+      exitToHand?: boolean;
+      maxWidthPtOverride?: number;
+      sessionOverride?: FlatInlineParagraphSession;
+    }) => Promise<void>) | null
   >(null);
+  const flushDirtyFlatEditsForTab = useCallback((targetDocKey?: string | null) => {
+    const docKey = targetDocKey ?? activeDocTabIdRef.current;
+    if (!docKey) return;
+    // 1. Flush any dirty single-line inline editor registered for this tab
+    void flushDirtyFlatInlineEdits(docKey);
+    // 2. Flush any dirty joined-paragraph inline editor belonging to this tab
+    const activePara = flatEditParagraphSessionRef.current;
+    if (
+      activePara &&
+      (activePara.docKey ?? activeDocTabIdRef.current) === docKey &&
+      !committingFlatParagraphRef.current
+    ) {
+      const primaryLine = activePara.lines[0];
+      const isDirty =
+        activePara.draftText !== activePara.originalText ||
+        activePara.fontId !== null ||
+        Boolean(activePara.boldEdited) ||
+        Boolean(activePara.italicEdited) ||
+        Boolean(activePara.lineHeightEdited) ||
+        activePara.letterSpacingPt !== 0 ||
+        (primaryLine !== undefined &&
+          (activePara.align !== primaryLine.detectedAlign ||
+            Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
+            activePara.fillColorHex.toUpperCase() !==
+              (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
+      if (isDirty) {
+        void handleCommitFlatEditParagraphRef.current?.({
+          exitToHand: false,
+          sessionOverride: activePara,
+        });
+      }
+    }
+  }, []);
   const activeTabFlatJoinedParagraphs = useMemo<PersistedFlatJoinedParagraph[]>(() => {
     if (!activeDocTabId) return [];
     const tab = docTabs.find((t) => t.id === activeDocTabId);
@@ -2119,6 +2164,13 @@ export default function App() {
   const rustSyncInFlightByTabRef = useRef<Record<string, Promise<Uint8Array | null>>>({});
   const [rustDocAheadVersion, setRustDocAheadVersion] = useState(0);
 
+  const isJsBytesBehindRust = useCallback((tabId: string): boolean => {
+    return (
+      rustDocAheadByTabRef.current.has(tabId) ||
+      jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
+    );
+  }, []);
+
   const registerTabWithPdfium = useCallback(
     (
       tabId: string,
@@ -2129,10 +2181,7 @@ export default function App() {
     ) => {
       if (!tabId || !workingBytes || workingBytes.byteLength === 0) return;
       // Rust already owns the latest structural revision for this tab; never overwrite it with stale JS bytes
-      if (
-        rustDocAheadByTabRef.current.has(tabId) ||
-        jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
-      ) {
+      if (isJsBytesBehindRust(tabId)) {
         return;
       }
       const tabObj = docTabsRef.current.find((t) => t.id === tabId);
@@ -2838,6 +2887,7 @@ export default function App() {
     prevPage?: number;
   } | null>(null);
   const isHydratingTabRef = useRef<boolean>(false);
+  const [hydrationCommitEpoch, setHydrationCommitEpoch] = useState<number>(0);
   const backgroundHydratingTabsRef = useRef<Set<string>>(new Set());
   const docTabsRef = useRef<PdfDocumentTab[]>(docTabs);
   docTabsRef.current = docTabs;
@@ -2914,10 +2964,7 @@ export default function App() {
 
       const syncPromise: Promise<Uint8Array | null> = (async (): Promise<Uint8Array | null> => {
         try {
-          if (
-            rustDocAheadByTabRef.current.has(tabId) ||
-            jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
-          ) {
+          if (isJsBytesBehindRust(tabId)) {
             if (!desktop?.structuralGetDocBytes) {
               return currentTabBytes;
             }
@@ -2925,10 +2972,19 @@ export default function App() {
             if (!bytes || bytes.byteLength === 0) {
               return currentTabBytes;
             }
+            const wasOnlyBehindAfterDirectSave =
+              jsBytesBehindRustAfterDirectSaveRef.current.has(tabId) &&
+              !rustDocAheadByTabRef.current.has(tabId);
             rustDocAheadByTabRef.current.delete(tabId);
             jsBytesBehindRustAfterDirectSaveRef.current.delete(tabId);
             delete deferredDiskHydrationByTabRef.current[tabId];
             deferredNeedsSanitizeByTabRef.current.delete(tabId);
+            if (wasOnlyBehindAfterDirectSave) {
+              const existingBaseline = cleanBaselineByTabRef.current[tabId];
+              if (existingBaseline && existingBaseline.pageQueuesKey !== '__detached_dirty__') {
+                existingBaseline.pdfBytes = bytes;
+              }
+            }
             if (activeDocTabIdRef.current === tabId) {
               const prevBytes = pdfBytesRef.current;
               const shouldUpdateOrig =
@@ -3154,10 +3210,16 @@ export default function App() {
           : null;
       }
       const isTargetActive = targetTabId === activeDocTabIdRef.current;
-      if (isTargetActive && pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)) {
+      const targetBehindRust = isJsBytesBehindRust(targetTabId);
+      if (
+        isTargetActive &&
+        !targetBehindRust &&
+        pdfDocRef.current &&
+        !isPdfDocDestroyed(pdfDocRef.current)
+      ) {
         return pdfDocRef.current;
       }
-      if (rustDocAheadByTabRef.current.has(targetTabId)) {
+      if (targetBehindRust) {
         await ensureTabBytesSyncedFromRust(targetTabId);
       }
       const targetTab = docTabsRef.current.find((t) => t.id === targetTabId) || null;
@@ -3174,7 +3236,7 @@ export default function App() {
       return ensurePdfJsDocForTab({
         tabId: targetTabId,
         docRevision: revision,
-        currentPdfDoc: isTargetActive ? pdfDocRef.current : null,
+        currentPdfDoc: isTargetActive && !targetBehindRust ? pdfDocRef.current : null,
         getPdfBytes: () => bytesInRam,
         getFilePath: () => diskPath,
         reason,
@@ -3188,7 +3250,7 @@ export default function App() {
         },
       });
     },
-    [ensureTabBytesSyncedFromRust]
+    [ensureTabBytesSyncedFromRust, isJsBytesBehindRust]
   );
 
   useEffect(() => {
@@ -3369,6 +3431,89 @@ export default function App() {
     },
     [showToast]
   );
+
+  // Edit Flat PDF "Show me where" spotlight pointing to Auto Grow Height on the contextual ribbon
+  const [flatEditAutoGrowSpotlight, setFlatEditAutoGrowSpotlight] = useState<{
+    tabId: string;
+    nonce: number;
+    rect: {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    };
+  } | null>(null);
+  const flatEditAutoGrowSpotlightNonceRef = useRef<number>(0);
+  const flatEditAutoGrowSpotlightRafRef = useRef<number | null>(null);
+  const flatEditAutoGrowSpotlightTimerRef = useRef<number | null>(null);
+
+  const dismissFlatEditAutoGrowSpotlight = useCallback(() => {
+    if (flatEditAutoGrowSpotlightRafRef.current !== null) {
+      window.cancelAnimationFrame(flatEditAutoGrowSpotlightRafRef.current);
+      flatEditAutoGrowSpotlightRafRef.current = null;
+    }
+    if (flatEditAutoGrowSpotlightTimerRef.current !== null) {
+      window.clearTimeout(flatEditAutoGrowSpotlightTimerRef.current);
+      flatEditAutoGrowSpotlightTimerRef.current = null;
+    }
+    setFlatEditAutoGrowSpotlight(null);
+  }, []);
+
+  const triggerFlatEditAutoGrowSpotlight = useCallback(() => {
+    const tabId = activeDocTabIdRef.current;
+    if (!tabId) return;
+
+    if (flatEditAutoGrowSpotlightRafRef.current !== null) {
+      window.cancelAnimationFrame(flatEditAutoGrowSpotlightRafRef.current);
+      flatEditAutoGrowSpotlightRafRef.current = null;
+    }
+    if (flatEditAutoGrowSpotlightTimerRef.current !== null) {
+      window.clearTimeout(flatEditAutoGrowSpotlightTimerRef.current);
+      flatEditAutoGrowSpotlightTimerRef.current = null;
+    }
+
+    const needsTabSwitch = activeTabRef.current !== 'format';
+    if (needsTabSwitch) {
+      setActiveTab('format');
+    }
+
+    const measureAndSpotlight = () => {
+      const el = document.querySelector<HTMLElement>('[data-flat-edit-auto-grow-height="true"]');
+      const r = el?.getBoundingClientRect();
+      if (!el || !r || r.width <= 0 || r.height <= 0) {
+        return;
+      }
+      const nonce = ++flatEditAutoGrowSpotlightNonceRef.current;
+      setFlatEditAutoGrowSpotlight({
+        tabId,
+        nonce,
+        rect: {
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: r.height,
+        },
+      });
+      flatEditAutoGrowSpotlightTimerRef.current = window.setTimeout(() => {
+        flatEditAutoGrowSpotlightTimerRef.current = null;
+        setFlatEditAutoGrowSpotlight((prev) => (prev && prev.nonce === nonce ? null : prev));
+      }, 6000);
+    };
+
+    if (needsTabSwitch) {
+      flatEditAutoGrowSpotlightRafRef.current = window.requestAnimationFrame(() => {
+        flatEditAutoGrowSpotlightRafRef.current = window.requestAnimationFrame(() => {
+          flatEditAutoGrowSpotlightRafRef.current = null;
+          measureAndSpotlight();
+        });
+      });
+    } else {
+      flatEditAutoGrowSpotlightRafRef.current = window.requestAnimationFrame(() => {
+        flatEditAutoGrowSpotlightRafRef.current = null;
+        measureAndSpotlight();
+      });
+    }
+  }, []);
 
   // Non-destructive blank-page notice across all non-Blueprint viewports (desktop PDFium only)
   const [blankPageNotice, setBlankPageNotice] = useState<{
@@ -3656,6 +3801,87 @@ export default function App() {
     };
   }, [previousViewSpotlight?.nonce, previousViewSpotlight?.mode, dismissPreviousViewSpotlight]);
 
+  // Dismiss Auto Grow Height spotlight on tab switch, tool change, ribbon tab leave, or closing inline edit
+  useEffect(() => {
+    if (!flatEditAutoGrowSpotlight) return;
+    if (
+      !hasActiveDoc ||
+      !activeDocTabId ||
+      activeDocTabId !== flatEditAutoGrowSpotlight.tabId ||
+      activeTool !== 'flat-edit' ||
+      activeTab !== 'format' ||
+      (!flatEditInlineEditing && !flatEditParagraphSession)
+    ) {
+      dismissFlatEditAutoGrowSpotlight();
+    }
+  }, [
+    flatEditAutoGrowSpotlight,
+    hasActiveDoc,
+    activeDocTabId,
+    activeTool,
+    activeTab,
+    flatEditInlineEditing,
+    flatEditParagraphSession,
+    dismissFlatEditAutoGrowSpotlight,
+  ]);
+
+  useEffect(() => {
+    if (!flatEditAutoGrowSpotlight) return;
+    const targetEl = document.querySelector<HTMLElement>(
+      '[data-flat-edit-auto-grow-height="true"]'
+    );
+    if (!targetEl) {
+      dismissFlatEditAutoGrowSpotlight();
+      return;
+    }
+
+    const updateRect = () => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-flat-edit-auto-grow-height="true"]'
+      );
+      const r = el?.getBoundingClientRect();
+      if (!el || !r || r.width <= 0 || r.height <= 0) {
+        dismissFlatEditAutoGrowSpotlight();
+        return;
+      }
+      setFlatEditAutoGrowSpotlight((prev) =>
+        prev
+          ? {
+              ...prev,
+              rect: {
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height,
+              },
+            }
+          : null
+      );
+    };
+
+    const dismiss = () => {
+      dismissFlatEditAutoGrowSpotlight();
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        dismiss();
+      }
+    };
+
+    targetEl.addEventListener('click', dismiss, { capture: true });
+    window.addEventListener('resize', updateRect);
+    window.addEventListener('scroll', updateRect, { capture: true });
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
+
+    return () => {
+      targetEl.removeEventListener('click', dismiss, { capture: true });
+      window.removeEventListener('resize', updateRect);
+      window.removeEventListener('scroll', updateRect, { capture: true });
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
+    };
+  }, [flatEditAutoGrowSpotlight?.nonce, dismissFlatEditAutoGrowSpotlight]);
+
   const maybeAutoUnlockNonFormMarkups = useCallback(
     (tool: ToolId | AnnotationType | null | undefined): boolean => {
       if (!tool) return false;
@@ -3821,6 +4047,7 @@ export default function App() {
     handleRichTextShortcut,
     handleChangeTextCase,
     handleToggleTextList,
+    handleAdjustTextIndent,
     handleAlignSelected,
     handleNudgeStepChange,
     handleReorderSelected,
@@ -4384,7 +4611,8 @@ export default function App() {
       const desktop = getDesktopBridge();
       const canReopenFromDisk = Boolean(desktop?.openPdfDiskFast || desktop?.readPdfFile);
       for (const tab of persistableTabs) {
-        if (tab.pdfBytes) {
+        const tabBytesBehindRust = isJsBytesBehindRust(tab.id);
+        if (tab.pdfBytes || tabBytesBehindRust) {
           const hasDiskPath = Boolean(tab.filePath && tab.filePath.trim());
           const isTabDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
           const baseline = cleanBaselineByTabRef.current[tab.id];
@@ -4392,7 +4620,7 @@ export default function App() {
             baseline && baseline.pdfBytes && baseline.pdfBytes === tab.pdfBytes
           );
           const hasUnsavedRustEdits =
-            rustDocAheadByTabRef.current.has(tab.id) ||
+            tabBytesBehindRust ||
             rustStructuralDirtySinceSaveRef.current.has(tab.id);
           const skipRedundantBlobRewrite =
             canReopenFromDisk &&
@@ -4401,11 +4629,19 @@ export default function App() {
             !hasUnsavedRustEdits &&
             bytesMatchCleanBaseline;
           if (!skipRedundantBlobRewrite) {
-            await savePersistedTabBinaryRaw(
-              tab.id,
-              tab.originalRawPdfBytes || tab.pdfBytes,
-              tab.pdfBytes
-            );
+            const syncedBytes = tabBytesBehindRust
+              ? await ensureTabBytesSyncedFromRust(tab.id)
+              : null;
+            const bytesToPersist = syncedBytes ?? tab.pdfBytes;
+            if (bytesToPersist) {
+              await savePersistedTabBinaryRaw(
+                tab.id,
+                tabBytesBehindRust
+                  ? bytesToPersist
+                  : tab.originalRawPdfBytes || bytesToPersist,
+                bytesToPersist
+              );
+            }
           }
         }
         await savePersistedTabStateRaw(extractTabStateForStorage(tab));
@@ -4415,7 +4651,7 @@ export default function App() {
         activeId && persistedIds.includes(activeId) ? activeId : persistedIds[0] ?? null;
       await savePersistedSessionMetaRaw(activePersistedId, persistedIds);
     },
-    [isTabDocumentBacked]
+    [ensureTabBytesSyncedFromRust, isJsBytesBehindRust, isTabDocumentBacked]
   );
 
   const clearPersistedSessionForBlankStartup = useCallback(async () => {
@@ -4592,6 +4828,10 @@ export default function App() {
 
   const hydrateTabToWorkspace = useCallback(
     (tab: PdfDocumentTab) => {
+      const outgoingTabId = activeDocTabIdRef.current;
+      if (outgoingTabId && outgoingTabId !== tab.id) {
+        flushDirtyFlatEditsForTab(outgoingTabId);
+      }
       isHydratingTabRef.current = true;
       pendingUndoRedoQueueRef.current = [];
       clearJumpExpandTimers();
@@ -4809,28 +5049,26 @@ export default function App() {
       }
 
       // 4. Flat-Edit / Contextual Ribbon invariant
-      if (nextTool === 'flat-edit') {
-        if (nextTab === 'align') {
-          nextTab = 'format';
-        }
-      } else if (nextLocked === null && (nextTab === 'format' || nextTab === 'align')) {
+      // Selection is cleared above, so 'align' is unconditionally invalid after tab hydration.
+      if (nextTab === 'align') {
+        nextTab =
+          nextTool === 'flat-edit' || nextLocked !== null
+            ? 'format'
+            : nextLastNonCtx || 'home';
+      } else if (nextTool !== 'flat-edit' && nextLocked === null && nextTab === 'format') {
         nextTab = nextLastNonCtx || 'home';
       }
 
-      // 5. Blank tab invariant
-      if (!tab.pdfBytes && !(tab.numPages && tab.numPages > 0) && nextLocked === null) {
-        if (
-          nextTab === 'format' ||
-          nextTab === 'align' ||
-          (nextTab === 'forms' && resolvedViewMode !== 'form')
-        ) {
-          nextTab = 'home';
-        }
+      // 5. Blank tab invariant (non-loading blank tabs always normalize to Hand + Home)
+      if (!tab.isLoading && !tab.pdfBytes && !(tab.numPages && tab.numPages > 0)) {
+        nextTool = 'hand';
+        nextLocked = null;
+        nextTab = 'home';
       }
 
-      // Sync refs BEFORE isHydratingTabRef clears so effects never fight hydration
+      // Sync refs BEFORE isHydratingTabRef clears in post-commit effect so effects never fight hydration
       const resolvedLastNonCtx: RibbonTab =
-        nextTab !== 'format' && nextTab !== 'align' ? nextTab : nextLastNonCtx;
+        nextTab !== 'format' ? nextTab : nextLastNonCtx;
       activeToolRef.current = nextTool;
       lockedToolRef.current = nextLocked;
       lastNonContextualTabRef.current = resolvedLastNonCtx;
@@ -4838,16 +5076,14 @@ export default function App() {
       setActiveTool(nextTool);
       setLockedTool(nextLocked);
       setActiveTabState(nextTab);
-
-      queueMicrotask(() => {
-        isHydratingTabRef.current = false;
-      });
+      setHydrationCommitEpoch((e) => e + 1);
     },
     [
       clearJumpExpandTimers,
       clearViewHistoryTimers,
       syncActiveTabViewHistoryState,
       applyTypewriterSessionToWorkspace,
+      flushDirtyFlatEditsForTab,
       loadMeasureBundleForMode,
       setActiveTool,
       setAnnotations,
@@ -5266,7 +5502,7 @@ export default function App() {
           const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
           const isDirty = Boolean(dirtyMap[tab.id]);
           const needsBytesForSnapshot =
-            isDirty || !hasSavedPath || rustDocAheadByTabRef.current.has(tab.id);
+            isDirty || !hasSavedPath || isJsBytesBehindRust(tab.id);
           const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
           const syncedBytes = needsBytesForSnapshot
             ? await ensureTabBytesSyncedFromRust(tab.id)
@@ -5304,6 +5540,8 @@ export default function App() {
             viewMode: tab.viewMode,
             viewModeUserOverridden: Boolean(tab.viewModeUserOverridden),
             previousViewMode: tab.previousViewMode,
+            isReadOnly: Boolean(tab.isReadOnly),
+            isDuplicateReadOnlyClone: Boolean(tab.isDuplicateReadOnlyClone),
             activeTool: tab.activeTool,
             lockedTool: tab.lockedTool,
             activeTab: tab.activeTab,
@@ -5730,6 +5968,9 @@ export default function App() {
           showToast('Form Mode is unavailable while Read-Only is enabled.');
           return;
         }
+        if (targetTabId && prevMode !== 'form') {
+          flushDirtyFlatEditsForTab(targetTabId);
+        }
         const savedPrevMode: 'default' | 'blueprint' =
           prevMode === 'default' || prevMode === 'blueprint'
             ? prevMode
@@ -5853,7 +6094,13 @@ export default function App() {
           : 'Switched to Default Mode'
       );
     },
-    [applyFormModeExitCleanup, loadMeasureBundleForMode, resolveNonFormFallbackMode, showToast]
+    [
+      applyFormModeExitCleanup,
+      flushDirtyFlatEditsForTab,
+      loadMeasureBundleForMode,
+      resolveNonFormFallbackMode,
+      showToast,
+    ]
   );
 
   const exitFormMode = useCallback(() => {
@@ -7538,6 +7785,7 @@ export default function App() {
   const handleSwitchDocTab = useCallback(
     (targetTabId: string) => {
       if (targetTabId === activeDocTabIdRef.current) return;
+      flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
       // Capture outgoing tab's visible viewport snapshot before canvases unmount
       captureOutgoingActiveTabPreview();
       const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
@@ -7558,6 +7806,7 @@ export default function App() {
     [
       buildActiveTabSnapshot,
       captureOutgoingActiveTabPreview,
+      flushDirtyFlatEditsForTab,
       hydrateTabToWorkspace,
       isTabDocumentBacked,
     ]
@@ -7643,6 +7892,7 @@ export default function App() {
     const preservedScrollTop = viewportRef.current?.scrollTop ?? null;
 
     if (nextReadOnly) {
+      flushDirtyFlatEditsForTab(targetTabId);
       const existingTab = docTabsRef.current.find((t) => t.id === targetTabId);
       const tabDims = existingTab?.pageDimensions ?? pageDimensionsRef.current;
       let nextViewMode: DocumentViewMode = viewModeRef.current;
@@ -7717,7 +7967,13 @@ export default function App() {
         }
       });
     }
-  }, [applyFormModeExitCleanup, findLiveEditableSiblingTabId, setActiveTab, showToast]);
+  }, [
+    applyFormModeExitCleanup,
+    findLiveEditableSiblingTabId,
+    flushDirtyFlatEditsForTab,
+    setActiveTab,
+    showToast,
+  ]);
 
   const handleRequestTurnOffReadOnly = useCallback(() => {
     if (!activeIsReadOnlyRef.current) return;
@@ -7726,6 +7982,7 @@ export default function App() {
 
   // Open a new tab displaying the initial drag-and-drop target view
   const handleCreateEmptyTab = useCallback(() => {
+    flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
     captureOutgoingActiveTabPreview();
     const updatedTabs = buildActiveTabSnapshot(docTabsRef.current);
     const prevActive = updatedTabs.find((t) => t.id === activeDocTabIdRef.current);
@@ -7769,7 +8026,12 @@ export default function App() {
     const nextTabs = [...updatedTabs, emptyTab];
     setDocTabs(nextTabs);
     hydrateTabToWorkspace(emptyTab);
-  }, [buildActiveTabSnapshot, captureOutgoingActiveTabPreview, hydrateTabToWorkspace]);
+  }, [
+    buildActiveTabSnapshot,
+    captureOutgoingActiveTabPreview,
+    flushDirtyFlatEditsForTab,
+    hydrateTabToWorkspace,
+  ]);
 
   // Open a fresh blank window via native desktop bridge (or new browser tab fallback)
   const handleOpenNewBlankWindow = useCallback(async () => {
@@ -8541,14 +8803,33 @@ export default function App() {
     setSnapSettingsOpen(false);
     setActiveDebugHighlight(null);
     setCurrentPage(1);
-    if (lockedToolRef.current === null) {
-      dismissContextualTab();
-    }
+    activeIsReadOnlyRef.current = false;
+    setActiveIsReadOnly(false);
+    activeIsDuplicateReadOnlyCloneRef.current = false;
+    setActiveIsDuplicateReadOnlyClone(false);
+    viewModeUserOverriddenRef.current = false;
+    setViewModeUserOverridden(false);
+    viewModeRef.current = 'default';
+    setViewMode('default');
+    previousViewModeRef.current = undefined;
+    setPreviousViewMode(undefined);
+    activeToolRef.current = 'hand';
+    setActiveTool('hand');
+    lockedToolRef.current = null;
+    setLockedTool(null);
+    lastNonContextualTabRef.current = 'home';
+    activeTabRef.current = 'home';
+    setActiveTabState('home');
+    setFlatEditSelection(null);
+    setFlatEditInlineEditing(false);
+    setFlatEditParagraphSession(null);
+    setFlatEditMissingGlyphRequest(null);
     void savePersistedSessionMeta(null, []);
   }, [
     clearViewHistoryTimers,
     syncActiveTabViewHistoryState,
     resetTypewriterToLockedPreset,
+    setActiveTool,
     setAnnotations,
     setUndoStack,
     setRedoStack,
@@ -10583,6 +10864,9 @@ export default function App() {
         tabsWithPlaceholders = [...snapshottedTabs, ...placeholderTabs];
       }
       const initialActivePlaceholder = placeholderTabs[placeholderTabs.length - 1];
+      if (activeDocTabIdRef.current && activeDocTabIdRef.current !== initialActivePlaceholder.id) {
+        flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
+      }
       docTabsRef.current = tabsWithPlaceholders;
       activeDocTabIdRef.current = initialActivePlaceholder.id;
       pdfBytesRef.current = null;
@@ -13146,6 +13430,7 @@ export default function App() {
     markTabRustDocAhead,
     rustDocAheadByTabRef,
     rustStructuralDirtySinceSaveRef,
+    jsBytesBehindRustAfterDirectSaveRef,
     onDirectRustSaveCommitted,
     isReadOnlyRef: activeIsReadOnlyRef,
     activeToolRef,
@@ -14506,25 +14791,9 @@ export default function App() {
         setActiveTool('hand');
         return;
       }
-      if (activeToolRef.current === 'flat-edit' && tool !== 'flat-edit') {
-        const activePara = flatEditParagraphSessionRef.current;
-        if (activePara && !committingFlatParagraphRef.current) {
-          const primaryLine = activePara.lines[0];
-          const isDirty =
-            activePara.draftText !== activePara.originalText ||
-            activePara.fontId !== null ||
-            Boolean(activePara.boldEdited) ||
-            Boolean(activePara.italicEdited) ||
-            Boolean(activePara.lineHeightEdited) ||
-            activePara.letterSpacingPt !== 0 ||
-            (primaryLine !== undefined &&
-              (activePara.align !== primaryLine.detectedAlign ||
-                Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
-                activePara.fillColorHex.toUpperCase() !==
-                  (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
-          if (isDirty) {
-            void handleCommitFlatEditParagraphRef.current?.({ exitToHand: false });
-          }
+      if (activeToolRef.current === 'flat-edit') {
+        if (tool !== 'flat-edit' || !isMultiClick) {
+          flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
         }
       }
       if (tool !== 'typewriter') {
@@ -14734,6 +15003,7 @@ export default function App() {
       activeEmptyTypewriter,
       discardEmptyTypewriter,
       dismissContextualTab,
+      flushDirtyFlatEditsForTab,
       maybeAutoUnlockNonFormMarkups,
       maybeResetTypewriterIfIdle,
       pendingTypewriterText,
@@ -14749,9 +15019,10 @@ export default function App() {
     ]
   );
 
-  // Guard 'flat-edit' whenever Read-Only or Form Mode activates
+  // Guard 'flat-edit' whenever Read-Only or Form Mode activates (flushing dirty edits before clearing)
   useEffect(() => {
     if ((activeIsReadOnly || viewMode === 'form') && activeTool === 'flat-edit') {
+      flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
       setActiveTool('hand');
       setFlatEditSelection(null);
       setFlatEditInlineEditing(false);
@@ -14759,46 +15030,45 @@ export default function App() {
       setFlatEditParagraphSession(null);
       setActiveTab(getNonContextualFallbackTab());
     }
-  }, [activeIsReadOnly, viewMode, activeTool, getNonContextualFallbackTab, setActiveTab, setActiveTool]);
+  }, [
+    activeIsReadOnly,
+    viewMode,
+    activeTool,
+    flushDirtyFlatEditsForTab,
+    getNonContextualFallbackTab,
+    setActiveTab,
+    setActiveTool,
+  ]);
 
   // Clear flat-edit selection whenever leaving flat-edit tool (committing dirty inline paragraph edits)
   useEffect(() => {
     if (activeTool !== 'flat-edit') {
       setFlatEditSelection(null);
       setFlatEditMixedStyleConfirmOpen(false);
-      const activePara = flatEditParagraphSessionRef.current;
-      if (activePara && !committingFlatParagraphRef.current) {
-        const primaryLine = activePara.lines[0];
-        const isDirty =
-          activePara.draftText !== activePara.originalText ||
-          activePara.fontId !== null ||
-          Boolean(activePara.boldEdited) ||
-          Boolean(activePara.italicEdited) ||
-          Boolean(activePara.lineHeightEdited) ||
-          activePara.letterSpacingPt !== 0 ||
-          (primaryLine !== undefined &&
-            (activePara.align !== primaryLine.detectedAlign ||
-              Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
-              activePara.fillColorHex.toUpperCase() !==
-                (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
-        if (isDirty) {
-          void handleCommitFlatEditParagraphRef.current?.({ exitToHand: false });
-          return;
-        }
-      }
+      flushDirtyFlatEditsForTab(activeDocTabIdRef.current);
       if (!committingFlatParagraphRef.current) {
         setFlatEditInlineEditing(false);
         setFlatEditParagraphSession(null);
         flatEditActivePersistedParagraphIdRef.current = null;
       }
     }
-  }, [activeTool]);
+  }, [activeTool, flushDirtyFlatEditsForTab]);
 
   // Clear any active inline paragraph session when switching tabs or after PDF revision changes
   useEffect(() => {
     setFlatEditParagraphSession(null);
     setFlatEditMixedStyleConfirmOpen(false);
   }, [activeDocTabId, pdfDocRevision]);
+
+  // Clear tab-scoped MissingGlyphFontModalRequest when switching tabs so it never targets the wrong document
+  useEffect(() => {
+    setFlatEditMissingGlyphRequest(null);
+  }, [activeDocTabId]);
+
+  // Clear isHydratingTabRef post-commit after all hydration-guarded effects have run
+  useEffect(() => {
+    isHydratingTabRef.current = false;
+  }, [activeDocTabId, hydrationCommitEpoch]);
 
   // Single-layer mutual exclusion: selecting any React annotation clears flat PDF selection.
   // Simultaneous mixed-layer selection across React annotations and Rust PDFium flat objects
@@ -14827,13 +15097,22 @@ export default function App() {
     async (
       pageNumber: number,
       result: FlatEditMutationResult,
-      label = 'Edit Flat PDF'
+      label = 'Edit Flat PDF',
+      targetDocKey?: string
     ): Promise<void> => {
-      const docKey = activeDocTabIdRef.current;
+      const docKey = targetDocKey || activeDocTabIdRef.current;
       if (!docKey) return;
 
+      const isActiveTab = activeDocTabIdRef.current === docKey;
+      const targetTab = isActiveTab
+        ? null
+        : docTabsRef.current.find((t) => t.id === docKey) ?? null;
+
       const snapshotKey = result.undoSnapshotKey;
-      const topUndo = undoStackRef.current[undoStackRef.current.length - 1];
+      const currentUndoStack = isActiveTab
+        ? undoStackRef.current
+        : targetTab?.undoStack ?? [];
+      const topUndo = currentUndoStack[currentUndoStack.length - 1];
       const alreadyCoalescedTop =
         Boolean(snapshotKey) &&
         topUndo !== undefined &&
@@ -14847,15 +15126,23 @@ export default function App() {
           label,
           rustSnapshotKey: snapshotKey,
           cacheOp: { kind: 'flat-edit', pages: [pageNumber] },
-          preAnnotations: annotationsRef.current,
-          prePageQueues: pageQueuesRef.current,
-          preActiveQueueId: activePageQueueIdRef.current,
+          preAnnotations: isActiveTab ? annotationsRef.current : targetTab?.annotations ?? [],
+          prePageQueues: isActiveTab ? pageQueuesRef.current : targetTab?.pageQueues ?? [],
+          preActiveQueueId: isActiveTab
+            ? activePageQueueIdRef.current
+            : targetTab?.activePageQueueId ?? null,
           focusPage: pageNumber,
-          prePageDimensions: pageDimensionsRef.current,
-          preImportedPageGroups: importedPageGroupsRef.current,
-          preOcrBlocks: ocrBlocksRef.current,
-          preOcrPageMeta: ocrPageMetaRef.current,
-          preDetectedLinesByPage: detectedLinesByPageRef.current,
+          prePageDimensions: isActiveTab
+            ? pageDimensionsRef.current
+            : targetTab?.pageDimensions ?? {},
+          preImportedPageGroups: isActiveTab
+            ? importedPageGroupsRef.current
+            : targetTab?.importedPageGroups ?? [],
+          preOcrBlocks: isActiveTab ? ocrBlocksRef.current : targetTab?.ocrBlocks ?? [],
+          preOcrPageMeta: isActiveTab ? ocrPageMetaRef.current : targetTab?.ocrPageMeta ?? {},
+          preDetectedLinesByPage: isActiveTab
+            ? detectedLinesByPageRef.current
+            : targetTab?.detectedLinesByPage ?? {},
         });
       }
 
@@ -14863,16 +15150,24 @@ export default function App() {
       await pageRenderCache.applyStructuralCacheTransform(
         docKey,
         { kind: 'flat-edit', pages: [pageNumber] },
-        'forward'
+        'forward',
+        result.nextRevision
       );
       pageRenderCache.markPdfiumDocRegisteredExternally(docKey, result.nextRevision);
       markTabRustDocAhead(docKey);
       clearPageDataHubRevision(docKey, result.nextRevision);
       invalidateDocSnapTargets(docKey);
       clearFlatPageInspectionCache(docKey, pageNumber);
-      setPdfDoc(null);
-      setPdfDocRevision(result.nextRevision);
-      setDocTabs((prevTabs) =>
+
+      if (activeDocTabIdRef.current === docKey) {
+        setPdfDoc(null);
+        setPdfDocRevision(result.nextRevision);
+      } else {
+        dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [docKey]: true };
+        setDirtyTabIds((prev) => (prev[docKey] ? prev : { ...prev, [docKey]: true }));
+      }
+
+      const applyTabRevisionUpdate = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
         prevTabs.map((t) =>
           t.id === docKey
             ? {
@@ -14881,8 +15176,13 @@ export default function App() {
                 pdfDocRevision: result.nextRevision,
               }
             : t
-        )
-      );
+        );
+      docTabsRef.current = applyTabRevisionUpdate(docTabsRef.current);
+      setDocTabs((prevTabs) => {
+        const nextTabs = applyTabRevisionUpdate(prevTabs);
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
     },
     [
       activeDocTabIdRef,
@@ -15140,11 +15440,97 @@ export default function App() {
     if (!pickedPath) return null;
     const loaded = await desktop.flatEditLoadFontFile(pickedPath);
     await ensureFlatEditSystemFonts(true);
-    void registerCustomFlatEditFontFace(loaded).then((css) => {
-      if (css) setFlatEditCustomFontVersion((v) => v + 1);
-    });
+    const css = await registerCustomFlatEditFontFace(loaded);
+    if (css) setFlatEditCustomFontVersion((v) => v + 1);
     return loaded;
   }, [ensureFlatEditSystemFonts]);
+
+  // Auto-register any imported custom .ttf/.otf font families referenced by loaded/hydrated annotations
+  // (including all Bold/Italic variants and non-ASCII characters present in those annotations).
+  useEffect(() => {
+    if (!annotations || annotations.length === 0) return;
+    const desktop = getDesktopBridge();
+    if (!desktop?.flatEditListSystemFonts || !desktop?.flatEditGetSubsetFontBytes) return;
+
+    const charsByFamilyKey = new Map<string, Set<string>>();
+    const recordFamilyText = (fontFamily: string | undefined, text: string | undefined) => {
+      if (!fontFamily || isStandardPdfFontFamily(fontFamily)) return;
+      const primary = extractPrimaryFontFamilyName(fontFamily).trim().toLowerCase();
+      if (!primary) return;
+      let set = charsByFamilyKey.get(primary);
+      if (!set) {
+        set = new Set<string>();
+        charsByFamilyKey.set(primary, set);
+      }
+      if (text) {
+        for (const ch of Array.from(text)) {
+          const cp = ch.codePointAt(0);
+          if (cp !== undefined && cp > 0x7e) {
+            set.add(ch);
+          }
+        }
+      }
+    };
+
+    for (const a of annotations) {
+      recordFamilyText(a.style?.fontFamily, a.text);
+      if (a.formField?.defaultValue) {
+        recordFamilyText(a.style?.fontFamily, a.formField.defaultValue);
+      }
+      if (a.formField?.buttonCaption) {
+        recordFamilyText(a.style?.fontFamily, a.formField.buttonCaption);
+      }
+      if (a.formField?.options) {
+        for (const opt of a.formField.options) {
+          recordFamilyText(a.style?.fontFamily, opt.label || opt.exportValue);
+        }
+      }
+      if (a.runs && a.runs.length > 0) {
+        for (const run of a.runs) {
+          recordFamilyText(run.style?.fontFamily ?? a.style?.fontFamily, run.text);
+        }
+      }
+    }
+
+    if (charsByFamilyKey.size === 0) return;
+
+    let cancelled = false;
+    void ensureFlatEditSystemFonts().then(async (fonts) => {
+      if (cancelled || !fonts || fonts.length === 0) return;
+      const variantsByFamilyKey = new Map<string, SystemFontEntry[]>();
+      for (const entry of fonts) {
+        if (entry.source !== 'custom') continue;
+        const keys = new Set<string>();
+        if (entry.family?.trim()) keys.add(entry.family.trim().toLowerCase());
+        if (entry.displayName?.trim()) keys.add(entry.displayName.trim().toLowerCase());
+        for (const k of keys) {
+          if (!charsByFamilyKey.has(k)) continue;
+          let list = variantsByFamilyKey.get(k);
+          if (!list) {
+            list = [];
+            variantsByFamilyKey.set(k, list);
+          }
+          if (!list.some((v) => v.id === entry.id)) {
+            list.push(entry);
+          }
+        }
+      }
+      if (variantsByFamilyKey.size === 0) return;
+      let anyUpdated = false;
+      for (const [famKey, variants] of variantsByFamilyKey.entries()) {
+        const extraChars = Array.from(charsByFamilyKey.get(famKey) || []).join('');
+        const updated = await registerCustomFontFamilyVariants(variants, extraChars);
+        if (updated) anyUpdated = true;
+      }
+      if (anyUpdated && !cancelled) {
+        setFlatEditCustomFontVersion((v) => v + 1);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [annotations, activeDocTabId, ensureFlatEditSystemFonts]);
 
   const handleFlatEditMissingGlyphsError = useCallback(
     (
@@ -15154,7 +15540,9 @@ export default function App() {
       context?: FlatMissingGlyphsContext
     ) => {
       const pageNumber = context?.pageNumber ?? currentPageRef.current;
+      const docKey = context?.docKey ?? activeDocTabIdRef.current ?? undefined;
       setFlatEditMissingGlyphRequest({
+        docKey,
         pageNumber,
         line,
         newText,
@@ -15165,7 +15553,7 @@ export default function App() {
         mode: 'missing-glyphs',
       });
     },
-    [currentPageRef]
+    [activeDocTabIdRef, currentPageRef]
   );
 
   const handleApplyFlatTextStyle = useCallback(
@@ -15252,77 +15640,136 @@ export default function App() {
           ? `flat-style-${pageNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
           : null;
 
-      let lastResult: FlatEditMutationResult | null = null;
-      for (const item of textItems) {
-        const line = item.line;
-        const req: FlatUpdateTextLineRequest = {
-          objectPaths: line.objectPaths,
-          newText: line.text,
-          align: patch.align ?? line.detectedAlign,
-          fontId: patch.fontId ?? null,
-          replacementScope: patch.fontId ? 'whole-block' : undefined,
-          fontSizePt: patch.fontSizePt ?? null,
-          fillColorHex: patch.fillColorHex ?? null,
-          bold: patch.bold ?? null,
-          italic: patch.italic ?? null,
-          letterSpacingPt: patch.letterSpacingPt ?? null,
-          coalesceKey,
-        };
-        try {
-          lastResult = await desktop.flatEditUpdateTextLine(docKey, pageNumber - 1, req);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err ?? '');
-          if (msg.includes('SHARED_FORM_XOBJECT')) {
-            setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
-            break;
-          }
-          if (msg.includes('MISSING_FONT_VARIANT')) {
-            const desiredBold = patch.bold !== undefined && patch.bold !== null ? patch.bold : line.isBold;
-            const desiredItalic =
-              patch.italic !== undefined && patch.italic !== null ? patch.italic : line.isItalic;
-            const requestedVariant =
-              desiredBold && desiredItalic
-                ? 'Bold Italic'
-                : desiredBold
-                ? 'Bold'
-                : desiredItalic
-                ? 'Italic'
-                : 'Regular';
-            setFlatEditModal({
-              kind: 'missing-font-variant',
-              fontName: line.fontName || line.rawFontName || 'PDF Font',
-              requestedVariant,
-              line,
-              pageNumber,
-              desiredBold,
-              desiredItalic,
-            });
-            break;
-          }
-          if (msg.includes('MISSING_GLYPHS')) {
-            setFlatEditMissingGlyphRequest({
-              pageNumber,
-              line,
-              newText: line.text,
-              errorMessage: msg,
-              pendingStylePatch: patch,
-              mode: 'missing-glyphs',
-            });
-            break;
-          }
-          console.error('[HezPDF] flatEditUpdateTextLine (style) failed:', err);
-          setFlatEditModal({
-            kind: 'error',
-            title: 'Could Not Format PDF Text',
-            message: msg || 'An unexpected error occurred while updating this PDF text line.',
-          });
-          break;
-        }
-      }
+      const computeIoU = (a: FlatBoundsNorm, b: FlatBoundsNorm): number => {
+        const iw = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+        const ih = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+        const inter = iw * ih;
+        const union = a.width * a.height + b.width * b.height - inter;
+        return union > 0 ? inter / union : 0;
+      };
 
-      if (lastResult) {
-        await commitFlatEditMutation(pageNumber, lastResult, 'Format flat PDF text');
-      }
+      const remapLineFromInspection = (
+        orig: FlatTextLineObject,
+        freshLines: FlatTextLineObject[]
+      ): FlatTextLineObject | null => {
+        if (freshLines.length === 0) return null;
+        const ocx = orig.boundsNorm.x + orig.boundsNorm.width * 0.5;
+        const ocy = orig.boundsNorm.y + orig.boundsNorm.height * 0.5;
+        const origText = orig.text.trim();
+        let best: FlatTextLineObject | null = null;
+        let bestScore = -Infinity;
+        for (const cand of freshLines) {
+          if (cand.isSharedForm) continue;
+          const iou = computeIoU(orig.boundsNorm, cand.boundsNorm);
+          const ccx = cand.boundsNorm.x + cand.boundsNorm.width * 0.5;
+          const ccy = cand.boundsNorm.y + cand.boundsNorm.height * 0.5;
+          const dist = Math.hypot(ccx - ocx, ccy - ocy);
+          if (iou < 0.05 && dist > 0.08) continue;
+          const textMatches = cand.text.trim() === origText;
+          const score = (textMatches ? 2.0 : 0.0) + iou * 3.0 - dist * 5.0;
+          if (score > bestScore) {
+            bestScore = score;
+            best = cand;
+          }
+        }
+        return best;
+      };
+
+      await runFlatEditSerialized(docKey, async () => {
+        let lastResult: FlatEditMutationResult | null = null;
+        let latestInspection: FlatPageInspectionResult | null = null;
+
+        for (let idx = 0; idx < textItems.length; idx++) {
+          const origLine = textItems[idx].line;
+          const currentLine =
+            idx === 0 || !latestInspection
+              ? origLine
+              : remapLineFromInspection(origLine, latestInspection.textLines);
+          if (!currentLine) continue;
+
+          const req: FlatUpdateTextLineRequest = {
+            objectPaths: currentLine.objectPaths,
+            newText: currentLine.text,
+            align: patch.align ?? currentLine.detectedAlign,
+            fontId: patch.fontId ?? null,
+            replacementScope: patch.fontId ? 'whole-block' : undefined,
+            fontSizePt: patch.fontSizePt ?? null,
+            fillColorHex: patch.fillColorHex ?? null,
+            bold: patch.bold ?? null,
+            italic: patch.italic ?? null,
+            letterSpacingPt: patch.letterSpacingPt ?? null,
+            coalesceKey,
+          };
+          try {
+            lastResult = await desktop.flatEditUpdateTextLine!(docKey, pageNumber - 1, req);
+            // Re-inspect after mutating so subsequent lines in a multi-line batch use fresh objectPaths
+            if (idx < textItems.length - 1 && desktop.flatEditInspectPage) {
+              try {
+                latestInspection = await desktop.flatEditInspectPage(docKey, pageNumber - 1);
+              } catch (inspectErr) {
+                console.warn('[HezPDF] flatEditInspectPage during batch style failed:', inspectErr);
+                latestInspection = null;
+              }
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            if (msg.includes('SHARED_FORM_XOBJECT')) {
+              setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+              break;
+            }
+            if (msg.includes('MISSING_FONT_VARIANT')) {
+              const desiredBold =
+                patch.bold !== undefined && patch.bold !== null ? patch.bold : currentLine.isBold;
+              const desiredItalic =
+                patch.italic !== undefined && patch.italic !== null
+                  ? patch.italic
+                  : currentLine.isItalic;
+              const requestedVariant =
+                desiredBold && desiredItalic
+                  ? 'Bold Italic'
+                  : desiredBold
+                  ? 'Bold'
+                  : desiredItalic
+                  ? 'Italic'
+                  : 'Regular';
+              setFlatEditModal({
+                kind: 'missing-font-variant',
+                docKey,
+                fontName: currentLine.fontName || currentLine.rawFontName || 'PDF Font',
+                requestedVariant,
+                line: currentLine,
+                pageNumber,
+                desiredBold,
+                desiredItalic,
+              });
+              break;
+            }
+            if (msg.includes('MISSING_GLYPHS')) {
+              setFlatEditMissingGlyphRequest({
+                docKey,
+                pageNumber,
+                line: currentLine,
+                newText: currentLine.text,
+                errorMessage: msg,
+                pendingStylePatch: patch,
+                mode: 'missing-glyphs',
+              });
+              break;
+            }
+            console.error('[HezPDF] flatEditUpdateTextLine (style) failed:', err);
+            setFlatEditModal({
+              kind: 'error',
+              title: 'Could Not Format PDF Text',
+              message: msg || 'An unexpected error occurred while updating this PDF text line.',
+            });
+            break;
+          }
+        }
+
+        if (lastResult) {
+          await commitFlatEditMutation(pageNumber, lastResult, 'Format flat PDF text', docKey);
+        }
+      });
     },
     [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]
   );
@@ -15370,7 +15817,7 @@ export default function App() {
         );
       };
 
-      setDocTabs((prevTabs) =>
+      const applyUpsert = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
         prevTabs.map((t) => {
           if (t.id !== tabId) return t;
           const existing = t.flatJoinedParagraphs ?? [];
@@ -15384,8 +15831,13 @@ export default function App() {
             ...t,
             flatJoinedParagraphs: [...filtered, expanded],
           };
-        })
-      );
+        });
+      docTabsRef.current = applyUpsert(docTabsRef.current);
+      setDocTabs((prevTabs) => {
+        const nextTabs = applyUpsert(prevTabs);
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
     },
     []
   );
@@ -15466,6 +15918,7 @@ export default function App() {
       setFlatEditMixedStyleConfirmOpen(false);
       setFlatEditInlineEditing(true);
       setFlatEditParagraphSession({
+        docKey: docKey ?? undefined,
         pageNumber,
         lines: sorted,
         unionBoundsNorm,
@@ -15544,9 +15997,11 @@ export default function App() {
     if (allPaths.length === 0) return;
 
     try {
-      const result = await desktop.flatEditDeleteObjects(docKey, pageNumber - 1, allPaths);
-      setFlatEditSelection(null);
-      await commitFlatEditMutation(pageNumber, result, 'Delete flat PDF object');
+      await runFlatEditSerialized(docKey, async () => {
+        const result = await desktop.flatEditDeleteObjects!(docKey, pageNumber - 1, allPaths);
+        setFlatEditSelection(null);
+        await commitFlatEditMutation(pageNumber, result, 'Delete flat PDF object', docKey);
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
       if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -15583,100 +16038,107 @@ export default function App() {
       const allObjectPaths = lines.flatMap((l) => l.objectPaths);
       if (allObjectPaths.length === 0) return;
 
-      // 1. Snapshot annotations BEFORE mutating so 1-step Ctrl+Z restores both flat text & annotation layer
-      const preAnnotations = annotationsRef.current;
+      await runFlatEditSerialized(docKey, async () => {
+        // 1. Snapshot annotations BEFORE mutating so 1-step Ctrl+Z restores both flat text & annotation layer
+        const preAnnotations = annotationsRef.current;
 
-      let deleteResult: FlatEditMutationResult;
-      try {
-        deleteResult = await desktop.flatEditDeleteObjects(docKey, pageNumber - 1, allObjectPaths);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err ?? '');
-        if (msg.includes('SHARED_FORM_XOBJECT')) {
-          setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
-          return;
+        let deleteResult: FlatEditMutationResult;
+        try {
+          deleteResult = await desktop.flatEditDeleteObjects!(docKey, pageNumber - 1, allObjectPaths);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? '');
+          if (msg.includes('SHARED_FORM_XOBJECT')) {
+            setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+            return;
+          }
+          console.error('[HezPDF] flatEditDeleteObjects (convert) failed:', err);
+          throw err;
         }
-        console.error('[HezPDF] flatEditDeleteObjects (convert) failed:', err);
-        throw err;
-      }
 
-      // 2. Build the replacement Typewriter or Textbox annotation
-      const metaKey = `${docKey}::${pageNumber}`;
-      const pageWidthPt =
-        flatEditPageMetaByKey[metaKey]?.widthPt ||
-        pageDimensionsRef.current[pageNumber]?.width ||
-        612;
-      const pageHeightPt =
-        flatEditPageMetaByKey[metaKey]?.heightPt ||
-        pageDimensionsRef.current[pageNumber]?.height ||
-        792;
-      const newAnnot = buildAnnotationFromFlatTextLines(
-        targetType,
-        pageNumber,
-        lines,
-        pageHeightPt,
-        pageWidthPt
-      );
-      const nextAnnotations = [...preAnnotations, newAnnot];
+        // 2. Build the replacement Typewriter or Textbox annotation
+        const metaKey = `${docKey}::${pageNumber}`;
+        const pageWidthPt =
+          flatEditPageMetaByKey[metaKey]?.widthPt ||
+          pageDimensionsRef.current[pageNumber]?.width ||
+          612;
+        const pageHeightPt =
+          flatEditPageMetaByKey[metaKey]?.heightPt ||
+          pageDimensionsRef.current[pageNumber]?.height ||
+          792;
+        const newAnnot = buildAnnotationFromFlatTextLines(
+          targetType,
+          pageNumber,
+          lines,
+          pageHeightPt,
+          pageWidthPt
+        );
+        const nextAnnotations = [...preAnnotations, newAnnot];
 
-      // 3. Push ONE atomic structural undo entry capturing both Rust snapshot AND preAnnotations
-      const undoLabel =
-        targetType === 'typewriter'
-          ? 'Convert Flat Text to Typewriter'
-          : 'Convert Flat Text to Textbox';
-      if (deleteResult.undoSnapshotKey) {
-        await pushStructuralUndoPoint({
-          tabId: docKey,
-          label: undoLabel,
-          rustSnapshotKey: deleteResult.undoSnapshotKey,
-          cacheOp: { kind: 'flat-edit', pages: [pageNumber] },
-          preAnnotations,
-          prePageQueues: pageQueuesRef.current,
-          preActiveQueueId: activePageQueueIdRef.current,
-          focusPage: pageNumber,
-          prePageDimensions: pageDimensionsRef.current,
-          preImportedPageGroups: importedPageGroupsRef.current,
-          preOcrBlocks: ocrBlocksRef.current,
-          preOcrPageMeta: ocrPageMetaRef.current,
-          preDetectedLinesByPage: detectedLinesByPageRef.current,
-        });
-      }
+        // 3. Push ONE atomic structural undo entry capturing both Rust snapshot AND preAnnotations
+        const undoLabel =
+          targetType === 'typewriter'
+            ? 'Convert Flat Text to Typewriter'
+            : 'Convert Flat Text to Textbox';
+        if (deleteResult.undoSnapshotKey) {
+          await pushStructuralUndoPoint({
+            tabId: docKey,
+            label: undoLabel,
+            rustSnapshotKey: deleteResult.undoSnapshotKey,
+            cacheOp: { kind: 'flat-edit', pages: [pageNumber] },
+            preAnnotations,
+            prePageQueues: pageQueuesRef.current,
+            preActiveQueueId: activePageQueueIdRef.current,
+            focusPage: pageNumber,
+            prePageDimensions: pageDimensionsRef.current,
+            preImportedPageGroups: importedPageGroupsRef.current,
+            preOcrBlocks: ocrBlocksRef.current,
+            preOcrPageMeta: ocrPageMetaRef.current,
+            preDetectedLinesByPage: detectedLinesByPageRef.current,
+          });
+        }
 
-      // 4. Refresh PDF caches & revision atomically alongside appending the new annotation
-      releaseLazyPdfJsDocForTab(docKey, { destroyInCache: true });
-      await pageRenderCache.applyStructuralCacheTransform(
-        docKey,
-        { kind: 'flat-edit', pages: [pageNumber] },
-        'forward'
-      );
-      pageRenderCache.markPdfiumDocRegisteredExternally(docKey, deleteResult.nextRevision);
-      markTabRustDocAhead(docKey);
-      clearPageDataHubRevision(docKey, deleteResult.nextRevision);
-      invalidateDocSnapTargets(docKey);
-      clearFlatPageInspectionCache(docKey, pageNumber);
-      setPdfDoc(null);
-      setPdfDocRevision(deleteResult.nextRevision);
-      setAnnotations(nextAnnotations);
-      setDocTabs((prevTabs) =>
-        prevTabs.map((t) =>
-          t.id === docKey
-            ? {
-                ...t,
-                pdfDoc: null,
-                pdfDocRevision: deleteResult.nextRevision,
-                annotations: nextAnnotations,
-              }
-            : t
-        )
-      );
+        // 4. Refresh PDF caches & revision atomically alongside appending the new annotation
+        releaseLazyPdfJsDocForTab(docKey, { destroyInCache: true });
+        await pageRenderCache.applyStructuralCacheTransform(
+          docKey,
+          { kind: 'flat-edit', pages: [pageNumber] },
+          'forward',
+          deleteResult.nextRevision
+        );
+        pageRenderCache.markPdfiumDocRegisteredExternally(docKey, deleteResult.nextRevision);
+        markTabRustDocAhead(docKey);
+        clearPageDataHubRevision(docKey, deleteResult.nextRevision);
+        invalidateDocSnapTargets(docKey);
+        clearFlatPageInspectionCache(docKey, pageNumber);
+        if (activeDocTabIdRef.current === docKey) {
+          setPdfDoc(null);
+          setPdfDocRevision(deleteResult.nextRevision);
+          setAnnotations(nextAnnotations);
+        }
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) =>
+            t.id === docKey
+              ? {
+                  ...t,
+                  pdfDoc: null,
+                  pdfDocRevision: deleteResult.nextRevision,
+                  annotations: nextAnnotations,
+                }
+              : t
+          )
+        );
 
-      // 5. Select the new annotation & switch tool unless scope is 'everything'
-      setFlatEditSelection(null);
-      setSelectedAnnotationIds([newAnnot.id]);
-      if (flatEditScope !== 'everything') {
-        setLockedTool(null);
-        setActiveTool('annot-select');
-        setActiveTab('format');
-      }
+        // 5. Select the new annotation & switch tool unless scope is 'everything'
+        if (activeDocTabIdRef.current === docKey) {
+          setFlatEditSelection(null);
+          setSelectedAnnotationIds([newAnnot.id]);
+          if (flatEditScope !== 'everything') {
+            setLockedTool(null);
+            setActiveTool('annot-select');
+            setActiveTab('format');
+          }
+        }
+      });
     },
     [
       activeDocTabIdRef,
@@ -15750,30 +16212,46 @@ export default function App() {
   }, [getNonContextualFallbackTab, setActiveTab, setActiveTool]);
 
   const handleCommitFlatEditParagraph = useCallback(
-    async (options?: { exitToHand?: boolean }): Promise<void> => {
+    async (options?: {
+      exitToHand?: boolean;
+      maxWidthPtOverride?: number;
+      sessionOverride?: FlatInlineParagraphSession;
+    }): Promise<void> => {
       const exitToHand = Boolean(options?.exitToHand);
       if (committingFlatParagraphRef.current) return;
-      const session = flatEditParagraphSessionRef.current;
+      const session = options?.sessionOverride ?? flatEditParagraphSessionRef.current;
       if (!session) {
         if (exitToHand) handleExitFlatEditToHand();
         return;
       }
 
-      const docKey = activeDocTabIdRef.current;
+      const docKey = session.docKey || activeDocTabIdRef.current;
       const desktop = getDesktopBridge();
       if (!docKey || !desktop?.flatEditJoinParagraph) {
-        setFlatEditParagraphSession(null);
-        flatEditActivePersistedParagraphIdRef.current = null;
-        setFlatEditInlineEditing(false);
-        if (exitToHand) handleExitFlatEditToHand();
+        if (activeDocTabIdRef.current === docKey) {
+          setFlatEditParagraphSession(null);
+          flatEditActivePersistedParagraphIdRef.current = null;
+          setFlatEditInlineEditing(false);
+          if (exitToHand) handleExitFlatEditToHand();
+        }
         return;
       }
+
+      const trackedEffectiveWidthPt =
+        options?.maxWidthPtOverride ??
+        getActiveFlatParagraphEffectiveWidthPt(docKey, session.pageNumber);
+      const effectiveMaxWidthPt =
+        trackedEffectiveWidthPt &&
+        Number.isFinite(trackedEffectiveWidthPt) &&
+        trackedEffectiveWidthPt > session.maxWidthPt
+          ? Math.round(trackedEffectiveWidthPt * 10) / 10
+          : session.maxWidthPt;
 
       const primary = session.lines[0];
       const req: FlatJoinParagraphRequest = {
         lineObjectPaths: session.lines.map((l) => l.objectPaths),
         newText: session.draftText,
-        maxWidthPt: session.maxWidthPt,
+        maxWidthPt: effectiveMaxWidthPt,
         lineHeightPt: session.lineHeightEdited ? session.lineHeightPt : null,
         align: session.align,
         fontId: session.fontId,
@@ -15796,7 +16274,7 @@ export default function App() {
           pageDimensionsRef.current[session.pageNumber]?.height ||
           792;
         const avgCharWidthPt = Math.max(3, session.fontSizePt * 0.52);
-        const charsPerLine = Math.max(8, Math.floor(session.maxWidthPt / avgCharWidthPt));
+        const charsPerLine = Math.max(8, Math.floor(effectiveMaxWidthPt / avgCharWidthPt));
         const estimatedVisualLines = session.draftText
           .split(/\r?\n/)
           .reduce((acc, rawLine) => acc + Math.max(1, Math.ceil(rawLine.length / charsPerLine)), 0);
@@ -15807,7 +16285,7 @@ export default function App() {
         );
         const widthNorm = Math.min(
           1 - session.unionBoundsNorm.x,
-          Math.max(session.unionBoundsNorm.width, session.maxWidthPt / Math.max(1, pageWidthPt))
+          Math.max(session.unionBoundsNorm.width, effectiveMaxWidthPt / Math.max(1, pageWidthPt))
         );
         return {
           id:
@@ -15822,28 +16300,33 @@ export default function App() {
           },
           lineHeightPt: session.lineHeightPt,
           align: session.align,
-          maxWidthPt: session.maxWidthPt,
+          maxWidthPt: effectiveMaxWidthPt,
         };
       };
 
       committingFlatParagraphRef.current = true;
       try {
-        const result = await desktop.flatEditJoinParagraph(docKey, session.pageNumber - 1, req);
-        const persistedEntry = buildPersistedParagraphEntry();
-        // Push structural undo point BEFORE updating flatJoinedParagraphs so Undo restores pre-join state
-        await commitFlatEditMutation(
-          session.pageNumber,
-          result,
-          'Join flat PDF lines into paragraph'
-        );
-        upsertTabFlatJoinedParagraph(docKey, persistedEntry);
-        setFlatEditParagraphSession(null);
-        flatEditActivePersistedParagraphIdRef.current = null;
-        setFlatEditInlineEditing(false);
-        setFlatEditSelection(null);
-        if (exitToHand) {
-          handleExitFlatEditToHand();
-        }
+        await runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditJoinParagraph!(docKey, session.pageNumber - 1, req);
+          const persistedEntry = buildPersistedParagraphEntry();
+          // Push structural undo point BEFORE updating flatJoinedParagraphs so Undo restores pre-join state
+          await commitFlatEditMutation(
+            session.pageNumber,
+            result,
+            'Join flat PDF lines into paragraph',
+            docKey
+          );
+          upsertTabFlatJoinedParagraph(docKey, persistedEntry);
+          if (activeDocTabIdRef.current === docKey) {
+            setFlatEditParagraphSession(null);
+            flatEditActivePersistedParagraphIdRef.current = null;
+            setFlatEditInlineEditing(false);
+            setFlatEditSelection(null);
+            if (exitToHand) {
+              handleExitFlatEditToHand();
+            }
+          }
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -15851,6 +16334,7 @@ export default function App() {
         } else if (msg.includes('MISSING_GLYPHS') && primary) {
           const persistedEntry = buildPersistedParagraphEntry();
           setFlatEditMissingGlyphRequest({
+            docKey,
             pageNumber: session.pageNumber,
             line: primary,
             newText: session.draftText,
@@ -15860,16 +16344,19 @@ export default function App() {
             mode: 'missing-glyphs',
             onCommittedSuccess: () => {
               upsertTabFlatJoinedParagraph(docKey, persistedEntry);
-              setFlatEditParagraphSession(null);
-              flatEditActivePersistedParagraphIdRef.current = null;
-              setFlatEditInlineEditing(false);
-              setFlatEditSelection(null);
-              if (exitToHand) {
-                handleExitFlatEditToHand();
+              if (activeDocTabIdRef.current === docKey) {
+                setFlatEditParagraphSession(null);
+                flatEditActivePersistedParagraphIdRef.current = null;
+                setFlatEditInlineEditing(false);
+                setFlatEditSelection(null);
+                if (exitToHand) {
+                  handleExitFlatEditToHand();
+                }
               }
             },
           });
         } else if (msg.includes('MISSING_FONT_VARIANT') && primary) {
+          const persistedEntry = buildPersistedParagraphEntry();
           const requestedVariant =
             session.isBold && session.isItalic
               ? 'Bold Italic'
@@ -15880,12 +16367,28 @@ export default function App() {
               : 'Regular';
           setFlatEditModal({
             kind: 'missing-font-variant',
+            docKey,
             fontName: session.fontName || primary.fontName || primary.rawFontName || 'PDF Font',
             requestedVariant,
             line: primary,
             pageNumber: session.pageNumber,
             desiredBold: session.isBold,
             desiredItalic: session.isItalic,
+            isParagraph: true,
+            paragraphRequest: req,
+            newText: session.draftText,
+            onCommittedSuccess: () => {
+              upsertTabFlatJoinedParagraph(docKey, persistedEntry);
+              if (activeDocTabIdRef.current === docKey) {
+                setFlatEditParagraphSession(null);
+                flatEditActivePersistedParagraphIdRef.current = null;
+                setFlatEditInlineEditing(false);
+                setFlatEditSelection(null);
+                if (exitToHand) {
+                  handleExitFlatEditToHand();
+                }
+              }
+            },
           });
         } else {
           console.error('[HezPDF] flatEditJoinParagraph failed:', err);
@@ -15949,8 +16452,10 @@ export default function App() {
       };
 
       try {
-        const result = await desktop.flatEditUpdatePathStyle(docKey, pageNumber - 1, req);
-        await commitFlatEditMutation(pageNumber, result, 'Format flat PDF shape');
+        await runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditUpdatePathStyle!(docKey, pageNumber - 1, req);
+          await commitFlatEditMutation(pageNumber, result, 'Format flat PDF shape', docKey);
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -16045,8 +16550,10 @@ export default function App() {
           : 'Flip flat PDF image vertically';
 
       try {
-        const result = await desktop.flatEditTransformObjects(docKey, pageNumber - 1, ops, null);
-        await commitFlatEditMutation(pageNumber, result, undoLabel);
+        await runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditTransformObjects!(docKey, pageNumber - 1, ops, null);
+          await commitFlatEditMutation(pageNumber, result, undoLabel, docKey);
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -16092,13 +16599,15 @@ export default function App() {
 
     const pageNumber = flatEditSelection.pageNumber;
     try {
-      const result = await desktop.flatEditReplaceImage(
-        docKey,
-        pageNumber - 1,
-        target.image.objectPath,
-        pickedPath
-      );
-      await commitFlatEditMutation(pageNumber, result, 'Replace flat PDF image');
+      await runFlatEditSerialized(docKey, async () => {
+        const result = await desktop.flatEditReplaceImage!(
+          docKey,
+          pageNumber - 1,
+          target.image.objectPath,
+          pickedPath
+        );
+        await commitFlatEditMutation(pageNumber, result, 'Replace flat PDF image', docKey);
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err ?? '');
       if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -16141,13 +16650,15 @@ export default function App() {
           : 'Send flat PDF object backward';
 
       try {
-        const result = await desktop.flatEditReorderObjects(
-          docKey,
-          pageNumber - 1,
-          objectPaths,
-          action
-        );
-        await commitFlatEditMutation(pageNumber, result, actionLabel);
+        await runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditReorderObjects!(
+            docKey,
+            pageNumber - 1,
+            objectPaths,
+            action
+          );
+          await commitFlatEditMutation(pageNumber, result, actionLabel, docKey);
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (msg.includes('SHARED_FORM_XOBJECT')) {
@@ -17114,17 +17625,23 @@ export default function App() {
     []
   );
 
-  const handleDistanceScaleChange = (nextScale: DistanceScale) => {
-    setDistanceScale(nextScale);
-    persistDistanceScaleForMode(nextScale);
+  const handleDistanceScaleChange = (patch: Partial<DistanceScale>) => {
+    const nextGlobal: DistanceScale = { ...distanceScale, ...patch };
+    setDistanceScale(nextGlobal);
+    persistDistanceScaleForMode(nextGlobal);
     if (selectedAnnotationIds.length > 0) {
       const idSet = new Set(selectedAnnotationIds);
       commitAnnotationsEdit((prev) =>
-        prev.map((a) =>
-          idSet.has(a.id) && a.type === 'distance'
-            ? { ...a, distanceScale: { ...nextScale }, distanceUnit: nextScale.realUnit }
-            : a
-        )
+        prev.map((a) => {
+          if (!idSet.has(a.id) || a.type !== 'distance') return a;
+          const baseScale: DistanceScale = a.distanceScale || distanceScale;
+          const mergedScale: DistanceScale = { ...baseScale, ...patch };
+          return {
+            ...a,
+            distanceScale: mergedScale,
+            distanceUnit: mergedScale.realUnit,
+          };
+        })
       );
     }
   };
@@ -22549,6 +23066,7 @@ export default function App() {
         }}
         onChangeTextCase={handleChangeTextCase}
         onToggleTextList={handleToggleTextList}
+        onAdjustTextIndent={handleAdjustTextIndent}
         presets={activePresets}
         activePresetId={displayedPresetId}
         onSelectPreset={handleSelectPreset}
@@ -22709,7 +23227,10 @@ export default function App() {
         flatEditAutoGrowRight={flatEditAutoGrowRight}
         flatEditAutoGrowDown={flatEditAutoGrowDown}
         onToggleFlatEditAutoGrowRight={() => setFlatEditAutoGrowRight((v) => !v)}
-        onToggleFlatEditAutoGrowDown={() => setFlatEditAutoGrowDown((v) => !v)}
+        onToggleFlatEditAutoGrowDown={() => {
+          dismissFlatEditAutoGrowSpotlight();
+          setFlatEditAutoGrowDown((v) => !v);
+        }}
         onConvertFlatLinesToAnnotation={handleConvertFlatLinesToAnnotation}
         onApplyFlatPathStyle={handleApplyFlatPathStyle}
         onTransformSelectedFlatImages={handleTransformSelectedFlatImages}
@@ -23490,6 +24011,7 @@ export default function App() {
                                 onCommitFlatEditParagraph={handleCommitFlatEditParagraph}
                                 flatEditAutoGrowRight={flatEditAutoGrowRight}
                                 flatEditAutoGrowDown={flatEditAutoGrowDown}
+                                onSpotlightFlatEditAutoGrowHeight={triggerFlatEditAutoGrowSpotlight}
                                 flatEditJoinedParagraphs={activeTabFlatJoinedParagraphs}
                                 onOpenPersistedFlatParagraph={handleOpenPersistedFlatParagraph}
                                 flatEditCustomFontVersion={flatEditCustomFontVersion}
@@ -24585,6 +25107,68 @@ export default function App() {
                       </button>
                     </span>
                   )}
+                </div>
+              </div>
+            );
+          }}
+        </OverlayPortal>
+      )}
+
+      {/* Flat-Edit "Show me where" Spotlight & Callout for Auto Grow Height */}
+      {flatEditAutoGrowSpotlight && (
+        <OverlayPortal id="flat-edit-auto-grow-spotlight">
+          {({ zIndex: spotZ }) => {
+            const pad = 4;
+            const ringLeft = flatEditAutoGrowSpotlight.rect.left - pad;
+            const ringTop = flatEditAutoGrowSpotlight.rect.top - pad;
+            const ringWidth = flatEditAutoGrowSpotlight.rect.width + pad * 2;
+            const ringHeight = flatEditAutoGrowSpotlight.rect.height + pad * 2;
+            const centerX =
+              flatEditAutoGrowSpotlight.rect.left + flatEditAutoGrowSpotlight.rect.width / 2;
+            const calloutWidth = 236;
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const calloutLeft = Math.max(
+              8,
+              Math.min(Math.round(centerX - calloutWidth / 2), Math.max(8, vw - calloutWidth - 8))
+            );
+            const arrowOffsetX = Math.max(
+              14,
+              Math.min(calloutWidth - 14, Math.round(centerX - calloutLeft))
+            );
+            const calloutTop = ringTop + ringHeight + 8;
+
+            return (
+              <div
+                style={{ zIndex: Math.max(spotZ, OVERLAY_TIER_Z.TOAST) }}
+                className="fixed inset-0 pointer-events-none select-none"
+              >
+                {/* Pulsing Blue Spotlight Ring */}
+                <div
+                  style={{
+                    left: ringLeft,
+                    top: ringTop,
+                    width: ringWidth,
+                    height: ringHeight,
+                  }}
+                  className="fixed rounded-md ring-2 ring-blue-500 border-2 border-blue-600 shadow-[0_0_0_4px_rgba(37,99,235,0.28),0_0_18px_rgba(37,99,235,0.65)] animate-pulse"
+                />
+
+                {/* Floating Arrow Callout */}
+                <div
+                  style={{
+                    left: calloutLeft,
+                    top: calloutTop,
+                    width: calloutWidth,
+                  }}
+                  className="fixed px-2.5 py-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center justify-center text-center leading-snug"
+                >
+                  <span
+                    style={{ left: arrowOffsetX - 6 }}
+                    className="absolute -top-1.5 w-3 h-3 rotate-45 bg-blue-600 border-l border-t border-blue-400"
+                  />
+                  <span className="relative z-10">
+                    Click here to turn on Auto Grow Height
+                  </span>
                 </div>
               </div>
             );
@@ -25720,9 +26304,13 @@ export default function App() {
         }
         onOpenFontReplacementForVariant={(payload) => {
           setFlatEditMissingGlyphRequest({
+            docKey: payload.docKey ?? activeDocTabIdRef.current ?? undefined,
             pageNumber: payload.pageNumber,
             line: payload.line,
-            newText: payload.line.text,
+            newText: payload.newText ?? payload.line.text,
+            isParagraph: payload.isParagraph,
+            paragraphRequest: payload.paragraphRequest ?? null,
+            onCommittedSuccess: payload.onCommittedSuccess,
             mode: 'missing-font-variant',
             requestedVariantLabel: payload.requestedVariant,
             pendingStylePatch: {
@@ -25745,7 +26333,7 @@ export default function App() {
       />
       <MissingGlyphFontModal
         request={flatEditMissingGlyphRequest}
-        docKey={activeDocTabId}
+        docKey={flatEditMissingGlyphRequest?.docKey ?? activeDocTabId}
         systemFonts={flatEditSystemFonts}
         onEnsureSystemFonts={ensureFlatEditSystemFonts}
         onLoadCustomFontFile={handleLoadFlatEditFontFile}

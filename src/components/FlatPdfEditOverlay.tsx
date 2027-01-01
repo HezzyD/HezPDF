@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronsDown,
+  Crosshair,
   FileWarning,
   Layers,
   Lock,
@@ -35,6 +37,11 @@ import {
   getRegisteredCustomFontCssFamily,
   registerCustomFlatEditFontFace,
 } from '../utils/customFontRegistry';
+import {
+  registerFlatInlineEditFlusher,
+  runFlatEditSerialized,
+  setActiveFlatParagraphEffectiveWidthPt,
+} from '../utils/flatEditMutex';
 
 export { getRegisteredCustomFontCssFamily, registerCustomFlatEditFontFace };
 
@@ -91,12 +98,17 @@ export type FlatPdfEditModalPayload =
     }
   | {
       kind: 'missing-font-variant';
+      docKey?: string;
       fontName: string;
       requestedVariant: string;
       line: FlatTextLineObject;
       pageNumber: number;
       desiredBold?: boolean;
       desiredItalic?: boolean;
+      isParagraph?: boolean;
+      paragraphRequest?: FlatJoinParagraphRequest | null;
+      newText?: string;
+      onCommittedSuccess?: () => void;
     }
   | {
       kind: 'error';
@@ -105,6 +117,7 @@ export type FlatPdfEditModalPayload =
     };
 
 export interface FlatMissingGlyphsContext {
+  docKey?: string;
   pageNumber: number;
   selectionRange?: { start: number; end: number } | null;
   isParagraph?: boolean;
@@ -112,6 +125,7 @@ export interface FlatMissingGlyphsContext {
 }
 
 export interface FlatInlineParagraphSession {
+  docKey?: string;
   pageNumber: number;
   lines: FlatTextLineObject[];
   unionBoundsNorm: FlatBoundsNorm;
@@ -422,6 +436,20 @@ function measureMaxTextLineWidthPx(
   return maxW;
 }
 
+function computeFallbackPreviewScaleX(
+  originalText: string,
+  origWidthPx: number,
+  cssFontSpec: string,
+  letterSpacingPx: number
+): number {
+  if (!originalText.trim() || origWidthPx <= 4) return 1;
+  const origMeasuredPx = measureMaxTextLineWidthPx(originalText, cssFontSpec, letterSpacingPx);
+  if (origMeasuredPx <= 4) return 1;
+  const ratio = origWidthPx / origMeasuredPx;
+  if (ratio >= 0.97 && ratio <= 1.03) return 1;
+  return Math.max(0.65, Math.min(1.15, ratio));
+}
+
 // ============================================================================
 // Module-level lazy inspection cache keyed by (docKey, docRevision, pageNumber)
 // ============================================================================
@@ -631,7 +659,8 @@ export interface FlatPdfEditOverlayProps {
   onCommitMutation: (
     pageNumber: number,
     result: FlatEditMutationResult,
-    label?: string
+    label?: string,
+    targetDocKey?: string
   ) => Promise<void>;
   onInspectionLoaded?: (pageNumber: number, result: FlatPageInspectionResult) => void;
   onShowModal: (modal: FlatPdfEditModalPayload) => void;
@@ -645,9 +674,13 @@ export interface FlatPdfEditOverlayProps {
   onInlineEditingChange?: (editing: boolean) => void;
   inlineParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateInlineParagraphText?: (nextText: string) => void;
-  onCommitInlineParagraph?: (opts: { exitToHand: boolean }) => Promise<void>;
+  onCommitInlineParagraph?: (opts: {
+    exitToHand: boolean;
+    maxWidthPtOverride?: number;
+  }) => Promise<void>;
   autoGrowRight?: boolean;
   autoGrowDown?: boolean;
+  onSpotlightAutoGrowHeight?: () => void;
   pageCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
   persistedJoinedParagraphs?: PersistedFlatJoinedParagraph[];
   onOpenPersistedParagraph?: (
@@ -683,6 +716,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   onCommitInlineParagraph,
   autoGrowRight = false,
   autoGrowDown = true,
+  onSpotlightAutoGrowHeight,
   pageCanvasRef,
   persistedJoinedParagraphs,
   onOpenPersistedParagraph,
@@ -708,46 +742,21 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const committingInlineRef = useRef<boolean>(false);
   const nudgeSessionRef = useRef<{ key: string; ts: number } | null>(null);
   const selectionAnchorIdRef = useRef<string | null>(null);
-
-  const [overflowPulse, setOverflowPulse] = useState<'single' | 'paragraph' | null>(null);
-  const [overflowHintTarget, setOverflowHintTarget] = useState<'single' | 'paragraph' | null>(null);
-  const overflowPulseTimerRef = useRef<number | null>(null);
-  const singleLastSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
-  const paraLastSelectionRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
-  const [paraHasUserEdited, setParaHasUserEdited] = useState<boolean>(false);
-
-  const triggerOverflowPulse = useCallback((target: 'single' | 'paragraph') => {
-    setOverflowPulse(target);
-    setOverflowHintTarget(target);
-    if (overflowPulseTimerRef.current !== null) {
-      window.clearTimeout(overflowPulseTimerRef.current);
-    }
-    overflowPulseTimerRef.current = window.setTimeout(() => {
-      overflowPulseTimerRef.current = null;
-      setOverflowPulse((prev) => (prev === target ? null : prev));
-    }, 300);
-  }, []);
-
-  const wouldTextareaOverflowHeight = useCallback(
-    (ta: HTMLTextAreaElement, candidateText: string, lockedHeightPx: number): boolean => {
-      const prevValue = ta.value;
-      const prevHeight = ta.style.height;
-      const prevMinHeight = ta.style.minHeight;
-      // Append a zero-width space after a trailing newline so WebKit/Chromium/Gecko always
-      // include the newly opened empty line in scrollHeight measurement.
-      const probeText = candidateText.endsWith('\n') ? `${candidateText}\u200B` : candidateText;
-      ta.value = probeText;
-      ta.style.minHeight = '0px';
-      ta.style.height = '0px';
-      const neededHeight = ta.scrollHeight;
-      ta.value = prevValue;
-      ta.style.minHeight = prevMinHeight;
-      ta.style.height = prevHeight;
-      ta.scrollTop = 0;
-      return neededHeight > lockedHeightPx + 1.5;
-    },
-    []
+  const paraEffectiveMaxWidthPtRef = useRef<number | null>(null);
+  const commitInlineTextEditRef = useRef<(opts: { exitToHand: boolean }) => Promise<void>>(
+    async () => {}
   );
+  const isMountedRef = useRef<boolean>(true);
+  const latestDocKeyRef = useRef<string>(docKey);
+  latestDocKeyRef.current = docKey;
+  const latestPageNumberRef = useRef<number>(pageNumber);
+  latestPageNumberRef.current = pageNumber;
+
+  const [singleOverflowing, setSingleOverflowing] = useState<boolean>(false);
+  const [paraOverflowing, setParaOverflowing] = useState<boolean>(false);
+  const [singleFitHeightPx, setSingleFitHeightPx] = useState<number | null>(null);
+  const [paraFitHeightPx, setParaFitHeightPx] = useState<number | null>(null);
+  const [paraHasUserEdited, setParaHasUserEdited] = useState<boolean>(false);
 
   const isActive = activeTool === 'flat-edit' && !isReadOnly && !isFormMode;
   const isParagraphEditingOnPage = Boolean(
@@ -763,24 +772,42 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!isParagraphEditingOnPage || !autoGrowRight) {
       setParaHasUserEdited(false);
     }
+    if (!isParagraphEditingOnPage) {
+      paraEffectiveMaxWidthPtRef.current = null;
+      setActiveFlatParagraphEffectiveWidthPt(docKey, pageNumber, null);
+    }
   }, [
+    docKey,
+    pageNumber,
     isParagraphEditingOnPage,
     inlineParagraphSession?.originalText,
     inlineParagraphSession?.pageNumber,
     autoGrowRight,
   ]);
 
-  // Clear overflow pulse and hint when closing editors or re-enabling Auto Grow Height
+  // Clear overflow warning states & one-time fit-height overrides when closing editors, changing targets/zoom, or re-enabling Auto Grow Height
   useEffect(() => {
-    if ((!inlineEdit && !isParagraphEditingOnPage) || autoGrowDown) {
-      setOverflowPulse(null);
-      setOverflowHintTarget(null);
-      if (overflowPulseTimerRef.current !== null) {
-        window.clearTimeout(overflowPulseTimerRef.current);
-        overflowPulseTimerRef.current = null;
-      }
+    if (!inlineEdit || autoGrowDown) {
+      setSingleOverflowing(false);
     }
-  }, [inlineEdit, isParagraphEditingOnPage, autoGrowDown]);
+    setSingleFitHeightPx(null);
+  }, [inlineEdit?.line.id, docKey, docRevision, pageNumber, scale, autoGrowDown]);
+
+  useEffect(() => {
+    if (!isParagraphEditingOnPage || autoGrowDown) {
+      setParaOverflowing(false);
+    }
+    setParaFitHeightPx(null);
+  }, [
+    isParagraphEditingOnPage,
+    inlineParagraphSession?.originalText,
+    inlineParagraphSession?.pageNumber,
+    docKey,
+    docRevision,
+    pageNumber,
+    scale,
+    autoGrowDown,
+  ]);
 
   // Clear Shift+Click anchor when selection empties or page/revision changes
   useEffect(() => {
@@ -796,11 +823,18 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   }, [docKey, docRevision, pageNumber]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (overflowPulseTimerRef.current !== null) {
-        window.clearTimeout(overflowPulseTimerRef.current);
-        overflowPulseTimerRef.current = null;
+      isMountedRef.current = false;
+      const cur = inlineEditRef.current;
+      if (cur && cur.draftText !== cur.originalText && !committingInlineRef.current) {
+        void commitInlineTextEditRef.current({ exitToHand: false });
       }
+      setActiveFlatParagraphEffectiveWidthPt(
+        latestDocKeyRef.current,
+        latestPageNumberRef.current,
+        null
+      );
       onInlineEditingChange?.(false);
     };
   }, [onInlineEditingChange]);
@@ -997,6 +1031,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         return;
       }
       committingInlineRef.current = true;
+      const capturedDocKey = docKey;
+      const capturedPageNumber = pageNumber;
       const { line, originalText, draftText } = cur;
       const ta = textareaRef.current;
       const selectionRange =
@@ -1012,40 +1048,55 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       try {
         if (draftText === originalText) {
           // Zero IPC call when text is unchanged
-          setInlineEdit(null);
+          if (isMountedRef.current) setInlineEdit(null);
           didSucceed = true;
           return;
         }
         const desktop = getDesktopBridge();
         if (!desktop) {
-          setInlineEdit(null);
+          if (isMountedRef.current) setInlineEdit(null);
           didSucceed = true;
           return;
         }
 
         isMutatingRef.current = true;
-        let result: FlatEditMutationResult;
-        if (!draftText.includes('\n')) {
-          if (!desktop.flatEditUpdateTextLine) return;
-          result = await desktop.flatEditUpdateTextLine(docKey, pageNumber - 1, {
-            objectPaths: line.objectPaths,
-            newText: draftText,
-            align: line.detectedAlign,
-          });
-        } else {
-          if (!desktop.flatEditJoinParagraph) return;
-          paragraphReq = {
-            lineObjectPaths: [line.objectPaths],
-            newText: draftText,
-            lineHeightPt: Math.max(6, line.fontSizePt * 1.25),
-            align: line.detectedAlign,
-            noWrap: true,
-          };
-          result = await desktop.flatEditJoinParagraph(docKey, pageNumber - 1, paragraphReq);
-        }
-        setInlineEdit(null);
-        await onCommitMutation(pageNumber, result, 'Edit flat PDF text');
-        didSucceed = true;
+        await runFlatEditSerialized(capturedDocKey, async () => {
+          let result: FlatEditMutationResult;
+          if (!draftText.includes('\n')) {
+            if (!desktop.flatEditUpdateTextLine) return;
+            result = await desktop.flatEditUpdateTextLine(capturedDocKey, capturedPageNumber - 1, {
+              objectPaths: line.objectPaths,
+              newText: draftText,
+              align: line.detectedAlign,
+            });
+          } else {
+            if (!desktop.flatEditJoinParagraph) return;
+            paragraphReq = {
+              lineObjectPaths: [line.objectPaths],
+              newText: draftText,
+              lineHeightPt: Math.max(6, line.fontSizePt * 1.25),
+              align: line.detectedAlign,
+              noWrap: true,
+            };
+            result = await desktop.flatEditJoinParagraph(
+              capturedDocKey,
+              capturedPageNumber - 1,
+              paragraphReq
+            );
+          }
+          if (isMountedRef.current) {
+            setInlineEdit(null);
+          } else {
+            inlineEditRef.current = null;
+          }
+          await onCommitMutation(
+            capturedPageNumber,
+            result,
+            'Edit flat PDF text',
+            capturedDocKey
+          );
+          didSucceed = true;
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? '');
         if (isSharedFormError(err)) {
@@ -1053,7 +1104,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         } else if (isMissingGlyphsError(err)) {
           if (onMissingGlyphsError) {
             onMissingGlyphsError(line, draftText, msg, {
-              pageNumber,
+              docKey: capturedDocKey,
+              pageNumber: capturedPageNumber,
               selectionRange,
               isParagraph: draftText.includes('\n'),
               paragraphRequest: paragraphReq,
@@ -1091,6 +1143,16 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       onExitToHand,
     ]
   );
+  commitInlineTextEditRef.current = commitInlineTextEdit;
+
+  // Register imperative flusher while single-line inline edit is active so tool/tab/Read-Only/Form switches flush before unmount
+  useEffect(() => {
+    if (!inlineEdit) return;
+    const flusherId = `${docKey}::${pageNumber}`;
+    return registerFlatInlineEditFlusher(flusherId, docKey, () =>
+      commitInlineTextEditRef.current({ exitToHand: false })
+    );
+  }, [docKey, pageNumber, inlineEdit !== null]);
 
   // Clear local transient interaction states if tool turns off (auto-committing dirty single-line edit)
   useEffect(() => {
@@ -1134,10 +1196,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     ta.focus();
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
-    singleLastSelectionRef.current = { start: len, end: len };
   }, [inlineEdit?.line.id]);
 
-  // Auto-size single-line inline textarea height cleanly (no scrollbars when Auto Grow Height is on)
+  // Auto-size single-line inline textarea height cleanly & detect non-blocking overflow when Auto Grow Height is off
   useEffect(() => {
     if (!inlineEdit) return;
     const ta = textareaRef.current;
@@ -1145,13 +1206,21 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fontSizePx = Math.max(6, inlineEdit.line.fontSizePt * scale);
     const lineHeightPx = Math.max(fontSizePx * 1.15, inlineEdit.line.boundsNorm.height * heightPx);
     const baseH = Math.max(lineHeightPx, inlineEdit.line.boundsNorm.height * heightPx);
+    ta.style.height = '0px';
+    let neededH = ta.scrollHeight;
+    if (inlineEdit.draftText.endsWith('\n')) {
+      const explicitLines = inlineEdit.draftText.split('\n').length;
+      neededH = Math.max(neededH, explicitLines * lineHeightPx);
+    }
     if (autoGrowDown) {
-      ta.style.height = '0px';
-      ta.style.height = `${Math.max(baseH, ta.scrollHeight)}px`;
+      ta.style.height = `${Math.max(baseH, neededH)}px`;
       ta.scrollTop = 0;
+      setSingleOverflowing(false);
     } else {
-      ta.style.height = `${baseH}px`;
+      const lockedH = Math.max(baseH, singleFitHeightPx ?? 0);
+      ta.style.height = `${lockedH}px`;
       ta.scrollTop = 0;
+      setSingleOverflowing(neededH > lockedH + 1.5);
     }
   }, [
     inlineEdit?.line.id,
@@ -1159,11 +1228,32 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     inlineEdit?.line.fontSizePt,
     autoGrowRight,
     autoGrowDown,
+    singleFitHeightPx,
     scale,
     heightPx,
     widthPx,
     customFontVersion,
   ]);
+
+  const handleFitSingleHeightOnce = useCallback(() => {
+    if (!inlineEdit) return;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const fontSizePx = Math.max(6, inlineEdit.line.fontSizePt * scale);
+    const lineHeightPx = Math.max(fontSizePx * 1.15, inlineEdit.line.boundsNorm.height * heightPx);
+    const baseH = Math.max(lineHeightPx, inlineEdit.line.boundsNorm.height * heightPx);
+    ta.style.height = '0px';
+    let neededH = ta.scrollHeight;
+    if (inlineEdit.draftText.endsWith('\n')) {
+      const explicitLines = inlineEdit.draftText.split('\n').length;
+      neededH = Math.max(neededH, explicitLines * lineHeightPx);
+    }
+    const fittedH = Math.max(baseH, Math.ceil(neededH));
+    ta.style.height = `${fittedH}px`;
+    ta.scrollTop = 0;
+    setSingleFitHeightPx(fittedH);
+    setSingleOverflowing(false);
+  }, [inlineEdit, scale, heightPx]);
 
   // Focus inline paragraph textarea when opened on this page
   useEffect(() => {
@@ -1173,10 +1263,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     ta.focus();
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
-    paraLastSelectionRef.current = { start: len, end: len };
   }, [isParagraphEditingOnPage]);
 
-  // Auto-size inline paragraph textarea height cleanly as text or lineHeight changes
+  // Auto-size inline paragraph textarea height cleanly & detect non-blocking overflow when Auto Grow Height is off
   useEffect(() => {
     if (!isParagraphEditingOnPage || !inlineParagraphSession) return;
     const ta = paragraphTextareaRef.current;
@@ -1184,13 +1273,21 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fontSizePx = Math.max(6, inlineParagraphSession.fontSizePt * scale);
     const lineHeightPx = Math.max(fontSizePx * 0.9, inlineParagraphSession.lineHeightPt * scale);
     const baseH = Math.max(lineHeightPx, inlineParagraphSession.unionBoundsNorm.height * heightPx);
+    ta.style.height = '0px';
+    let neededH = ta.scrollHeight;
+    if (inlineParagraphSession.draftText.endsWith('\n')) {
+      const explicitLines = inlineParagraphSession.draftText.split('\n').length;
+      neededH = Math.max(neededH, explicitLines * lineHeightPx);
+    }
     if (autoGrowDown) {
-      ta.style.height = '0px';
-      ta.style.height = `${Math.max(baseH, ta.scrollHeight)}px`;
+      ta.style.height = `${Math.max(baseH, neededH)}px`;
       ta.scrollTop = 0;
+      setParaOverflowing(false);
     } else {
-      ta.style.height = `${baseH}px`;
+      const lockedH = Math.max(baseH, paraFitHeightPx ?? 0);
+      ta.style.height = `${lockedH}px`;
       ta.scrollTop = 0;
+      setParaOverflowing(neededH > lockedH + 1.5);
     }
   }, [
     isParagraphEditingOnPage,
@@ -1203,11 +1300,32 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     inlineParagraphSession?.fontId,
     autoGrowRight,
     autoGrowDown,
+    paraFitHeightPx,
     scale,
     heightPx,
     widthPx,
     customFontVersion,
   ]);
+
+  const handleFitParaHeightOnce = useCallback(() => {
+    if (!isParagraphEditingOnPage || !inlineParagraphSession) return;
+    const ta = paragraphTextareaRef.current;
+    if (!ta) return;
+    const fontSizePx = Math.max(6, inlineParagraphSession.fontSizePt * scale);
+    const lineHeightPx = Math.max(fontSizePx * 0.9, inlineParagraphSession.lineHeightPt * scale);
+    const baseH = Math.max(lineHeightPx, inlineParagraphSession.unionBoundsNorm.height * heightPx);
+    ta.style.height = '0px';
+    let neededH = ta.scrollHeight;
+    if (inlineParagraphSession.draftText.endsWith('\n')) {
+      const explicitLines = inlineParagraphSession.draftText.split('\n').length;
+      neededH = Math.max(neededH, explicitLines * lineHeightPx);
+    }
+    const fittedH = Math.max(baseH, Math.ceil(neededH));
+    ta.style.height = `${fittedH}px`;
+    ta.scrollTop = 0;
+    setParaFitHeightPx(fittedH);
+    setParaOverflowing(false);
+  }, [isParagraphEditingOnPage, inlineParagraphSession, scale, heightPx]);
 
   // Click-away listener while inline text editor is active
   useEffect(() => {
@@ -1221,7 +1339,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       }
       if (
         target.closest(
-          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
+          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"], [data-flat-inline-helper="true"]'
         )
       ) {
         return;
@@ -1244,12 +1362,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       }
       if (
         target.closest(
-          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
+          '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"], [data-flat-inline-helper="true"]'
         )
       ) {
         return;
       }
-      void onCommitInlineParagraph({ exitToHand: false });
+      void onCommitInlineParagraph({
+        exitToHand: false,
+        maxWidthPtOverride: paraEffectiveMaxWidthPtRef.current ?? undefined,
+      });
     };
     window.addEventListener('pointerdown', onWindowPointerDown, true);
     return () => window.removeEventListener('pointerdown', onWindowPointerDown, true);
@@ -1296,12 +1417,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         if (allPaths.length === 0) return;
 
         isMutatingRef.current = true;
-        void desktop
-          .flatEditDeleteObjects(docKey, pageNumber - 1, allPaths)
-          .then(async (result) => {
-            onSelectItems(pageNumber, [], []);
-            await onCommitMutation(pageNumber, result, 'Delete flat PDF object');
-          })
+        void runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditDeleteObjects!(docKey, pageNumber - 1, allPaths);
+          onSelectItems(pageNumber, [], []);
+          await onCommitMutation(pageNumber, result, 'Delete flat PDF object', docKey);
+        })
           .catch((err) => {
             if (isSharedFormError(err)) {
               onShowModal({ kind: 'shared-form' });
@@ -1358,11 +1478,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         }));
 
         isMutatingRef.current = true;
-        void desktop
-          .flatEditTransformObjects(docKey, pageNumber - 1, ops, coalesceKey)
-          .then(async (result) => {
-            await onCommitMutation(pageNumber, result, 'Nudge flat PDF object');
-          })
+        void runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditTransformObjects!(
+            docKey,
+            pageNumber - 1,
+            ops,
+            coalesceKey
+          );
+          await onCommitMutation(pageNumber, result, 'Nudge flat PDF object', docKey);
+        })
           .catch((err) => {
             if (isSharedFormError(err)) {
               onShowModal({ kind: 'shared-form' });
@@ -1510,11 +1634,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         }));
 
         isMutatingRef.current = true;
-        void desktop
-          .flatEditTransformObjects(docKey, pageNumber - 1, ops, op.coalesceKey)
-          .then(async (result) => {
-            await onCommitMutation(pageNumber, result, 'Move flat PDF object');
-          })
+        void runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditTransformObjects!(
+            docKey,
+            pageNumber - 1,
+            ops,
+            op.coalesceKey
+          );
+          await onCommitMutation(pageNumber, result, 'Move flat PDF object', docKey);
+        })
           .catch((err) => {
             if (isSharedFormError(err)) {
               onShowModal({ kind: 'shared-form' });
@@ -1544,11 +1672,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         }));
 
         isMutatingRef.current = true;
-        void desktop
-          .flatEditTransformObjects(docKey, pageNumber - 1, ops, op.coalesceKey)
-          .then(async (result) => {
-            await onCommitMutation(pageNumber, result, 'Resize flat PDF object');
-          })
+        void runFlatEditSerialized(docKey, async () => {
+          const result = await desktop.flatEditTransformObjects!(
+            docKey,
+            pageNumber - 1,
+            ops,
+            op.coalesceKey
+          );
+          await onCommitMutation(pageNumber, result, 'Resize flat PDF object', docKey);
+        })
           .catch((err) => {
             if (isSharedFormError(err)) {
               onShowModal({ kind: 'shared-form' });
@@ -2049,6 +2181,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const fontStyle = line.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
 
+        const previewScaleX = computeFallbackPreviewScaleX(
+          inlineEdit.originalText,
+          origWidthPx,
+          cssFontSpec,
+          0
+        );
+
         const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
         const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
         const finalTopPx =
@@ -2065,7 +2204,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         if (autoGrowRight) {
           const growBufferPx = Math.max(12, fontSizePx * 0.6);
           const measuredW =
-            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) + growBufferPx;
+            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) * previewScaleX +
+            growBufferPx;
           if (line.detectedAlign === 'right') {
             const origRightPx = origLeftPx + origWidthPx;
             const desiredW = Math.max(origWidthPx, measuredW);
@@ -2106,142 +2246,174 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           }
         }
 
+        // Compensate layout width & alignment anchor so CSS scaleX sits 1:1 on PDF ink
+        const layoutWidthPx = finalWidthPx / previewScaleX;
+        const layoutLeftPx =
+          line.detectedAlign === 'right'
+            ? finalLeftPx + finalWidthPx - layoutWidthPx
+            : line.detectedAlign === 'center'
+            ? finalLeftPx + (finalWidthPx - layoutWidthPx) * 0.5
+            : finalLeftPx;
+
         const isRotated = Math.abs(line.rotationDeg) > 0.5;
-        const rotationTransform = isRotated ? `rotate(${line.rotationDeg}deg)` : undefined;
+        const transforms: string[] = [];
+        if (isRotated) transforms.push(`rotate(${line.rotationDeg}deg)`);
+        if (previewScaleX !== 1) transforms.push(`scaleX(${previewScaleX})`);
+        const combinedTransform = transforms.length > 0 ? transforms.join(' ') : undefined;
         const transformOrigin =
           line.detectedAlign === 'right'
-            ? 'top right'
+            ? 'right top'
             : line.detectedAlign === 'center'
-            ? 'top center'
-            : 'top left';
+            ? 'center top'
+            : 'left top';
 
-        const isSingleOverflowPulsing = overflowPulse === 'single';
-        const showSingleOverflowHint = overflowHintTarget === 'single';
-        const overflowHint = 'Height limit reached — enable Auto Grow Height to add more lines';
+        const showSingleOverflowCallout = !autoGrowDown && singleOverflowing;
+        const calloutLeftPx = Math.max(
+          4,
+          Math.min(finalLeftPx, Math.max(4, widthPx - 320))
+        );
+        const calloutTopPx = finalTopPx + Math.max(origHeightPx, singleFitHeightPx ?? 0) + 8;
 
         return (
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            data-flat-inline-editor="true"
-            title={showSingleOverflowHint ? overflowHint : undefined}
-            aria-description={showSingleOverflowHint ? overflowHint : undefined}
-            value={inlineEdit.draftText}
-            onSelect={(e) => {
-              const ta = e.currentTarget;
-              singleLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onKeyUp={(e) => {
-              const ta = e.currentTarget;
-              singleLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onMouseUp={(e) => {
-              const ta = e.currentTarget;
-              singleLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onChange={(e) => {
-              const ta = e.currentTarget;
-              const candidateText = ta.value;
-              const prevDraftText = inlineEdit.draftText;
-              if (!autoGrowDown) {
-                const prevLineCount = prevDraftText.split('\n').length;
-                const candLineCount = candidateText.split('\n').length;
-                const isPureShrink =
-                  candidateText.length < prevDraftText.length && candLineCount <= prevLineCount;
-                if (!isPureShrink && wouldTextareaOverflowHeight(ta, candidateText, origHeightPx)) {
-                  const prevSel = singleLastSelectionRef.current;
-                  ta.value = prevDraftText;
-                  const safeStart = Math.min(prevSel.start, prevDraftText.length);
-                  const safeEnd = Math.min(prevSel.end, prevDraftText.length);
-                  ta.setSelectionRange(safeStart, safeEnd);
-                  window.requestAnimationFrame(() => {
-                    if (textareaRef.current && textareaRef.current.value === prevDraftText) {
-                      textareaRef.current.setSelectionRange(safeStart, safeEnd);
-                    }
-                  });
-                  triggerOverflowPulse('single');
+          <>
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              data-flat-inline-editor="true"
+              value={inlineEdit.draftText}
+              onChange={(e) => {
+                const candidateText = e.currentTarget.value;
+                setInlineEdit((prev) => (prev ? { ...prev, draftText: candidateText } : null));
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void commitInlineTextEdit({ exitToHand: true });
                   return;
                 }
-              }
-              setOverflowHintTarget((prev) => (prev === 'single' ? null : prev));
-              singleLastSelectionRef.current = {
-                start: ta.selectionStart ?? candidateText.length,
-                end: ta.selectionEnd ?? candidateText.length,
-              };
-              setInlineEdit((prev) => (prev ? { ...prev, draftText: candidateText } : null));
-            }}
-            onPointerDown={(e) => e.stopPropagation()}
-            onMouseDown={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              const ta = e.currentTarget;
-              singleLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-              if (e.key === 'Escape') {
-                e.preventDefault();
+                // Enter inserts a newline naturally inside <textarea> (does NOT commit).
+                // Stop propagation so global canvas shortcuts never fire while typing.
                 e.stopPropagation();
-                void commitInlineTextEdit({ exitToHand: true });
-                return;
-              }
-              // Enter inserts a newline naturally inside <textarea> (does NOT commit).
-              // Stop propagation so global canvas shortcuts never fire while typing.
-              e.stopPropagation();
-            }}
-            onBlur={(e) => {
-              if (hasBlockingModal) return;
-              const related = e.relatedTarget as HTMLElement | null;
-              if (
-                related?.closest(
-                  '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"]'
-                )
-              ) {
-                return;
-              }
-              void commitInlineTextEdit({ exitToHand: false });
-            }}
-            spellCheck={false}
-            className="absolute"
-            style={{
-              left: `${finalLeftPx}px`,
-              top: `${finalTopPx}px`,
-              width: `${finalWidthPx}px`,
-              minHeight: `${origHeightPx}px`,
-              padding: 0,
-              margin: 0,
-              border: 'none',
-              borderRadius: 0,
-              boxShadow: 'none',
-              overflow: 'hidden',
-              resize: 'none',
-              outline: isSingleOverflowPulsing
-                ? '1.5px solid #D97706'
-                : '1px dashed rgba(37, 99, 235, 0.75)',
-              outlineOffset: '2px',
-              backgroundColor: inlineEdit.sampledBgColor,
-              fontFamily: cssFontFamily,
-              fontSize: `${fontSizePx}px`,
-              lineHeight: `${lineHeightPx}px`,
-              color: line.fillColorHex || '#000000',
-              fontWeight,
-              fontStyle,
-              textAlign: line.detectedAlign,
-              whiteSpace: autoGrowRight ? 'pre' : 'pre-wrap',
-              transform: rotationTransform,
-              transformOrigin,
-              zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 8,
-            }}
-          />
+              }}
+              onBlur={(e) => {
+                if (hasBlockingModal) return;
+                const related = e.relatedTarget as HTMLElement | null;
+                if (
+                  related?.closest(
+                    '[data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"], [data-flat-inline-helper="true"]'
+                  )
+                ) {
+                  return;
+                }
+                void commitInlineTextEdit({ exitToHand: false });
+              }}
+              spellCheck={false}
+              className="absolute"
+              style={{
+                left: `${layoutLeftPx}px`,
+                top: `${finalTopPx}px`,
+                width: `${layoutWidthPx}px`,
+                minHeight: `${origHeightPx}px`,
+                padding: 0,
+                margin: 0,
+                border: 'none',
+                borderRadius: 0,
+                boxShadow: showSingleOverflowCallout
+                  ? 'inset 0 -2px 0 0 #2563EB'
+                  : 'none',
+                overflow: 'hidden',
+                resize: 'none',
+                outline: showSingleOverflowCallout
+                  ? '1.5px solid #2563EB'
+                  : '1px dashed rgba(37, 99, 235, 0.75)',
+                outlineOffset: '2px',
+                backgroundColor: inlineEdit.sampledBgColor,
+                fontFamily: cssFontFamily,
+                fontSize: `${fontSizePx}px`,
+                lineHeight: `${lineHeightPx}px`,
+                color: line.fillColorHex || '#000000',
+                fontWeight,
+                fontStyle,
+                textAlign: line.detectedAlign,
+                whiteSpace: autoGrowRight ? 'pre' : 'pre-wrap',
+                transform: combinedTransform,
+                transformOrigin,
+                zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 8,
+              }}
+            />
+            {showSingleOverflowCallout && (
+              <div
+                data-flat-inline-helper="true"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                style={{
+                  left: `${calloutLeftPx}px`,
+                  top: `${calloutTopPx}px`,
+                  zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 12,
+                }}
+                className="absolute px-2 py-1 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center gap-1.5 whitespace-nowrap select-none"
+              >
+                <span className="absolute -top-1.5 left-4 w-2.5 h-2.5 rotate-45 bg-blue-600 border-l border-t border-blue-400" />
+                <span className="relative z-10 pr-0.5">Text exceeds box height</span>
+                <button
+                  type="button"
+                  data-flat-inline-helper="true"
+                  title="Expand only this box once to fit the current text"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleFitSingleHeightOnce();
+                  }}
+                  className="relative z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white border border-blue-300/70 text-[11px] font-semibold transition-colors cursor-pointer"
+                >
+                  <ChevronsDown className="w-3 h-3 shrink-0" />
+                  <span>Fit Height</span>
+                </button>
+                {onSpotlightAutoGrowHeight && (
+                  <button
+                    type="button"
+                    data-flat-inline-helper="true"
+                    title="Show where to turn on Auto Grow Height"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onSpotlightAutoGrowHeight();
+                    }}
+                    className="relative z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3 h-3 shrink-0" />
+                    <span>Auto Grow</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         );
       })()}
 
@@ -2261,8 +2433,24 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
         const letterSpacingPx = s.letterSpacingPt !== 0 ? s.letterSpacingPt * scale : 0;
         const primaryRotation = primaryLine?.rotationDeg ?? 0;
-        const rotationTransform =
-          Math.abs(primaryRotation) > 0.5 ? `rotate(${primaryRotation}deg)` : undefined;
+
+        // Match fallback CSS font width to original PDF ink width; reset to 1.0 when user picks a new font
+        let paraPreviewScaleX = 1;
+        if (!s.fontId && s.lines.length > 0) {
+          let bestLine = s.lines[0];
+          for (const l of s.lines) {
+            if (l.text.trim().length > bestLine.text.trim().length) {
+              bestLine = l;
+            }
+          }
+          const bestOrigWidthPx = bestLine.boundsNorm.width * widthPx;
+          paraPreviewScaleX = computeFallbackPreviewScaleX(
+            bestLine.text,
+            bestOrigWidthPx,
+            cssFontSpec,
+            letterSpacingPx
+          );
+        }
 
         const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
         const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
@@ -2290,11 +2478,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           const growBufferPx = Math.max(12, fontSizePx * 0.6);
           const origMeasuredW =
             s.originalText.length > 0
-              ? measureMaxTextLineWidthPx(s.originalText, cssFontSpec, letterSpacingPx)
+              ? measureMaxTextLineWidthPx(s.originalText, cssFontSpec, letterSpacingPx) *
+                paraPreviewScaleX
               : 0;
           const draftMeasuredW =
             s.draftText.length > 0
-              ? measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx)
+              ? measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx) *
+                paraPreviewScaleX
               : 0;
           if (origMeasuredW <= baseAnchorWidthPx) {
             // Original lines fit inside the paragraph width; grow directly to fit any newly typed wider line.
@@ -2331,126 +2521,175 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           finalLeftPx = baseLeftPx;
         }
 
-        const isParaOverflowPulsing = overflowPulse === 'paragraph';
-        const showParaOverflowHint = overflowHintTarget === 'paragraph';
-        const overflowHint = 'Height limit reached — enable Auto Grow Height to add more lines';
+        // Track widened paragraph width in PDF points so both click-away/Escape and external flushes commit it
+        const effectiveMaxWidthPt =
+          autoGrowRight && paraHasUserEdited && finalWidthPx > baseAnchorWidthPx + 0.5
+            ? Math.max(s.maxWidthPt, Math.round((finalWidthPx / Math.max(0.01, scale)) * 10) / 10)
+            : null;
+        paraEffectiveMaxWidthPtRef.current = effectiveMaxWidthPt;
+        setActiveFlatParagraphEffectiveWidthPt(docKey, pageNumber, effectiveMaxWidthPt);
+
+        // Compensate layout width & alignment anchor so CSS scaleX sits 1:1 on PDF ink
+        const layoutWidthPx = finalWidthPx / paraPreviewScaleX;
+        const layoutLeftPx =
+          s.align === 'right'
+            ? finalLeftPx + finalWidthPx - layoutWidthPx
+            : s.align === 'center'
+            ? finalLeftPx + (finalWidthPx - layoutWidthPx) * 0.5
+            : finalLeftPx;
+
+        const paraTransforms: string[] = [];
+        if (Math.abs(primaryRotation) > 0.5) paraTransforms.push(`rotate(${primaryRotation}deg)`);
+        if (paraPreviewScaleX !== 1) paraTransforms.push(`scaleX(${paraPreviewScaleX})`);
+        const combinedParaTransform =
+          paraTransforms.length > 0 ? paraTransforms.join(' ') : undefined;
+        const paraTransformOrigin =
+          s.align === 'right'
+            ? 'right top'
+            : s.align === 'center'
+            ? 'center top'
+            : 'left top';
+
+        const showParaOverflowCallout = !autoGrowDown && paraOverflowing;
+        const paraCalloutLeftPx = Math.max(
+          4,
+          Math.min(finalLeftPx, Math.max(4, widthPx - 320))
+        );
+        const paraCalloutTopPx = finalTopPx + Math.max(origHeightPx, paraFitHeightPx ?? 0) + 8;
 
         return (
-          <textarea
-            ref={paragraphTextareaRef}
-            rows={1}
-            data-flat-inline-editor="true"
-            data-flat-inline-paragraph="true"
-            title={showParaOverflowHint ? overflowHint : undefined}
-            aria-description={showParaOverflowHint ? overflowHint : undefined}
-            value={s.draftText}
-            onSelect={(e) => {
-              const ta = e.currentTarget;
-              paraLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onKeyUp={(e) => {
-              const ta = e.currentTarget;
-              paraLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onMouseUp={(e) => {
-              const ta = e.currentTarget;
-              paraLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-            }}
-            onChange={(e) => {
-              const ta = e.currentTarget;
-              const candidateText = ta.value;
-              const prevDraftText = s.draftText;
-              if (!autoGrowDown) {
-                const prevLineCount = prevDraftText.split('\n').length;
-                const candLineCount = candidateText.split('\n').length;
-                const isPureShrink =
-                  candidateText.length < prevDraftText.length && candLineCount <= prevLineCount;
-                if (!isPureShrink && wouldTextareaOverflowHeight(ta, candidateText, origHeightPx)) {
-                  const prevSel = paraLastSelectionRef.current;
-                  ta.value = prevDraftText;
-                  const safeStart = Math.min(prevSel.start, prevDraftText.length);
-                  const safeEnd = Math.min(prevSel.end, prevDraftText.length);
-                  ta.setSelectionRange(safeStart, safeEnd);
-                  window.requestAnimationFrame(() => {
-                    if (
-                      paragraphTextareaRef.current &&
-                      paragraphTextareaRef.current.value === prevDraftText
-                    ) {
-                      paragraphTextareaRef.current.setSelectionRange(safeStart, safeEnd);
-                    }
+          <>
+            <textarea
+              ref={paragraphTextareaRef}
+              rows={1}
+              data-flat-inline-editor="true"
+              data-flat-inline-paragraph="true"
+              value={s.draftText}
+              onChange={(e) => {
+                const candidateText = e.currentTarget.value;
+                setParaHasUserEdited(true);
+                onUpdateInlineParagraphText?.(candidateText);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void onCommitInlineParagraph?.({
+                    exitToHand: true,
+                    maxWidthPtOverride: paraEffectiveMaxWidthPtRef.current ?? undefined,
                   });
-                  triggerOverflowPulse('paragraph');
                   return;
                 }
-              }
-              setOverflowHintTarget((prev) => (prev === 'paragraph' ? null : prev));
-              paraLastSelectionRef.current = {
-                start: ta.selectionStart ?? candidateText.length,
-                end: ta.selectionEnd ?? candidateText.length,
-              };
-              setParaHasUserEdited(true);
-              onUpdateInlineParagraphText?.(candidateText);
-            }}
-            onPointerDown={(e) => e.stopPropagation()}
-            onMouseDown={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              const ta = e.currentTarget;
-              paraLastSelectionRef.current = {
-                start: ta.selectionStart ?? ta.value.length,
-                end: ta.selectionEnd ?? ta.value.length,
-              };
-              if (e.key === 'Escape') {
-                e.preventDefault();
+                // Enter inserts a newline naturally inside <textarea>
                 e.stopPropagation();
-                void onCommitInlineParagraph?.({ exitToHand: true });
-                return;
-              }
-              // Enter inserts a newline naturally inside <textarea>
-              e.stopPropagation();
-            }}
-            spellCheck={false}
-            className="absolute"
-            style={{
-              left: `${finalLeftPx}px`,
-              top: `${finalTopPx}px`,
-              width: `${finalWidthPx}px`,
-              minHeight: `${origHeightPx}px`,
-              padding: 0,
-              margin: 0,
-              border: 'none',
-              borderRadius: 0,
-              boxShadow: 'none',
-              overflow: 'hidden',
-              resize: 'none',
-              outline: isParaOverflowPulsing
-                ? '1.5px solid #D97706'
-                : '1px dashed rgba(37, 99, 235, 0.75)',
-              outlineOffset: '2px',
-              backgroundColor: paragraphSampledBgColor,
-              fontFamily: cssFontFamily,
-              fontSize: `${fontSizePx}px`,
-              lineHeight: `${lineHeightPx}px`,
-              color: s.fillColorHex || '#000000',
-              fontWeight,
-              fontStyle,
-              textAlign: s.align,
-              letterSpacing: letterSpacingPx !== 0 ? `${letterSpacingPx}px` : undefined,
-              whiteSpace: 'pre-wrap',
-              transform: rotationTransform,
-              transformOrigin: 'top left',
-              zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 9,
-            }}
-          />
+              }}
+              spellCheck={false}
+              className="absolute"
+              style={{
+                left: `${layoutLeftPx}px`,
+                top: `${finalTopPx}px`,
+                width: `${layoutWidthPx}px`,
+                minHeight: `${origHeightPx}px`,
+                padding: 0,
+                margin: 0,
+                border: 'none',
+                borderRadius: 0,
+                boxShadow: showParaOverflowCallout
+                  ? 'inset 0 -2px 0 0 #2563EB'
+                  : 'none',
+                overflow: 'hidden',
+                resize: 'none',
+                outline: showParaOverflowCallout
+                  ? '1.5px solid #2563EB'
+                  : '1px dashed rgba(37, 99, 235, 0.75)',
+                outlineOffset: '2px',
+                backgroundColor: paragraphSampledBgColor,
+                fontFamily: cssFontFamily,
+                fontSize: `${fontSizePx}px`,
+                lineHeight: `${lineHeightPx}px`,
+                color: s.fillColorHex || '#000000',
+                fontWeight,
+                fontStyle,
+                textAlign: s.align,
+                letterSpacing: letterSpacingPx !== 0 ? `${letterSpacingPx}px` : undefined,
+                whiteSpace: 'pre-wrap',
+                transform: combinedParaTransform,
+                transformOrigin: paraTransformOrigin,
+                zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 9,
+              }}
+            />
+            {showParaOverflowCallout && (
+              <div
+                data-flat-inline-helper="true"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                style={{
+                  left: `${paraCalloutLeftPx}px`,
+                  top: `${paraCalloutTopPx}px`,
+                  zIndex: BASE_TIER_Z.CANVAS.ANNOTATION_HANDLE + 12,
+                }}
+                className="absolute px-2 py-1 rounded-md bg-blue-600 text-white text-[11px] font-semibold shadow-xl border border-blue-400 flex items-center gap-1.5 whitespace-nowrap select-none"
+              >
+                <span className="absolute -top-1.5 left-4 w-2.5 h-2.5 rotate-45 bg-blue-600 border-l border-t border-blue-400" />
+                <span className="relative z-10 pr-0.5">Text exceeds box height</span>
+                <button
+                  type="button"
+                  data-flat-inline-helper="true"
+                  title="Expand only this box once to fit the current text"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleFitParaHeightOnce();
+                  }}
+                  className="relative z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white border border-blue-300/70 text-[11px] font-semibold transition-colors cursor-pointer"
+                >
+                  <ChevronsDown className="w-3 h-3 shrink-0" />
+                  <span>Fit Height</span>
+                </button>
+                {onSpotlightAutoGrowHeight && (
+                  <button
+                    type="button"
+                    data-flat-inline-helper="true"
+                    title="Show where to turn on Auto Grow Height"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onSpotlightAutoGrowHeight();
+                    }}
+                    className="relative z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    <Crosshair className="w-3 h-3 shrink-0" />
+                    <span>Auto Grow</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </>
         );
       })()}
     </div>
@@ -2466,11 +2705,16 @@ export interface FlatPdfEditNoticeModalProps {
   onClose: () => void;
   onOpenFixScan?: () => void;
   onOpenFontReplacementForVariant?: (payload: {
+    docKey?: string;
     pageNumber: number;
     line: FlatTextLineObject;
     requestedVariant: string;
     desiredBold?: boolean;
     desiredItalic?: boolean;
+    isParagraph?: boolean;
+    paragraphRequest?: FlatJoinParagraphRequest | null;
+    newText?: string;
+    onCommittedSuccess?: () => void;
   }) => void;
   onLoadCustomFontForVariant?: (payload: {
     pageNumber: number;
@@ -2588,11 +2832,16 @@ export const FlatPdfEditNoticeModal: React.FC<FlatPdfEditNoticeModalProps> = ({
     );
     if (onOpenFontReplacementForVariant) {
       const payload = {
+        docKey: modal.docKey,
         pageNumber: modal.pageNumber,
         line: modal.line,
         requestedVariant: modal.requestedVariant,
         desiredBold: modal.desiredBold,
         desiredItalic: modal.desiredItalic,
+        isParagraph: modal.isParagraph,
+        paragraphRequest: modal.paragraphRequest,
+        newText: modal.newText,
+        onCommittedSuccess: modal.onCommittedSuccess,
       };
       primaryAction = {
         label: 'Choose Replacement Font',

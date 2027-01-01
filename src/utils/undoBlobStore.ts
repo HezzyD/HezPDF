@@ -550,30 +550,34 @@ export async function deleteUndoBlobs(blobKeys: string[]): Promise<void> {
 }
 
 /**
- * Deletes all undo snapshot blobs belonging to a specific tab (prefix "undo_" + tabId + "_").
+ * Deletes all undo snapshot blobs belonging to a specific tab
+ * (matching both "undo_" + tabId + "_" and "flat_undo_" + tabId + "_").
  */
 export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
   if (!tabId) return;
   const prefix = `undo_${tabId}_`;
+  const flatPrefix = `flat_undo_${tabId}_`;
+  const matchesTab = (key: string): boolean =>
+    key.startsWith(prefix) || key.startsWith(flatPrefix);
 
   for (const key of Array.from(liveSessionKeys)) {
-    if (key.startsWith(prefix)) {
+    if (matchesTab(key)) {
       liveSessionKeys.delete(key);
     }
   }
   for (const key of Array.from(memoryUndoCache.keys())) {
-    if (key.startsWith(prefix)) {
+    if (matchesTab(key)) {
       evictMemoryCacheKey(key);
     }
   }
   for (const key of Array.from(pendingWrites.keys())) {
-    if (key.startsWith(prefix)) {
+    if (matchesTab(key)) {
       pendingWrites.delete(key);
     }
   }
   const matchingRustKeys: string[] = [];
   for (const key of Array.from(rustResidentKeys)) {
-    if (key.startsWith(prefix)) {
+    if (matchesTab(key)) {
       rustResidentKeys.delete(key);
       matchingRustKeys.push(key);
     }
@@ -590,7 +594,7 @@ export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
   if (dir) {
     try {
       const names = await listKeysFromOpfs(dir);
-      const matching = names.filter((n) => n.startsWith(prefix));
+      const matching = names.filter((n) => matchesTab(n));
       if (matching.length > 0) {
         await Promise.all(
           matching.map(async (name) => {
@@ -609,7 +613,7 @@ export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
 
   try {
     const idbKeys = await listKeysFromIdb();
-    const matchingIdb = idbKeys.filter((k) => k.startsWith(prefix));
+    const matchingIdb = idbKeys.filter((k) => matchesTab(k));
     if (matchingIdb.length > 0) {
       await deleteKeysFromIdb(matchingIdb);
     }
@@ -623,7 +627,9 @@ export async function deleteUndoBlobsForTab(tabId: string): Promise<void> {
  * Called once on app startup after workspace tabs hydrate.
  */
 export async function sweepStaleUndoBlobs(activeTabIds: string[]): Promise<void> {
-  const activePrefixes = activeTabIds.filter(Boolean).map((id) => `undo_${id}_`);
+  const activePrefixes = activeTabIds
+    .filter(Boolean)
+    .flatMap((id) => [`undo_${id}_`, `flat_undo_${id}_`]);
 
   const shouldDeleteKey = (key: string): boolean => {
     if (liveSessionKeys.has(key)) return false;

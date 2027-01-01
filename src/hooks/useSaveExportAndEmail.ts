@@ -35,6 +35,10 @@ import { extractTabStateForStorage } from '../utils/workspacePersistence';
 import { PdfFlattenError, extractPdfPages } from '../utils/pdfOperations';
 import { normalizeImportedPageGroups, remapRecordOnPageMap } from '../utils/pageGroups';
 import {
+  DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS,
+  sanitizeDocumentPrintMarginSettings,
+} from '../utils/printMarginSettings';
+import {
   type NativeDialogOverlayState,
   dirnameFromPath,
   getDesktopBridge,
@@ -155,6 +159,7 @@ export interface UseSaveExportAndEmailParams {
   markTabRustDocAhead?: (tabId: string) => void;
   rustDocAheadByTabRef?: React.MutableRefObject<Set<string>>;
   rustStructuralDirtySinceSaveRef?: React.MutableRefObject<Set<string>>;
+  jsBytesBehindRustAfterDirectSaveRef?: React.MutableRefObject<Set<string>>;
   onDirectRustSaveCommitted?: (tabId: string) => void;
   isReadOnlyRef?: React.MutableRefObject<boolean>;
   activeToolRef?: React.MutableRefObject<ToolId>;
@@ -164,6 +169,10 @@ export interface UseSaveExportAndEmailParams {
   setNativeDialogOverlay?: React.Dispatch<React.SetStateAction<NativeDialogOverlayState>>;
   showToast: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
+
+const DEFAULT_PRINT_MARGIN_SETTINGS_KEY = JSON.stringify(
+  sanitizeDocumentPrintMarginSettings(DEFAULT_DOCUMENT_PRINT_MARGIN_SETTINGS)
+);
 
 function hashStringDeterministic(input: string): string {
   let h1 = 0x811c9dc5;
@@ -297,6 +306,7 @@ export function useSaveExportAndEmail({
   ensureTabBytesSyncedFromRust,
   rustDocAheadByTabRef,
   rustStructuralDirtySinceSaveRef,
+  jsBytesBehindRustAfterDirectSaveRef,
   onDirectRustSaveCommitted,
   isReadOnlyRef,
   activeToolRef,
@@ -311,18 +321,20 @@ export function useSaveExportAndEmail({
       tabId: string;
       tab: PdfDocumentTab | undefined;
       isActiveTab: boolean;
+      isSaveAs?: boolean;
       options?: { flattenFormFields?: boolean };
     }): boolean => {
       const desktop = getDesktopBridge();
       if (!desktop?.saveDocSourceToPath) return false;
-      const { tabId, tab, isActiveTab, options } = params;
+      const { tabId, tab, isActiveTab, isSaveAs, options } = params;
       if (!tab) return false;
       if (Object.prototype.hasOwnProperty.call(bgSanitizePromisesRef.current, tabId)) {
         return false;
       }
       const hasRustChange = Boolean(
         rustDocAheadByTabRef?.current.has(tabId) ||
-          rustStructuralDirtySinceSaveRef?.current.has(tabId)
+          rustStructuralDirtySinceSaveRef?.current.has(tabId) ||
+          (isSaveAs && jsBytesBehindRustAfterDirectSaveRef?.current.has(tabId))
       );
       if (!hasRustChange) return false;
       if (tab.hasEmbeddedHez) return false;
@@ -331,11 +343,24 @@ export function useSaveExportAndEmail({
       const liveOcr = isActiveTab ? ocrBlocksRef.current : tab.ocrBlocks || [];
       const liveQueues = isActiveTab ? pageQueuesRef.current : tab.pageQueues || [];
       const livePrintHistory = isActiveTab ? printHistoryRef.current : tab.printHistory || [];
+      const liveImportedGroups = isActiveTab
+        ? importedPageGroupsRef.current
+        : tab.importedPageGroups || [];
+      const livePrintMargins = isActiveTab
+        ? printMarginSettingsRef.current
+        : tab.printMarginSettings;
+      const hasNonDefaultPrintMargins = Boolean(
+        livePrintMargins &&
+          JSON.stringify(sanitizeDocumentPrintMarginSettings(livePrintMargins)) !==
+            DEFAULT_PRINT_MARGIN_SETTINGS_KEY
+      );
       if (
         liveAnnots.length > 0 ||
         liveOcr.length > 0 ||
         liveQueues.length > 0 ||
-        livePrintHistory.length > 0
+        livePrintHistory.length > 0 ||
+        liveImportedGroups.length > 1 ||
+        hasNonDefaultPrintMargins
       ) {
         return false;
       }
@@ -345,11 +370,114 @@ export function useSaveExportAndEmail({
       bgSanitizePromisesRef,
       rustDocAheadByTabRef,
       rustStructuralDirtySinceSaveRef,
+      jsBytesBehindRustAfterDirectSaveRef,
       annotationsRef,
       ocrBlocksRef,
       pageQueuesRef,
       printHistoryRef,
+      importedPageGroupsRef,
+      printMarginSettingsRef,
     ]
+  );
+
+  const releaseReadOnlySiblingHandlesForPath = useCallback(
+    async (
+      ownerTabId: string,
+      targetPath: string
+    ): Promise<Array<{ id: string; filePath: string }>> => {
+      const desktop = getDesktopBridge();
+      const normTarget = targetPath.trim().toLowerCase();
+      if (!normTarget) return [];
+      const siblings = docTabsRef.current
+        .filter(
+          (t) =>
+            t.id !== ownerTabId &&
+            Boolean(t.isReadOnly) &&
+            Boolean(t.filePath) &&
+            t.filePath!.trim().toLowerCase() === normTarget
+        )
+        .map((t) => ({ id: t.id, filePath: t.filePath!.trim() }));
+      for (const sib of siblings) {
+        pageRenderCache.unregisterPdfiumDocument(sib.id);
+        if (desktop?.unregisterPdfDoc) {
+          try {
+            await desktop.unregisterPdfDoc(sib.id);
+          } catch {
+            // ignore unregister errors before write
+          }
+        }
+      }
+      return siblings;
+    },
+    [docTabsRef]
+  );
+
+  const reregisterReadOnlySiblingHandles = useCallback(
+    async (
+      siblings: Array<{ id: string; filePath: string }>,
+      didWriteSucceed: boolean
+    ) => {
+      if (siblings.length === 0) return;
+      const nextRevBySiblingId: Record<string, number> = {};
+      for (const sib of siblings) {
+        try {
+          if (didWriteSucceed) {
+            pageRenderCache.invalidateTab(sib.id);
+          }
+          const nextRev = pageRenderCache.getTabRevision(sib.id);
+          if (didWriteSucceed) {
+            clearPageDataHubRevision(sib.id, nextRev);
+            clearBlueprintSheetMetaCache(sib.id);
+          }
+          await pageRenderCache.registerPdfiumDocument({
+            docKey: sib.id,
+            revision: nextRev,
+            filePath: sib.filePath,
+            useDiskPath: true,
+          });
+          if (didWriteSucceed) {
+            nextRevBySiblingId[sib.id] = nextRev;
+          }
+        } catch (reErr) {
+          console.warn(
+            `[HezPDF] Failed to re-register Read-Only sibling tab ${sib.id} after save:`,
+            reErr
+          );
+        }
+      }
+      const updatedIds = Object.keys(nextRevBySiblingId);
+      if (updatedIds.length > 0) {
+        setDocTabs((prevTabs) =>
+          prevTabs.map((t) =>
+            t.id in nextRevBySiblingId
+              ? { ...t, pdfDocRevision: nextRevBySiblingId[t.id] }
+              : t
+          )
+        );
+      }
+    },
+    [setDocTabs]
+  );
+
+  const runWithReleasedReadOnlySiblings = useCallback(
+    async <T,>(
+      ownerTabId: string,
+      targetPath: string,
+      writeFn: () => Promise<T>
+    ): Promise<T> => {
+      const released = await releaseReadOnlySiblingHandlesForPath(ownerTabId, targetPath);
+      let succeeded = false;
+      try {
+        const res = await writeFn();
+        succeeded = true;
+        return res;
+      } finally {
+        if (released.length > 0) {
+          await reregisterReadOnlySiblingHandles(released, succeeded);
+        }
+      }
+    },
+    [releaseReadOnlySiblingHandlesForPath, reregisterReadOnlySiblingHandles]
   );
   const [saveUiState, setSaveUiState] = useState<{
     phase: 'idle' | 'saving' | 'saved';
@@ -828,6 +956,8 @@ export function useSaveExportAndEmail({
         previousViewMode: isActiveTab
           ? previousViewModeRef?.current ?? previousViewMode
           : tab.previousViewMode,
+        isReadOnly: isActiveTab && isReadOnlyRef ? isReadOnlyRef.current : Boolean(tab.isReadOnly),
+        isDuplicateReadOnlyClone: Boolean(tab.isDuplicateReadOnlyClone),
         activeTool: isActiveTab && activeToolRef ? activeToolRef.current : tab.activeTool,
         lockedTool: isActiveTab && lockedToolRef ? lockedToolRef.current : tab.lockedTool,
         activeTab: isActiveTab && activeTabRef ? activeTabRef.current : tab.activeTab,
@@ -835,6 +965,9 @@ export function useSaveExportAndEmail({
           isActiveTab && lastNonContextualTabRef
             ? lastNonContextualTabRef.current
             : tab.lastNonContextualTab,
+        ...(tab.flatJoinedParagraphs && tab.flatJoinedParagraphs.length > 0
+          ? { flatJoinedParagraphs: tab.flatJoinedParagraphs }
+          : {}),
       };
 
       if (targetLabel) {
@@ -940,7 +1073,12 @@ export function useSaveExportAndEmail({
     // Minimal-diff direct-write fast path for pure Rust flat-PDF / structural edits
     if (
       desktop?.saveDocSourceToPath &&
-      canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab })
+      canUseDirectRustSave({
+        tabId: tab.id,
+        tab,
+        isActiveTab,
+        isSaveAs: !tab.filePath,
+      })
     ) {
       const directCleanSnapshot = {
         pdfBytes: isActiveTab ? pdfBytesRef.current : tab.pdfBytes,
@@ -950,7 +1088,10 @@ export function useSaveExportAndEmail({
       };
       try {
         if (tab.filePath) {
-          await desktop.saveDocSourceToPath(tab.id, tab.filePath.trim());
+          const targetPath = tab.filePath.trim();
+          await runWithReleasedReadOnlySiblings(tab.id, targetPath, () =>
+            desktop.saveDocSourceToPath!(tab.id, targetPath)
+          );
           const now = Date.now();
           setDocTabs((prevTabs) => {
             const nextTabs = prevTabs.map((t) =>
@@ -974,7 +1115,9 @@ export function useSaveExportAndEmail({
               return false;
             }
             setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
-            await desktop.saveDocSourceToPath(tab.id, picked.filePath);
+            await runWithReleasedReadOnlySiblings(tab.id, picked.filePath, () =>
+              desktop.saveDocSourceToPath!(tab.id, picked.filePath)
+            );
             const nextName = picked.fileName || suggestedName;
             const now = Date.now();
             if (activeDocTabIdRef.current === tab.id) {
@@ -1373,7 +1516,7 @@ export function useSaveExportAndEmail({
       const defaultDir = dirnameFromPath(activeTab?.filePath);
       const useDirectRustSave = Boolean(
         desktop.saveDocSourceToPath &&
-          canUseDirectRustSave({ tabId, tab: activeTab, isActiveTab: true, options })
+          canUseDirectRustSave({ tabId, tab: activeTab, isActiveTab: true, isSaveAs: true, options })
       );
       setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
       try {
@@ -1405,7 +1548,9 @@ export function useSaveExportAndEmail({
           stepLogs.push(
             `[${new Date().toISOString()}] Direct-writing Rust PDF source to Save As path (${picked.filePath})`
           );
-          const bytesWritten = await desktop.saveDocSourceToPath(tabId, picked.filePath);
+          const bytesWritten = await runWithReleasedReadOnlySiblings(tabId, picked.filePath, () =>
+            desktop.saveDocSourceToPath!(tabId, picked.filePath)
+          );
           stepLogs.push(
             `[${new Date().toISOString()}] Direct-write Save As succeeded (${bytesWritten} bytes)`
           );
@@ -2504,77 +2649,6 @@ export function useSaveExportAndEmail({
       let releasedReadOnlySiblings: Array<{ id: string; filePath: string }> = [];
       let inPlaceWriteSucceeded = false;
 
-      const releaseReadOnlySiblingHandlesForPath = async (
-        targetPath: string
-      ): Promise<Array<{ id: string; filePath: string }>> => {
-        const normTarget = targetPath.trim().toLowerCase();
-        if (!normTarget) return [];
-        const siblings = docTabsRef.current
-          .filter(
-            (t) =>
-              t.id !== tabId &&
-              Boolean(t.isReadOnly) &&
-              Boolean(t.filePath) &&
-              t.filePath!.trim().toLowerCase() === normTarget
-          )
-          .map((t) => ({ id: t.id, filePath: t.filePath!.trim() }));
-        for (const sib of siblings) {
-          pageRenderCache.unregisterPdfiumDocument(sib.id);
-          if (desktop.unregisterPdfDoc) {
-            try {
-              await desktop.unregisterPdfDoc(sib.id);
-            } catch {
-              // ignore unregister errors before write
-            }
-          }
-        }
-        return siblings;
-      };
-
-      const reregisterReadOnlySiblingHandles = async (
-        siblings: Array<{ id: string; filePath: string }>,
-        didWriteSucceed: boolean
-      ) => {
-        if (siblings.length === 0) return;
-        const nextRevBySiblingId: Record<string, number> = {};
-        for (const sib of siblings) {
-          try {
-            if (didWriteSucceed) {
-              pageRenderCache.invalidateTab(sib.id);
-            }
-            const nextRev = pageRenderCache.getTabRevision(sib.id);
-            if (didWriteSucceed) {
-              clearPageDataHubRevision(sib.id, nextRev);
-              clearBlueprintSheetMetaCache(sib.id);
-            }
-            await pageRenderCache.registerPdfiumDocument({
-              docKey: sib.id,
-              revision: nextRev,
-              filePath: sib.filePath,
-              useDiskPath: true,
-            });
-            if (didWriteSucceed) {
-              nextRevBySiblingId[sib.id] = nextRev;
-            }
-          } catch (reErr) {
-            console.warn(
-              `[HezPDF] Failed to re-register Read-Only sibling tab ${sib.id} after save:`,
-              reErr
-            );
-          }
-        }
-        const updatedIds = Object.keys(nextRevBySiblingId);
-        if (updatedIds.length > 0) {
-          setDocTabs((prevTabs) =>
-            prevTabs.map((t) =>
-              t.id in nextRevBySiblingId
-                ? { ...t, pdfDocRevision: nextRevBySiblingId[t.id] }
-                : t
-            )
-          );
-        }
-      };
-
       try {
         const targetFilePath = activeTab.filePath.trim();
 
@@ -2585,7 +2659,10 @@ export function useSaveExportAndEmail({
           targetFilePath.length > 0 &&
           canUseDirectRustSave({ tabId, tab: activeTab, isActiveTab: true, options })
         ) {
-          releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(targetFilePath);
+          releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(
+            tabId,
+            targetFilePath
+          );
           stepLogs.push(
             `[${new Date().toISOString()}] Direct-writing Rust PDF source in-place (${targetFilePath})`
           );
@@ -2642,7 +2719,7 @@ export function useSaveExportAndEmail({
 
         // Release any Read-Only sibling PDFium handles for the same file path before writing
         // so Windows never encounters a file-lock error during in-place save.
-        releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(targetFilePath);
+        releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(tabId, targetFilePath);
 
         // Fast Rust incremental save path for annotation/metadata edits (with automatic full JS fallback)
         if (
@@ -2937,7 +3014,7 @@ export function useSaveExportAndEmail({
       if (
         desktop?.pickSavePathDialog &&
         desktop?.saveDocSourceToPath &&
-        canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab: false })
+        canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab: false, isSaveAs: true })
       ) {
         setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
         try {
@@ -2949,7 +3026,9 @@ export function useSaveExportAndEmail({
             return { saved: false };
           }
           setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
-          await desktop.saveDocSourceToPath(tab.id, picked.filePath);
+          await runWithReleasedReadOnlySiblings(tab.id, picked.filePath, () =>
+            desktop.saveDocSourceToPath!(tab.id, picked.filePath)
+          );
           const nextName = picked.fileName || suggestedName;
           const now = Date.now();
           persistTabFilePath(tab.id, picked.filePath);
@@ -3223,7 +3302,10 @@ export function useSaveExportAndEmail({
             tab.fileName,
             '{name}'
           );
-        await desktop.saveDocSourceToPath(tab.id, tab.filePath.trim());
+        const targetPath = tab.filePath.trim();
+        await runWithReleasedReadOnlySiblings(tab.id, targetPath, () =>
+          desktop.saveDocSourceToPath!(tab.id, targetPath)
+        );
         const now = Date.now();
         setDocTabs((prevTabs) => {
           const nextTabs = prevTabs.map((t) =>

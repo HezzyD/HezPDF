@@ -21,9 +21,11 @@ import {
   getDesktopBridge,
 } from '../utils/desktopBridge';
 import { sortFlatTextLinesTopToBottom } from '../utils/flatEditConversion';
+import { runFlatEditSerialized } from '../utils/flatEditMutex';
 import { OVERLAY_TIER_Z } from '../utils/uiStacking';
 
 export interface MissingGlyphFontModalRequest {
+  docKey?: string;
   pageNumber: number;
   line: FlatTextLineObject;
   newText: string;
@@ -53,7 +55,8 @@ export interface MissingGlyphFontModalProps {
   onCommitMutation: (
     pageNumber: number,
     result: FlatEditMutationResult,
-    label?: string
+    label?: string,
+    targetDocKey?: string
   ) => Promise<void>;
   onSharedFormError: () => void;
   onClose: () => void;
@@ -267,55 +270,67 @@ export const MissingGlyphFontModal: React.FC<MissingGlyphFontModalProps> = ({
   };
 
   const handleApply = async () => {
-    if (!docKey || !selectedFontId || applying) return;
+    const effectiveDocKey = request.docKey ?? docKey;
+    if (!effectiveDocKey || !selectedFontId || applying) return;
     const desktop = getDesktopBridge();
     if (!desktop) return;
 
     setApplying(true);
     setErrorMsg(null);
     try {
-      let result: FlatEditMutationResult;
-      if (request.isParagraph && request.paragraphRequest) {
-        if (!desktop.flatEditJoinParagraph) {
-          throw new Error('Paragraph editing is unavailable in this environment.');
+      await runFlatEditSerialized(effectiveDocKey, async () => {
+        let result: FlatEditMutationResult;
+        if (request.isParagraph && request.paragraphRequest) {
+          if (!desktop.flatEditJoinParagraph) {
+            throw new Error('Paragraph editing is unavailable in this environment.');
+          }
+          const paragraphReq: FlatJoinParagraphRequest = {
+            ...request.paragraphRequest,
+            fontId: selectedFontId,
+          };
+          result = await desktop.flatEditJoinParagraph(
+            effectiveDocKey,
+            request.pageNumber - 1,
+            paragraphReq
+          );
+        } else {
+          if (!desktop.flatEditUpdateTextLine) {
+            throw new Error('Text line editing is unavailable in this environment.');
+          }
+          const patch = request.pendingStylePatch;
+          const updateReq: FlatUpdateTextLineRequest = {
+            objectPaths: request.line.objectPaths,
+            newText: request.newText,
+            align: patch?.align ?? request.line.detectedAlign,
+            fontId: selectedFontId,
+            replacementScope: scope,
+            selectionStart:
+              scope === 'selection' && request.selectionRange ? request.selectionRange.start : null,
+            selectionEnd:
+              scope === 'selection' && request.selectionRange ? request.selectionRange.end : null,
+            fontSizePt: patch?.fontSizePt ?? null,
+            fillColorHex: patch?.fillColorHex ?? null,
+            bold: patch?.bold ?? null,
+            italic: patch?.italic ?? null,
+            letterSpacingPt: patch?.letterSpacingPt ?? null,
+          };
+          result = await desktop.flatEditUpdateTextLine(
+            effectiveDocKey,
+            request.pageNumber - 1,
+            updateReq
+          );
         }
-        const paragraphReq: FlatJoinParagraphRequest = {
-          ...request.paragraphRequest,
-          fontId: selectedFontId,
-        };
-        result = await desktop.flatEditJoinParagraph(docKey, request.pageNumber - 1, paragraphReq);
-      } else {
-        if (!desktop.flatEditUpdateTextLine) {
-          throw new Error('Text line editing is unavailable in this environment.');
-        }
-        const patch = request.pendingStylePatch;
-        const updateReq: FlatUpdateTextLineRequest = {
-          objectPaths: request.line.objectPaths,
-          newText: request.newText,
-          align: patch?.align ?? request.line.detectedAlign,
-          fontId: selectedFontId,
-          replacementScope: scope,
-          selectionStart:
-            scope === 'selection' && request.selectionRange ? request.selectionRange.start : null,
-          selectionEnd:
-            scope === 'selection' && request.selectionRange ? request.selectionRange.end : null,
-          fontSizePt: patch?.fontSizePt ?? null,
-          fillColorHex: patch?.fillColorHex ?? null,
-          bold: patch?.bold ?? null,
-          italic: patch?.italic ?? null,
-          letterSpacingPt: patch?.letterSpacingPt ?? null,
-        };
-        result = await desktop.flatEditUpdateTextLine(docKey, request.pageNumber - 1, updateReq);
-      }
-      await onCommitMutation(
-        request.pageNumber,
-        result,
-        request.isParagraph
-          ? 'Join flat PDF lines into paragraph'
-          : isVariantMode
-          ? 'Apply replacement font style'
-          : 'Replace flat PDF font'
-      );
+        await onCommitMutation(
+          request.pageNumber,
+          result,
+          request.isParagraph
+            ? 'Join flat PDF lines into paragraph'
+            : isVariantMode
+            ? 'Apply replacement font style'
+            : 'Replace flat PDF font',
+          effectiveDocKey
+        );
+      });
       request.onCommittedSuccess?.();
       onClose();
     } catch (err) {

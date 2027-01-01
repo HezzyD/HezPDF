@@ -283,6 +283,56 @@ export function collectResolvedRunStyles(
   return collectResolvedRunStylesFromRuns(getAnnotationRuns(annot), annot.style, range);
 }
 
+function normalizeInlineStyleForComparison(
+  key: keyof AnnotationStyle,
+  val: unknown
+): unknown {
+  if (key === 'textColor') {
+    return String(val || '#0F172A').trim().toUpperCase();
+  }
+  if (key === 'textHighlightColor') {
+    const s = String(val || '').trim();
+    if (!s || s.toLowerCase() === 'transparent' || s.toLowerCase() === 'none') {
+      return 'transparent';
+    }
+    return s.toUpperCase();
+  }
+  if (key === 'fontFamily') {
+    const raw = String(val || 'Helvetica').trim();
+    const first = (raw.split(',')[0] || raw)
+      .replace(/^["']+|["']+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (first === 'helvetica' || first === 'arial' || first === 'sans-serif') {
+      return 'helvetica';
+    }
+    if (first === 'times' || first === 'times new roman' || first === 'serif') {
+      return 'times';
+    }
+    if (first === 'courier' || first === 'courier new' || first === 'monospace') {
+      return 'courier';
+    }
+    return first || 'helvetica';
+  }
+  if (key === 'fontSize') {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 12;
+  }
+  if (key === 'charScaleX') {
+    const n = Number(val ?? 100);
+    return Number.isFinite(n) ? Math.round(Math.max(50, Math.min(200, n)) * 100) / 100 : 100;
+  }
+  if (key === 'letterSpacing' || key === 'wordSpacing') {
+    const n = Number(val ?? 0);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+  if (key === 'underline' || key === 'strikethrough') {
+    return Boolean(val);
+  }
+  return val;
+}
+
 export function extractRangeStyleWithMeta(
   runs: RichTextRun[],
   baseStyle: AnnotationStyle,
@@ -301,8 +351,10 @@ export function extractRangeStyleWithMeta(
   for (let i = 1; i < resolvedRunStyles.length; i++) {
     const resolved = resolvedRunStyles[i];
     for (const k of INLINE_STYLE_KEYS) {
-      const aVal = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
-      const bVal = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const aRaw = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const bRaw = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const aVal = normalizeInlineStyleForComparison(k, aRaw);
+      const bVal = normalizeInlineStyleForComparison(k, bRaw);
       if (aVal !== bVal) {
         mixedSet.add(k);
       }
@@ -965,20 +1017,72 @@ export function formatSanitizationToast(result: SanitizeWinAnsiResult): string |
 }
 
 /**
+ * Collects candidate ASCII/Latin fallback characters that `sanitizeTextForCustomFontDetailed`
+ * may map to when a glyph in `input` is missing from a custom font. Callers building a custom
+ * font subset should include these characters alongside the raw text so fallback glyphs are
+ * actually present in the embedded subset instead of encoding `.notdef` (GID 0).
+ */
+export function collectCustomFontFallbackChars(input: string): string[] {
+  if (!input) return [];
+  const s = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n').normalize('NFC');
+  const out = new Set<string>();
+  const addChars = (str: string | undefined) => {
+    if (!str) return;
+    for (const ch of Array.from(str)) {
+      const code = ch.codePointAt(0);
+      if (code === undefined || code < 0x20 || code === 0x7f) continue;
+      out.add(ch);
+    }
+  };
+  const graphemes = segmentGraphemes(s);
+  for (const g of graphemes) {
+    if (g === '\n' || g === '\t' || SILENT_STRIP_FORMAT_CHARS.has(g)) continue;
+    const cp = g.codePointAt(0);
+    if (cp !== undefined && cp >= 0x20 && cp <= 0x7e && g.length === 1) continue;
+
+    if (TYPOGRAPHIC_NORMALIZATIONS[g] !== undefined) {
+      addChars(TYPOGRAPHIC_NORMALIZATIONS[g]);
+    }
+    const strippedCluster = stripCombiningAndSelectors(g);
+    if (strippedCluster && strippedCluster !== g) {
+      addChars(strippedCluster);
+      if (TYPOGRAPHIC_NORMALIZATIONS[strippedCluster] !== undefined) {
+        addChars(TYPOGRAPHIC_NORMALIZATIONS[strippedCluster]);
+      }
+    }
+    if (NON_NFD_LATIN_FALLBACKS[g] !== undefined) {
+      addChars(NON_NFD_LATIN_FALLBACKS[g]);
+    }
+    const nfdStripped = g.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const candidate = Array.from(nfdStripped || g)
+      .map((c) => NON_NFD_LATIN_FALLBACKS[c] ?? c)
+      .join('');
+    if (candidate && candidate !== g) {
+      addChars(candidate);
+    }
+  }
+  return Array.from(out);
+}
+
+/**
  * Sanitizes text for an embedded TrueType/OpenType custom PDFFont (via @pdf-lib/fontkit).
  * Preserves Unicode characters supported by the embedded font subset and only falls back or strips
- * control characters or glyphs reported missing / rejected by font.encodeText().
+ * control characters or glyphs reported missing / absent from the subset / rejected by font.encodeText().
  */
 export function sanitizeTextForCustomFontDetailed(
   input: string,
   options?: {
     font?: PDFFont;
     missingChars?: ReadonlySet<string>;
+    isSubset?: boolean;
+    subsetChars?: ReadonlySet<string>;
     preserveTabs?: boolean;
   }
 ): SanitizeWinAnsiResult {
   const font = options?.font;
   const missingChars = options?.missingChars;
+  const isSubset = Boolean(options?.isSubset);
+  const subsetChars = options?.subsetChars;
   const preserveTabs = options?.preserveTabs ?? true;
 
   let s = (input || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').normalize('NFC');
@@ -988,10 +1092,9 @@ export function sanitizeTextForCustomFontDetailed(
 
   const isSupported = (chunk: string): boolean => {
     if (!chunk) return false;
-    if (missingChars && missingChars.size > 0) {
-      for (const ch of Array.from(chunk)) {
-        if (missingChars.has(ch)) return false;
-      }
+    for (const ch of Array.from(chunk)) {
+      if (missingChars && missingChars.has(ch)) return false;
+      if (isSubset && subsetChars && !subsetChars.has(ch)) return false;
     }
     if (font) {
       try {
@@ -1116,7 +1219,12 @@ export function sanitizeAnnotationContent(
   pickFontFn?: (style: AnnotationStyle) => PDFFont | undefined,
   getCustomFontMeta?: (
     style: AnnotationStyle
-  ) => { font: PDFFont; missingChars: ReadonlySet<string> } | null
+  ) => {
+    font: PDFFont;
+    missingChars: ReadonlySet<string>;
+    isSubset?: boolean;
+    subsetChars?: ReadonlySet<string>;
+  } | null
 ): {
   text: string;
   runs?: RichTextRun[];
@@ -1154,6 +1262,8 @@ export function sanitizeAnnotationContent(
       return sanitizeTextForCustomFontDetailed(raw, {
         font: customMeta.font,
         missingChars: customMeta.missingChars,
+        isSubset: customMeta.isSubset,
+        subsetChars: customMeta.subsetChars,
         preserveTabs: true,
       });
     }
