@@ -1218,7 +1218,7 @@ export default function App() {
         Boolean(activePara.boldEdited) ||
         Boolean(activePara.italicEdited) ||
         Boolean(activePara.lineHeightEdited) ||
-        activePara.letterSpacingPt !== 0 ||
+        Boolean(activePara.letterSpacingEdited) ||
         (primaryLine !== undefined &&
           (activePara.align !== primaryLine.detectedAlign ||
             Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
@@ -15592,6 +15592,8 @@ export default function App() {
           }
           const hasBoldPatch = patch.bold !== undefined && patch.bold !== null;
           const hasItalicPatch = patch.italic !== undefined && patch.italic !== null;
+          const hasLetterSpacingPatch =
+            patch.letterSpacingPt !== undefined && patch.letterSpacingPt !== null;
           return {
             ...prev,
             fontId: nextFontId,
@@ -15608,10 +15610,8 @@ export default function App() {
             isItalic: hasItalicPatch ? patch.italic! : prev.isItalic,
             boldEdited: Boolean(prev.boldEdited) || hasBoldPatch,
             italicEdited: Boolean(prev.italicEdited) || hasItalicPatch,
-            letterSpacingPt:
-              patch.letterSpacingPt !== undefined && patch.letterSpacingPt !== null
-                ? patch.letterSpacingPt
-                : prev.letterSpacingPt,
+            letterSpacingPt: hasLetterSpacingPatch ? patch.letterSpacingPt! : prev.letterSpacingPt,
+            letterSpacingEdited: Boolean(prev.letterSpacingEdited) || hasLetterSpacingPatch,
             align: patch.align ?? prev.align,
           };
         });
@@ -15914,6 +15914,21 @@ export default function App() {
               )
             );
 
+      const firstRawTracking = sorted[0]?.letterSpacingPt;
+      const firstTrackingPt =
+        typeof firstRawTracking === 'number' && Number.isFinite(firstRawTracking)
+          ? Math.round(firstRawTracking * 100) / 100
+          : null;
+      const allLinesShareLetterSpacing =
+        firstTrackingPt !== null &&
+        sorted.every(
+          (l) =>
+            typeof l.letterSpacingPt === 'number' &&
+            Number.isFinite(l.letterSpacingPt) &&
+            Math.abs(l.letterSpacingPt - firstTrackingPt) <= 0.05
+        );
+      const initialLetterSpacingPt = allLinesShareLetterSpacing ? firstTrackingPt : 0;
+
       flatEditActivePersistedParagraphIdRef.current = persisted?.id ?? null;
       setFlatEditMixedStyleConfirmOpen(false);
       setFlatEditInlineEditing(true);
@@ -15933,10 +15948,11 @@ export default function App() {
         fillColorHex: (primary.fillColorHex || '#0F172A').toUpperCase(),
         isBold: Boolean(primary.isBold),
         isItalic: Boolean(primary.isItalic),
-        letterSpacingPt: 0,
+        letterSpacingPt: initialLetterSpacingPt,
         boldEdited: false,
         italicEdited: false,
         lineHeightEdited: false,
+        letterSpacingEdited: false,
       });
     },
     [activeDocTabIdRef, flatEditPageMetaByKey, pageDimensionsRef]
@@ -16259,7 +16275,7 @@ export default function App() {
         fillColorHex: session.fillColorHex,
         bold: session.boldEdited ? session.isBold : null,
         italic: session.italicEdited ? session.isItalic : null,
-        letterSpacingPt: session.letterSpacingPt !== 0 ? session.letterSpacingPt : null,
+        letterSpacingPt: session.letterSpacingEdited ? session.letterSpacingPt : null,
         noWrap: false,
       };
 

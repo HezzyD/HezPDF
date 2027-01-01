@@ -144,6 +144,7 @@ export interface FlatInlineParagraphSession {
   boldEdited?: boolean;
   italicEdited?: boolean;
   lineHeightEdited?: boolean;
+  letterSpacingEdited?: boolean;
 }
 
 type ResizeHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -1226,6 +1227,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     inlineEdit?.line.id,
     inlineEdit?.draftText,
     inlineEdit?.line.fontSizePt,
+    inlineEdit?.line.letterSpacingPt,
     autoGrowRight,
     autoGrowDown,
     singleFitHeightPx,
@@ -2180,13 +2182,23 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const fontWeight = line.isBold ? 700 : 400;
         const fontStyle = line.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
+        const lineLetterSpacingPx =
+          typeof line.letterSpacingPt === 'number' && Number.isFinite(line.letterSpacingPt)
+            ? line.letterSpacingPt * scale
+            : 0;
 
         const previewScaleX = computeFallbackPreviewScaleX(
           inlineEdit.originalText,
           origWidthPx,
           cssFontSpec,
-          0
+          lineLetterSpacingPx
         );
+        const singleCssLetterSpacingPx =
+          lineLetterSpacingPx !== 0
+            ? previewScaleX !== 1
+              ? lineLetterSpacingPx / previewScaleX
+              : lineLetterSpacingPx
+            : 0;
 
         const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
         const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
@@ -2203,12 +2215,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         let finalWidthPx = origWidthPx;
         if (autoGrowRight) {
           const growBufferPx = Math.max(12, fontSizePx * 0.6);
-          const measuredW =
-            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, 0) * previewScaleX +
+          const draftMeasuredW =
+            measureMaxTextLineWidthPx(inlineEdit.draftText, cssFontSpec, lineLetterSpacingPx) *
+              previewScaleX +
             growBufferPx;
           if (line.detectedAlign === 'right') {
             const origRightPx = origLeftPx + origWidthPx;
-            const desiredW = Math.max(origWidthPx, measuredW);
+            const desiredW = Math.max(origWidthPx, draftMeasuredW);
             finalWidthPx = Math.min(desiredW, Math.max(origWidthPx, origRightPx));
             finalLeftPx = Math.max(0, origRightPx - finalWidthPx);
           } else if (line.detectedAlign === 'center') {
@@ -2217,12 +2230,12 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               origWidthPx * 0.5,
               Math.min(origCenterX, widthPx - origCenterX)
             );
-            const desiredW = Math.max(origWidthPx, measuredW);
+            const desiredW = Math.max(origWidthPx, draftMeasuredW);
             finalWidthPx = Math.min(desiredW, maxHalf * 2);
             finalLeftPx = Math.max(0, origCenterX - finalWidthPx * 0.5);
           } else {
             const maxAvail = Math.max(origWidthPx + leftCompPx, widthPx - baseLeftPx);
-            const desiredW = Math.max(origWidthPx + leftCompPx + growBufferPx, measuredW);
+            const desiredW = Math.max(origWidthPx + leftCompPx + growBufferPx, draftMeasuredW);
             finalWidthPx = Math.min(desiredW, maxAvail);
             finalLeftPx = baseLeftPx;
           }
@@ -2339,6 +2352,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                 fontWeight,
                 fontStyle,
                 textAlign: line.detectedAlign,
+                letterSpacing:
+                  singleCssLetterSpacingPx !== 0 ? `${singleCssLetterSpacingPx}px` : undefined,
                 whiteSpace: autoGrowRight ? 'pre' : 'pre-wrap',
                 transform: combinedTransform,
                 transformOrigin,
@@ -2431,7 +2446,10 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const fontWeight = s.isBold ? 700 : 400;
         const fontStyle = s.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
-        const letterSpacingPx = s.letterSpacingPt !== 0 ? s.letterSpacingPt * scale : 0;
+        const paraLetterSpacingPx =
+          typeof s.letterSpacingPt === 'number' && Number.isFinite(s.letterSpacingPt)
+            ? s.letterSpacingPt * scale
+            : 0;
         const primaryRotation = primaryLine?.rotationDeg ?? 0;
 
         // Match fallback CSS font width to original PDF ink width; reset to 1.0 when user picks a new font
@@ -2444,13 +2462,23 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             }
           }
           const bestOrigWidthPx = bestLine.boundsNorm.width * widthPx;
+          const bestLineLetterSpacingPx =
+            typeof bestLine.letterSpacingPt === 'number' && Number.isFinite(bestLine.letterSpacingPt)
+              ? bestLine.letterSpacingPt * scale
+              : 0;
           paraPreviewScaleX = computeFallbackPreviewScaleX(
             bestLine.text,
             bestOrigWidthPx,
             cssFontSpec,
-            letterSpacingPx
+            bestLineLetterSpacingPx
           );
         }
+        const paraCssLetterSpacingPx =
+          paraLetterSpacingPx !== 0
+            ? paraPreviewScaleX !== 1
+              ? paraLetterSpacingPx / paraPreviewScaleX
+              : paraLetterSpacingPx
+            : 0;
 
         const fontMetrics = measureCssFontMetrics(cssFontSpec, fontSizePx);
         const halfLeadingPx = Math.max(0, (lineHeightPx - fontSizePx) / 2);
@@ -2478,12 +2506,12 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           const growBufferPx = Math.max(12, fontSizePx * 0.6);
           const origMeasuredW =
             s.originalText.length > 0
-              ? measureMaxTextLineWidthPx(s.originalText, cssFontSpec, letterSpacingPx) *
+              ? measureMaxTextLineWidthPx(s.originalText, cssFontSpec, paraLetterSpacingPx) *
                 paraPreviewScaleX
               : 0;
           const draftMeasuredW =
             s.draftText.length > 0
-              ? measureMaxTextLineWidthPx(s.draftText, cssFontSpec, letterSpacingPx) *
+              ? measureMaxTextLineWidthPx(s.draftText, cssFontSpec, paraLetterSpacingPx) *
                 paraPreviewScaleX
               : 0;
           if (origMeasuredW <= baseAnchorWidthPx) {
@@ -2614,7 +2642,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                 fontWeight,
                 fontStyle,
                 textAlign: s.align,
-                letterSpacing: letterSpacingPx !== 0 ? `${letterSpacingPx}px` : undefined,
+                letterSpacing:
+                  paraCssLetterSpacingPx !== 0 ? `${paraCssLetterSpacingPx}px` : undefined,
                 whiteSpace: 'pre-wrap',
                 transform: combinedParaTransform,
                 transformOrigin: paraTransformOrigin,
