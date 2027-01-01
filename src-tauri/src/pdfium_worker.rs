@@ -5291,7 +5291,15 @@ fn infer_text_line_alignments(lines: &mut [WorkerFlatTextLine], page_w_pt: f32, 
             let gj = &geoms[j];
             let max_fs = gi.fs.max(gj.fs);
             let v_dist = (gi.mid_y - gj.mid_y).abs();
-            if v_dist > (4.0 * max_fs).max(72.0) {
+            if v_dist <= 0.5 * max_fs || v_dist > (4.0 * max_fs).max(72.0) {
+                continue;
+            }
+            // Require genuine horizontal column overlap (or center inside wider peer)
+            // so unrelated table columns cannot act as alignment peers.
+            let horiz_overlap = gi.right.min(gj.right) - gi.left.max(gj.left);
+            let center_within_wider = (gi.width >= gj.width && gj.mid >= gi.left && gj.mid <= gi.right)
+                || (gj.width > gi.width && gi.mid >= gj.left && gi.mid <= gj.right);
+            if horiz_overlap <= 0.0 && !center_within_wider {
                 continue;
             }
             let d_left = (gi.left - gj.left).abs();
@@ -5301,7 +5309,8 @@ fn infer_text_line_alignments(lines: &mut [WorkerFlatTextLine], page_w_pt: f32, 
             if d_left <= 3.0 && d_mid > 4.0 {
                 flush_left_with_neighbor = true;
             }
-            if d_right <= 3.0 && d_left > 4.0 {
+            let wide_line_over_narrow_col = gi.width > pw * 0.45 && gi.width > gj.width * 2.5;
+            if d_right <= 3.0 && d_left > 4.0 && !wide_line_over_narrow_col {
                 right_aligned_with_neighbor = true;
             }
             if v_dist <= (3.0 * max_fs).max(48.0) && d_mid <= 3.0 && d_left > 3.0 && d_right > 3.0 {
@@ -5310,10 +5319,12 @@ fn infer_text_line_alignments(lines: &mut [WorkerFlatTextLine], page_w_pt: f32, 
         }
 
         let near_page_center = (gi.mid - pw * 0.5).abs() <= 4.0 && gi.width < pw * 0.85;
-        let align = if right_aligned_with_neighbor && !flush_left_with_neighbor {
-            "right"
-        } else if center_aligned_with_neighbor || (near_page_center && !flush_left_with_neighbor) {
+        let align = if center_aligned_with_neighbor
+            || (near_page_center && !flush_left_with_neighbor)
+        {
             "center"
+        } else if right_aligned_with_neighbor && !flush_left_with_neighbor {
+            "right"
         } else {
             "left"
         };
@@ -10835,6 +10846,27 @@ mod tests {
         assert_eq!(lines[6].item.detected_align, "left");
         assert_eq!(lines[7].item.detected_align, "left");
         assert_eq!(lines[8].item.detected_align, "left");
+
+        // Multi-column / table false-"right" regression cases:
+        let mut table_lines = vec![
+            // Page-centered header (x=180..420, mid=300 == pw/2) above a column cell sharing right=420
+            mk_line("hdr_center", 180.0, 60.0, 240.0),
+            mk_line("col_cell", 360.0, 90.0, 60.0),
+            // Wide standalone header (x=50..540, w=490) above narrow right-aligned price column (x=490..540)
+            mk_line("wide_hdr", 50.0, 260.0, 490.0),
+            mk_line("price1", 490.0, 285.0, 50.0),
+            mk_line("price2", 505.0, 303.0, 35.0),
+            // Standalone off-center line with non-overlapping neighbor sharing vertical band
+            mk_line("solo_left", 120.0, 420.0, 100.0),
+            mk_line("other_col", 300.0, 440.0, 100.0),
+        ];
+        infer_text_line_alignments(&mut table_lines, 600.0, 800.0);
+        assert_eq!(table_lines[0].item.detected_align, "center");
+        assert_eq!(table_lines[2].item.detected_align, "left");
+        assert_eq!(table_lines[3].item.detected_align, "right");
+        assert_eq!(table_lines[4].item.detected_align, "right");
+        assert_eq!(table_lines[5].item.detected_align, "left");
+        assert_eq!(table_lines[6].item.detected_align, "left");
     }
 
     #[test]
@@ -11499,5 +11531,236 @@ mod tests {
             Some(0.0),
             "Untracked line must remain Some(0.0)"
         );
+    }
+
+    #[test]
+    fn flat_edit_standard_14_bold_toggle_prefers_std14_and_falls_back_for_unicode() {
+        use crate::desktop_flat_edit_fonts::plan_text_edit_fonts;
+        use crate::desktop_render::DocSource;
+        use lopdf::{dictionary, Document, Object, Stream};
+        use std::sync::Arc;
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let f_helv_bold = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica-Bold",
+        });
+        let content_bytes = concat!(
+            "BT /F1 12 Tf 72 700 Td (Invoice Total) Tj ET\n",
+            "BT /F2 12 Tf 72 660 Td (Summary) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => f_helv,
+                "F2" => f_helv_bold,
+            },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save test PDF");
+
+        let pdfium = bind_worker_pdfium().expect("bind pdfium");
+        let bindings = pdfium.bindings();
+
+        fn make_entry<'a>(pdfium: &'a Pdfium, bytes: &'a [u8], rev: u32) -> CachedDoc<'a> {
+            let raw_bytes: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+            let pdf_doc = pdfium.load_pdf_from_byte_slice(bytes, None).expect("load PDF");
+            CachedDoc {
+                revision: rev,
+                _doc: pdf_doc,
+                raw_doc: None,
+                raw_source: RawDocSource::Bytes(raw_bytes),
+                page_text_cache: Vec::new(),
+                last_used: rev as u64,
+            }
+        }
+
+        let find_line = |insp: &WorkerFlatPageInspection, needle: &str| -> FlatTextLineObject {
+            insp.text_lines
+                .iter()
+                .find(|l| l.item.text.trim() == needle)
+                .unwrap_or_else(|| panic!("Expected line '{needle}'"))
+                .item
+                .clone()
+        };
+
+        // 1. Toggle Bold ON on Helvetica -> Helvetica-Bold (NOT Arial-BoldMT)
+        let mut entry1 = make_entry(&pdfium, &pdf_bytes, 1);
+        let insp1 = flat_edit_inspect_page_internal(bindings, &mut entry1, 0).expect("inspect 1");
+        let helv_line = find_line(&insp1, "Invoice Total");
+        let (meta1, emb1) =
+            flat_edit_inspect_font_internal(bindings, &mut entry1, 0, &helv_line.object_paths[0])
+                .expect("inspect font 1");
+        let plan1 = plan_text_edit_fonts(
+            &DocSource::InlineBytes(Arc::new(pdf_bytes.clone())),
+            0,
+            &meta1,
+            &emb1,
+            None,
+            "Invoice Total",
+            "Invoice Total",
+            None,
+            Some(true),
+            None,
+            false,
+        )
+        .expect("plan bold on Helvetica");
+        assert_eq!(plan1.standard_font_fallback.as_deref(), Some("Helvetica-Bold"));
+        assert!(plan1.subset_font_bytes.is_empty());
+
+        let (bytes2, _) = flat_edit_update_text_line_internal(
+            bindings,
+            &entry1,
+            0,
+            &helv_line.object_paths,
+            "Invoice Total",
+            "left",
+            false,
+            &[FlatTextRunSpec {
+                text: "Invoice Total".to_string(),
+                use_replacement_font: true,
+            }],
+            None,
+            None,
+            None,
+            &plan1.replacement_char_widths_em,
+            &plan1.original_char_widths_em,
+            &plan1.subset_font_bytes,
+            plan1.standard_font_fallback.as_deref(),
+            None,
+        )
+        .expect("update bold Helvetica");
+        let mut entry2 = make_entry(&pdfium, &bytes2, 2);
+        let insp2 = flat_edit_inspect_page_internal(bindings, &mut entry2, 0).expect("inspect 2");
+        let updated_bold = find_line(&insp2, "Invoice Total");
+        assert_eq!(updated_bold.raw_font_name, "Helvetica-Bold");
+        assert!(!updated_bold.raw_font_name.to_ascii_lowercase().contains("arial"));
+        assert!(updated_bold.is_bold);
+
+        // 2. Toggle Bold OFF on Helvetica-Bold -> Helvetica (NOT ArialMT)
+        let summary_line = find_line(&insp2, "Summary");
+        let (meta2, emb2) =
+            flat_edit_inspect_font_internal(bindings, &mut entry2, 0, &summary_line.object_paths[0])
+                .expect("inspect font 2");
+        let plan2 = plan_text_edit_fonts(
+            &DocSource::InlineBytes(Arc::new(bytes2.clone())),
+            0,
+            &meta2,
+            &emb2,
+            None,
+            "Summary",
+            "Summary",
+            None,
+            Some(false),
+            None,
+            false,
+        )
+        .expect("plan regular on Helvetica-Bold");
+        assert_eq!(plan2.standard_font_fallback.as_deref(), Some("Helvetica"));
+        assert!(plan2.subset_font_bytes.is_empty());
+
+        let (bytes3, _) = flat_edit_update_text_line_internal(
+            bindings,
+            &entry2,
+            0,
+            &summary_line.object_paths,
+            "Summary",
+            "left",
+            false,
+            &[FlatTextRunSpec {
+                text: "Summary".to_string(),
+                use_replacement_font: true,
+            }],
+            None,
+            None,
+            None,
+            &plan2.replacement_char_widths_em,
+            &plan2.original_char_widths_em,
+            &plan2.subset_font_bytes,
+            plan2.standard_font_fallback.as_deref(),
+            None,
+        )
+        .expect("update regular Helvetica-Bold");
+        let mut entry3 = make_entry(&pdfium, &bytes3, 3);
+        let insp3 = flat_edit_inspect_page_internal(bindings, &mut entry3, 0).expect("inspect 3");
+        let updated_reg = find_line(&insp3, "Summary");
+        assert_eq!(updated_reg.raw_font_name, "Helvetica");
+        assert!(!updated_reg.raw_font_name.to_ascii_lowercase().contains("arial"));
+        assert!(!updated_reg.is_bold);
+
+        // 3. Non-WinAnsi Unicode text (Cyrillic) still falls back to embedded OS font without tofu
+        let plan3 = plan_text_edit_fonts(
+            &DocSource::InlineBytes(Arc::new(pdf_bytes.clone())),
+            0,
+            &meta1,
+            &emb1,
+            None,
+            "Привет",
+            "Привет",
+            None,
+            Some(true),
+            None,
+            false,
+        )
+        .expect("plan bold Cyrillic on Helvetica");
+        assert!(plan3.standard_font_fallback.is_none());
+        assert!(!plan3.subset_font_bytes.is_empty());
+
+        let (bytes4, _) = flat_edit_update_text_line_internal(
+            bindings,
+            &entry1,
+            0,
+            &helv_line.object_paths,
+            "Привет",
+            "left",
+            false,
+            &[FlatTextRunSpec {
+                text: "Привет".to_string(),
+                use_replacement_font: true,
+            }],
+            None,
+            None,
+            None,
+            &plan3.replacement_char_widths_em,
+            &plan3.original_char_widths_em,
+            &plan3.subset_font_bytes,
+            plan3.standard_font_fallback.as_deref(),
+            None,
+        )
+        .expect("update bold Cyrillic");
+        let mut entry4 = make_entry(&pdfium, &bytes4, 4);
+        let insp4 = flat_edit_inspect_page_internal(bindings, &mut entry4, 0).expect("inspect 4");
+        let updated_unicode = find_line(&insp4, "Привет");
+        assert!(updated_unicode.is_bold);
     }
 }

@@ -1067,6 +1067,31 @@ pub(crate) fn canonical_standard_14_name(
     })
 }
 
+fn is_strict_standard_14_name(raw_font_name: &str) -> bool {
+    matches!(
+        normalize_font_key(raw_font_name).as_str(),
+        "helvetica"
+            | "helveticabold"
+            | "helveticaoblique"
+            | "helveticaitalic"
+            | "helveticaboldoblique"
+            | "helveticabolditalic"
+            | "timesroman"
+            | "times"
+            | "timesbold"
+            | "timesitalic"
+            | "timesoblique"
+            | "timesbolditalic"
+            | "timesboldoblique"
+            | "courier"
+            | "courierbold"
+            | "courieroblique"
+            | "courieritalic"
+            | "courierboldoblique"
+            | "courierbolditalic"
+    )
+}
+
 fn is_standard_14_winansi(raw_font_name: &str) -> bool {
     canonical_standard_14_name(raw_font_name, None, None).is_some()
 }
@@ -2550,23 +2575,46 @@ pub(crate) fn plan_text_edit_fonts(
             }
             Some(fid.to_string())
         } else if needs_explicit_style {
-            match resolve_styled_variant_font_id(
-                &registry,
-                &target_style,
-                effective_bold,
-                effective_italic,
-                &required_all,
-            ) {
-                Some(fid) => Some(fid),
-                None => {
-                    if let Some(std14) = std14_fallback_candidate.clone() {
-                        standard_font_fallback = Some(std14);
-                        None
-                    } else {
-                        return Err(
-                            "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
-                                .to_string(),
-                        );
+            if is_strict_standard_14_name(&meta.raw_font_name) {
+                if let Some(std14) = std14_fallback_candidate.clone() {
+                    standard_font_fallback = Some(std14);
+                    None
+                } else {
+                    match resolve_styled_variant_font_id(
+                        &registry,
+                        &target_style,
+                        effective_bold,
+                        effective_italic,
+                        &required_all,
+                    ) {
+                        Some(fid) => Some(fid),
+                        None => {
+                            return Err(
+                                "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                match resolve_styled_variant_font_id(
+                    &registry,
+                    &target_style,
+                    effective_bold,
+                    effective_italic,
+                    &required_all,
+                ) {
+                    Some(fid) => Some(fid),
+                    None => {
+                        if let Some(std14) = std14_fallback_candidate.clone() {
+                            standard_font_fallback = Some(std14);
+                            None
+                        } else {
+                            return Err(
+                                "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
