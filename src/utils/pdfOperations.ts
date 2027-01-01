@@ -99,6 +99,7 @@ import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayou
 import { getStampSymbolById, rasterizeStampSymbolToPngBytes } from './stampSymbols';
 import {
   buildPdfDefaultStyleString,
+  collectCustomFontFallbackChars,
   computeNextTabX,
   findWinAnsiUnsupportedChars,
   getAnnotationRuns,
@@ -1859,11 +1860,17 @@ export async function applyFlattenedAnnotationsToDoc(
   log('Embedded standard PDF font families (Helvetica, Times, Courier)');
 
   // Embed custom / system TrueType & OpenType font subsets for flattened annotations via @pdf-lib/fontkit
-  const customEmbeddedFonts = new Map<
-    string,
-    { font: PDFFont; missingChars: ReadonlySet<string> }
+  interface EmbeddedCustomFontMeta {
+    font: PDFFont;
+    missingChars: ReadonlySet<string>;
+    isSubset: boolean;
+    subsetChars: ReadonlySet<string>;
+  }
+  const customEmbeddedFonts = new Map<string, EmbeddedCustomFontMeta>();
+  const customFontMetaByPdfFont = new WeakMap<
+    PDFFont,
+    { missingChars: ReadonlySet<string>; isSubset: boolean; subsetChars: ReadonlySet<string> }
   >();
-  const customFontMissingCharsByPdfFont = new WeakMap<PDFFont, ReadonlySet<string>>();
 
   const makeCustomFontFaceKey = (
     fontFamily?: string,
@@ -1910,6 +1917,9 @@ export async function applyFlattenedAnnotationsToDoc(
       if (ch === '\n' || ch === '\t') continue;
       entry.chars.add(ch);
     }
+    for (const fbCh of collectCustomFontFallbackChars(normalizedText)) {
+      entry.chars.add(fbCh);
+    }
   };
 
   for (const a of annotations) {
@@ -1922,7 +1932,18 @@ export async function applyFlattenedAnnotationsToDoc(
         recordCustomFaceChars(a.style, a.text);
       }
     } else if (a.type === 'form-textfield') {
-      if (a.runs && a.runs.length > 0 && runsToPlainText(a.runs) === (a.text || '')) {
+      const hasRichTextRunsToFlatten =
+        Boolean(a.formField?.richText) &&
+        Array.isArray(a.runs) &&
+        a.runs.some((r) => r.text.length > 0) &&
+        !a.formField?.password &&
+        !(
+          Boolean(a.formField?.comb) &&
+          (a.formField?.maxLength ?? 0) > 0 &&
+          !a.formField?.multiline
+        ) &&
+        !(a.formField?.formatRule && a.formField.formatRule.kind !== 'none');
+      if (hasRichTextRunsToFlatten && a.runs) {
         for (const run of a.runs) {
           recordCustomFaceChars({ ...a.style, ...(run.style || {}) }, run.text);
         }
@@ -1974,11 +1995,24 @@ export async function applyFlattenedAnnotationsToDoc(
             const bytes = new Uint8Array(subsetRes.fontBytes);
             const embeddedFont = await pdfDoc.embedFont(bytes, { subset: false });
             const missingSet = new Set<string>(subsetRes.missingChars || []);
+            const subsetChars = new Set<string>();
+            for (const ch of face.chars) {
+              if (!missingSet.has(ch)) {
+                subsetChars.add(ch);
+              }
+            }
+            const isSubset = Boolean(subsetRes.isSubset);
             customEmbeddedFonts.set(faceKey, {
               font: embeddedFont,
               missingChars: missingSet,
+              isSubset,
+              subsetChars,
             });
-            customFontMissingCharsByPdfFont.set(embeddedFont, missingSet);
+            customFontMetaByPdfFont.set(embeddedFont, {
+              missingChars: missingSet,
+              isSubset,
+              subsetChars,
+            });
             log(
               `Embedded custom annotation font: ${subsetRes.resolvedFamily} (${subsetRes.postScriptName}, ${bytes.length} bytes, subset=${subsetRes.isSubset})`
             );
@@ -2040,9 +2074,7 @@ export async function applyFlattenedAnnotationsToDoc(
     return helvetica;
   };
 
-  const getCustomFontMeta = (
-    style: AnnotationStyle
-  ): { font: PDFFont; missingChars: ReadonlySet<string> } | null => {
+  const getCustomFontMeta = (style: AnnotationStyle): EmbeddedCustomFontMeta | null => {
     const key = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
     if (!key) return null;
     return customEmbeddedFonts.get(key) ?? null;
@@ -2053,11 +2085,13 @@ export async function applyFlattenedAnnotationsToDoc(
     font: PDFFont,
     expandTabs: boolean
   ): string => {
-    const missingChars = customFontMissingCharsByPdfFont.get(font);
-    if (missingChars) {
+    const customMeta = customFontMetaByPdfFont.get(font);
+    if (customMeta) {
       return sanitizeTextForCustomFontDetailed(input, {
         font,
-        missingChars,
+        missingChars: customMeta.missingChars,
+        isSubset: customMeta.isSubset,
+        subsetChars: customMeta.subsetChars,
         preserveTabs: !expandTabs,
       }).text;
     }
@@ -2186,6 +2220,8 @@ export async function applyFlattenedAnnotationsToDoc(
             defaultValSanReport = sanitizeTextForCustomFontDetailed(annot.formField.defaultValue, {
               font: baseCustomMeta.font,
               missingChars: baseCustomMeta.missingChars,
+              isSubset: baseCustomMeta.isSubset,
+              subsetChars: baseCustomMeta.subsetChars,
               preserveTabs: true,
             });
           } else {
@@ -3968,11 +4004,122 @@ export async function applyFlattenedAnnotationsToDoc(
           if (trimmedRuns.length > 0) {
             const lhRatio = 1.15;
             const baseFormFontSize = Math.max(4, annot.style.fontSize ?? 12);
-            const measureBaseFormStr = (s: string, sz: number): number => {
+            const hardRunLinesForFit = isMultilineRich
+              ? splitRunsIntoLines(trimmedRuns)
+              : [trimmedRuns];
+            const resolvedFitLines = hardRunLinesForFit.map((lineRuns) =>
+              lineRuns.map((run) => ({
+                text: run.text,
+                font: pickPdfFont(
+                  run.style?.fontFamily ?? annot.style.fontFamily,
+                  run.style?.fontWeight ?? annot.style.fontWeight,
+                  run.style?.fontStyle ?? annot.style.fontStyle
+                ),
+                baseSize: run.style?.fontSize ?? baseFormFontSize,
+              }))
+            );
+            const fitsRichRunsAtBaseSize = (
+              sz: number,
+              availW: number,
+              availH: number
+            ): boolean => {
+              const scale = baseFormFontSize > 0 ? sz / baseFormFontSize : 1;
               const tWidth = Math.max(1, activePdfFont.widthOfTextAtSize(' ', sz) * 4);
-              return measureSingleLineWithTabs(s, tWidth, (chunk) =>
-                activePdfFont.widthOfTextAtSize(chunk, sz)
-              );
+              if (!isMultilineRich) {
+                let accW = 0;
+                for (const r of resolvedFitLines[0] || []) {
+                  const rSize = Math.max(4, r.baseSize * scale);
+                  const parts = r.text.split('\t');
+                  for (let pi = 0; pi < parts.length; pi++) {
+                    if (pi > 0) {
+                      accW = computeNextTabX(0, accW, tWidth);
+                    }
+                    if (parts[pi].length > 0) {
+                      accW += r.font.widthOfTextAtSize(parts[pi], rSize);
+                    }
+                  }
+                }
+                return accW <= availW;
+              }
+              let totalH = 0;
+              for (const lineRuns of resolvedFitLines) {
+                if (lineRuns.length === 0) {
+                  totalH += sz * lhRatio;
+                  if (totalH > availH) return false;
+                  continue;
+                }
+                let curW = 0;
+                let curLineMaxSz = sz;
+                let pendingWord: Array<{ text: string; font: PDFFont; size: number; width: number }> = [];
+                const pushVisualLine = () => {
+                  totalH += curLineMaxSz * lhRatio;
+                  curW = 0;
+                  curLineMaxSz = sz;
+                };
+                const flushWord = () => {
+                  if (pendingWord.length === 0) return;
+                  const wordW = pendingWord.reduce((sum, p) => sum + p.width, 0);
+                  if (curW > 0 && curW + wordW > availW + 0.01) {
+                    pushVisualLine();
+                  }
+                  if (curW + wordW > availW + 0.01 && wordW > availW + 0.01) {
+                    for (const piece of pendingWord) {
+                      let chunk = '';
+                      for (const ch of Array.from(piece.text)) {
+                        const nextChunk = chunk + ch;
+                        const nextW = piece.font.widthOfTextAtSize(nextChunk, piece.size);
+                        if (chunk.length > 0 && curW + nextW > availW + 0.01) {
+                          if (piece.size > curLineMaxSz) curLineMaxSz = piece.size;
+                          pushVisualLine();
+                          chunk = ch;
+                        } else {
+                          chunk = nextChunk;
+                        }
+                      }
+                      if (chunk.length > 0) {
+                        curW += piece.font.widthOfTextAtSize(chunk, piece.size);
+                        if (piece.size > curLineMaxSz) curLineMaxSz = piece.size;
+                      }
+                    }
+                  } else {
+                    for (const piece of pendingWord) {
+                      curW += piece.width;
+                      if (piece.size > curLineMaxSz) curLineMaxSz = piece.size;
+                    }
+                  }
+                  pendingWord = [];
+                };
+                for (const r of lineRuns) {
+                  const rSize = Math.max(4, r.baseSize * scale);
+                  const tokens = r.text.match(/\t| +|[^ \t]+/g) || [];
+                  for (const tok of tokens) {
+                    if (tok === '\t') {
+                      flushWord();
+                      curW = computeNextTabX(0, curW, tWidth);
+                    } else if (/^ +$/.test(tok)) {
+                      flushWord();
+                      const spW = r.font.widthOfTextAtSize(tok, rSize);
+                      if (curW > 0 && curW + spW > availW + 0.01) {
+                        pushVisualLine();
+                      } else {
+                        curW += spW;
+                        if (rSize > curLineMaxSz) curLineMaxSz = rSize;
+                      }
+                    } else {
+                      pendingWord.push({
+                        text: tok,
+                        font: r.font,
+                        size: rSize,
+                        width: r.font.widthOfTextAtSize(tok, rSize),
+                      });
+                    }
+                  }
+                }
+                flushWord();
+                pushVisualLine();
+                if (totalH > availH) return false;
+              }
+              return totalH <= availH;
             };
             const plainRichContent = runsToPlainText(trimmedRuns);
             const effectiveBaseFontSize = computeFormFieldFontSizePt({
@@ -3983,7 +4130,7 @@ export async function applyFlattenedAnnotationsToDoc(
               shrinkToFit: Boolean(annot.formField?.shrinkToFit),
               multiline: isMultilineRich,
               lineHeight: lhRatio,
-              customMeasureWidth: measureBaseFormStr,
+              customFits: fitsRichRunsAtBaseSize,
             });
             const fontScale = baseFormFontSize > 0 ? effectiveBaseFontSize / baseFormFontSize : 1;
             const formTabStopWidth = Math.max(

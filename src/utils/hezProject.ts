@@ -50,7 +50,6 @@ import {
   SanitizedPdfResult,
   sanitizeAndNormalizePdf,
 } from './pdfSanitizer';
-import { sanitizeAnnotationContent } from './richText';
 
 export const HEZ_PROJECT_FILENAME = 'hezpdf-project.hez';
 export const HEZ_ORIGINALS_PDF_FILENAME = 'hezpdf-originals.pdf';
@@ -1251,10 +1250,41 @@ function buildHezProjectPayloadData(input: BuildHezProjectPayloadInput): {
     flattenFormFields = true,
   } = input;
 
+  const normalizeUtf8ProjectText = (raw: string): string =>
+    raw
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+
   const sanitizedAnnotations = annotations.map((a) => {
     if (!a.text && (!a.runs || a.runs.length === 0)) return a;
-    const san = sanitizeAnnotationContent(a);
-    return san.changed ? { ...a, text: san.text, runs: san.runs } : a;
+    let changed = false;
+    let nextText = a.text;
+    if (typeof a.text === 'string') {
+      const normalized = normalizeUtf8ProjectText(a.text);
+      if (normalized !== a.text) {
+        nextText = normalized;
+        changed = true;
+      }
+    }
+    let nextRuns = a.runs;
+    if (a.runs && a.runs.length > 0) {
+      let runsChanged = false;
+      const mappedRuns = a.runs.map((run) => {
+        if (typeof run.text !== 'string') return run;
+        const normalized = normalizeUtf8ProjectText(run.text);
+        if (normalized !== run.text) {
+          runsChanged = true;
+          return { ...run, text: normalized };
+        }
+        return run;
+      });
+      if (runsChanged) {
+        nextRuns = mappedRuns;
+        changed = true;
+      }
+    }
+    return changed ? { ...a, text: nextText, runs: nextRuns } : a;
   });
 
   const payloadAnnotations = flattenFormFields

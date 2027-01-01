@@ -191,6 +191,7 @@ export interface ComputeFormFieldFontSizeParams {
   fontWeight?: 'normal' | 'bold';
   fontStyle?: 'normal' | 'italic';
   customMeasureWidth?: (str: string, fontSizePt: number) => number;
+  customFits?: (fontSizePt: number, availWidthPt: number, availHeightPt: number) => boolean;
 }
 
 export interface CheckFormFieldTextFitParams {
@@ -251,6 +252,7 @@ export function computeFormFieldFontSizePt({
   fontWeight = 'normal',
   fontStyle = 'normal',
   customMeasureWidth,
+  customFits,
 }: ComputeFormFieldFontSizeParams): number {
   const safeBorder = Number.isFinite(borderWidthPt) ? Math.max(0, borderWidthPt) : 0;
   const safeMax = maxFontSizePt > 0 ? maxFontSizePt : 0;
@@ -288,6 +290,9 @@ export function computeFormFieldFontSizePt({
   }
 
   const fits = (sz: number): boolean => {
+    if (customFits) {
+      return sz <= autoCeiling && customFits(sz, availW, availH);
+    }
     if (!multiline) {
       const single = text.replace(/\r?\n/g, ' ');
       return measure(single, sz) <= availW && sz <= autoCeiling;

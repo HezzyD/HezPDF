@@ -203,7 +203,10 @@ import {
   resolveAnnotationCssFontFamily,
   toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
-import { registerCustomFlatEditFontFace } from '../utils/customFontRegistry';
+import {
+  registerCustomFlatEditFontFace,
+  registerCustomFontFamilyVariants,
+} from '../utils/customFontRegistry';
 import {
   DEFAULT_FORM_RECOGNITION_OPTIONS,
   FormRecognitionOptions,
@@ -6714,6 +6717,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         key: string;
         label: string;
         representative: SystemFontEntry;
+        customVariants: SystemFontEntry[];
         hasCustom: boolean;
         stretchBadge: string | null;
         searchTerms: string[];
@@ -6742,12 +6746,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           key,
           label,
           representative: font,
+          customVariants: font.source === 'custom' ? [font] : [],
           hasCustom: font.source === 'custom',
           stretchBadge,
           searchTerms: terms,
         });
       } else {
-        if (font.source === 'custom') existing.hasCustom = true;
+        if (font.source === 'custom') {
+          existing.hasCustom = true;
+          if (!existing.customVariants.some((v) => v.id === font.id)) {
+            existing.customVariants.push(font);
+          }
+        }
         if (!existing.stretchBadge && stretchBadge) existing.stretchBadge = stretchBadge;
         for (const t of terms) {
           if (!existing.searchTerms.includes(t)) existing.searchTerms.push(t);
@@ -6792,7 +6802,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     try {
       const loaded = await onLoadFlatEditFontFile();
       if (loaded) {
-        void registerCustomFlatEditFontFace(loaded);
+        const extraChars = selectedAnnotations
+          .flatMap((a) => [
+            a.text || '',
+            a.formField?.defaultValue || '',
+            ...(a.runs ? a.runs.map((r) => r.text || '') : []),
+          ])
+          .join('');
+        await registerCustomFlatEditFontFace(loaded, extraChars);
         const label = (loaded.displayName || loaded.family || '').trim();
         if (label) {
           applyRibbonStylePatch({ fontFamily: resolveAnnotationCssFontFamily(label) });
@@ -12105,10 +12122,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                               key={group.key}
                                               type="button"
                                               onMouseDown={(e) => e.preventDefault()}
-                                              onClick={() => {
-                                                if (group.representative.source === 'custom') {
-                                                  void registerCustomFlatEditFontFace(
-                                                    group.representative
+                                              onClick={async () => {
+                                                if (group.customVariants.length > 0) {
+                                                  const extraChars = selectedAnnotations
+                                                    .flatMap((a) => [
+                                                      a.text || '',
+                                                      a.formField?.defaultValue || '',
+                                                      ...(a.runs ? a.runs.map((r) => r.text || '') : []),
+                                                    ])
+                                                    .join('');
+                                                  await registerCustomFontFamilyVariants(
+                                                    group.customVariants,
+                                                    extraChars
                                                   );
                                                 }
                                                 applyRibbonStylePatch({ fontFamily: cssFamily });

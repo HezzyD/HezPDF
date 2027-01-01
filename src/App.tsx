@@ -240,6 +240,7 @@ import {
   INITIAL_TOOL_STYLES,
   LOCKED_TYPEWRITER_PRESET,
   PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
+  extractPrimaryFontFamilyName,
   filterStylePatchForType,
   generatePresetAutoName,
   getLockedPresetForTool,
@@ -248,6 +249,7 @@ import {
   getPresetsForTool,
   isFormFieldType,
   isLineCapToolOrType,
+  isStandardPdfFontFamily,
   isTextCapableFormFieldType,
   isTextOrMarkColorCapable,
   resolveAnnotationPresetId,
@@ -422,6 +424,7 @@ import {
   clearFlatPageInspectionCache,
   registerCustomFlatEditFontFace,
 } from './components/FlatPdfEditOverlay';
+import { registerCustomFontFamilyVariants } from './utils/customFontRegistry';
 import {
   JoinParagraphMixedStyleModal,
   MissingGlyphFontModal,
@@ -2119,6 +2122,13 @@ export default function App() {
   const rustSyncInFlightByTabRef = useRef<Record<string, Promise<Uint8Array | null>>>({});
   const [rustDocAheadVersion, setRustDocAheadVersion] = useState(0);
 
+  const isJsBytesBehindRust = useCallback((tabId: string): boolean => {
+    return (
+      rustDocAheadByTabRef.current.has(tabId) ||
+      jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
+    );
+  }, []);
+
   const registerTabWithPdfium = useCallback(
     (
       tabId: string,
@@ -2129,10 +2139,7 @@ export default function App() {
     ) => {
       if (!tabId || !workingBytes || workingBytes.byteLength === 0) return;
       // Rust already owns the latest structural revision for this tab; never overwrite it with stale JS bytes
-      if (
-        rustDocAheadByTabRef.current.has(tabId) ||
-        jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
-      ) {
+      if (isJsBytesBehindRust(tabId)) {
         return;
       }
       const tabObj = docTabsRef.current.find((t) => t.id === tabId);
@@ -2914,10 +2921,7 @@ export default function App() {
 
       const syncPromise: Promise<Uint8Array | null> = (async (): Promise<Uint8Array | null> => {
         try {
-          if (
-            rustDocAheadByTabRef.current.has(tabId) ||
-            jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
-          ) {
+          if (isJsBytesBehindRust(tabId)) {
             if (!desktop?.structuralGetDocBytes) {
               return currentTabBytes;
             }
@@ -2925,10 +2929,19 @@ export default function App() {
             if (!bytes || bytes.byteLength === 0) {
               return currentTabBytes;
             }
+            const wasOnlyBehindAfterDirectSave =
+              jsBytesBehindRustAfterDirectSaveRef.current.has(tabId) &&
+              !rustDocAheadByTabRef.current.has(tabId);
             rustDocAheadByTabRef.current.delete(tabId);
             jsBytesBehindRustAfterDirectSaveRef.current.delete(tabId);
             delete deferredDiskHydrationByTabRef.current[tabId];
             deferredNeedsSanitizeByTabRef.current.delete(tabId);
+            if (wasOnlyBehindAfterDirectSave) {
+              const existingBaseline = cleanBaselineByTabRef.current[tabId];
+              if (existingBaseline && existingBaseline.pageQueuesKey !== '__detached_dirty__') {
+                existingBaseline.pdfBytes = bytes;
+              }
+            }
             if (activeDocTabIdRef.current === tabId) {
               const prevBytes = pdfBytesRef.current;
               const shouldUpdateOrig =
@@ -3154,10 +3167,16 @@ export default function App() {
           : null;
       }
       const isTargetActive = targetTabId === activeDocTabIdRef.current;
-      if (isTargetActive && pdfDocRef.current && !isPdfDocDestroyed(pdfDocRef.current)) {
+      const targetBehindRust = isJsBytesBehindRust(targetTabId);
+      if (
+        isTargetActive &&
+        !targetBehindRust &&
+        pdfDocRef.current &&
+        !isPdfDocDestroyed(pdfDocRef.current)
+      ) {
         return pdfDocRef.current;
       }
-      if (rustDocAheadByTabRef.current.has(targetTabId)) {
+      if (targetBehindRust) {
         await ensureTabBytesSyncedFromRust(targetTabId);
       }
       const targetTab = docTabsRef.current.find((t) => t.id === targetTabId) || null;
@@ -3174,7 +3193,7 @@ export default function App() {
       return ensurePdfJsDocForTab({
         tabId: targetTabId,
         docRevision: revision,
-        currentPdfDoc: isTargetActive ? pdfDocRef.current : null,
+        currentPdfDoc: isTargetActive && !targetBehindRust ? pdfDocRef.current : null,
         getPdfBytes: () => bytesInRam,
         getFilePath: () => diskPath,
         reason,
@@ -3188,7 +3207,7 @@ export default function App() {
         },
       });
     },
-    [ensureTabBytesSyncedFromRust]
+    [ensureTabBytesSyncedFromRust, isJsBytesBehindRust]
   );
 
   useEffect(() => {
@@ -4384,7 +4403,8 @@ export default function App() {
       const desktop = getDesktopBridge();
       const canReopenFromDisk = Boolean(desktop?.openPdfDiskFast || desktop?.readPdfFile);
       for (const tab of persistableTabs) {
-        if (tab.pdfBytes) {
+        const tabBytesBehindRust = isJsBytesBehindRust(tab.id);
+        if (tab.pdfBytes || tabBytesBehindRust) {
           const hasDiskPath = Boolean(tab.filePath && tab.filePath.trim());
           const isTabDirty = Boolean(dirtyTabIdsRef.current[tab.id]);
           const baseline = cleanBaselineByTabRef.current[tab.id];
@@ -4392,7 +4412,7 @@ export default function App() {
             baseline && baseline.pdfBytes && baseline.pdfBytes === tab.pdfBytes
           );
           const hasUnsavedRustEdits =
-            rustDocAheadByTabRef.current.has(tab.id) ||
+            tabBytesBehindRust ||
             rustStructuralDirtySinceSaveRef.current.has(tab.id);
           const skipRedundantBlobRewrite =
             canReopenFromDisk &&
@@ -4401,11 +4421,19 @@ export default function App() {
             !hasUnsavedRustEdits &&
             bytesMatchCleanBaseline;
           if (!skipRedundantBlobRewrite) {
-            await savePersistedTabBinaryRaw(
-              tab.id,
-              tab.originalRawPdfBytes || tab.pdfBytes,
-              tab.pdfBytes
-            );
+            const syncedBytes = tabBytesBehindRust
+              ? await ensureTabBytesSyncedFromRust(tab.id)
+              : null;
+            const bytesToPersist = syncedBytes ?? tab.pdfBytes;
+            if (bytesToPersist) {
+              await savePersistedTabBinaryRaw(
+                tab.id,
+                tabBytesBehindRust
+                  ? bytesToPersist
+                  : tab.originalRawPdfBytes || bytesToPersist,
+                bytesToPersist
+              );
+            }
           }
         }
         await savePersistedTabStateRaw(extractTabStateForStorage(tab));
@@ -4415,7 +4443,7 @@ export default function App() {
         activeId && persistedIds.includes(activeId) ? activeId : persistedIds[0] ?? null;
       await savePersistedSessionMetaRaw(activePersistedId, persistedIds);
     },
-    [isTabDocumentBacked]
+    [ensureTabBytesSyncedFromRust, isJsBytesBehindRust, isTabDocumentBacked]
   );
 
   const clearPersistedSessionForBlankStartup = useCallback(async () => {
@@ -5266,7 +5294,7 @@ export default function App() {
           const hasSavedPath = Boolean(tab.filePath && tab.filePath.trim());
           const isDirty = Boolean(dirtyMap[tab.id]);
           const needsBytesForSnapshot =
-            isDirty || !hasSavedPath || rustDocAheadByTabRef.current.has(tab.id);
+            isDirty || !hasSavedPath || isJsBytesBehindRust(tab.id);
           const pendingSanitize = bgSanitizePromisesRef.current[tab.id];
           const syncedBytes = needsBytesForSnapshot
             ? await ensureTabBytesSyncedFromRust(tab.id)
@@ -13146,6 +13174,7 @@ export default function App() {
     markTabRustDocAhead,
     rustDocAheadByTabRef,
     rustStructuralDirtySinceSaveRef,
+    jsBytesBehindRustAfterDirectSaveRef,
     onDirectRustSaveCommitted,
     isReadOnlyRef: activeIsReadOnlyRef,
     activeToolRef,
@@ -14863,7 +14892,8 @@ export default function App() {
       await pageRenderCache.applyStructuralCacheTransform(
         docKey,
         { kind: 'flat-edit', pages: [pageNumber] },
-        'forward'
+        'forward',
+        result.nextRevision
       );
       pageRenderCache.markPdfiumDocRegisteredExternally(docKey, result.nextRevision);
       markTabRustDocAhead(docKey);
@@ -15140,11 +15170,97 @@ export default function App() {
     if (!pickedPath) return null;
     const loaded = await desktop.flatEditLoadFontFile(pickedPath);
     await ensureFlatEditSystemFonts(true);
-    void registerCustomFlatEditFontFace(loaded).then((css) => {
-      if (css) setFlatEditCustomFontVersion((v) => v + 1);
-    });
+    const css = await registerCustomFlatEditFontFace(loaded);
+    if (css) setFlatEditCustomFontVersion((v) => v + 1);
     return loaded;
   }, [ensureFlatEditSystemFonts]);
+
+  // Auto-register any imported custom .ttf/.otf font families referenced by loaded/hydrated annotations
+  // (including all Bold/Italic variants and non-ASCII characters present in those annotations).
+  useEffect(() => {
+    if (!annotations || annotations.length === 0) return;
+    const desktop = getDesktopBridge();
+    if (!desktop?.flatEditListSystemFonts || !desktop?.flatEditGetSubsetFontBytes) return;
+
+    const charsByFamilyKey = new Map<string, Set<string>>();
+    const recordFamilyText = (fontFamily: string | undefined, text: string | undefined) => {
+      if (!fontFamily || isStandardPdfFontFamily(fontFamily)) return;
+      const primary = extractPrimaryFontFamilyName(fontFamily).trim().toLowerCase();
+      if (!primary) return;
+      let set = charsByFamilyKey.get(primary);
+      if (!set) {
+        set = new Set<string>();
+        charsByFamilyKey.set(primary, set);
+      }
+      if (text) {
+        for (const ch of Array.from(text)) {
+          const cp = ch.codePointAt(0);
+          if (cp !== undefined && cp > 0x7e) {
+            set.add(ch);
+          }
+        }
+      }
+    };
+
+    for (const a of annotations) {
+      recordFamilyText(a.style?.fontFamily, a.text);
+      if (a.formField?.defaultValue) {
+        recordFamilyText(a.style?.fontFamily, a.formField.defaultValue);
+      }
+      if (a.formField?.buttonCaption) {
+        recordFamilyText(a.style?.fontFamily, a.formField.buttonCaption);
+      }
+      if (a.formField?.options) {
+        for (const opt of a.formField.options) {
+          recordFamilyText(a.style?.fontFamily, opt.label || opt.exportValue);
+        }
+      }
+      if (a.runs && a.runs.length > 0) {
+        for (const run of a.runs) {
+          recordFamilyText(run.style?.fontFamily ?? a.style?.fontFamily, run.text);
+        }
+      }
+    }
+
+    if (charsByFamilyKey.size === 0) return;
+
+    let cancelled = false;
+    void ensureFlatEditSystemFonts().then(async (fonts) => {
+      if (cancelled || !fonts || fonts.length === 0) return;
+      const variantsByFamilyKey = new Map<string, SystemFontEntry[]>();
+      for (const entry of fonts) {
+        if (entry.source !== 'custom') continue;
+        const keys = new Set<string>();
+        if (entry.family?.trim()) keys.add(entry.family.trim().toLowerCase());
+        if (entry.displayName?.trim()) keys.add(entry.displayName.trim().toLowerCase());
+        for (const k of keys) {
+          if (!charsByFamilyKey.has(k)) continue;
+          let list = variantsByFamilyKey.get(k);
+          if (!list) {
+            list = [];
+            variantsByFamilyKey.set(k, list);
+          }
+          if (!list.some((v) => v.id === entry.id)) {
+            list.push(entry);
+          }
+        }
+      }
+      if (variantsByFamilyKey.size === 0) return;
+      let anyUpdated = false;
+      for (const [famKey, variants] of variantsByFamilyKey.entries()) {
+        const extraChars = Array.from(charsByFamilyKey.get(famKey) || []).join('');
+        const updated = await registerCustomFontFamilyVariants(variants, extraChars);
+        if (updated) anyUpdated = true;
+      }
+      if (anyUpdated && !cancelled) {
+        setFlatEditCustomFontVersion((v) => v + 1);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [annotations, activeDocTabId, ensureFlatEditSystemFonts]);
 
   const handleFlatEditMissingGlyphsError = useCallback(
     (
@@ -15370,7 +15486,7 @@ export default function App() {
         );
       };
 
-      setDocTabs((prevTabs) =>
+      const applyUpsert = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
         prevTabs.map((t) => {
           if (t.id !== tabId) return t;
           const existing = t.flatJoinedParagraphs ?? [];
@@ -15384,8 +15500,13 @@ export default function App() {
             ...t,
             flatJoinedParagraphs: [...filtered, expanded],
           };
-        })
-      );
+        });
+      docTabsRef.current = applyUpsert(docTabsRef.current);
+      setDocTabs((prevTabs) => {
+        const nextTabs = applyUpsert(prevTabs);
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
     },
     []
   );

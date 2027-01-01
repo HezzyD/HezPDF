@@ -105,6 +105,7 @@ import { isCreationToolId } from '../components/RibbonToolbar';
 import { sanitizePageQueues } from '../utils/pageQueues';
 import { clearBlueprintSheetMetaCache } from '../utils/blueprintSheetIndex';
 import { clearPageDataHubRevision, getPageUniversalData } from '../utils/pageDataHub';
+import { clearFlatPageInspectionCache } from '../components/FlatPdfEditOverlay';
 import { loadImageElement } from '../utils/signatureCleanup';
 import {
   cloneAnnotationDeep,
@@ -900,15 +901,17 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         await pageRenderCache.applyStructuralCacheTransform(
           tabId,
           entry.cacheOp,
-          isUndo ? 'reverse' : 'forward'
+          isUndo ? 'reverse' : 'forward',
+          expectedNextRev
         );
-        const nextRev = pageRenderCache.getTabRevision(tabId);
+        const nextRev = expectedNextRev;
         markRustUndoSnapshot(oppositeBlobKey);
         pageRenderCache.markPdfiumDocRegisteredExternally(tabId, nextRev);
         markTabRustDocAhead?.(tabId);
 
         clearPageDataHubRevision(tabId, nextRev);
         invalidateDocSnapTargets(tabId);
+        clearFlatPageInspectionCache(tabId);
         if (
           entry.cacheOp.kind !== 'flat-edit' &&
           (entry.cacheOp.kind === 'delete' ||
@@ -1054,7 +1057,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           entry.flatJoinedParagraphs !== undefined
             ? cloneFlatJoinedParagraphs(entry.flatJoinedParagraphs)
             : undefined;
-        setDocTabs((prevTabs) =>
+        const applyRestoredTab = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
           prevTabs.map((t) =>
             t.id === tabId
               ? {
@@ -1083,8 +1086,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                   searchMatches: [],
                 }
               : t
-          )
-        );
+          );
+        docTabsRef.current = applyRestoredTab(docTabsRef.current);
+        setDocTabs((prevTabs) => {
+          const nextTabs = applyRestoredTab(prevTabs);
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
 
         if (needsJump) {
           setCurrentPage(clampedFocusPage);
@@ -1161,12 +1169,14 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
 
       // Apply reversible L1/L2/L3 page render cache transform (zero rebuild for untouched pages)
+      const fallbackExpectedNextRev = pageRenderCache.getTabRevision(tabId) + 1;
       await pageRenderCache.applyStructuralCacheTransform(
         tabId,
         entry.cacheOp,
-        isUndo ? 'reverse' : 'forward'
+        isUndo ? 'reverse' : 'forward',
+        fallbackExpectedNextRev
       );
-      const nextRev = pageRenderCache.getTabRevision(tabId);
+      const nextRev = fallbackExpectedNextRev;
       if (skipEagerPdfJs) {
         await pageRenderCache.registerPdfiumDocument({
           docKey: tabId,
@@ -1178,6 +1188,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
       clearPageDataHubRevision(tabId, nextRev);
       invalidateDocSnapTargets(tabId);
+      clearFlatPageInspectionCache(tabId);
       if (
         entry.cacheOp.kind !== 'flat-edit' &&
         (entry.cacheOp.kind === 'delete' ||
@@ -1345,7 +1356,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       }
       if (entry.flatJoinedParagraphs !== undefined) {
         const restoredFallbackParas = cloneFlatJoinedParagraphsFallback(entry.flatJoinedParagraphs);
-        setDocTabs((prevTabs) =>
+        const applyFallbackParas = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
           prevTabs.map((t) =>
             t.id === tabId
               ? {
@@ -1354,8 +1365,13 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
                     restoredFallbackParas.length > 0 ? restoredFallbackParas : undefined,
                 }
               : t
-          )
-        );
+          );
+        docTabsRef.current = applyFallbackParas(docTabsRef.current);
+        setDocTabs((prevTabs) => {
+          const nextTabs = applyFallbackParas(prevTabs);
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
       }
       delegates.setSearchMatches([]);
 

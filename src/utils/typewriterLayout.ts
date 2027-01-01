@@ -182,6 +182,10 @@ export function getTypewriterDescenderBufferPt(
 
 const twCapHeightRatioCache = new Map<string, number>();
 
+export function clearTypewriterCapHeightCache(): void {
+  twCapHeightRatioCache.clear();
+}
+
 /**
  * Cached top trim (in PDF pt at scale 1) that removes excess top accent air above
  * capital letters on line 1, leaving ~0.25pt symmetric clearance above cap height
