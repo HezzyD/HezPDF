@@ -2402,6 +2402,17 @@ pub(crate) fn compute_char_widths_em_from_bytes(
     widths
 }
 
+pub(crate) fn normalize_base_family_for_reuse(
+    raw_name: &str,
+    family_name: &str,
+    flags: i32,
+    weight: i32,
+    italic_angle: i32,
+) -> (String, bool, bool) {
+    let style = parse_target_font_style(raw_name, family_name, flags, weight, italic_angle);
+    (style.base_family, style.weight >= 600, style.italic)
+}
+
 pub(crate) struct ResolvedTextEditFontPlan {
     pub can_edit_in_place: bool,
     pub covered_in_original: HashSet<char>,
@@ -2409,6 +2420,433 @@ pub(crate) struct ResolvedTextEditFontPlan {
     pub standard_font_fallback: Option<String>,
     pub replacement_char_widths_em: HashMap<char, f32>,
     pub original_char_widths_em: HashMap<char, f32>,
+    pub reuse_same_page_font: bool,
+    pub target_base_family: String,
+    pub target_bold: bool,
+    pub target_italic: bool,
+}
+
+enum SamePdfFontMatch {
+    SamePageLive,
+    CrossPageEmbeddedBytes(Vec<u8>),
+}
+
+fn font_dict_descriptor_metrics(doc: &Document, f_dict: &Dictionary) -> (i32, i32, i32, Option<Vec<u8>>) {
+    let mut flags = 0i32;
+    let mut weight = -1i32;
+    let mut italic_angle = 0i32;
+    let mut embedded_bytes: Option<Vec<u8>> = None;
+
+    let desc_dict_opt = f_dict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| doc.dereference(o).ok())
+        .and_then(|(_, o)| match o {
+            Object::Dictionary(d) => Some(d),
+            _ => None,
+        });
+
+    if let Some(desc) = desc_dict_opt {
+        if let Ok(v) = desc.get(b"Flags").and_then(|o| doc.dereference(o)).map(|(_, o)| o) {
+            if let Object::Integer(i) = v {
+                flags = *i as i32;
+            }
+        }
+        if let Ok(v) = desc.get(b"FontWeight").and_then(|o| doc.dereference(o)).map(|(_, o)| o) {
+            match v {
+                Object::Integer(i) => weight = *i as i32,
+                Object::Real(r) => weight = *r as i32,
+                _ => {}
+            }
+        }
+        if let Ok(v) = desc.get(b"ItalicAngle").and_then(|o| doc.dereference(o)).map(|(_, o)| o) {
+            match v {
+                Object::Integer(i) => italic_angle = *i as i32,
+                Object::Real(r) => italic_angle = *r as i32,
+                _ => {}
+            }
+        }
+        for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+            if let Ok(ff_obj) = desc.get(key) {
+                if let Ok((_, Object::Stream(stream))) = doc.dereference(ff_obj) {
+                    let bytes = stream
+                        .decompressed_content()
+                        .unwrap_or_else(|_| stream.content.clone());
+                    if !bytes.is_empty() {
+                        embedded_bytes = Some(bytes);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // For Type0 CID fonts, descend into DescendantFonts[0] for FontDescriptor/FontFile2/3
+    if embedded_bytes.is_none() {
+        if let Ok(df_obj) = f_dict.get(b"DescendantFonts") {
+            if let Ok((_, Object::Array(arr))) = doc.dereference(df_obj) {
+                if let Some(first) = arr.first() {
+                    if let Ok((_, Object::Dictionary(cid_dict))) = doc.dereference(first) {
+                        let (cf, cw, ci, cb) = font_dict_descriptor_metrics(doc, cid_dict);
+                        if flags == 0 {
+                            flags = cf;
+                        }
+                        if weight < 0 {
+                            weight = cw;
+                        }
+                        if italic_angle == 0 {
+                            italic_angle = ci;
+                        }
+                        embedded_bytes = cb;
+                    }
+                }
+            }
+        }
+    }
+
+    (flags, weight, italic_angle, embedded_bytes)
+}
+
+fn collect_font_dicts_in_resources<'a>(
+    doc: &'a Document,
+    resources: &'a Dictionary,
+    visited_forms: &mut HashSet<ObjectId>,
+    visited_fonts: &mut HashSet<ObjectId>,
+    depth: usize,
+    out: &mut Vec<&'a Dictionary>,
+) {
+    if depth > 4 {
+        return;
+    }
+    if let Ok(fonts_obj) = resources.get(b"Font") {
+        if let Ok((_, Object::Dictionary(fonts_dict))) = doc.dereference(fonts_obj) {
+            for (_, f_ref) in fonts_dict.iter() {
+                if let Ok((oid_opt, Object::Dictionary(f_dict))) = doc.dereference(f_ref) {
+                    if let Some(oid) = oid_opt {
+                        if !visited_fonts.insert(oid) {
+                            continue;
+                        }
+                    }
+                    out.push(f_dict);
+                }
+            }
+        }
+    }
+    if let Ok(xobj_entry) = resources.get(b"XObject") {
+        if let Ok((_, Object::Dictionary(xobj_dict))) = doc.dereference(xobj_entry) {
+            for (_, ref_obj) in xobj_dict.iter() {
+                if let Ok((Some(oid), Object::Stream(stream))) = doc.dereference(ref_obj) {
+                    let is_form = stream
+                        .dict
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|o| doc.dereference(o).ok())
+                        .is_some_and(|(_, o)| matches!(o, Object::Name(n) if n == b"Form"));
+                    if is_form && visited_forms.insert(oid) {
+                        if let Ok(child_res_obj) = stream.dict.get(b"Resources") {
+                            if let Ok((_, Object::Dictionary(child_res))) =
+                                doc.dereference(child_res_obj)
+                            {
+                                collect_font_dicts_in_resources(
+                                    doc,
+                                    child_res,
+                                    visited_forms,
+                                    visited_fonts,
+                                    depth + 1,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_same_pdf_matching_font(
+    source: &DocSource,
+    page_index: usize,
+    orig_raw_font_name: &str,
+    target_base_family: &str,
+    want_bold: bool,
+    want_italic: bool,
+    required_chars: &[char],
+    all_winansi: bool,
+    exclude_orig_font: bool,
+) -> Option<SamePdfFontMatch> {
+    if target_base_family.is_empty() {
+        return None;
+    }
+    let doc = match source {
+        DocSource::Path(p) | DocSource::TempFile(p) => Document::load(p).ok()?,
+        DocSource::InlineBytes(bytes) if !bytes.is_empty() => Document::load_mem(bytes).ok()?,
+        DocSource::InlineBytes(_) => return None,
+    };
+    let pages = doc.get_pages();
+    let target_page_num = u32::try_from(page_index).ok()?.checked_add(1)?;
+
+    // 1. Same-page Tier 0 check
+    if let Some(&page_id) = pages.get(&target_page_num) {
+        if let Some(resources) = resolve_page_resources(&doc, page_id) {
+            let mut visited_forms = HashSet::new();
+            let mut visited_fonts = HashSet::new();
+            let mut page_fonts = Vec::new();
+            collect_font_dicts_in_resources(
+                &doc,
+                resources,
+                &mut visited_forms,
+                &mut visited_fonts,
+                0,
+                &mut page_fonts,
+            );
+            for f_dict in page_fonts {
+                let base_font = f_dict
+                    .get(b"BaseFont")
+                    .ok()
+                    .and_then(|o| doc.dereference(o).ok())
+                    .and_then(|(_, o)| match o {
+                        Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if base_font.is_empty() {
+                    continue;
+                }
+                if exclude_orig_font && base_font == orig_raw_font_name {
+                    continue;
+                }
+                let (flags, weight, italic_angle, embedded_opt) =
+                    font_dict_descriptor_metrics(&doc, f_dict);
+                let parsed = parse_target_font_style(&base_font, &base_font, flags, weight, italic_angle);
+                if parsed.base_family != target_base_family
+                    || (parsed.weight >= 600) != want_bold
+                    || parsed.italic != want_italic
+                {
+                    continue;
+                }
+                let covered = match &embedded_opt {
+                    Some(bytes) => match Face::parse(bytes, 0) {
+                        Ok(face) => {
+                            if face.tables().cmap.is_some() {
+                                required_chars
+                                    .iter()
+                                    .all(|&ch| face.glyph_index(ch).is_some_and(|g| g.0 != 0))
+                            } else {
+                                let info = extract_lopdf_font_info(&doc, f_dict);
+                                info.has_to_unicode
+                                    && required_chars
+                                        .iter()
+                                        .all(|ch| info.to_unicode_chars.contains(ch))
+                            }
+                        }
+                        Err(_) => {
+                            let info = extract_lopdf_font_info(&doc, f_dict);
+                            info.has_to_unicode
+                                && required_chars
+                                    .iter()
+                                    .all(|ch| info.to_unicode_chars.contains(ch))
+                        }
+                    },
+                    None => is_strict_standard_14_name(&base_font) && all_winansi,
+                };
+                if covered {
+                    return Some(SamePdfFontMatch::SamePageLive);
+                }
+            }
+        }
+    }
+
+    // 2. Cross-page Tier 0 check (embedded TrueType/OpenType bytes only)
+    let mut visited_forms = HashSet::new();
+    let mut visited_fonts = HashSet::new();
+    for (&pnum, &pid) in &pages {
+        if pnum == target_page_num {
+            continue;
+        }
+        let Some(resources) = resolve_page_resources(&doc, pid) else {
+            continue;
+        };
+        let mut page_fonts = Vec::new();
+        collect_font_dicts_in_resources(
+            &doc,
+            resources,
+            &mut visited_forms,
+            &mut visited_fonts,
+            0,
+            &mut page_fonts,
+        );
+        for f_dict in page_fonts {
+            let base_font = f_dict
+                .get(b"BaseFont")
+                .ok()
+                .and_then(|o| doc.dereference(o).ok())
+                .and_then(|(_, o)| match o {
+                    Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if base_font.is_empty() {
+                continue;
+            }
+            let (flags, weight, italic_angle, Some(bytes)) =
+                font_dict_descriptor_metrics(&doc, f_dict)
+            else {
+                continue;
+            };
+            let parsed = parse_target_font_style(&base_font, &base_font, flags, weight, italic_angle);
+            if parsed.base_family != target_base_family
+                || (parsed.weight >= 600) != want_bold
+                || parsed.italic != want_italic
+            {
+                continue;
+            }
+            let Ok(face) = Face::parse(&bytes, 0) else {
+                continue;
+            };
+            if face.tables().cmap.is_none() {
+                continue;
+            }
+            let covers_all = required_chars
+                .iter()
+                .all(|&ch| face.glyph_index(ch).is_some_and(|g| g.0 != 0));
+            if covers_all {
+                return Some(SamePdfFontMatch::CrossPageEmbeddedBytes(bytes));
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnifiedFontChoice {
+    Standard14(String),
+    RegistryFontId(String),
+}
+
+fn resolve_unified_tier1_tier2_font(
+    registry: &FlatFontRegistry,
+    meta: &WorkerFlatFontInspection,
+    target: &ParsedTargetFontStyle,
+    want_bold: bool,
+    want_italic: bool,
+    required_chars: &[char],
+    all_winansi: bool,
+) -> Option<UnifiedFontChoice> {
+    let desired_weight_val: i32 = if want_bold { 700 } else { 400 };
+    let strict_std14_source = is_strict_standard_14_name(&meta.raw_font_name);
+    let std14_exact_candidate = if strict_std14_source && all_winansi {
+        canonical_standard_14_name(&meta.raw_font_name, Some(want_bold), Some(want_italic))
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    // Tier 1: Exact Family + Style + Full Glyph Coverage (Standard 14, OS, and custom compete as equals)
+    let mut tier1_registry: Vec<&CachedFontRecord> = registry
+        .faces_by_id
+        .values()
+        .filter(|rec| {
+            let cand_fam = normalize_font_key(&rec.entry.family);
+            family_matches_target(&cand_fam, &target.base_family)
+                && (rec.entry.weight >= 600) == want_bold
+                && rec.entry.italic == want_italic
+        })
+        .collect();
+
+    tier1_registry.sort_by(|a, b| {
+        let stretch_a = effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+        let stretch_b = effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+        let sd_a = stretch_distance(stretch_a, target.desired_stretch);
+        let sd_b = stretch_distance(stretch_b, target.desired_stretch);
+        let wd_a = (a.entry.weight as i32 - desired_weight_val).abs();
+        let wd_b = (b.entry.weight as i32 - desired_weight_val).abs();
+        let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
+        let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
+        sd_a.cmp(&sd_b)
+            .then_with(|| wd_a.cmp(&wd_b))
+            .then_with(|| src_a.cmp(&src_b))
+            .then_with(|| a.entry.post_script_name.cmp(&b.entry.post_script_name))
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+
+    let tier1_reg_match = tier1_registry
+        .into_iter()
+        .find(|rec| registry.face_covers_chars(rec.fontdb_id, required_chars))
+        .map(|rec| rec.entry.id.clone());
+
+    if std14_exact_candidate.is_some() || tier1_reg_match.is_some() {
+        // Tie-breaker: prefer unembedded Standard 14 when source was unembedded Standard 14
+        // (zero file-size bloat); otherwise prefer exact OS/custom TrueType face.
+        if !meta.is_embedded && strict_std14_source && all_winansi {
+            if let Some(std14) = std14_exact_candidate {
+                return Some(UnifiedFontChoice::Standard14(std14));
+            }
+        }
+        if let Some(fid) = tier1_reg_match {
+            return Some(UnifiedFontChoice::RegistryFontId(fid));
+        }
+        if let Some(std14) = std14_exact_candidate {
+            return Some(UnifiedFontChoice::Standard14(std14));
+        }
+    }
+
+    // Tier 2: Metric-Compatible Aliases + Full Glyph Coverage
+    // Strictly sorted by (alias_rank, stretch_dist, weight_diff, source_tiebreak) so
+    // closer aliases always beat lower aliases regardless of custom vs system source.
+    let aliases = pdf_font_alias_families(&target.base_family);
+    let mut tier2_aliases: Vec<(usize, &CachedFontRecord)> = registry
+        .faces_by_id
+        .values()
+        .filter_map(|rec| {
+            let cand_fam = normalize_font_key(&rec.entry.family);
+            let rank = family_alias_rank(&cand_fam, &target.base_family, aliases)?;
+            if rank == 0 {
+                return None;
+            }
+            if (rec.entry.weight >= 600) == want_bold && rec.entry.italic == want_italic {
+                Some((rank, rec))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    tier2_aliases.sort_by(|(rank_a, a), (rank_b, b)| {
+        let stretch_a = effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+        let stretch_b = effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+        let sd_a = stretch_distance(stretch_a, target.desired_stretch);
+        let sd_b = stretch_distance(stretch_b, target.desired_stretch);
+        let wd_a = (a.entry.weight as i32 - desired_weight_val).abs();
+        let wd_b = (b.entry.weight as i32 - desired_weight_val).abs();
+        let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
+        let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
+        rank_a
+            .cmp(rank_b)
+            .then_with(|| sd_a.cmp(&sd_b))
+            .then_with(|| wd_a.cmp(&wd_b))
+            .then_with(|| src_a.cmp(&src_b))
+            .then_with(|| a.entry.post_script_name.cmp(&b.entry.post_script_name))
+            .then_with(|| a.entry.id.cmp(&b.entry.id))
+    });
+
+    if let Some((_, rec)) = tier2_aliases
+        .into_iter()
+        .find(|(_, rec)| registry.face_covers_chars(rec.fontdb_id, required_chars))
+    {
+        return Some(UnifiedFontChoice::RegistryFontId(rec.entry.id.clone()));
+    }
+
+    if all_winansi {
+        if let Some(std14) =
+            canonical_standard_14_name(&meta.raw_font_name, Some(want_bold), Some(want_italic))
+        {
+            return Some(UnifiedFontChoice::Standard14(std14.to_string()));
+        }
+    }
+
+    None
 }
 
 fn resolve_styled_variant_font_id(
@@ -2420,6 +2858,7 @@ fn resolve_styled_variant_font_id(
 ) -> Option<String> {
     let want_bold = desired_bold.unwrap_or(target.weight >= 600);
     let want_italic = desired_italic.unwrap_or(target.italic);
+    let desired_weight_val: i32 = if want_bold { 700 } else { 400 };
     let aliases = pdf_font_alias_families(&target.base_family);
 
     let mut candidates: Vec<(usize, &CachedFontRecord)> = registry
@@ -2428,8 +2867,7 @@ fn resolve_styled_variant_font_id(
         .filter_map(|rec| {
             let cand_fam = normalize_font_key(&rec.entry.family);
             let rank = family_alias_rank(&cand_fam, &target.base_family, aliases)?;
-            let cand_bold = rec.entry.weight >= 600;
-            if cand_bold == want_bold && rec.entry.italic == want_italic {
+            if (rec.entry.weight >= 600) == want_bold && rec.entry.italic == want_italic {
                 Some((rank, rec))
             } else {
                 None
@@ -2437,21 +2875,20 @@ fn resolve_styled_variant_font_id(
         })
         .collect();
 
-    let desired_weight_val: i32 = if want_bold { 700 } else { 400 };
     candidates.sort_by(|(rank_a, a), (rank_b, b)| {
-        let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
-        let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
         let stretch_a = effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
         let stretch_b = effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
         let sd_a = stretch_distance(stretch_a, target.desired_stretch);
         let sd_b = stretch_distance(stretch_b, target.desired_stretch);
         let wd_a = (a.entry.weight as i32 - desired_weight_val).abs();
         let wd_b = (b.entry.weight as i32 - desired_weight_val).abs();
-        src_a
-            .cmp(&src_b)
-            .then_with(|| rank_a.cmp(rank_b))
+        let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
+        let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
+        rank_a
+            .cmp(rank_b)
             .then_with(|| sd_a.cmp(&sd_b))
             .then_with(|| wd_a.cmp(&wd_b))
+            .then_with(|| src_a.cmp(&src_b))
             .then_with(|| a.entry.post_script_name.cmp(&b.entry.post_script_name))
             .then_with(|| a.entry.id.cmp(&b.entry.id))
     });
@@ -2487,7 +2924,8 @@ pub(crate) fn plan_text_edit_fonts(
     desired_italic: Option<bool>,
     allow_in_place_candidate: bool,
 ) -> Result<ResolvedTextEditFontPlan, String> {
-    let lopdf_info = inspect_lopdf_page_font(source, page_index, &meta.raw_font_name, &meta.font_name);
+    let lopdf_info =
+        inspect_lopdf_page_font(source, page_index, &meta.raw_font_name, &meta.font_name);
     let required_all = collect_unique_non_ws_chars(new_text);
     let missing_chars = evaluate_embedded_font_coverage(
         meta,
@@ -2532,18 +2970,11 @@ pub(crate) fn plan_text_edit_fonts(
         meta.weight,
         meta.italic_angle,
     );
-    let embedded_avg_w = if !embedded_bytes.is_empty() {
-        Face::parse(embedded_bytes, 0)
-            .ok()
-            .as_ref()
-            .and_then(compute_ttf_avg_char_width)
-    } else {
-        None
-    }
-    .or(meta.pdfium_avg_char_width);
 
     let effective_bold = desired_bold.filter(|&b| b != (target_style.weight >= 600));
     let effective_italic = desired_italic.filter(|&i| i != target_style.italic);
+    let want_bold = effective_bold.unwrap_or(target_style.weight >= 600);
+    let want_italic = effective_italic.unwrap_or(target_style.italic);
 
     let all_winansi = required_all.iter().all(|&ch| is_winansi_char(ch));
     let repl_winansi = replacement_required.iter().all(|&ch| is_winansi_char(ch));
@@ -2555,8 +2986,63 @@ pub(crate) fn plan_text_edit_fonts(
     };
 
     let needs_explicit_style = effective_bold.is_some() || effective_italic.is_some();
+    let has_explicit_font_id = explicit_font_id.map(str::trim).is_some_and(|s| !s.is_empty());
+
+    // Fast path: plain in-place edit with no font/style change — skip fontdb & TTF subsetting!
+    if !has_explicit_font_id && !needs_explicit_style && can_edit_in_place {
+        return Ok(ResolvedTextEditFontPlan {
+            can_edit_in_place,
+            covered_in_original,
+            subset_font_bytes: Vec::new(),
+            standard_font_fallback: std14_fallback_candidate,
+            replacement_char_widths_em: HashMap::new(),
+            original_char_widths_em,
+            reuse_same_page_font: false,
+            target_base_family: target_style.base_family,
+            target_bold: want_bold,
+            target_italic: want_italic,
+        });
+    }
+
     let mut standard_font_fallback: Option<String> = None;
-    let resolved_font_id: Option<String> = {
+    let mut reuse_same_page_font = false;
+    let mut cross_page_embedded_bytes: Option<Vec<u8>> = None;
+    let mut resolved_font_id: Option<String> = None;
+
+    if !has_explicit_font_id {
+        let chars_for_match = if needs_explicit_style {
+            &required_all
+        } else if replacement_required.is_empty() {
+            &required_all
+        } else {
+            &replacement_required
+        };
+        let winansi_for_match = chars_for_match.iter().all(|&ch| is_winansi_char(ch));
+        // Tier 0: Same-PDF Font Reuse (same-page live handle first, then cross-page embedded TTF/OTF)
+        if let Some(same_pdf) = find_same_pdf_matching_font(
+            source,
+            page_index,
+            &meta.raw_font_name,
+            &target_style.base_family,
+            want_bold,
+            want_italic,
+            chars_for_match,
+            winansi_for_match,
+            !needs_explicit_style,
+        ) {
+            match same_pdf {
+                SamePdfFontMatch::SamePageLive => {
+                    reuse_same_page_font = true;
+                    standard_font_fallback = std14_fallback_candidate.clone();
+                }
+                SamePdfFontMatch::CrossPageEmbeddedBytes(bytes) => {
+                    cross_page_embedded_bytes = Some(bytes);
+                }
+            }
+        }
+    }
+
+    if !reuse_same_page_font && cross_page_embedded_bytes.is_none() {
         let mut registry = get_registry_mutex()
             .lock()
             .map_err(|_| "Font registry lock poisoned".to_string())?;
@@ -2573,94 +3059,60 @@ pub(crate) fn plan_text_edit_fonts(
                     rec.entry.family
                 ));
             }
-            Some(fid.to_string())
-        } else if needs_explicit_style {
-            if is_strict_standard_14_name(&meta.raw_font_name) {
-                if let Some(std14) = std14_fallback_candidate.clone() {
-                    standard_font_fallback = Some(std14);
-                    None
-                } else {
-                    match resolve_styled_variant_font_id(
-                        &registry,
-                        &target_style,
-                        effective_bold,
-                        effective_italic,
-                        &required_all,
-                    ) {
-                        Some(fid) => Some(fid),
-                        None => {
-                            return Err(
-                                "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-            } else {
-                match resolve_styled_variant_font_id(
-                    &registry,
-                    &target_style,
-                    effective_bold,
-                    effective_italic,
-                    &required_all,
-                ) {
-                    Some(fid) => Some(fid),
-                    None => {
-                        if let Some(std14) = std14_fallback_candidate.clone() {
-                            standard_font_fallback = Some(std14);
-                            None
-                        } else {
-                            return Err(
-                                "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-            }
-        } else if !can_edit_in_place {
-            let chars_for_match = if replacement_required.is_empty() {
+            resolved_font_id = Some(fid.to_string());
+        } else {
+            let chars_for_match = if needs_explicit_style {
+                &required_all
+            } else if replacement_required.is_empty() {
                 &required_all
             } else {
                 &replacement_required
             };
-            let (exact, _) =
-                find_exact_and_closest_matches(&registry, &target_style, embedded_avg_w, chars_for_match);
-            match exact {
-                Some(entry) => Some(entry.id),
+            let winansi_for_match = chars_for_match.iter().all(|&ch| is_winansi_char(ch));
+            match resolve_unified_tier1_tier2_font(
+                &registry,
+                meta,
+                &target_style,
+                want_bold,
+                want_italic,
+                chars_for_match,
+                winansi_for_match,
+            ) {
+                Some(UnifiedFontChoice::Standard14(std14)) => {
+                    standard_font_fallback = Some(std14);
+                }
+                Some(UnifiedFontChoice::RegistryFontId(fid)) => {
+                    resolved_font_id = Some(fid);
+                }
                 None => {
-                    if let Some(std14) = std14_fallback_candidate.clone() {
-                        standard_font_fallback = Some(std14);
-                        None
-                    } else {
-                        return Err(format!(
-                            "MISSING_GLYPHS: Missing characters [{}] and no exact local font match available",
-                            missing_chars.join(", ")
-                        ));
+                    if needs_explicit_style {
+                        return Err(
+                            "MISSING_FONT_VARIANT: No matching local Bold/Italic font face found for this font family"
+                                .to_string(),
+                        );
                     }
+                    return Err(format!(
+                        "MISSING_GLYPHS: Missing characters [{}] and no exact local font match available",
+                        missing_chars.join(", ")
+                    ));
                 }
             }
-        } else {
-            // Prepare silent exact-match fallback (or Standard 14 fallback) if PDFium round-trip fails
-            let (exact, _) =
-                find_exact_and_closest_matches(&registry, &target_style, embedded_avg_w, &required_all);
-            if let Some(entry) = exact {
-                Some(entry.id)
-            } else {
-                standard_font_fallback = std14_fallback_candidate.clone();
-                None
-            }
         }
-    };
+    }
 
-    let (subset_font_bytes, replacement_char_widths_em) = if let Some(ref fid) = resolved_font_id {
-        let (font_bytes, face_index) = load_font_bytes_by_id(fid)?;
-        let widths = compute_char_widths_em_from_bytes(&font_bytes, face_index, new_text);
-        let subset = subset_font_for_text(&font_bytes, face_index, &effective_replacement_text)?;
-        (subset, widths)
-    } else {
-        (Vec::new(), HashMap::new())
-    };
+    let (subset_font_bytes, replacement_char_widths_em) =
+        if let Some(ref bytes) = cross_page_embedded_bytes {
+            let widths = compute_char_widths_em_from_bytes(bytes, 0, new_text);
+            let subset = subset_font_for_text(bytes, 0, &effective_replacement_text)?;
+            (subset, widths)
+        } else if let Some(ref fid) = resolved_font_id {
+            let (font_bytes, face_index) = load_font_bytes_by_id(fid)?;
+            let widths = compute_char_widths_em_from_bytes(&font_bytes, face_index, new_text);
+            let subset = subset_font_for_text(&font_bytes, face_index, &effective_replacement_text)?;
+            (subset, widths)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
 
     Ok(ResolvedTextEditFontPlan {
         can_edit_in_place,
@@ -2669,6 +3121,10 @@ pub(crate) fn plan_text_edit_fonts(
         standard_font_fallback,
         replacement_char_widths_em,
         original_char_widths_em,
+        reuse_same_page_font,
+        target_base_family: target_style.base_family,
+        target_bold: want_bold,
+        target_italic: want_italic,
     })
 }
 
@@ -3215,6 +3671,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         let lopdf_info = LopdfFontDictInfo {
             subtype: "Type1".to_string(),
@@ -3376,6 +3833,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         assert_eq!(infer_source_bold_italic(&regular_meta), (false, false));
 
@@ -3391,6 +3849,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         assert_eq!(infer_source_bold_italic(&bold_meta), (true, false));
 
@@ -3440,6 +3899,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         let winansi_full = LopdfFontDictInfo {
             subtype: "Type1".to_string(),
@@ -3702,6 +4162,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         assert_eq!(infer_source_bold_italic(&bold_400_meta), (true, false));
 
@@ -3867,6 +4328,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         let src = DocSource::InlineBytes(std::sync::Arc::new(pdf_bytes));
 
@@ -3913,6 +4375,7 @@ endcmap
             descent: -0.25,
             font_size_pt: 12.0,
             pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
         };
         let required = collect_unique_non_ws_chars("A€");
 
@@ -3965,5 +4428,164 @@ endcmap
         let many: Vec<(u16, u16)> = (0..8200u16).map(|i| (i * 2, i + 1)).collect();
         let err = build_cmap_format4(&many).expect_err("expected u16::MAX overflow error");
         assert!(err.contains("u16::MAX"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unified_tier1_exact_os_beats_custom_alias_and_std14_drops_to_tier2_for_unicode() {
+        let mut db = Database::new();
+        let arial_path = Path::new("C:\\Windows\\Fonts\\arialbd.ttf");
+        if arial_path.exists() {
+            let _ = db.load_font_file(arial_path);
+        }
+        // Build a synthetic registry containing an exact system Arial Bold face AND a custom alias Liberation Sans Bold.
+        let mut arial_bold = mk_entry("Arial", "Arial-BoldMT", 700, false, false, false);
+        arial_bold.source = "system".to_string();
+        arial_bold.id = "sys-arial-bold".to_string();
+        let mut custom_alias = mk_entry("Liberation Sans", "LiberationSans-Bold", 700, false, false, false);
+        custom_alias.source = "custom".to_string();
+        custom_alias.id = "custom-liberation-bold".to_string();
+        let mut custom_lower_alias = mk_entry("DejaVu Sans", "DejaVuSans-Bold", 700, false, false, false);
+        custom_lower_alias.source = "custom".to_string();
+        custom_lower_alias.id = "custom-dejavu-bold".to_string();
+        let mut sys_higher_alias = mk_entry("Liberation Sans", "LiberationSans-Bold", 700, false, false, false);
+        sys_higher_alias.source = "system".to_string();
+        sys_higher_alias.id = "sys-liberation-bold".to_string();
+
+        let mut faces_by_id = HashMap::new();
+        for e in [&arial_bold, &custom_alias] {
+            faces_by_id.insert(
+                e.id.clone(),
+                CachedFontRecord {
+                    fontdb_id: fontdb::ID::dummy(),
+                    entry: e.clone(),
+                    stretch: Stretch::Normal,
+                    file_path: None,
+                    avg_char_width: None,
+                },
+            );
+        }
+        let reg = FlatFontRegistry {
+            db,
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id,
+            sorted_entries: vec![custom_alias.clone(), arial_bold.clone()],
+        };
+
+        // 1. Exact OS Arial Bold (Tier 1) must ALWAYS beat custom Liberation Sans Bold (Tier 2).
+        let arial_meta = WorkerFlatFontInspection {
+            raw_font_name: "ArialMT".to_string(),
+            font_name: "ArialMT".to_string(),
+            family_name: "Arial".to_string(),
+            is_embedded: true,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
+        };
+        let arial_target = parse_target_font_style("ArialMT", "Arial", 0, 400, 0);
+        assert_eq!(
+            resolve_unified_tier1_tier2_font(
+                &reg,
+                &arial_meta,
+                &arial_target,
+                true,
+                false,
+                &[],
+                true,
+            ),
+            Some(UnifiedFontChoice::RegistryFontId("sys-arial-bold".to_string())),
+            "Tier 1 exact OS Arial Bold must beat Tier 2 custom alias"
+        );
+
+        // 2. Within Tier 2, higher alias rank (system Liberation Sans) must beat lower alias rank (custom DejaVu Sans).
+        let mut t2_faces = HashMap::new();
+        for e in [&custom_lower_alias, &sys_higher_alias] {
+            t2_faces.insert(
+                e.id.clone(),
+                CachedFontRecord {
+                    fontdb_id: fontdb::ID::dummy(),
+                    entry: e.clone(),
+                    stretch: Stretch::Normal,
+                    file_path: None,
+                    avg_char_width: None,
+                },
+            );
+        }
+        let t2_reg = FlatFontRegistry {
+            db: Database::new(),
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id: t2_faces,
+            sorted_entries: vec![custom_lower_alias, sys_higher_alias],
+        };
+        assert_eq!(
+            resolve_unified_tier1_tier2_font(
+                &t2_reg,
+                &arial_meta,
+                &arial_target,
+                true,
+                false,
+                &[],
+                false,
+            ),
+            Some(UnifiedFontChoice::RegistryFontId("sys-liberation-bold".to_string())),
+            "Closer Tier 2 alias rank must beat lower-rank custom alias"
+        );
+
+        // 3. Strict Standard 14 Helvetica -> Helvetica-Bold in Tier 1 for WinAnsi.
+        let helv_meta = WorkerFlatFontInspection {
+            raw_font_name: "Helvetica".to_string(),
+            font_name: "Helvetica".to_string(),
+            family_name: "Helvetica".to_string(),
+            is_embedded: false,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+            existing_text: String::new(),
+        };
+        let helv_target = parse_target_font_style("Helvetica", "Helvetica", 0, 400, 0);
+        assert_eq!(
+            resolve_unified_tier1_tier2_font(
+                &reg,
+                &helv_meta,
+                &helv_target,
+                true,
+                false,
+                &[],
+                true,
+            ),
+            Some(UnifiedFontChoice::Standard14("Helvetica-Bold".to_string()))
+        );
+
+        // 4. Plain can_edit_in_place typo fix produces EMPTY subset_font_bytes (no eager subsetting).
+        let empty_src = DocSource::InlineBytes(std::sync::Arc::new(Vec::new()));
+        let typo_plan = plan_text_edit_fonts(
+            &empty_src,
+            0,
+            &helv_meta,
+            &[],
+            None,
+            "Hello Worlds",
+            "Hello Worlds",
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("typo fix plan");
+        assert!(typo_plan.can_edit_in_place);
+        assert!(
+            typo_plan.subset_font_bytes.is_empty(),
+            "In-place typo fix must NOT eagerly subset OS fonts"
+        );
     }
 }

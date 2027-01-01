@@ -5,6 +5,31 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ZOrderAnchor {
+    pub preceding_paint_count: usize,
+    pub preceding_bt_count: usize,
+    pub is_trailing: bool,
+    pub prev_bt_origin: Option<(f64, f64)>,
+    pub prev_do_name: Option<Vec<u8>>,
+    pub next_bt_origin: Option<(f64, f64)>,
+    pub capture_seq: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ClipLayer {
+    pub ctm: [f64; 6],
+    pub ops: Vec<Operation>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreservedResourceObject {
+    pub root: Object,
+    pub objects: HashMap<ObjectId, Object>,
+}
+
+pub(crate) type PreservedType3Font = PreservedResourceObject;
+
 #[derive(Debug, Clone)]
 pub(crate) struct PreservedType3Block {
     pub ordinal: usize,
@@ -16,6 +41,8 @@ pub(crate) struct PreservedType3Block {
     pub color_ops: Vec<Operation>,
     pub text_state_ops: Vec<Operation>,
     pub show_op: Operation,
+    pub marked_content_ops: Vec<Operation>,
+    pub z_anchor: ZOrderAnchor,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +51,7 @@ pub(crate) struct PreservedTrackedTextBlock {
     pub eff_origin: (f64, f64),
     pub tc_pt: f64,
     pub tw_pt: f64,
+    pub ts_pt: f64,
     pub font_key: Vec<u8>,
     pub text_fingerprint: Vec<u8>,
 }
@@ -31,19 +59,30 @@ pub(crate) struct PreservedTrackedTextBlock {
 #[derive(Debug, Clone)]
 pub(crate) struct PreservedInlineImage {
     pub raw_block: Vec<u8>,
+    pub outer_ctm: [f64; 6],
+    pub marked_content_ops: Vec<Operation>,
+    pub z_anchor: ZOrderAnchor,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PreservedType3Font {
-    pub root: Object,
-    pub objects: HashMap<ObjectId, Object>,
+pub(crate) struct PreservedShadingBlock {
+    pub shading_key: Vec<u8>,
+    pub ctm: [f64; 6],
+    pub gs_ops: Vec<Operation>,
+    pub clip_layers: Vec<ClipLayer>,
+    pub marked_content_ops: Vec<Operation>,
+    pub z_anchor: ZOrderAnchor,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PagePreservationSnapshot {
     pub page_index: usize,
     pub type3_fonts: HashMap<Vec<u8>, PreservedType3Font>,
+    pub shading_resources: HashMap<Vec<u8>, PreservedResourceObject>,
+    pub ext_gstate_resources: HashMap<Vec<u8>, PreservedResourceObject>,
+    pub properties_resources: HashMap<Vec<u8>, PreservedResourceObject>,
     pub type3_blocks: Vec<PreservedType3Block>,
+    pub shading_blocks: Vec<PreservedShadingBlock>,
     pub inline_images: Vec<PreservedInlineImage>,
     pub tracked_text_blocks: Vec<PreservedTrackedTextBlock>,
 }
@@ -53,7 +92,11 @@ impl PagePreservationSnapshot {
         Self {
             page_index,
             type3_fonts: HashMap::new(),
+            shading_resources: HashMap::new(),
+            ext_gstate_resources: HashMap::new(),
+            properties_resources: HashMap::new(),
             type3_blocks: Vec::new(),
+            shading_blocks: Vec::new(),
             inline_images: Vec::new(),
             tracked_text_blocks: Vec::new(),
         }
@@ -66,6 +109,7 @@ pub(crate) struct PreservationEdits {
     pub transformed_type3: HashMap<usize, [f64; 6]>,
     pub injected_tracking: Vec<InjectedTextTrackingSpec>,
     pub excluded_tracked_origins: Vec<(f64, f64)>,
+    pub edited_origin_pairs: Vec<((f64, f64), (f64, f64))>,
     pub deleted_tracked_indices: HashSet<usize>,
     pub transformed_tracked: HashMap<usize, [f64; 6]>,
 }
@@ -81,6 +125,25 @@ fn mul_affine(parent: [f64; 6], child: [f64; 6]) -> [f64; 6] {
         child[4] * parent[0] + child[5] * parent[2] + parent[4],
         child[4] * parent[1] + child[5] * parent[3] + parent[5],
     ]
+}
+
+fn is_identity_mat(m: [f64; 6]) -> bool {
+    (0..6).all(|i| (m[i] - IDENTITY_MAT[i]).abs() <= 1e-9)
+}
+
+fn invert_affine(m: [f64; 6]) -> Option<[f64; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let m0 = m[3] * inv_det;
+    let m1 = -m[1] * inv_det;
+    let m2 = -m[2] * inv_det;
+    let m3 = m[0] * inv_det;
+    let m4 = -(m0 * m[4] + m2 * m[5]);
+    let m5 = -(m1 * m[4] + m3 * m[5]);
+    Some([m0, m1, m2, m3, m4, m5])
 }
 
 fn obj_to_f64(obj: &Object) -> Option<f64> {
@@ -194,11 +257,23 @@ fn has_inline_image_bytes(bytes: &[u8]) -> bool {
 /// and replaces the inline image bytes with ASCII spaces so `lopdf::content::Content::decode`
 /// does not fail on binary image payloads.
 pub(crate) fn extract_and_blank_inline_images(bytes: &[u8]) -> (Vec<u8>, Vec<PreservedInlineImage>) {
+    extract_inline_images_internal(bytes, None)
+}
+
+fn extract_inline_images_internal(
+    bytes: &[u8],
+    marker_prefix: Option<&str>,
+) -> (Vec<u8>, Vec<PreservedInlineImage>) {
     if !has_inline_image_bytes(bytes) {
         return (bytes.to_vec(), Vec::new());
     }
 
-    let mut clean = bytes.to_vec();
+    let mut clean = if marker_prefix.is_some() {
+        Vec::with_capacity(bytes.len())
+    } else {
+        bytes.to_vec()
+    };
+    let mut copy_cursor = 0usize;
     let mut images = Vec::new();
     let mut i = 0usize;
 
@@ -319,14 +394,32 @@ pub(crate) fn extract_and_blank_inline_images(bytes: &[u8]) -> (Vec<u8>, Vec<Pre
         }
 
         let raw_block = bytes[block_start..block_end].to_vec();
-        // Blank only the BI..EI portion in `clean` (leave wrapping q/Q balanced if present)
+        // Blank/replace only the BI..EI portion unless the wrapping q/Q was captured.
         let blank_start = if captured_q_wrap { block_start } else { bi_start };
         let blank_end = block_end;
-        for b in &mut clean[blank_start..blank_end] {
-            *b = b' ';
+        if let Some(mp_prefix) = marker_prefix {
+            clean.extend_from_slice(&bytes[copy_cursor..blank_start]);
+            clean.extend_from_slice(format!(" /{mp_prefix}{} MP ", images.len()).as_bytes());
+            copy_cursor = blank_end;
+        } else {
+            for b in &mut clean[blank_start..blank_end] {
+                *b = b' ';
+            }
         }
-        images.push(PreservedInlineImage { raw_block });
+        images.push(PreservedInlineImage {
+            raw_block,
+            outer_ctm: IDENTITY_MAT,
+            marked_content_ops: Vec::new(),
+            z_anchor: ZOrderAnchor {
+                is_trailing: true,
+                ..Default::default()
+            },
+        });
         i = block_end;
+    }
+
+    if marker_prefix.is_some() {
+        clean.extend_from_slice(&bytes[copy_cursor..]);
     }
 
     (clean, images)
@@ -488,6 +581,41 @@ fn collect_type3_fonts(
     out
 }
 
+fn collect_named_resources_from_subdict(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    subdict_key: &[u8],
+    wanted_keys: &HashSet<Vec<u8>>,
+) -> HashMap<Vec<u8>, PreservedResourceObject> {
+    let mut out = HashMap::new();
+    if wanted_keys.is_empty() {
+        return out;
+    }
+    let Some(res_dict) = resources else {
+        return out;
+    };
+    let Ok(sub_obj) = res_dict.get(subdict_key) else {
+        return out;
+    };
+    let Ok((_, Object::Dictionary(sub_dict))) = doc.dereference(sub_obj) else {
+        return out;
+    };
+    for key in wanted_keys {
+        if let Ok(entry) = sub_dict.get(key.as_slice()) {
+            let mut objects = HashMap::new();
+            collect_transitive_objects(doc, entry, &mut objects);
+            out.insert(
+                key.clone(),
+                PreservedResourceObject {
+                    root: entry.clone(),
+                    objects,
+                },
+            );
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 struct GraphicsState {
     ctm: [f64; 6],
@@ -495,12 +623,14 @@ struct GraphicsState {
     stroke_cs_op: Option<Operation>,
     fill_color_op: Option<Operation>,
     stroke_color_op: Option<Operation>,
-    gs_op: Option<Operation>,
+    gs_ops: Vec<Operation>,
+    clip_layers: Vec<ClipLayer>,
     cur_font: Option<(Vec<u8>, f32)>,
     tl: f64,
     tc: f64,
     tw: f64,
     tz: f64,
+    ts: f64,
     text_state_map: HashMap<String, Operation>,
 }
 
@@ -512,18 +642,20 @@ impl Default for GraphicsState {
             stroke_cs_op: None,
             fill_color_op: None,
             stroke_color_op: None,
-            gs_op: None,
+            gs_ops: Vec::new(),
+            clip_layers: Vec::new(),
             cur_font: None,
             tl: 0.0,
             tc: 0.0,
             tw: 0.0,
             tz: 100.0,
+            ts: 0.0,
             text_state_map: HashMap::new(),
         }
     }
 }
 
-fn has_tc_or_tw_bytes(bytes: &[u8]) -> bool {
+fn has_tracked_text_ops_bytes(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 2 <= bytes.len() {
         if bytes[i] == b'%' {
@@ -549,7 +681,44 @@ fn has_tc_or_tw_bytes(bytes: &[u8]) -> bool {
             }
             continue;
         }
-        if is_token_at(bytes, i, b"Tc") || is_token_at(bytes, i, b"Tw") {
+        if is_token_at(bytes, i, b"Tc")
+            || is_token_at(bytes, i, b"Tw")
+            || is_token_at(bytes, i, b"Ts")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_shading_op_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if is_token_at(bytes, i, b"sh") {
             return true;
         }
         i += 1;
@@ -596,16 +765,63 @@ fn show_op_has_tj_kerning(op: &Operation) -> bool {
     false
 }
 
-pub(crate) fn extract_tracked_text_blocks_from_ops(
+const INLINE_IMG_MARKER_PREFIX: &str = "__HezInlineImg_";
+const POST_INLINE_IMG_MARKER_PREFIX: &str = "__HezPostInlineImg_";
+const INJECT_INLINE_IMG_MARKER_PREFIX: &str = "__HezInjectInlineImg_";
+
+fn extract_preserved_stream_items(
     ops: &[Operation],
     type3_font_keys: &HashSet<Vec<u8>>,
-) -> Vec<PreservedTrackedTextBlock> {
+    inline_images: &mut [PreservedInlineImage],
+    capture_tracked: bool,
+    capture_shading: bool,
+) -> (
+    Vec<PreservedType3Block>,
+    Vec<PreservedTrackedTextBlock>,
+    Vec<PreservedShadingBlock>,
+) {
     let mut stack: Vec<GraphicsState> = Vec::new();
     let mut gs = GraphicsState::default();
+    let mut mc_stack: Vec<Operation> = Vec::new();
+    let mut pending_path_ops: Vec<Operation> = Vec::new();
+    let mut pending_clip_op: Option<Operation> = None;
+
     let mut in_bt = false;
     let mut tm = IDENTITY_MAT;
     let mut tlm = IDENTITY_MAT;
-    let mut blocks = Vec::new();
+    let mut bt_has_non_type3_show = false;
+    let mut bt_first_non_type3_origin: Option<(f64, f64)> = None;
+
+    let mut surviving_paint_count = 0usize;
+    let mut surviving_bt_count = 0usize;
+    let mut last_bt_origin: Option<(f64, f64)> = None;
+    let mut last_do_name: Option<Vec<u8>> = None;
+    let mut last_anchor_was_do = false;
+    let mut surviving_events: Vec<(usize, Option<(f64, f64)>)> = Vec::new();
+    let mut capture_seq = 0usize;
+
+    let mut type3_blocks = Vec::new();
+    let mut tracked_blocks = Vec::new();
+    let mut shading_blocks = Vec::new();
+    let mut visited_inline_indices = Vec::new();
+
+    let mut make_anchor = |paint_cnt: usize,
+                           bt_cnt: usize,
+                           prev_bt: Option<(f64, f64)>,
+                           prev_do: &Option<Vec<u8>>,
+                           prefer_do: bool| {
+        let seq = capture_seq;
+        capture_seq += 1;
+        ZOrderAnchor {
+            preceding_paint_count: paint_cnt,
+            preceding_bt_count: bt_cnt,
+            is_trailing: false,
+            prev_bt_origin: if prefer_do { None } else { prev_bt },
+            prev_do_name: if prefer_do { prev_do.clone() } else { None },
+            next_bt_origin: None,
+            capture_seq: seq,
+        }
+    };
 
     for op in ops {
         match op.operator.as_str() {
@@ -618,6 +834,101 @@ pub(crate) fn extract_tracked_text_blocks_from_ops(
             "cm" => {
                 if let Some(m) = matrix_from_operands(&op.operands) {
                     gs.ctm = mul_affine(gs.ctm, m);
+                }
+            }
+            "cs" => {
+                gs.fill_cs_op = Some(op.clone());
+                gs.fill_color_op = None;
+            }
+            "CS" => {
+                gs.stroke_cs_op = Some(op.clone());
+                gs.stroke_color_op = None;
+            }
+            "rg" | "g" | "k" => {
+                gs.fill_cs_op = None;
+                gs.fill_color_op = Some(op.clone());
+            }
+            "RG" | "G" | "K" => {
+                gs.stroke_cs_op = None;
+                gs.stroke_color_op = Some(op.clone());
+            }
+            "sc" | "scn" => gs.fill_color_op = Some(op.clone()),
+            "SC" | "SCN" => gs.stroke_color_op = Some(op.clone()),
+            "gs" => gs.gs_ops.push(op.clone()),
+            "BMC" | "BDC" => mc_stack.push(op.clone()),
+            "EMC" => {
+                mc_stack.pop();
+            }
+            "m" | "l" | "c" | "v" | "y" | "h" | "re" => {
+                pending_path_ops.push(op.clone());
+            }
+            "W" | "W*" => {
+                pending_clip_op = Some(op.clone());
+            }
+            "n" | "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                if let Some(clip_op) = pending_clip_op.take() {
+                    if !pending_path_ops.is_empty() {
+                        let mut layer_ops = pending_path_ops.clone();
+                        layer_ops.push(clip_op);
+                        layer_ops.push(Operation::new("n", vec![]));
+                        gs.clip_layers.push(ClipLayer {
+                            ctm: gs.ctm,
+                            ops: layer_ops,
+                        });
+                    }
+                }
+                pending_path_ops.clear();
+                if op.operator != "n" {
+                    surviving_events.push((surviving_paint_count, None));
+                    surviving_paint_count += 1;
+                }
+            }
+            "Do" => {
+                surviving_events.push((surviving_paint_count, None));
+                surviving_paint_count += 1;
+                if let Some(Object::Name(name)) = op.operands.first() {
+                    last_do_name = Some(name.clone());
+                    last_anchor_was_do = true;
+                }
+            }
+            "MP" => {
+                if let Some(Object::Name(name)) = op.operands.first() {
+                    if let Some(suffix) = name.strip_prefix(INLINE_IMG_MARKER_PREFIX.as_bytes()) {
+                        if let Ok(idx_str) = std::str::from_utf8(suffix) {
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                if idx < inline_images.len() {
+                                    inline_images[idx].outer_ctm = gs.ctm;
+                                    inline_images[idx].marked_content_ops = mc_stack.clone();
+                                    inline_images[idx].z_anchor = make_anchor(
+                                        surviving_paint_count,
+                                        surviving_bt_count,
+                                        last_bt_origin,
+                                        &last_do_name,
+                                        last_anchor_was_do,
+                                    );
+                                    visited_inline_indices.push(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "sh" if capture_shading => {
+                if let Some(Object::Name(shading_key)) = op.operands.first() {
+                    shading_blocks.push(PreservedShadingBlock {
+                        shading_key: shading_key.clone(),
+                        ctm: gs.ctm,
+                        gs_ops: gs.gs_ops.clone(),
+                        clip_layers: gs.clip_layers.clone(),
+                        marked_content_ops: mc_stack.clone(),
+                        z_anchor: make_anchor(
+                            surviving_paint_count,
+                            surviving_bt_count,
+                            last_bt_origin,
+                            &last_do_name,
+                            last_anchor_was_do,
+                        ),
+                    });
                 }
             }
             "Tf" => {
@@ -633,28 +944,51 @@ pub(crate) fn extract_tracked_text_blocks_from_ops(
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
                     gs.tc = v;
                 }
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
             }
             "Tw" => {
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
                     gs.tw = v;
                 }
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
             }
             "Tz" => {
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
                     gs.tz = v;
                 }
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
             }
             "TL" => {
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
                     gs.tl = v;
                 }
             }
+            "Tr" => {
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
+            }
+            "Ts" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.ts = v;
+                }
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
+            }
             "BT" => {
                 in_bt = true;
                 tm = IDENTITY_MAT;
                 tlm = IDENTITY_MAT;
+                bt_has_non_type3_show = false;
+                bt_first_non_type3_origin = None;
+                pending_path_ops.clear();
+                pending_clip_op = None;
             }
             "ET" => {
+                if bt_has_non_type3_show {
+                    surviving_events.push((surviving_paint_count, bt_first_non_type3_origin));
+                    surviving_paint_count += 1;
+                    surviving_bt_count += 1;
+                    last_bt_origin = bt_first_non_type3_origin;
+                    last_anchor_was_do = false;
+                }
                 in_bt = false;
             }
             "Tm" if in_bt => {
@@ -704,154 +1038,14 @@ pub(crate) fn extract_tracked_text_blocks_from_ops(
                     tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
                     tm = tlm;
                 }
+                let eff = mul_affine(gs.ctm, tm);
                 let is_type3 = gs
                     .cur_font
                     .as_ref()
                     .is_some_and(|(fk, _)| type3_font_keys.contains(fk));
                 if is_type3 {
-                    continue;
-                }
-                let eff = mul_affine(gs.ctm, tm);
-                let pre_sx = eff[0].hypot(eff[1]) * (gs.tz / 100.0);
-                let tc_pt = gs.tc * pre_sx;
-                let tw_pt = gs.tw * pre_sx;
-                if tc_pt.abs() > 1e-4 || tw_pt.abs() > 1e-4 {
-                    blocks.push(PreservedTrackedTextBlock {
-                        ordinal: blocks.len(),
-                        eff_origin: (eff[4], eff[5]),
-                        tc_pt,
-                        tw_pt,
-                        font_key: gs
-                            .cur_font
-                            .as_ref()
-                            .map(|(fk, _)| fk.clone())
-                            .unwrap_or_default(),
-                        text_fingerprint: extract_show_op_bytes(op),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    blocks
-}
-
-pub(crate) fn extract_type3_blocks_from_ops(
-    ops: &[Operation],
-    type3_font_keys: &HashSet<Vec<u8>>,
-) -> Vec<PreservedType3Block> {
-    if type3_font_keys.is_empty() {
-        return Vec::new();
-    }
-
-    let mut stack: Vec<GraphicsState> = Vec::new();
-    let mut gs = GraphicsState::default();
-    let mut in_bt = false;
-    let mut tm = IDENTITY_MAT;
-    let mut tlm = IDENTITY_MAT;
-    let mut blocks = Vec::new();
-
-    for op in ops {
-        match op.operator.as_str() {
-            "q" => stack.push(gs.clone()),
-            "Q" => {
-                if let Some(prev) = stack.pop() {
-                    gs = prev;
-                }
-            }
-            "cm" => {
-                if let Some(m) = matrix_from_operands(&op.operands) {
-                    gs.ctm = mul_affine(gs.ctm, m);
-                }
-            }
-            "cs" => {
-                gs.fill_cs_op = Some(op.clone());
-                gs.fill_color_op = None;
-            }
-            "CS" => {
-                gs.stroke_cs_op = Some(op.clone());
-                gs.stroke_color_op = None;
-            }
-            "rg" | "g" | "k" => {
-                gs.fill_cs_op = None;
-                gs.fill_color_op = Some(op.clone());
-            }
-            "RG" | "G" | "K" => {
-                gs.stroke_cs_op = None;
-                gs.stroke_color_op = Some(op.clone());
-            }
-            "sc" | "scn" => gs.fill_color_op = Some(op.clone()),
-            "SC" | "SCN" => gs.stroke_color_op = Some(op.clone()),
-            "gs" => gs.gs_op = Some(op.clone()),
-            "Tf" => {
-                if op.operands.len() >= 2 {
-                    if let (Object::Name(fname), Some(fs)) =
-                        (&op.operands[0], obj_to_f64(&op.operands[1]))
-                    {
-                        gs.cur_font = Some((fname.clone(), fs as f32));
-                    }
-                }
-            }
-            "BT" => {
-                in_bt = true;
-                tm = IDENTITY_MAT;
-                tlm = IDENTITY_MAT;
-            }
-            "ET" => {
-                in_bt = false;
-            }
-            "Tm" if in_bt => {
-                if let Some(m) = matrix_from_operands(&op.operands) {
-                    tm = m;
-                    tlm = m;
-                }
-            }
-            "Td" if in_bt => {
-                if op.operands.len() >= 2 {
-                    if let (Some(tx), Some(ty)) =
-                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
-                    {
-                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
-                        tm = tlm;
-                    }
-                }
-            }
-            "TD" if in_bt => {
-                if op.operands.len() >= 2 {
-                    if let (Some(tx), Some(ty)) =
-                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
-                    {
-                        gs.tl = -ty;
-                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
-                        tm = tlm;
-                    }
-                }
-            }
-            "TL" => {
-                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
-                    gs.tl = v;
-                }
-            }
-            "T*" if in_bt => {
-                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
-                tm = tlm;
-            }
-            "Tc" | "Tw" | "Tz" | "Tr" | "Ts" => {
-                gs.text_state_map.insert(op.operator.clone(), op.clone());
-            }
-            "Tj" | "TJ" | "'" | "\"" if in_bt => {
-                if op.operator == "'" || op.operator == "\"" {
-                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
-                    tm = tlm;
-                }
-                if let Some((ref fkey, fsize)) = gs.cur_font {
-                    if type3_font_keys.contains(fkey) {
-                        let eff = mul_affine(gs.ctm, tm);
-                        let mut color_ops = Vec::new();
-                        if let Some(ref gso) = gs.gs_op {
-                            color_ops.push(gso.clone());
-                        }
+                    if let Some((ref fkey, fsize)) = gs.cur_font {
+                        let mut color_ops = gs.gs_ops.clone();
                         if let Some(ref fcs) = gs.fill_cs_op {
                             color_ops.push(fcs.clone());
                         }
@@ -867,8 +1061,8 @@ pub(crate) fn extract_type3_blocks_from_ops(
                         let mut text_state_ops: Vec<Operation> =
                             gs.text_state_map.values().cloned().collect();
                         text_state_ops.sort_by(|a, b| a.operator.cmp(&b.operator));
-                        blocks.push(PreservedType3Block {
-                            ordinal: blocks.len(),
+                        type3_blocks.push(PreservedType3Block {
+                            ordinal: type3_blocks.len(),
                             ctm: gs.ctm,
                             tm,
                             eff_origin: (eff[4], eff[5]),
@@ -877,7 +1071,42 @@ pub(crate) fn extract_type3_blocks_from_ops(
                             color_ops,
                             text_state_ops,
                             show_op: op.clone(),
+                            marked_content_ops: mc_stack.clone(),
+                            z_anchor: make_anchor(
+                                surviving_paint_count,
+                                surviving_bt_count,
+                                last_bt_origin,
+                                &last_do_name,
+                                last_anchor_was_do,
+                            ),
                         });
+                    }
+                } else {
+                    bt_has_non_type3_show = true;
+                    if bt_first_non_type3_origin.is_none() {
+                        bt_first_non_type3_origin = Some((eff[4], eff[5]));
+                    }
+                    if capture_tracked {
+                        let pre_sx = eff[0].hypot(eff[1]) * (gs.tz / 100.0);
+                        let pre_sy = eff[2].hypot(eff[3]);
+                        let tc_pt = gs.tc * pre_sx;
+                        let tw_pt = gs.tw * pre_sx;
+                        let ts_pt = gs.ts * pre_sy;
+                        if tc_pt.abs() > 1e-4 || tw_pt.abs() > 1e-4 || ts_pt.abs() > 1e-4 {
+                            tracked_blocks.push(PreservedTrackedTextBlock {
+                                ordinal: tracked_blocks.len(),
+                                eff_origin: (eff[4], eff[5]),
+                                tc_pt,
+                                tw_pt,
+                                ts_pt,
+                                font_key: gs
+                                    .cur_font
+                                    .as_ref()
+                                    .map(|(fk, _)| fk.clone())
+                                    .unwrap_or_default(),
+                                text_fingerprint: extract_show_op_bytes(op),
+                            });
+                        }
                     }
                 }
             }
@@ -885,7 +1114,34 @@ pub(crate) fn extract_type3_blocks_from_ops(
         }
     }
 
-    blocks
+    let total_surviving = surviving_paint_count;
+    let finalize_anchor = |anchor: &mut ZOrderAnchor| {
+        anchor.is_trailing = total_surviving > 0 && anchor.preceding_paint_count == total_surviving;
+        anchor.next_bt_origin = surviving_events
+            .iter()
+            .find(|(p_idx, origin)| *p_idx >= anchor.preceding_paint_count && origin.is_some())
+            .and_then(|(_, origin)| *origin);
+    };
+
+    for blk in &mut shading_blocks {
+        finalize_anchor(&mut blk.z_anchor);
+    }
+    for blk in &mut type3_blocks {
+        finalize_anchor(&mut blk.z_anchor);
+    }
+    for idx in visited_inline_indices {
+        finalize_anchor(&mut inline_images[idx].z_anchor);
+    }
+
+    (type3_blocks, tracked_blocks, shading_blocks)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_type3_blocks_from_ops(
+    ops: &[Operation],
+    type3_font_keys: &HashSet<Vec<u8>>,
+) -> Vec<PreservedType3Block> {
+    extract_preserved_stream_items(ops, type3_font_keys, &mut [], false, false).0
 }
 
 fn is_non_drawing_state_op(op_name: &str) -> bool {
@@ -1026,7 +1282,8 @@ fn load_lopdf_doc(source: &DocSource) -> Result<Document, String> {
 }
 
 /// Fast-exit pre-pass: returns `Ok(None)` immediately when the page has no
-/// `/Subtype /Type3` font, no inline `BI ... ID ... EI` image, and no `Tc`/`Tw` tracking ops.
+/// `/Subtype /Type3` font, no inline `BI ... ID ... EI` image, no `sh` shading,
+/// and no `Tc`/`Tw`/`Ts` tracking ops.
 pub(crate) fn capture_page_preservation_snapshot(
     source: &DocSource,
     page_index: usize,
@@ -1044,48 +1301,91 @@ pub(crate) fn capture_page_preservation_snapshot(
     let type3_fonts = collect_type3_fonts(&doc, resources);
     let content_bytes = doc.get_page_content(page_id);
     let has_inline = has_inline_image_bytes(&content_bytes);
-    let has_tc_tw = has_tc_or_tw_bytes(&content_bytes);
+    let has_tracked = has_tracked_text_ops_bytes(&content_bytes);
+    let has_shading = has_shading_op_bytes(&content_bytes);
 
-    if type3_fonts.is_empty() && !has_inline && !has_tc_tw {
+    if type3_fonts.is_empty() && !has_inline && !has_tracked && !has_shading {
         return Ok(None);
     }
 
-    let (clean_bytes, inline_images) = if has_inline {
-        extract_and_blank_inline_images(&content_bytes)
+    let (analysis_bytes, mut inline_images) = if has_inline {
+        extract_inline_images_internal(&content_bytes, Some(INLINE_IMG_MARKER_PREFIX))
     } else {
         (content_bytes, Vec::new())
     };
 
-    let (type3_blocks, tracked_text_blocks) = if !type3_fonts.is_empty() || has_tc_tw {
-        let type3_keys: HashSet<Vec<u8>> = type3_fonts.keys().cloned().collect();
-        match Content::decode(&clean_bytes) {
-            Ok(content) => {
-                let t3 = if !type3_keys.is_empty() {
-                    extract_type3_blocks_from_ops(&content.operations, &type3_keys)
-                } else {
-                    Vec::new()
-                };
-                let tr = if has_tc_tw {
-                    extract_tracked_text_blocks_from_ops(&content.operations, &type3_keys)
-                } else {
-                    Vec::new()
-                };
-                (t3, tr)
-            }
-            Err(_) => (Vec::new(), Vec::new()),
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let type3_keys: HashSet<Vec<u8>> = type3_fonts.keys().cloned().collect();
+    let (type3_blocks, tracked_text_blocks, shading_blocks) =
+        match Content::decode(&analysis_bytes) {
+            Ok(content) => extract_preserved_stream_items(
+                &content.operations,
+                &type3_keys,
+                &mut inline_images,
+                has_tracked,
+                has_shading,
+            ),
+            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+        };
 
-    if type3_blocks.is_empty() && inline_images.is_empty() && tracked_text_blocks.is_empty() {
+    if type3_blocks.is_empty()
+        && inline_images.is_empty()
+        && shading_blocks.is_empty()
+        && tracked_text_blocks.is_empty()
+    {
         return Ok(None);
     }
+
+    let mut wanted_shadings: HashSet<Vec<u8>> = HashSet::new();
+    let mut wanted_ext_gstates: HashSet<Vec<u8>> = HashSet::new();
+    let mut wanted_properties: HashSet<Vec<u8>> = HashSet::new();
+
+    let mut collect_mc_props = |mc_ops: &[Operation]| {
+        for op in mc_ops {
+            if op.operator == "BDC" {
+                if let Some(Object::Name(prop_key)) = op.operands.get(1) {
+                    wanted_properties.insert(prop_key.clone());
+                }
+            }
+        }
+    };
+    let mut collect_gs_keys = |ops: &[Operation]| {
+        for op in ops {
+            if op.operator == "gs" {
+                if let Some(Object::Name(gs_key)) = op.operands.first() {
+                    wanted_ext_gstates.insert(gs_key.clone());
+                }
+            }
+        }
+    };
+
+    for blk in &shading_blocks {
+        wanted_shadings.insert(blk.shading_key.clone());
+        collect_gs_keys(&blk.gs_ops);
+        collect_mc_props(&blk.marked_content_ops);
+    }
+    for blk in &type3_blocks {
+        collect_gs_keys(&blk.color_ops);
+        collect_mc_props(&blk.marked_content_ops);
+    }
+    for img in &inline_images {
+        collect_mc_props(&img.marked_content_ops);
+    }
+
+    let shading_resources =
+        collect_named_resources_from_subdict(&doc, resources, b"Shading", &wanted_shadings);
+    let ext_gstate_resources =
+        collect_named_resources_from_subdict(&doc, resources, b"ExtGState", &wanted_ext_gstates);
+    let properties_resources =
+        collect_named_resources_from_subdict(&doc, resources, b"Properties", &wanted_properties);
 
     Ok(Some(PagePreservationSnapshot {
         page_index,
         type3_fonts,
+        shading_resources,
+        ext_gstate_resources,
+        properties_resources,
         type3_blocks,
+        shading_blocks,
         inline_images,
         tracked_text_blocks,
     }))
@@ -1176,8 +1476,760 @@ fn ensure_page_resources_have_type3_fonts(
     Ok(())
 }
 
+fn ensure_page_resource_subdict_entries(
+    doc: &mut Document,
+    page_id: ObjectId,
+    subdict_key: &[u8],
+    entries: &HashMap<Vec<u8>, PreservedResourceObject>,
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let page_dict = doc
+        .get_dictionary(page_id)
+        .map_err(|e| format!("Failed to read page dictionary: {e}"))?
+        .clone();
+
+    let (res_ref_opt, mut res_dict, inherited_resources) = match page_dict.get(b"Resources") {
+        Ok(Object::Reference(rid)) => {
+            let d = doc
+                .get_dictionary(*rid)
+                .map_err(|e| format!("Failed to read Resources dict: {e}"))?
+                .clone();
+            (Some(*rid), d, false)
+        }
+        Ok(Object::Dictionary(d)) => (None, d.clone(), false),
+        _ => (
+            None,
+            resolve_inherited_page_resources(doc, page_id)
+                .cloned()
+                .unwrap_or_default(),
+            true,
+        ),
+    };
+
+    let (sub_ref_opt, mut sub_dict) = match res_dict.get(subdict_key) {
+        Ok(Object::Reference(sid)) => {
+            let d = doc
+                .get_dictionary(*sid)
+                .map_err(|e| format!("Failed to read resource subdict: {e}"))?
+                .clone();
+            let target_sid = if inherited_resources { None } else { Some(*sid) };
+            (target_sid, d)
+        }
+        Ok(Object::Dictionary(d)) => (None, d.clone()),
+        _ => (None, Dictionary::new()),
+    };
+
+    let mut changed = false;
+    let mut id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    for (k, preserved) in entries {
+        if !sub_dict.has(k.as_slice()) {
+            let cloned_root =
+                clone_object_into_doc(doc, &preserved.root, &preserved.objects, &mut id_map);
+            sub_dict.set(k.clone(), cloned_root);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+
+    if let Some(sid) = sub_ref_opt {
+        doc.objects.insert(sid, Object::Dictionary(sub_dict));
+    } else {
+        res_dict.set(subdict_key.to_vec(), Object::Dictionary(sub_dict));
+        if let Some(rid) = res_ref_opt {
+            doc.objects.insert(rid, Object::Dictionary(res_dict));
+        } else if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+            pd.set("Resources", Object::Dictionary(res_dict));
+        }
+    }
+    Ok(())
+}
+
 fn mat_to_operands(mat: [f64; 6]) -> Vec<Object> {
     mat.into_iter().map(Object::Real).collect()
+}
+
+fn wrap_with_marked_content(mc_ops: &[Operation], inner: Vec<Operation>) -> Vec<Operation> {
+    if mc_ops.is_empty() {
+        return inner;
+    }
+    let mut out = Vec::with_capacity(inner.len() + mc_ops.len() * 2);
+    out.extend(mc_ops.iter().cloned());
+    out.extend(inner);
+    for _ in 0..mc_ops.len() {
+        out.push(Operation::new("EMC", vec![]));
+    }
+    out
+}
+
+fn build_shading_block_ops(block: &PreservedShadingBlock) -> Vec<Operation> {
+    let mut inner = Vec::new();
+    inner.push(Operation::new("q", vec![]));
+
+    let mut cur_ctm = IDENTITY_MAT;
+    for layer in &block.clip_layers {
+        if let Some(inv) = invert_affine(cur_ctm) {
+            let delta = mul_affine(inv, layer.ctm);
+            if !is_identity_mat(delta) {
+                inner.push(Operation::new("cm", mat_to_operands(delta)));
+                cur_ctm = layer.ctm;
+            }
+        }
+        inner.extend(layer.ops.iter().cloned());
+    }
+    if let Some(inv) = invert_affine(cur_ctm) {
+        let delta_final = mul_affine(inv, block.ctm);
+        if !is_identity_mat(delta_final) {
+            inner.push(Operation::new("cm", mat_to_operands(delta_final)));
+        }
+    }
+    inner.extend(block.gs_ops.iter().cloned());
+    inner.push(Operation::new(
+        "sh",
+        vec![Object::Name(block.shading_key.clone())],
+    ));
+    inner.push(Operation::new("Q", vec![]));
+
+    wrap_with_marked_content(&block.marked_content_ops, inner)
+}
+
+fn build_type3_block_ops(block: &PreservedType3Block, final_ctm: [f64; 6]) -> Vec<Operation> {
+    let mut inner = Vec::new();
+    inner.push(Operation::new("q", vec![]));
+    inner.push(Operation::new("cm", mat_to_operands(final_ctm)));
+    inner.extend(block.color_ops.iter().cloned());
+    inner.push(Operation::new("BT", vec![]));
+    inner.push(Operation::new("Tm", mat_to_operands(block.tm)));
+    inner.push(Operation::new(
+        "Tf",
+        vec![
+            Object::Name(block.font_key.clone()),
+            Object::Real(block.font_size as f64),
+        ],
+    ));
+    inner.extend(block.text_state_ops.iter().cloned());
+    inner.push(block.show_op.clone());
+    inner.push(Operation::new("ET", vec![]));
+    inner.push(Operation::new("Q", vec![]));
+
+    wrap_with_marked_content(&block.marked_content_ops, inner)
+}
+
+fn build_inline_image_placeholder_ops(idx: usize, img: &PreservedInlineImage) -> Vec<Operation> {
+    let mp = Operation::new(
+        "MP",
+        vec![Object::Name(
+            format!("{INJECT_INLINE_IMG_MARKER_PREFIX}{idx}").into_bytes(),
+        )],
+    );
+    let inner = if !is_identity_mat(img.outer_ctm) {
+        vec![
+            Operation::new("q", vec![]),
+            Operation::new("cm", mat_to_operands(img.outer_ctm)),
+            mp,
+            Operation::new("Q", vec![]),
+        ]
+    } else {
+        vec![mp]
+    };
+    wrap_with_marked_content(&img.marked_content_ops, inner)
+}
+
+struct SpliceEntry {
+    anchor: ZOrderAnchor,
+    ops: Vec<Operation>,
+}
+
+fn splice_preserved_blocks_into_ops(
+    ops: Vec<Operation>,
+    entries: Vec<SpliceEntry>,
+    edited_origin_pairs: &[((f64, f64), (f64, f64))],
+) -> Vec<Operation> {
+    const ORIGIN_TOL_PT: f64 = 2.0;
+
+    if entries.is_empty() {
+        return ops;
+    }
+
+    struct Segment {
+        before_idx: usize,
+        after_idx: usize,
+        bt_origins: Vec<(f64, f64)>,
+        do_names: Vec<Vec<u8>>,
+        has_paint: bool,
+    }
+
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut stack: Vec<[f64; 6]> = Vec::new();
+    let mut ctm = IDENTITY_MAT;
+    let mut mc_depth = 0usize;
+    let mut in_bt = false;
+    let mut in_path = false;
+    let mut tm = IDENTITY_MAT;
+    let mut tlm = IDENTITY_MAT;
+    let mut tl = 0.0f64;
+
+    let mut seg_start = 0usize;
+    let mut seg_bt_origins: Vec<(f64, f64)> = Vec::new();
+    let mut seg_do_names: Vec<Vec<u8>> = Vec::new();
+    let mut seg_has_paint = false;
+
+    for (idx, op) in ops.iter().enumerate() {
+        let name = op.operator.as_str();
+        match name {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    ctm = prev;
+                }
+            }
+            "cm" => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    ctm = mul_affine(ctm, m);
+                }
+            }
+            "BMC" | "BDC" => mc_depth += 1,
+            "EMC" => {
+                mc_depth = mc_depth.saturating_sub(1);
+            }
+            "m" | "l" | "c" | "v" | "y" | "h" | "re" => {
+                in_path = true;
+            }
+            "n" => {
+                in_path = false;
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                in_path = false;
+                seg_has_paint = true;
+            }
+            "Do" => {
+                seg_has_paint = true;
+                if let Some(Object::Name(do_name)) = op.operands.first() {
+                    seg_do_names.push(do_name.clone());
+                }
+            }
+            "BT" => {
+                in_bt = true;
+                tm = IDENTITY_MAT;
+                tlm = IDENTITY_MAT;
+            }
+            "ET" => {
+                in_bt = false;
+            }
+            "TL" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    tl = v;
+                }
+            }
+            "Tm" if in_bt => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    tm = m;
+                    tlm = m;
+                }
+            }
+            "Td" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "TD" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        tl = -ty;
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "T*" if in_bt => {
+                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -tl]);
+                tm = tlm;
+            }
+            "Tj" | "TJ" | "'" | "\"" if in_bt => {
+                if name == "'" || name == "\"" {
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -tl]);
+                    tm = tlm;
+                }
+                let eff = mul_affine(ctm, tm);
+                seg_bt_origins.push((eff[4], eff[5]));
+                seg_has_paint = true;
+            }
+            _ => {}
+        }
+
+        if stack.is_empty() && mc_depth == 0 && !in_bt && !in_path {
+            if seg_has_paint || !seg_bt_origins.is_empty() || !seg_do_names.is_empty() {
+                segments.push(Segment {
+                    before_idx: seg_start,
+                    after_idx: idx + 1,
+                    bt_origins: std::mem::take(&mut seg_bt_origins),
+                    do_names: std::mem::take(&mut seg_do_names),
+                    has_paint: seg_has_paint,
+                });
+                seg_has_paint = false;
+            }
+            seg_start = idx + 1;
+        }
+    }
+
+    let map_origin = |orig: (f64, f64)| -> (f64, f64) {
+        for &(pre_o, post_o) in edited_origin_pairs {
+            if (orig.0 - pre_o.0).hypot(orig.1 - pre_o.1) <= ORIGIN_TOL_PT {
+                return post_o;
+            }
+        }
+        orig
+    };
+
+    let mut by_slot: HashMap<usize, Vec<(usize, Vec<Operation>)>> = HashMap::new();
+    let paint_segments: Vec<&Segment> = segments.iter().filter(|s| s.has_paint).collect();
+
+    for entry in entries {
+        let a = &entry.anchor;
+        let splice_idx = if a.preceding_paint_count == 0 {
+            0
+        } else if a.is_trailing {
+            ops.len()
+        } else if let Some(prev_bt) = a.prev_bt_origin {
+            let mapped = map_origin(prev_bt);
+            if let Some(seg) = segments.iter().rev().find(|s| {
+                s.bt_origins
+                    .iter()
+                    .any(|o| (o.0 - mapped.0).hypot(o.1 - mapped.1) <= ORIGIN_TOL_PT)
+            }) {
+                seg.after_idx
+            } else if let Some(next_bt) = a.next_bt_origin {
+                let mapped_next = map_origin(next_bt);
+                segments
+                    .iter()
+                    .find(|s| {
+                        s.bt_origins.iter().any(|o| {
+                            (o.0 - mapped_next.0).hypot(o.1 - mapped_next.1) <= ORIGIN_TOL_PT
+                        })
+                    })
+                    .map(|s| s.before_idx)
+                    .unwrap_or(ops.len())
+            } else {
+                paint_segments
+                    .get(a.preceding_paint_count.saturating_sub(1))
+                    .map(|s| s.after_idx)
+                    .unwrap_or(ops.len())
+            }
+        } else if let Some(ref prev_do) = a.prev_do_name {
+            if let Some(seg) = segments
+                .iter()
+                .rev()
+                .find(|s| s.do_names.iter().any(|d| d == prev_do))
+            {
+                seg.after_idx
+            } else {
+                paint_segments
+                    .get(a.preceding_paint_count.saturating_sub(1))
+                    .map(|s| s.after_idx)
+                    .unwrap_or(ops.len())
+            }
+        } else if let Some(next_bt) = a.next_bt_origin {
+            let mapped_next = map_origin(next_bt);
+            if let Some(seg) = segments.iter().find(|s| {
+                s.bt_origins
+                    .iter()
+                    .any(|o| (o.0 - mapped_next.0).hypot(o.1 - mapped_next.1) <= ORIGIN_TOL_PT)
+            }) {
+                seg.before_idx
+            } else if a.preceding_bt_count == 0 {
+                segments
+                    .iter()
+                    .find(|s| !s.bt_origins.is_empty())
+                    .map(|s| s.before_idx)
+                    .unwrap_or(0)
+            } else {
+                paint_segments
+                    .get(a.preceding_paint_count.saturating_sub(1))
+                    .map(|s| s.after_idx)
+                    .unwrap_or(ops.len())
+            }
+        } else if a.preceding_bt_count == 0 {
+            segments
+                .iter()
+                .find(|s| !s.bt_origins.is_empty())
+                .map(|s| s.before_idx)
+                .unwrap_or(0)
+        } else {
+            paint_segments
+                .get(a.preceding_paint_count.saturating_sub(1))
+                .map(|s| s.after_idx)
+                .unwrap_or(ops.len())
+        };
+
+        by_slot
+            .entry(splice_idx.min(ops.len()))
+            .or_default()
+            .push((a.capture_seq, entry.ops));
+    }
+
+    for list in by_slot.values_mut() {
+        list.sort_by_key(|(seq, _)| *seq);
+    }
+
+    let orig_len = ops.len();
+    let mut out = Vec::with_capacity(orig_len + by_slot.len() * 8);
+    for (idx, op) in ops.into_iter().enumerate() {
+        if let Some(list) = by_slot.remove(&idx) {
+            for (_, blk_ops) in list {
+                out.extend(blk_ops);
+            }
+        }
+        out.push(op);
+    }
+    if let Some(list) = by_slot.remove(&orig_len) {
+        for (_, blk_ops) in list {
+            out.extend(blk_ops);
+        }
+    }
+    if !by_slot.is_empty() {
+        let mut remaining: Vec<(usize, Vec<Operation>)> =
+            by_slot.into_values().flatten().collect();
+        remaining.sort_by_key(|(seq, _)| *seq);
+        for (_, blk_ops) in remaining {
+            out.extend(blk_ops);
+        }
+    }
+    out
+}
+
+fn replace_mp_placeholder_in_bytes(encoded: &mut Vec<u8>, marker_name: &[u8], replacement: &[u8]) {
+    let mut i = 0usize;
+    while i < encoded.len() {
+        if encoded[i] == b'%' {
+            while i < encoded.len() && encoded[i] != b'\n' && encoded[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if encoded[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < encoded.len() && depth > 0 {
+                if encoded[i] == b'\\' {
+                    i = (i + 2).min(encoded.len());
+                    continue;
+                }
+                if encoded[i] == b'(' {
+                    depth += 1;
+                } else if encoded[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if encoded[i] == b'/'
+            && i + 1 + marker_name.len() <= encoded.len()
+            && &encoded[i + 1..i + 1 + marker_name.len()] == marker_name
+        {
+            let mut j = i + 1 + marker_name.len();
+            if j < encoded.len() && is_pdf_whitespace(encoded[j]) {
+                while j < encoded.len() && is_pdf_whitespace(encoded[j]) {
+                    j += 1;
+                }
+                if is_token_at(encoded, j, b"MP") {
+                    let end = j + 2;
+                    let mut wrapped = Vec::with_capacity(replacement.len() + 2);
+                    wrapped.push(b'\n');
+                    wrapped.extend_from_slice(replacement);
+                    wrapped.push(b'\n');
+                    encoded.splice(i..end, wrapped);
+                    return;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_pdfium_synthetic_fxf_font_key(key: &[u8]) -> bool {
+    key.len() > 3 && key.starts_with(b"FXF") && key[3..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn collect_tf_font_keys_from_bytes(
+    bytes: &[u8],
+    out: &mut HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    let clean = if has_inline_image_bytes(bytes) {
+        extract_and_blank_inline_images(bytes).0
+    } else {
+        bytes.to_vec()
+    };
+    let content = Content::decode(&clean).map_err(|_| ())?;
+    for op in &content.operations {
+        if op.operator == "Tf" {
+            if let Some(Object::Name(name)) = op.operands.first() {
+                out.insert(name.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_stream_bytes_conservative(stream: &Stream) -> Result<Vec<u8>, ()> {
+    if stream.dict.has(b"Filter") {
+        stream.decompressed_content().map_err(|_| ())
+    } else {
+        Ok(stream.content.clone())
+    }
+}
+
+fn collect_tf_font_keys_from_resources_xobjects_and_patterns(
+    doc: &Document,
+    res_dict: &Dictionary,
+    visited: &mut HashSet<ObjectId>,
+    out: &mut HashSet<Vec<u8>>,
+) -> Result<(), ()> {
+    if let Ok(xobj_entry) = res_dict.get(b"XObject") {
+        if let Ok((_, Object::Dictionary(xobjs))) = doc.dereference(xobj_entry) {
+            for (_, v) in xobjs.iter() {
+                let Ok((obj_id_opt, obj)) = doc.dereference(v) else {
+                    continue;
+                };
+                if let Some(oid) = obj_id_opt {
+                    if !visited.insert(oid) {
+                        continue;
+                    }
+                }
+                if let Object::Stream(stream) = obj {
+                    let is_form = stream
+                        .dict
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|s| doc.dereference(s).ok())
+                        .is_some_and(|(_, o)| matches!(o, Object::Name(n) if n.as_slice() == b"Form"));
+                    if !is_form {
+                        continue;
+                    }
+                    let data = decode_stream_bytes_conservative(stream)?;
+                    collect_tf_font_keys_from_bytes(&data, out)?;
+                    if let Ok(inner_res) = stream.dict.get(b"Resources") {
+                        if let Ok((_, Object::Dictionary(inner_res_dict))) =
+                            doc.dereference(inner_res)
+                        {
+                            collect_tf_font_keys_from_resources_xobjects_and_patterns(
+                                doc,
+                                inner_res_dict,
+                                visited,
+                                out,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(pat_entry) = res_dict.get(b"Pattern") {
+        if let Ok((_, Object::Dictionary(pats))) = doc.dereference(pat_entry) {
+            for (_, v) in pats.iter() {
+                let Ok((obj_id_opt, obj)) = doc.dereference(v) else {
+                    continue;
+                };
+                if let Some(oid) = obj_id_opt {
+                    if !visited.insert(oid) {
+                        continue;
+                    }
+                }
+                if let Object::Stream(stream) = obj {
+                    let is_tiling = stream
+                        .dict
+                        .get(b"PatternType")
+                        .ok()
+                        .and_then(|p| doc.dereference(p).ok())
+                        .is_some_and(|(_, o)| matches!(o, Object::Integer(1)));
+                    if !is_tiling {
+                        continue;
+                    }
+                    let data = decode_stream_bytes_conservative(stream)?;
+                    collect_tf_font_keys_from_bytes(&data, out)?;
+                    if let Ok(inner_res) = stream.dict.get(b"Resources") {
+                        if let Ok((_, Object::Dictionary(inner_res_dict))) =
+                            doc.dereference(inner_res)
+                        {
+                            collect_tf_font_keys_from_resources_xobjects_and_patterns(
+                                doc,
+                                inner_res_dict,
+                                visited,
+                                out,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Removes unreferenced PDFium-synthetic `FXF<digits>` font entries from the edited
+/// page's directly owned, unshared `/Resources /Font` dictionary.
+/// Returns `true` only if at least one orphaned key was removed.
+pub(crate) fn prune_orphaned_fxf_fonts_in_doc(doc: &mut Document, page_id: ObjectId) -> bool {
+    let Ok(page_dict) = doc.get_dictionary(page_id).cloned() else {
+        return false;
+    };
+    let (res_ref_opt, mut res_dict) = match page_dict.get(b"Resources") {
+        Ok(Object::Reference(rid)) => {
+            let other_shares_res = doc.get_pages().values().any(|&pid| {
+                pid != page_id
+                    && doc
+                        .get_dictionary(pid)
+                        .ok()
+                        .and_then(|d| d.get(b"Resources").ok())
+                        .and_then(|r| r.as_reference().ok())
+                        == Some(*rid)
+            });
+            if other_shares_res {
+                return false;
+            }
+            let Ok(d) = doc.get_dictionary(*rid).cloned() else {
+                return false;
+            };
+            (Some(*rid), d)
+        }
+        Ok(Object::Dictionary(d)) => (None, d.clone()),
+        _ => return false,
+    };
+
+    let (font_ref_opt, mut font_dict) = match res_dict.get(b"Font") {
+        Ok(Object::Reference(fid)) => {
+            let other_shares_font = doc.get_pages().values().any(|&pid| {
+                if pid == page_id {
+                    return false;
+                }
+                let other_res = doc
+                    .get_dictionary(pid)
+                    .ok()
+                    .and_then(|d| d.get(b"Resources").ok())
+                    .and_then(|r| doc.dereference(r).ok())
+                    .and_then(|(_, o)| match o {
+                        Object::Dictionary(rd) => Some(rd),
+                        _ => None,
+                    });
+                other_res
+                    .and_then(|rd| rd.get(b"Font").ok())
+                    .and_then(|f| f.as_reference().ok())
+                    == Some(*fid)
+            });
+            if other_shares_font {
+                return false;
+            }
+            let Ok(d) = doc.get_dictionary(*fid).cloned() else {
+                return false;
+            };
+            (Some(*fid), d)
+        }
+        Ok(Object::Dictionary(d)) => (None, d.clone()),
+        _ => return false,
+    };
+
+    let candidate_keys: Vec<Vec<u8>> = font_dict
+        .iter()
+        .map(|(k, _)| k.clone())
+        .filter(|k| is_pdfium_synthetic_fxf_font_key(k))
+        .collect();
+    if candidate_keys.is_empty() {
+        return false;
+    }
+
+    let mut referenced = HashSet::new();
+    let page_bytes = doc.get_page_content(page_id);
+    if collect_tf_font_keys_from_bytes(&page_bytes, &mut referenced).is_err() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    if collect_tf_font_keys_from_resources_xobjects_and_patterns(
+        doc,
+        &res_dict,
+        &mut visited,
+        &mut referenced,
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut removed_any = false;
+    for key in candidate_keys {
+        if !referenced.contains(&key) {
+            font_dict.remove(&key);
+            removed_any = true;
+        }
+    }
+    if !removed_any {
+        return false;
+    }
+
+    if let Some(fid) = font_ref_opt {
+        doc.objects.insert(fid, Object::Dictionary(font_dict));
+    } else {
+        res_dict.set("Font", Object::Dictionary(font_dict));
+        if let Some(rid) = res_ref_opt {
+            doc.objects.insert(rid, Object::Dictionary(res_dict));
+        } else if let Ok(pd) = doc.get_dictionary_mut(page_id) {
+            pd.set("Resources", Object::Dictionary(res_dict));
+        }
+    }
+    true
+}
+
+fn may_contain_fxf_font_bytes(pdf_bytes: &[u8]) -> bool {
+    pdf_bytes.windows(3).any(|w| w == b"FXF") || pdf_bytes.windows(7).any(|w| w == b"/ObjStm")
+}
+
+pub(crate) fn prune_orphaned_fxf_fonts_in_doc_source(
+    source: DocSource,
+    page_index: usize,
+) -> Result<DocSource, String> {
+    let raw_bytes = match &source {
+        DocSource::InlineBytes(bytes) => bytes.to_vec(),
+        DocSource::Path(path) | DocSource::TempFile(path) => std::fs::read(path)
+            .map_err(|e| format!("Failed to read PDF for orphan FXF cleanup: {e}"))?,
+    };
+    if !may_contain_fxf_font_bytes(&raw_bytes) {
+        return Ok(source);
+    }
+    let Ok(mut doc) = Document::load_mem(&raw_bytes) else {
+        return Ok(source);
+    };
+    let Some(page_num) = u32::try_from(page_index).ok().and_then(|i| i.checked_add(1)) else {
+        return Ok(source);
+    };
+    let Some(&page_id) = doc.get_pages().get(&page_num) else {
+        return Ok(source);
+    };
+    if !prune_orphaned_fxf_fonts_in_doc(&mut doc, page_id) {
+        return Ok(source);
+    }
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| format!("Failed to save PDF after orphan FXF cleanup: {e}"))?;
+    match source {
+        DocSource::InlineBytes(_) => Ok(DocSource::InlineBytes(Arc::new(out))),
+        DocSource::TempFile(path) => {
+            std::fs::write(&path, &out)
+                .map_err(|e| format!("Failed to write PDF after orphan FXF cleanup: {e}"))?;
+            Ok(DocSource::TempFile(path))
+        }
+        DocSource::Path(path) => Ok(DocSource::Path(path)),
+    }
 }
 
 fn inject_tracking_into_ops(
@@ -1195,6 +2247,7 @@ fn inject_tracking_into_ops(
         eff_origin: (f64, f64),
         tc_pt: f64,
         tw_pt: f64,
+        ts_pt: f64,
         font_key: &'a [u8],
         text_fingerprint: &'a [u8],
         used: bool,
@@ -1212,25 +2265,60 @@ fn inject_tracking_into_ops(
             })
         })
         .map(|blk| {
-            let (eff_origin, tc_pt, tw_pt) =
+            let (eff_origin, tc_pt, tw_pt, ts_pt) =
                 if let Some(t) = edits.transformed_tracked.get(&blk.ordinal) {
                     let nx = t[4] + t[0] * blk.eff_origin.0 + t[2] * blk.eff_origin.1;
                     let ny = t[5] + t[1] * blk.eff_origin.0 + t[3] * blk.eff_origin.1;
                     let sx = t[0].hypot(t[1]);
-                    ((nx, ny), blk.tc_pt * sx, blk.tw_pt * sx)
+                    let sy = t[2].hypot(t[3]);
+                    ((nx, ny), blk.tc_pt * sx, blk.tw_pt * sx, blk.ts_pt * sy)
                 } else {
-                    (blk.eff_origin, blk.tc_pt, blk.tw_pt)
+                    (blk.eff_origin, blk.tc_pt, blk.tw_pt, blk.ts_pt)
                 };
             ActiveTrackedCandidate {
                 eff_origin,
                 tc_pt,
                 tw_pt,
+                ts_pt,
                 font_key: &blk.font_key,
                 text_fingerprint: &blk.text_fingerprint,
                 used: false,
             }
         })
         .collect();
+
+    // Keep pre-edit Tw/Ts values even for excluded (edited) lines so plain typo fixes
+    // and Tc-only updates never silently drop word spacing or vertical text rise.
+    let pre_tw_ts_by_origin: Vec<((f64, f64), f64, f64)> = snapshot
+        .tracked_text_blocks
+        .iter()
+        .filter(|blk| {
+            !edits.deleted_tracked_indices.contains(&blk.ordinal)
+                && (blk.tw_pt.abs() > 1e-4 || blk.ts_pt.abs() > 1e-4)
+        })
+        .map(|blk| (blk.eff_origin, blk.tw_pt, blk.ts_pt))
+        .collect();
+    let lookup_preserved_tw_ts_for_post_origin = |post_origin: (f64, f64)| -> Option<(f64, f64)> {
+        if pre_tw_ts_by_origin.is_empty() || edits.edited_origin_pairs.is_empty() {
+            return None;
+        }
+        let mut best_pair: Option<((f64, f64), f64)> = None;
+        for &(pre_o, post_o) in &edits.edited_origin_pairs {
+            let d = (post_o.0 - post_origin.0).hypot(post_o.1 - post_origin.1);
+            if d <= ORIGIN_TOL_PT && best_pair.is_none_or(|(_, bd)| d < bd) {
+                best_pair = Some((pre_o, d));
+            }
+        }
+        let (pre_o, _) = best_pair?;
+        let mut best_val: Option<(f64, f64, f64)> = None;
+        for &(orig, tw_pt, ts_pt) in &pre_tw_ts_by_origin {
+            let d = (orig.0 - pre_o.0).hypot(orig.1 - pre_o.1);
+            if d <= ORIGIN_TOL_PT && best_val.is_none_or(|(_, _, bd)| d < bd) {
+                best_val = Some((tw_pt, ts_pt, d));
+            }
+        }
+        best_val.map(|(tw, ts, _)| (tw, ts))
+    };
 
     let mut injected_used: Vec<bool> = vec![false; edits.injected_tracking.len()];
 
@@ -1242,6 +2330,7 @@ fn inject_tracking_into_ops(
     let mut tlm = IDENTITY_MAT;
     let mut need_reset_tc = false;
     let mut need_reset_tw = false;
+    let mut need_reset_ts = false;
     let mut any_tracking_injected = false;
 
     for op in ops {
@@ -1292,6 +2381,13 @@ fn inject_tracking_into_ops(
                 }
                 out.push(op);
             }
+            "Ts" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.ts = v;
+                    need_reset_ts = false;
+                }
+                out.push(op);
+            }
             "TL" => {
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
                     gs.tl = v;
@@ -1304,6 +2400,7 @@ fn inject_tracking_into_ops(
                 tlm = IDENTITY_MAT;
                 need_reset_tc = false;
                 need_reset_tw = false;
+                need_reset_ts = false;
                 out.push(op);
             }
             "ET" => {
@@ -1314,6 +2411,10 @@ fn inject_tracking_into_ops(
                 if need_reset_tw {
                     out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
                     need_reset_tw = false;
+                }
+                if need_reset_ts {
+                    out.push(Operation::new("Ts", vec![Object::Real(0.0)]));
+                    need_reset_ts = false;
                 }
                 in_bt = false;
                 out.push(op);
@@ -1375,9 +2476,11 @@ fn inject_tracking_into_ops(
                 let eff = mul_affine(gs.ctm, tm);
                 let post_origin = (eff[4], eff[5]);
                 let post_sx = eff[0].hypot(eff[1]) * (gs.tz / 100.0);
+                let post_sy = eff[2].hypot(eff[3]);
+                let has_tj_kern = show_op_has_tj_kerning(&op);
 
                 // 1. Check newly injected tracking specs first (exact origin match).
-                let mut matched_tracking: Option<(f64, f64)> = None;
+                let mut matched_tracking: Option<(f64, f64, f64)> = None;
                 let mut best_inj: Option<(usize, f64)> = None;
                 for (idx, spec) in edits.injected_tracking.iter().enumerate() {
                     if injected_used[idx] {
@@ -1390,13 +2493,21 @@ fn inject_tracking_into_ops(
                 }
                 if let Some((idx, _)) = best_inj {
                     injected_used[idx] = true;
-                    matched_tracking = Some((edits.injected_tracking[idx].letter_spacing_pt as f64, 0.0));
-                } else if gs.tc.abs() <= 1e-4
-                    && gs.tw.abs() <= 1e-4
-                    && !show_op_has_tj_kerning(&op)
+                    let spec = &edits.injected_tracking[idx];
+                    let (preserved_tw, preserved_ts) =
+                        lookup_preserved_tw_ts_for_post_origin(post_origin).unwrap_or((0.0, 0.0));
+                    let tw = spec.tw_pt.map(|v| v as f64).unwrap_or(preserved_tw);
+                    let ts = if gs.ts.abs() <= 1e-4 {
+                        preserved_ts
+                    } else {
+                        0.0
+                    };
+                    matched_tracking = Some((spec.letter_spacing_pt as f64, tw, ts));
+                } else if (gs.tc.abs() <= 1e-4 && gs.tw.abs() <= 1e-4 && !has_tj_kern)
+                    || gs.ts.abs() <= 1e-4
                 {
-                    // 2. Otherwise restore untouched pre-edit Tc/Tw blocks when post-edit
-                    // stream has no explicit Tc/Tw and no baked TJ kerning offsets.
+                    // 2. Restore untouched pre-edit Tc/Tw/Ts blocks. Note TJ kerning only
+                    // bakes horizontal spacing (Tc/Tw), never vertical Ts.
                     let post_bytes = extract_show_op_bytes(&op);
                     let post_font_key = gs
                         .cur_font
@@ -1413,7 +2524,8 @@ fn inject_tracking_into_ops(
                         if d > ORIGIN_TOL_PT {
                             continue;
                         }
-                        let text_eq = !post_bytes.is_empty() && cand.text_fingerprint == post_bytes.as_slice();
+                        let text_eq =
+                            !post_bytes.is_empty() && cand.text_fingerprint == post_bytes.as_slice();
                         let font_eq = !post_font_key.is_empty() && cand.font_key == post_font_key;
                         let better = match best_cand {
                             None => true,
@@ -1426,15 +2538,45 @@ fn inject_tracking_into_ops(
                         }
                     }
                     if let Some((idx, _, _, _)) = best_cand {
-                        preserved_candidates[idx].used = true;
-                        matched_tracking = Some((
-                            preserved_candidates[idx].tc_pt,
-                            preserved_candidates[idx].tw_pt,
-                        ));
+                        let cand = &mut preserved_candidates[idx];
+                        let desired_tc = if gs.tc.abs() <= 1e-4 && !has_tj_kern {
+                            cand.tc_pt
+                        } else {
+                            0.0
+                        };
+                        let desired_tw = if gs.tw.abs() <= 1e-4 && !has_tj_kern {
+                            cand.tw_pt
+                        } else {
+                            0.0
+                        };
+                        let desired_ts = if gs.ts.abs() <= 1e-4 {
+                            cand.ts_pt
+                        } else {
+                            0.0
+                        };
+                        if desired_tc.abs() > 1e-4
+                            || desired_tw.abs() > 1e-4
+                            || desired_ts.abs() > 1e-4
+                        {
+                            cand.used = true;
+                            matched_tracking = Some((desired_tc, desired_tw, desired_ts));
+                        }
+                    } else if let Some((tw_pt, ts_pt)) =
+                        lookup_preserved_tw_ts_for_post_origin(post_origin)
+                    {
+                        let desired_tw = if gs.tw.abs() <= 1e-4 && !has_tj_kern {
+                            tw_pt
+                        } else {
+                            0.0
+                        };
+                        let desired_ts = if gs.ts.abs() <= 1e-4 { ts_pt } else { 0.0 };
+                        if desired_tw.abs() > 1e-4 || desired_ts.abs() > 1e-4 {
+                            matched_tracking = Some((0.0, desired_tw, desired_ts));
+                        }
                     }
                 }
 
-                if let Some((desired_tc_pt, desired_tw_pt)) = matched_tracking {
+                if let Some((desired_tc_pt, desired_tw_pt, desired_ts_pt)) = matched_tracking {
                     if post_sx > 1e-6 {
                         if desired_tc_pt.abs() > 1e-4 {
                             out.push(Operation::new(
@@ -1459,6 +2601,19 @@ fn inject_tracking_into_ops(
                             need_reset_tw = false;
                         }
                     }
+                    if post_sy > 1e-6 {
+                        if desired_ts_pt.abs() > 1e-4 {
+                            out.push(Operation::new(
+                                "Ts",
+                                vec![Object::Real(desired_ts_pt / post_sy)],
+                            ));
+                            need_reset_ts = true;
+                            any_tracking_injected = true;
+                        } else if need_reset_ts {
+                            out.push(Operation::new("Ts", vec![Object::Real(0.0)]));
+                            need_reset_ts = false;
+                        }
+                    }
                 } else {
                     if need_reset_tc {
                         out.push(Operation::new("Tc", vec![Object::Real(0.0)]));
@@ -1467,6 +2622,10 @@ fn inject_tracking_into_ops(
                     if need_reset_tw {
                         out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
                         need_reset_tw = false;
+                    }
+                    if need_reset_ts {
+                        out.push(Operation::new("Ts", vec![Object::Real(0.0)]));
+                        need_reset_ts = false;
                     }
                 }
 
@@ -1483,28 +2642,55 @@ fn inject_tracking_into_ops(
     if need_reset_tw {
         out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
     }
+    if need_reset_ts {
+        out.push(Operation::new("Ts", vec![Object::Real(0.0)]));
+    }
 
     (out, any_tracking_injected)
 }
 
 /// Re-injects preserved Type 3 `BT...ET` blocks (stripping broken PDFium stubs first),
-/// any dropped inline `BI...ID...EI` images, and untouched or newly requested `Tc`/`Tw`
-/// text tracking operators back into the page content stream.
+/// `sh` shadings, dropped inline `BI...ID...EI` images (with z-order anchors and `BDC`/`EMC`
+/// wrappers), and untouched or newly requested `Tc`/`Tw`/`Ts` text state operators, then
+/// prunes any orphaned synthetic `FXF*` font entries on the edited page.
 pub(crate) fn apply_page_preservation_to_bytes(
     pdf_bytes: &[u8],
     snapshot: &PagePreservationSnapshot,
     edits: &PreservationEdits,
 ) -> Result<Vec<u8>, String> {
-    if snapshot.type3_blocks.is_empty()
+    let nothing_to_preserve = snapshot.type3_blocks.is_empty()
         && snapshot.inline_images.is_empty()
+        && snapshot.shading_blocks.is_empty()
         && snapshot.tracked_text_blocks.is_empty()
-        && edits.injected_tracking.is_empty()
-    {
-        return Ok(pdf_bytes.to_vec());
+        && edits.injected_tracking.is_empty();
+
+    if nothing_to_preserve {
+        if !may_contain_fxf_font_bytes(pdf_bytes) {
+            return Ok(pdf_bytes.to_vec());
+        }
+        let Ok(mut doc) = Document::load_mem(pdf_bytes) else {
+            return Ok(pdf_bytes.to_vec());
+        };
+        let Some(page_num) = u32::try_from(snapshot.page_index)
+            .ok()
+            .and_then(|i| i.checked_add(1))
+        else {
+            return Ok(pdf_bytes.to_vec());
+        };
+        let Some(&page_id) = doc.get_pages().get(&page_num) else {
+            return Ok(pdf_bytes.to_vec());
+        };
+        if !prune_orphaned_fxf_fonts_in_doc(&mut doc, page_id) {
+            return Ok(pdf_bytes.to_vec());
+        }
+        let mut out = Vec::new();
+        doc.save_to(&mut out)
+            .map_err(|e| format!("Failed to save PDF after orphan FXF cleanup: {e}"))?;
+        return Ok(out);
     }
 
     let mut doc = Document::load_mem(pdf_bytes)
-        .map_err(|e| format!("lopdf load_mem failed during Type 3 preservation: {e}"))?;
+        .map_err(|e| format!("lopdf load_mem failed during page preservation: {e}"))?;
     let page_num = u32::try_from(snapshot.page_index)
         .ok()
         .and_then(|i| i.checked_add(1))
@@ -1516,17 +2702,42 @@ pub(crate) fn apply_page_preservation_to_bytes(
     let post_content_bytes = doc.get_page_content(page_id);
     let post_has_inline = has_inline_image_bytes(&post_content_bytes);
     if snapshot.type3_blocks.is_empty()
+        && snapshot.shading_blocks.is_empty()
         && post_has_inline
         && snapshot.tracked_text_blocks.is_empty()
         && edits.injected_tracking.is_empty()
     {
+        if prune_orphaned_fxf_fonts_in_doc(&mut doc, page_id) {
+            let mut out = Vec::new();
+            doc.save_to(&mut out)
+                .map_err(|e| format!("Failed to save PDF after orphan FXF cleanup: {e}"))?;
+            return Ok(out);
+        }
         return Ok(pdf_bytes.to_vec());
     }
 
     ensure_page_resources_have_type3_fonts(&mut doc, page_id, &snapshot.type3_fonts)?;
+    ensure_page_resource_subdict_entries(
+        &mut doc,
+        page_id,
+        b"Shading",
+        &snapshot.shading_resources,
+    )?;
+    ensure_page_resource_subdict_entries(
+        &mut doc,
+        page_id,
+        b"ExtGState",
+        &snapshot.ext_gstate_resources,
+    )?;
+    ensure_page_resource_subdict_entries(
+        &mut doc,
+        page_id,
+        b"Properties",
+        &snapshot.properties_resources,
+    )?;
 
     let (clean_post, post_inline_images) = if post_has_inline {
-        extract_and_blank_inline_images(&post_content_bytes)
+        extract_inline_images_internal(&post_content_bytes, Some(POST_INLINE_IMG_MARKER_PREFIX))
     } else {
         (post_content_bytes.clone(), Vec::new())
     };
@@ -1534,16 +2745,33 @@ pub(crate) fn apply_page_preservation_to_bytes(
     let decoded = Content::decode(&clean_post)
         .map_err(|e| format!("Failed to decode post-edit content stream: {e}"))?;
     let stripped_ops = strip_malformed_unclosed_bt_stubs(&decoded.operations);
-    let (mut final_ops, any_tracking_injected) =
+    let (tracked_ops, any_tracking_injected) =
         inject_tracking_into_ops(stripped_ops, snapshot, edits);
 
-    if snapshot.type3_blocks.is_empty()
-        && snapshot.inline_images.is_empty()
-        && !any_tracking_injected
-    {
+    let need_reinject_inline = post_inline_images.is_empty() && !snapshot.inline_images.is_empty();
+    let need_reinject_shading = !snapshot.shading_blocks.is_empty();
+    let need_reinject_type3 = snapshot
+        .type3_blocks
+        .iter()
+        .any(|b| !edits.deleted_type3_indices.contains(&b.ordinal));
+
+    if !need_reinject_type3 && !need_reinject_shading && !need_reinject_inline && !any_tracking_injected {
+        if prune_orphaned_fxf_fonts_in_doc(&mut doc, page_id) {
+            let mut out = Vec::new();
+            doc.save_to(&mut out)
+                .map_err(|e| format!("Failed to save PDF after orphan FXF cleanup: {e}"))?;
+            return Ok(out);
+        }
         return Ok(pdf_bytes.to_vec());
     }
 
+    let mut splice_entries: Vec<SpliceEntry> = Vec::new();
+    for block in &snapshot.shading_blocks {
+        splice_entries.push(SpliceEntry {
+            anchor: block.z_anchor.clone(),
+            ops: build_shading_block_ops(block),
+        });
+    }
     for block in &snapshot.type3_blocks {
         if edits.deleted_type3_indices.contains(&block.ordinal) {
             continue;
@@ -1553,24 +2781,22 @@ pub(crate) fn apply_page_preservation_to_bytes(
             .get(&block.ordinal)
             .map(|t| mul_affine(*t, block.ctm))
             .unwrap_or(block.ctm);
-
-        final_ops.push(Operation::new("q", vec![]));
-        final_ops.push(Operation::new("cm", mat_to_operands(final_ctm)));
-        final_ops.extend(block.color_ops.iter().cloned());
-        final_ops.push(Operation::new("BT", vec![]));
-        final_ops.push(Operation::new("Tm", mat_to_operands(block.tm)));
-        final_ops.push(Operation::new(
-            "Tf",
-            vec![
-                Object::Name(block.font_key.clone()),
-                Object::Real(block.font_size as f64),
-            ],
-        ));
-        final_ops.extend(block.text_state_ops.iter().cloned());
-        final_ops.push(block.show_op.clone());
-        final_ops.push(Operation::new("ET", vec![]));
-        final_ops.push(Operation::new("Q", vec![]));
+        splice_entries.push(SpliceEntry {
+            anchor: block.z_anchor.clone(),
+            ops: build_type3_block_ops(block, final_ctm),
+        });
     }
+    if need_reinject_inline {
+        for (idx, img) in snapshot.inline_images.iter().enumerate() {
+            splice_entries.push(SpliceEntry {
+                anchor: img.z_anchor.clone(),
+                ops: build_inline_image_placeholder_ops(idx, img),
+            });
+        }
+    }
+
+    let final_ops =
+        splice_preserved_blocks_into_ops(tracked_ops, splice_entries, &edits.edited_origin_pairs);
 
     let mut encoded = Content {
         operations: final_ops,
@@ -1578,14 +2804,15 @@ pub(crate) fn apply_page_preservation_to_bytes(
     .encode()
     .map_err(|e| format!("Failed to encode preserved content stream: {e}"))?;
 
-    let images_to_inject = if !post_inline_images.is_empty() {
-        &post_inline_images
-    } else {
-        &snapshot.inline_images
-    };
-    for img in images_to_inject {
-        encoded.push(b'\n');
-        encoded.extend_from_slice(&img.raw_block);
+    for (idx, img) in post_inline_images.iter().enumerate() {
+        let marker = format!("{POST_INLINE_IMG_MARKER_PREFIX}{idx}");
+        replace_mp_placeholder_in_bytes(&mut encoded, marker.as_bytes(), &img.raw_block);
+    }
+    if need_reinject_inline {
+        for (idx, img) in snapshot.inline_images.iter().enumerate() {
+            let marker = format!("{INJECT_INLINE_IMG_MARKER_PREFIX}{idx}");
+            replace_mp_placeholder_in_bytes(&mut encoded, marker.as_bytes(), &img.raw_block);
+        }
     }
 
     let mut new_stream = Stream::new(Dictionary::new(), encoded);
@@ -1595,6 +2822,8 @@ pub(crate) fn apply_page_preservation_to_bytes(
         .get_dictionary_mut(page_id)
         .map_err(|e| format!("Failed to access page dict for Contents update: {e}"))?;
     page_dict.set("Contents", Object::Reference(new_stream_id));
+
+    prune_orphaned_fxf_fonts_in_doc(&mut doc, page_id);
 
     let mut out = Vec::new();
     doc.save_to(&mut out)
@@ -1724,7 +2953,11 @@ q 0 0 0 rg BT 1 0 0 1 20 680 Tm /F1 12 Tf (After) Tj ET Q\n";
         let snap = PagePreservationSnapshot {
             page_index: 0,
             type3_fonts: t3_fonts,
+            shading_resources: HashMap::new(),
+            ext_gstate_resources: HashMap::new(),
+            properties_resources: HashMap::new(),
             type3_blocks: blocks,
+            shading_blocks: vec![],
             inline_images: vec![],
             tracked_text_blocks: vec![],
         };
@@ -1825,6 +3058,8 @@ q 0 0 0 rg BT 1 0 0 1 20 680 Tm /F1 12 Tf (After) Tj ET Q\n";
             color_ops: vec![],
             text_state_ops: vec![],
             show_op: Operation::new("Tj", vec![Object::string_literal("a")]),
+            marked_content_ops: vec![],
+            z_anchor: ZOrderAnchor::default(),
         });
         let out_both = apply_page_preservation_to_bytes(
             &pdf_bytes,
@@ -2206,6 +3441,7 @@ q /CS1 cs 0.5 scn /CS2 CS 0.2 SCN BT 1 0 0 1 20 100 Tm /R27 14 Tf (B) Tj ET Q\n"
             eff_origin: (72.0, 700.0),
             tc_pt: 2.0,
             tw_pt: 0.0,
+            ts_pt: 0.0,
             font_key: b"F1".to_vec(),
             text_fingerprint: b"He".to_vec(),
         });
@@ -2214,6 +3450,7 @@ q /CS1 cs 0.5 scn /CS2 CS 0.2 SCN BT 1 0 0 1 20 100 Tm /R27 14 Tf (B) Tj ET Q\n"
             eff_origin: (72.0, 660.0),
             tc_pt: 3.0,
             tw_pt: 0.0,
+            ts_pt: 0.0,
             font_key: b"F1".to_vec(),
             text_fingerprint: b"Hello".to_vec(),
         });
@@ -2309,5 +3546,463 @@ q /CS1 cs 0.5 scn /CS2 CS 0.2 SCN BT 1 0 0 1 20 100 Tm /R27 14 Tf (B) Tj ET Q\n"
             .filter_map(|op| op.operands.first().and_then(obj_to_f64))
             .collect();
         assert_eq!(tc_vals, vec![2.0, 0.0]);
+    }
+
+    #[test]
+    fn preserves_ts_text_rise_with_non_unit_scale_and_resets_before_et() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        // 4 Ts with vertical Tm scale 0.5 => effective visual ts_pt = 2.0
+        let pre_stream = concat!(
+            "q BT /F1 24 Tf 0.5 0 0 0.5 72 700 Tm 4 Ts (Sup) Tj ET Q\n",
+            "BT /F1 12 Tf 1 0 0 1 72 640 Tm (Plain Next) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, pre_stream));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pre_bytes = Vec::new();
+        doc.save_to(&mut pre_bytes).expect("save pre ts pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pre_bytes)),
+            0,
+        )
+        .expect("capture ts snap")
+        .expect("should capture Ts block");
+        assert_eq!(snap.tracked_text_blocks.len(), 1);
+        assert!((snap.tracked_text_blocks[0].ts_pt - 2.0).abs() < 1e-4);
+
+        // Regenerated stream omits Ts and changes vertical Tm scale to 0.25 => 2.0 / 0.25 = 8.0 Ts
+        let post_stream = concat!(
+            "BT /F1 48 Tf 0.25 0 0 0.25 72 700 Tm (Sup) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 640 Tm (Plain Next) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let post_content_id = doc.add_object(Stream::new(dictionary! {}, post_stream));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(post_content_id));
+        let mut post_bytes = Vec::new();
+        doc.save_to(&mut post_bytes).expect("save post ts pdf");
+
+        let preserved =
+            apply_page_preservation_to_bytes(&post_bytes, &snap, &PreservationEdits::default())
+                .expect("apply ts preservation");
+        let reloaded = Document::load_mem(&preserved).expect("reload ts pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let ops = Content::decode(&reloaded.get_page_content(p_id))
+            .expect("decode ts pdf")
+            .operations;
+
+        let ts_vals: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Ts")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        assert_eq!(ts_vals.len(), 2, "Expected inject + reset Ts ops: {ops:?}");
+        assert!((ts_vals[0] - 8.0).abs() < 1e-4, "2.0 / 0.25 = 8.0 Ts");
+        assert!((ts_vals[1] - 0.0).abs() < 1e-4, "Expected 0 Ts reset before ET");
+
+        let first_et = ops.iter().position(|op| op.operator == "ET").unwrap();
+        assert!(ops[..first_et]
+            .iter()
+            .any(|op| op.operator == "Ts" && op.operands.first().and_then(obj_to_f64) == Some(0.0)));
+        assert!(
+            ops[first_et + 1..].iter().all(|op| op.operator != "Ts"),
+            "Ts must not leak into following text block"
+        );
+
+        // Typo fix via edited_origin_pairs on excluded raised run preserves Ts too
+        let mut typo_edits = PreservationEdits::default();
+        typo_edits.excluded_tracked_origins.push((72.0, 700.0));
+        typo_edits.edited_origin_pairs.push(((72.0, 700.0), (74.0, 700.0)));
+        let post_typo_stream = concat!(
+            "BT /F1 48 Tf 0.25 0 0 0.25 74 700 Tm (Sub) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 640 Tm (Plain Next) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let post_typo_id = doc.add_object(Stream::new(dictionary! {}, post_typo_stream));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(post_typo_id));
+        let mut post_typo_bytes = Vec::new();
+        doc.save_to(&mut post_typo_bytes).expect("save typo ts pdf");
+
+        let preserved_typo =
+            apply_page_preservation_to_bytes(&post_typo_bytes, &snap, &typo_edits)
+                .expect("apply typo ts preservation");
+        let reloaded_typo = Document::load_mem(&preserved_typo).expect("reload typo ts");
+        let p_typo = *reloaded_typo.get_pages().get(&1).expect("page 1");
+        let typo_ops = Content::decode(&reloaded_typo.get_page_content(p_typo))
+            .expect("decode typo ts")
+            .operations;
+        let typo_ts: Vec<f64> = typo_ops
+            .iter()
+            .filter(|op| op.operator == "Ts")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        assert_eq!(typo_ts, vec![8.0, 0.0]);
+    }
+
+    #[test]
+    fn preserves_sh_shading_resource_and_background_z_order() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 200.into(), 0.into()],
+            "Function" => dictionary! {
+                "FunctionType" => 2,
+                "Domain" => vec![0.into(), 1.into()],
+                "C0" => vec![1.into(), 0.into(), 0.into()],
+                "C1" => vec![0.into(), 0.into(), 1.into()],
+                "N" => 1,
+            },
+        });
+        let pre_stream = concat!(
+            "q 0 0 200 200 re W n /Sh1 sh Q\n",
+            "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Hello) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, pre_stream));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Shading" => dictionary! { "Sh1" => shading_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pre_bytes = Vec::new();
+        doc.save_to(&mut pre_bytes).expect("save pre sh pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pre_bytes)),
+            0,
+        )
+        .expect("capture sh snap")
+        .expect("should capture shading");
+        assert_eq!(snap.shading_blocks.len(), 1);
+        assert!(snap.shading_resources.contains_key(b"Sh1".as_slice()));
+        assert_eq!(snap.shading_blocks[0].clip_layers.len(), 1);
+        assert_eq!(snap.shading_blocks[0].z_anchor.preceding_paint_count, 0);
+
+        // Post-edit PDF drops both `/Sh1 sh` and `/Resources /Shading`
+        let post_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Hello) Tj ET\n".to_vec(),
+        ));
+        let post_res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        {
+            let pd = doc.get_dictionary_mut(page_id).unwrap();
+            pd.set("Contents", Object::Reference(post_content_id));
+            pd.set("Resources", Object::Reference(post_res_id));
+        }
+        let mut post_bytes = Vec::new();
+        doc.save_to(&mut post_bytes).expect("save post sh pdf");
+
+        let preserved =
+            apply_page_preservation_to_bytes(&post_bytes, &snap, &PreservationEdits::default())
+                .expect("apply sh preservation");
+        let reloaded = Document::load_mem(&preserved).expect("reload sh pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+
+        // /Resources /Shading /Sh1 must be restored
+        let res = resolve_inherited_page_resources(&reloaded, p_id).expect("resources");
+        let (_, Object::Dictionary(sh_dict)) = reloaded
+            .dereference(res.get(b"Shading").expect("Shading subdict"))
+            .expect("deref Shading")
+        else {
+            panic!("Expected Shading dictionary");
+        };
+        assert!(sh_dict.has(b"Sh1"), "Expected /Sh1 to be restored");
+
+        // `sh` (with clip path) must appear strictly BEFORE `BT`
+        let ops = Content::decode(&reloaded.get_page_content(p_id))
+            .expect("decode sh pdf")
+            .operations;
+        let sh_idx = ops
+            .iter()
+            .position(|o| o.operator == "sh")
+            .expect("sh op present");
+        let w_idx = ops
+            .iter()
+            .position(|o| o.operator == "W")
+            .expect("clip W op present");
+        let bt_idx = ops
+            .iter()
+            .position(|o| o.operator == "BT")
+            .expect("BT op present");
+        assert!(w_idx < sh_idx, "clip path must precede sh op: {ops:?}");
+        assert!(sh_idx < bt_idx, "background sh must precede BT text: {ops:?}");
+    }
+
+    #[test]
+    fn preserves_inline_image_background_z_order_and_bdc_emc_wrapper() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let ocg_id = doc.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => "Background",
+        });
+        let pre_stream = b"/OC /MC0 BDC q 1 0 0 1 0 0 cm BI /CS /RGB /BPC 8 /W 1 /H 1 ID \x01\x02\x03 EI Q EMC\nBT /F1 12 Tf 1 0 0 1 72 700 Tm (Foreground) Tj ET\n".to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, pre_stream));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "Properties" => dictionary! { "MC0" => ocg_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pre_bytes = Vec::new();
+        doc.save_to(&mut pre_bytes).expect("save pre inline ocg pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pre_bytes)),
+            0,
+        )
+        .expect("capture inline ocg snap")
+        .expect("should capture inline image");
+        assert_eq!(snap.inline_images.len(), 1);
+        assert_eq!(snap.inline_images[0].marked_content_ops.len(), 1);
+        assert_eq!(snap.inline_images[0].z_anchor.preceding_paint_count, 0);
+        assert!(snap.properties_resources.contains_key(b"MC0".as_slice()));
+
+        // Post-edit PDF drops both the inline image and /Resources /Properties
+        let post_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (Foreground) Tj ET\n".to_vec(),
+        ));
+        let post_res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        {
+            let pd = doc.get_dictionary_mut(page_id).unwrap();
+            pd.set("Contents", Object::Reference(post_content_id));
+            pd.set("Resources", Object::Reference(post_res_id));
+        }
+        let mut post_bytes = Vec::new();
+        doc.save_to(&mut post_bytes).expect("save post inline ocg pdf");
+
+        let preserved =
+            apply_page_preservation_to_bytes(&post_bytes, &snap, &PreservationEdits::default())
+                .expect("apply inline ocg preservation");
+        let reloaded = Document::load_mem(&preserved).expect("reload inline ocg pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let content_bytes = reloaded.get_page_content(p_id);
+
+        assert!(
+            has_inline_image_bytes(&content_bytes),
+            "Inline image must be re-injected"
+        );
+        let bdc_pos = content_bytes
+            .windows(3)
+            .position(|w| w == b"BDC")
+            .expect("BDC wrapper present");
+        let bi_pos = content_bytes
+            .windows(2)
+            .position(|w| w == b"BI")
+            .expect("BI inline image present");
+        let emc_pos = content_bytes
+            .windows(3)
+            .position(|w| w == b"EMC")
+            .expect("EMC wrapper present");
+        let bt_pos = content_bytes
+            .windows(2)
+            .position(|w| w == b"BT")
+            .expect("BT text present");
+        assert!(bdc_pos < bi_pos && bi_pos < emc_pos && emc_pos < bt_pos);
+
+        // /Resources /Properties /MC0 must be restored
+        let res = resolve_inherited_page_resources(&reloaded, p_id).expect("resources");
+        let (_, Object::Dictionary(props)) = reloaded
+            .dereference(res.get(b"Properties").expect("Properties subdict"))
+            .expect("deref Properties")
+        else {
+            panic!("Expected Properties dictionary");
+        };
+        assert!(props.has(b"MC0"), "Expected /MC0 to be restored");
+    }
+
+    #[test]
+    fn prunes_orphaned_fxf_fonts_while_keeping_active_xobject_and_non_fxf_fonts() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let make_font = |d: &mut Document, base: &str| {
+            d.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => base,
+            })
+        };
+        let f1_id = make_font(&mut doc, "Helvetica");
+        let fxf1_id = make_font(&mut doc, "FXF-Orphan");
+        let fxf2_id = make_font(&mut doc, "FXF-PageActive");
+        let fxf3_id = make_font(&mut doc, "FXF-FormActive");
+        let fxf4_id = make_font(&mut doc, "FXF-NestedFormActive");
+
+        let nested_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            },
+            b"BT /FXF4 10 Tf (Nested) Tj ET\n".to_vec(),
+        ));
+        let outer_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "FmNested" => nested_form_id },
+                },
+            },
+            b"BT /FXF3 10 Tf (Form) Tj ET /FmNested Do\n".to_vec(),
+        ));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /FXF2 12 Tf 1 0 0 1 72 700 Tm (Active) Tj ET /FmOuter Do\n".to_vec(),
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => f1_id,
+                "FXF1" => fxf1_id,
+                "FXF2" => fxf2_id,
+                "FXF3" => fxf3_id,
+                "FXF4" => fxf4_id,
+            },
+            "XObject" => dictionary! {
+                "FmOuter" => outer_form_id,
+            },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save fxf pdf");
+
+        let out_bytes = apply_page_preservation_to_bytes(
+            &pdf_bytes,
+            &PagePreservationSnapshot::empty(0),
+            &PreservationEdits::default(),
+        )
+        .expect("prune fxf fonts");
+        let reloaded = Document::load_mem(&out_bytes).expect("reload pruned pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let res = resolve_inherited_page_resources(&reloaded, p_id).expect("resources");
+        let (_, Object::Dictionary(fonts)) = reloaded
+            .dereference(res.get(b"Font").expect("Font dict"))
+            .expect("deref Font")
+        else {
+            panic!("Expected Font dictionary");
+        };
+
+        assert!(!fonts.has(b"FXF1"), "Orphaned /FXF1 must be pruned");
+        assert!(fonts.has(b"F1"), "Non-FXF /F1 must be kept");
+        assert!(fonts.has(b"FXF2"), "Page-referenced /FXF2 must be kept");
+        assert!(fonts.has(b"FXF3"), "Form XObject-referenced /FXF3 must be kept");
+        assert!(
+            fonts.has(b"FXF4"),
+            "Nested Form XObject-referenced /FXF4 must be kept"
+        );
     }
 }

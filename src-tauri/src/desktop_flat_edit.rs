@@ -4,7 +4,7 @@ use crate::desktop_flat_edit_fonts::{
 };
 use crate::desktop_flat_edit_preserve::{
     apply_page_preservation_to_doc_source, capture_page_preservation_snapshot,
-    PagePreservationSnapshot, PreservationEdits,
+    prune_orphaned_fxf_fonts_in_doc_source, PagePreservationSnapshot, PreservationEdits,
 };
 use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, INLINE_BYTES_THRESHOLD, NEXT_TEMP_DOC_ID};
 pub use crate::pdfium_worker::{
@@ -508,7 +508,13 @@ async fn apply_preservation_async(
     let snap = match snapshot {
         Some(s) => s,
         None if !edits.injected_tracking.is_empty() => PagePreservationSnapshot::empty(page_index),
-        None => return Ok(new_source),
+        None => {
+            return tauri::async_runtime::spawn_blocking(move || {
+                prune_orphaned_fxf_fonts_in_doc_source(new_source, page_index)
+            })
+            .await
+            .map_err(|e| format!("Orphan FXF font cleanup task failed: {e}"))?;
+        }
     };
     tauri::async_runtime::spawn_blocking(move || {
         apply_page_preservation_to_doc_source(new_source, &snap, &edits)
@@ -1223,65 +1229,111 @@ pub async fn desktop_flat_edit_update_text_line(
     let effective_italic = req.italic.filter(|&i| i != src_italic);
     let allow_original_font =
         !has_font_override && effective_bold.is_none() && effective_italic.is_none();
-    let has_layout_override = req.font_size_pt.is_some();
+    let is_property_only_single_obj = allow_original_font
+        && req.object_paths.len() == 1
+        && !meta.existing_text.is_empty()
+        && crate::pdfium_worker::flat_edit_roundtrip_text_matches(
+            &meta.existing_text,
+            &req.new_text,
+        );
 
-    let custom_dir = custom_fonts_dir_for_app(&app);
-    let source_for_plan = current_source.clone();
-    let new_text_for_plan = req.new_text.clone();
-    let font_id_for_plan = req.font_id.clone();
-    let bold_opt = effective_bold;
-    let italic_opt = effective_italic;
-    let sel_start = req.selection_start;
-    let sel_end = req.selection_end;
-    let scope_for_plan = scope.clone();
+    let (
+        runs,
+        try_in_place_fast_path,
+        replacement_char_widths_em,
+        original_char_widths_em,
+        standard_font_fallback,
+        subset_font_bytes,
+        reuse_page_font_target,
+    ) = if is_property_only_single_obj {
+        (
+            vec![crate::pdfium_worker::FlatTextRunSpec {
+                text: req.new_text.clone(),
+                use_replacement_font: false,
+            }],
+            true,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+    } else {
+        let custom_dir = custom_fonts_dir_for_app(&app);
+        let source_for_plan = current_source.clone();
+        let new_text_for_plan = req.new_text.clone();
+        let font_id_for_plan = req.font_id.clone();
+        let bold_opt = effective_bold;
+        let italic_opt = effective_italic;
+        let sel_start = req.selection_start;
+        let sel_end = req.selection_end;
+        let scope_for_plan = scope.clone();
 
-    let plan = tauri::async_runtime::spawn_blocking(move || {
-        // For "missing-chars" / "selection", determine exact subset chars first by inspecting coverage
-        let mut subset_hint = new_text_for_plan.clone();
-        if scope_for_plan == "selection" {
-            if let (Some(s), Some(e)) = (sel_start, sel_end) {
-                let chars: Vec<char> = new_text_for_plan.chars().collect();
-                let s_c = s.min(chars.len());
-                let e_c = e.min(chars.len()).max(s_c);
-                let sel_str: String = chars[s_c..e_c].iter().collect();
-                if !sel_str.is_empty() {
-                    subset_hint = sel_str;
+        let plan = tauri::async_runtime::spawn_blocking(move || {
+            // For "missing-chars" / "selection", determine exact subset chars first by inspecting coverage
+            let mut subset_hint = new_text_for_plan.clone();
+            if scope_for_plan == "selection" {
+                if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                    let chars: Vec<char> = new_text_for_plan.chars().collect();
+                    let s_c = s.min(chars.len());
+                    let e_c = e.min(chars.len()).max(s_c);
+                    let sel_str: String = chars[s_c..e_c].iter().collect();
+                    if !sel_str.is_empty() {
+                        subset_hint = sel_str;
+                    }
                 }
             }
-        }
-        plan_text_edit_fonts(
-            &source_for_plan,
-            page_index,
-            &meta,
-            &embedded_bytes,
-            custom_dir.as_deref(),
-            &new_text_for_plan,
-            &subset_hint,
-            font_id_for_plan.as_deref(),
-            bold_opt,
-            italic_opt,
-            allow_original_font,
-        )
-    })
-    .await
-    .map_err(|e| format!("Text edit font planning task failed: {e}"))??;
+            plan_text_edit_fonts(
+                &source_for_plan,
+                page_index,
+                &meta,
+                &embedded_bytes,
+                custom_dir.as_deref(),
+                &new_text_for_plan,
+                &subset_hint,
+                font_id_for_plan.as_deref(),
+                bold_opt,
+                italic_opt,
+                allow_original_font,
+            )
+        })
+        .await
+        .map_err(|e| format!("Text edit font planning task failed: {e}"))??;
 
-    let runs = if allow_original_font && plan.can_edit_in_place {
-        vec![crate::pdfium_worker::FlatTextRunSpec {
-            text: req.new_text.clone(),
-            use_replacement_font: false,
-        }]
-    } else {
-        split_text_runs_by_scope(
-            &req.new_text,
-            &scope,
-            &plan.covered_in_original,
-            req.selection_start,
-            req.selection_end,
+        let runs = if allow_original_font && plan.can_edit_in_place {
+            vec![crate::pdfium_worker::FlatTextRunSpec {
+                text: req.new_text.clone(),
+                use_replacement_font: false,
+            }]
+        } else {
+            split_text_runs_by_scope(
+                &req.new_text,
+                &scope,
+                &plan.covered_in_original,
+                req.selection_start,
+                req.selection_end,
+            )
+        };
+        let try_in_place_fast_path = allow_original_font && plan.can_edit_in_place;
+        let reuse_target = if plan.reuse_same_page_font {
+            Some(crate::pdfium_worker::PageFontReuseTarget {
+                base_family: plan.target_base_family,
+                desired_bold: plan.target_bold,
+                desired_italic: plan.target_italic,
+            })
+        } else {
+            None
+        };
+        (
+            runs,
+            try_in_place_fast_path,
+            plan.replacement_char_widths_em,
+            plan.original_char_widths_em,
+            plan.standard_font_fallback,
+            plan.subset_font_bytes,
+            reuse_target,
         )
     };
-    let try_in_place_fast_path =
-        allow_original_font && !has_layout_override && plan.can_edit_in_place;
 
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
@@ -1299,9 +1351,10 @@ pub async fn desktop_flat_edit_update_text_line(
         font_size_pt_override: req.font_size_pt,
         fill_color_rgba,
         letter_spacing_pt,
-        replacement_char_widths_em: plan.replacement_char_widths_em,
-        original_char_widths_em: plan.original_char_widths_em,
-        standard_font_fallback: plan.standard_font_fallback,
+        replacement_char_widths_em,
+        original_char_widths_em,
+        standard_font_fallback,
+        reuse_page_font_target,
         output_path: output_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
@@ -1312,7 +1365,7 @@ pub async fn desktop_flat_edit_update_text_line(
         revision,
         0,
         worker_req,
-        plan.subset_font_bytes,
+        subset_font_bytes,
     )?;
     let worker_bytes = rx
         .await
@@ -1326,6 +1379,7 @@ pub async fn desktop_flat_edit_update_text_line(
     let preservation_edits = PreservationEdits {
         injected_tracking: edit_meta.injected_tracking,
         excluded_tracked_origins: edit_meta.excluded_pre_origins,
+        edited_origin_pairs: edit_meta.edited_origin_pairs,
         ..Default::default()
     };
     let new_source =
@@ -1478,6 +1532,15 @@ pub async fn desktop_flat_edit_join_paragraph(
         letter_spacing_pt,
         char_widths_em,
         standard_font_fallback: plan.standard_font_fallback,
+        reuse_page_font_target: if plan.reuse_same_page_font {
+            Some(crate::pdfium_worker::PageFontReuseTarget {
+                base_family: plan.target_base_family,
+                desired_bold: plan.target_bold,
+                desired_italic: plan.target_italic,
+            })
+        } else {
+            None
+        },
         output_path: output_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
@@ -1502,6 +1565,7 @@ pub async fn desktop_flat_edit_join_paragraph(
     let preservation_edits = PreservationEdits {
         injected_tracking: edit_meta.injected_tracking,
         excluded_tracked_origins: edit_meta.excluded_pre_origins,
+        edited_origin_pairs: edit_meta.edited_origin_pairs,
         ..Default::default()
     };
     let new_source =
@@ -2002,7 +2066,11 @@ mod tests {
             let snap = PagePreservationSnapshot {
                 page_index: 0,
                 type3_fonts: HashMap::new(),
+                shading_resources: HashMap::new(),
+                ext_gstate_resources: HashMap::new(),
+                properties_resources: HashMap::new(),
                 tracked_text_blocks: vec![],
+                shading_blocks: vec![],
                 type3_blocks: vec![
                     PreservedType3Block {
                         ordinal: 0,
@@ -2014,6 +2082,8 @@ mod tests {
                         color_ops: vec![],
                         text_state_ops: vec![],
                         show_op: Operation::new("Tj", vec![Object::string_literal("X")]),
+                        marked_content_ops: vec![],
+                        z_anchor: Default::default(),
                     },
                     PreservedType3Block {
                         ordinal: 1,
@@ -2025,6 +2095,8 @@ mod tests {
                         color_ops: vec![],
                         text_state_ops: vec![],
                         show_op: Operation::new("Tj", vec![Object::string_literal("B")]),
+                        marked_content_ops: vec![],
+                        z_anchor: Default::default(),
                     },
                 ],
                 inline_images: vec![],
