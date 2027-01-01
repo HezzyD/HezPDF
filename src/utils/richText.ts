@@ -200,52 +200,87 @@ export interface ExtractedRangeStyle {
   resolvedRunStyles: AnnotationStyle[];
 }
 
-export function collectResolvedRunStyles(
-  annot: PdfAnnotation,
+function collectResolvedRunStylesFromRuns(
+  runs: RichTextRun[],
+  baseStyle: AnnotationStyle,
   range?: { start: number; end: number } | null
 ): AnnotationStyle[] {
-  const runs = getAnnotationRuns(annot);
   if (runs.length === 0) {
-    return [{ ...annot.style }];
+    return [{ ...baseStyle }];
+  }
+
+  const totalLen = runs.reduce((acc, r) => acc + r.text.length, 0);
+  if (totalLen === 0) {
+    return [{ ...baseStyle }];
   }
 
   if (range) {
-    const totalLen = runs.reduce((acc, r) => acc + r.text.length, 0);
-    if (totalLen === 0) return [{ ...annot.style }];
-
     let lo = Math.max(0, Math.min(totalLen, Math.min(range.start, range.end)));
     let hi = Math.max(0, Math.min(totalLen, Math.max(range.start, range.end)));
+
+    // For collapsed caret, inspect the character immediately before the caret
+    // (or immediately after when at index 0 or right after a newline at the start of a line).
     if (lo === hi) {
       if (lo > 0) {
-        lo = lo - 1;
+        const fullText = runsToPlainText(runs);
+        if (fullText[lo - 1] === '\n' && hi < totalLen && fullText[hi] !== '\n') {
+          hi = Math.min(totalLen, hi + 1);
+        } else {
+          lo = lo - 1;
+        }
       } else {
         hi = Math.min(totalLen, 1);
       }
     }
 
-    const resolved: AnnotationStyle[] = [];
+    const visibleResolved: AnnotationStyle[] = [];
+    const allResolved: AnnotationStyle[] = [];
     let cursor = 0;
     for (const run of runs) {
       const rStart = cursor;
       const rEnd = cursor + run.text.length;
       cursor = rEnd;
+      // Strict half-open [lo, hi) overlap check: runs ending at lo or starting at hi are excluded.
       if (rEnd <= lo || rStart >= hi) continue;
-      resolved.push({
-        ...annot.style,
+      const sliceStart = Math.max(0, lo - rStart);
+      const sliceEnd = Math.min(run.text.length, hi - rStart);
+      if (sliceEnd <= sliceStart) continue;
+      const sliceText = run.text.slice(sliceStart, sliceEnd);
+      const resolved: AnnotationStyle = {
+        ...baseStyle,
         ...(run.style || {}),
-      });
+      };
+      allResolved.push(resolved);
+      if (sliceText.replace(/[\r\n]/g, '').length > 0) {
+        visibleResolved.push(resolved);
+      }
     }
-    return resolved.length > 0 ? resolved : [{ ...annot.style }];
+    if (visibleResolved.length > 0) return visibleResolved;
+    return allResolved.length > 0 ? allResolved : [{ ...baseStyle }];
   }
 
-  const nonEmpty = runs.filter((r) => r.text.length > 0);
-  if (nonEmpty.length === 0) {
-    return [{ ...annot.style }];
+  const visibleResolved: AnnotationStyle[] = [];
+  const allResolved: AnnotationStyle[] = [];
+  for (const run of runs) {
+    if (!run.text.length) continue;
+    const resolved: AnnotationStyle = {
+      ...baseStyle,
+      ...(run.style || {}),
+    };
+    allResolved.push(resolved);
+    if (run.text.replace(/[\r\n]/g, '').length > 0) {
+      visibleResolved.push(resolved);
+    }
   }
-  return nonEmpty.map((run) => ({
-    ...annot.style,
-    ...(run.style || {}),
-  }));
+  if (visibleResolved.length > 0) return visibleResolved;
+  return allResolved.length > 0 ? allResolved : [{ ...baseStyle }];
+}
+
+export function collectResolvedRunStyles(
+  annot: PdfAnnotation,
+  range?: { start: number; end: number } | null
+): AnnotationStyle[] {
+  return collectResolvedRunStylesFromRuns(getAnnotationRuns(annot), annot.style, range);
 }
 
 export function extractRangeStyleWithMeta(
@@ -259,55 +294,30 @@ export function extractRangeStyleWithMeta(
     return { style: { ...baseStyle }, mixedKeys: [], resolvedRunStyles: [{ ...baseStyle }] };
   }
 
-  let lo = Math.max(0, Math.min(totalLen, Math.min(start, end)));
-  let hi = Math.max(0, Math.min(totalLen, Math.max(start, end)));
-
-  // For collapsed caret, inspect character right before caret (or right after if at 0)
-  if (lo === hi) {
-    if (lo > 0) {
-      lo = lo - 1;
-    } else {
-      hi = Math.min(totalLen, 1);
-    }
-  }
-
-  let cursor = 0;
-  let firstResolved: AnnotationStyle | null = null;
-  const resolvedRunStyles: AnnotationStyle[] = [];
+  const resolvedRunStyles = collectResolvedRunStylesFromRuns(runs, baseStyle, { start, end });
+  const firstResolved: AnnotationStyle = { ...resolvedRunStyles[0] };
   const mixedSet = new Set<keyof AnnotationStyle>();
 
-  for (const run of runs) {
-    const rStart = cursor;
-    const rEnd = cursor + run.text.length;
-    cursor = rEnd;
-    if (rEnd <= lo || rStart >= hi) continue;
-    const resolved: AnnotationStyle = {
-      ...baseStyle,
-      ...(run.style || {}),
-    };
-    resolvedRunStyles.push(resolved);
-    if (!firstResolved) {
-      firstResolved = { ...resolved };
-    } else {
-      for (const k of INLINE_STYLE_KEYS) {
-        const aVal = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
-        const bVal = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
-        if (aVal !== bVal) {
-          mixedSet.add(k);
-        }
+  for (let i = 1; i < resolvedRunStyles.length; i++) {
+    const resolved = resolvedRunStyles[i];
+    for (const k of INLINE_STYLE_KEYS) {
+      const aVal = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const bVal = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
+      if (aVal !== bVal) {
+        mixedSet.add(k);
       }
-      if (mixedSet.has('fontWeight')) firstResolved.fontWeight = 'normal';
-      if (mixedSet.has('fontStyle')) firstResolved.fontStyle = 'normal';
-      if (mixedSet.has('underline')) firstResolved.underline = false;
-      if (mixedSet.has('strikethrough')) firstResolved.strikethrough = false;
-      if (mixedSet.has('textScript')) firstResolved.textScript = 'normal';
     }
   }
+  if (mixedSet.has('fontWeight')) firstResolved.fontWeight = 'normal';
+  if (mixedSet.has('fontStyle')) firstResolved.fontStyle = 'normal';
+  if (mixedSet.has('underline')) firstResolved.underline = false;
+  if (mixedSet.has('strikethrough')) firstResolved.strikethrough = false;
+  if (mixedSet.has('textScript')) firstResolved.textScript = 'normal';
 
   return {
-    style: firstResolved || { ...baseStyle },
+    style: firstResolved,
     mixedKeys: Array.from(mixedSet),
-    resolvedRunStyles: resolvedRunStyles.length > 0 ? resolvedRunStyles : [{ ...baseStyle }],
+    resolvedRunStyles,
   };
 }
 

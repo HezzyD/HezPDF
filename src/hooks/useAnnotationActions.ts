@@ -239,6 +239,7 @@ export interface UseAnnotationActionsParams {
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
   isReadOnlyRef?: React.MutableRefObject<boolean>;
+  onRestoreRichTextFocus?: () => void;
 }
 
 export function useAnnotationActions(params: UseAnnotationActionsParams) {
@@ -308,6 +309,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     savedTextModalOpen,
     showToast,
     delegatesRef,
+    onRestoreRichTextFocus,
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     isReadOnlyRef,
@@ -2345,6 +2347,9 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             }
           }
         }
+        if (singleRichSel) {
+          onRestoreRichTextFocus?.();
+        }
       } else {
         const linkCfg = getCapLinkSettingsForTool(toolCapLinkSettings, activeTool);
         const effPatch = expandCapPatchWithLink(patch, linkCfg, options?.fromPreset);
@@ -2387,6 +2392,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setAnnotations,
       setToolStyles,
       persistToolStylesForMode,
+      onRestoreRichTextFocus,
     ]
   );
 
@@ -2519,6 +2525,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             return a;
           });
         });
+        onRestoreRichTextFocus?.();
         return;
       }
 
@@ -2530,7 +2537,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           : {}),
       });
     },
-    [richTextSelection, commitAnnotationsEdit, handleUpdateAnnotation]
+    [richTextSelection, commitAnnotationsEdit, handleUpdateAnnotation, onRestoreRichTextFocus]
   );
 
   const handleRichTextShortcut = useCallback(
@@ -2686,8 +2693,23 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           );
         })
       );
+      if (
+        selectedAnnotationIds.length === 1 &&
+        richTextSelection &&
+        richTextSelection.annotId === selectedAnnotationIds[0] &&
+        Math.abs(richTextSelection.end - richTextSelection.start) > 0
+      ) {
+        onRestoreRichTextFocus?.();
+      }
     },
-    [selectedAnnotationIds, richTextSelection, pageDimensions, toolSnapSettings, commitAnnotationsEdit]
+    [
+      selectedAnnotationIds,
+      richTextSelection,
+      pageDimensions,
+      toolSnapSettings,
+      commitAnnotationsEdit,
+      onRestoreRichTextFocus,
+    ]
   );
 
   const handleToggleTextList = useCallback(

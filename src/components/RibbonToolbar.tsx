@@ -1045,6 +1045,21 @@ const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
   </button>
 );
 
+function getMixedFontSizePlaceholder(
+  sortedDistinctSizes: readonly number[],
+  includesAuto = false
+): string {
+  if (!includesAuto && sortedDistinctSizes.length === 2) {
+    const a = formatTrimmedNumber(sortedDistinctSizes[0]);
+    const b = formatTrimmedNumber(sortedDistinctSizes[1]);
+    const combined = `${a}/${b}`;
+    if (combined.length <= 7) {
+      return combined;
+    }
+  }
+  return '—';
+}
+
 const IconToggleBtn: React.FC<{
   icon: React.ReactNode;
   title: string;
@@ -1060,6 +1075,7 @@ const IconToggleBtn: React.FC<{
       disabled={disabled}
       title={title}
       aria-pressed={isMixed ? 'mixed' : active}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
         disabled
@@ -2540,6 +2556,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             </div>
 
             {/* Font Size Combobox (6..144 pt) */}
+            {(() => {
+              const flatMixedSizePlaceholder = isSizeMixed
+                ? getMixedFontSizePlaceholder(uniqueFontSizes, false)
+                : '—';
+              const isFlatDualSizePlaceholder =
+                isSizeMixed && flatMixedSizePlaceholder !== '—';
+              return (
             <div ref={sizeTriggerRef} className="relative">
               <div
                 title={
@@ -2559,7 +2582,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   type="text"
                   disabled={textControlsDisabled}
                   value={sizeDraft}
-                  placeholder="—"
+                  placeholder={flatMixedSizePlaceholder}
                   onChange={(e) => setSizeDraft(e.target.value)}
                   onBlur={commitSizeDraft}
                   onKeyDown={(e) => {
@@ -2574,11 +2597,16 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       ? `Mixed font sizes: ${formatMixedListTooltip(uniqueFontSizes.map(String))} pt`
                       : 'Font Size (pt, 6–144)'
                   }
-                  className="ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                  className={`ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed ${
+                    isFlatDualSizePlaceholder
+                      ? 'ribbon-dual-size-placeholder placeholder:text-slate-500'
+                      : 'placeholder:text-slate-400'
+                  }`}
                 />
                 <button
                   type="button"
                   disabled={textControlsDisabled}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     setSizePos(
                       computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 88)
@@ -2606,6 +2634,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       <button
                         key={sz}
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => {
                           setSizeDraft(String(sz));
                           setSizeOpen(false);
@@ -2624,6 +2653,8 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 )}
               </OverlayPortal>
             </div>
+              );
+            })()}
           </div>
 
           {/* Bottom Row: Bold, Italic, Text Color Swatch, Letter Spacing */}
@@ -5348,6 +5379,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         derivedMaxPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
         isMixedDerivedMax: false,
         derivedMaxTooltipList: '',
+        derivedMaxUniqueSizes: [isToolMulti ? Math.min(12, targetMax) : targetMax],
         currentRenderedPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
         isMixedRenderedPt: false,
         renderedPtTooltipList: '',
@@ -5407,6 +5439,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       derivedMaxPt: firstMax,
       isMixedDerivedMax,
       derivedMaxTooltipList: derivedSummary.tooltipList,
+      derivedMaxUniqueSizes: derivedSummary.uniqueValues,
       currentRenderedPt,
       isMixedRenderedPt: renderedSummary.isMixed,
       renderedPtTooltipList: renderedSummary.tooltipList,
@@ -5615,9 +5648,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const selectedTextAnnots = effectiveSelectedAnnotations.filter((a) =>
     isTextCapableToolOrType(a.type)
   );
-  const hasActiveRichTextRuns = Boolean(
-    richTextResolvedRunStyles && richTextResolvedRunStyles.length > 0
-  );
+  const hasActiveRichTextRuns =
+    selectedAnnotations.length <= 1 &&
+    Boolean(richTextResolvedRunStyles && richTextResolvedRunStyles.length > 0);
   const effectiveInlineStyleItems: AnnotationStyle[] = hasActiveRichTextRuns
     ? richTextResolvedRunStyles!
     : selectedTextAnnots.flatMap((a) => collectResolvedRunStyles(a));
@@ -6765,6 +6798,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           applyRibbonStylePatch({ fontFamily: resolveAnnotationCssFontFamily(label) });
         }
         setFontDropOpen(false);
+        onRestoreRichTextFocus?.();
       }
     } finally {
       setLoadingAnnotFontFile(false);
@@ -6779,7 +6813,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       target.closest('input, select, textarea, option, [contenteditable="true"]')
     );
     const activeEl = document.activeElement as HTMLElement | null;
-    if (!isNativeInputOrSelect && activeEl?.dataset?.richTextEditor === 'true') {
+    const isInlineTextEditorActive = Boolean(
+      activeEl &&
+        (activeEl.dataset?.richTextEditor === 'true' ||
+          (activeEl.hasAttribute('data-form-field-id') &&
+            (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')))
+    );
+    if (!isNativeInputOrSelect && isInlineTextEditorActive) {
       e.preventDefault();
     }
   };
@@ -11937,6 +11977,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => {
                             const widthEst = allowCustomAnnotationFonts ? 256 : 190;
                             setFontDropPos(computeFixedPos(e.currentTarget, widthEst));
@@ -12015,9 +12056,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                             key={f.label}
                                             type="button"
                                             style={{ fontFamily: f.value }}
+                                            onMouseDown={(e) => e.preventDefault()}
                                             onClick={() => {
                                               applyRibbonStylePatch({ fontFamily: f.value });
                                               setFontDropOpen(false);
+                                              onRestoreRichTextFocus?.();
                                             }}
                                             className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
                                               isActive
@@ -12061,6 +12104,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                             <button
                                               key={group.key}
                                               type="button"
+                                              onMouseDown={(e) => e.preventDefault()}
                                               onClick={() => {
                                                 if (group.representative.source === 'custom') {
                                                   void registerCustomFlatEditFontFace(
@@ -12069,6 +12113,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                                 }
                                                 applyRibbonStylePatch({ fontFamily: cssFamily });
                                                 setFontDropOpen(false);
+                                                onRestoreRichTextFocus?.();
                                               }}
                                               className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
                                                 isActive
@@ -12107,6 +12152,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     <button
                                       type="button"
                                       disabled={loadingAnnotFontFile}
+                                      onMouseDown={(e) => e.preventDefault()}
                                       onClick={() => void handleLoadAnnotFontFromDropdown()}
                                       className="w-full flex items-center justify-center gap-1.5 h-7 px-2 rounded border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-xs font-semibold text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
                                     >
@@ -12134,9 +12180,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     key={f.label}
                                     type="button"
                                     style={{ fontFamily: f.value }}
+                                    onMouseDown={(e) => e.preventDefault()}
                                     onClick={() => {
                                       applyRibbonStylePatch({ fontFamily: f.value });
                                       setFontDropOpen(false);
+                                      onRestoreRichTextFocus?.();
                                     }}
                                     className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
                                       !isMixedFontFamily && normalizedFontFamily === f.value
@@ -12195,6 +12243,20 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           : isAutoFontSize && !isAutoSingleLineEdit
                           ? 'Auto'
                           : `${formatTrimmedNumber(activeNumericFontPt ?? 12)}pt`;
+                        const mixedFontSizePlaceholder = isFontSizeMixed
+                          ? isAutoSingleLineEdit
+                            ? getMixedFontSizePlaceholder(
+                                autoFontMetrics?.derivedMaxUniqueSizes ?? [],
+                                false
+                              )
+                            : getMixedFontSizePlaceholder(
+                                fontSizeSummary.uniqueValues,
+                                isFormAutoFontMixed || isAutoFontSize
+                              )
+                          : undefined;
+                        const isDualFontSizePlaceholder = Boolean(
+                          mixedFontSizePlaceholder && mixedFontSizePlaceholder !== '—'
+                        );
 
                         const applyNumericFontSize = (nextSz: number) => {
                           const clamped = Math.max(4, Math.min(200, nextSz));
@@ -12285,7 +12347,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 inputMode="decimal"
                                 aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
                                 disabled={formatDisabled}
-                                placeholder={isFontSizeMixed ? '—' : undefined}
+                                placeholder={mixedFontSizePlaceholder}
                                 value={fontSizeFocused ? fontSizeDraft : fontSizeDisplayText}
                                 onFocus={(e) => {
                                   const inputEl = e.currentTarget;
@@ -12330,7 +12392,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     onRestoreRichTextFocus?.();
                                   }
                                 }}
-                                className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 placeholder:text-slate-400 disabled:cursor-not-allowed"
+                                className={`ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 disabled:cursor-not-allowed ${
+                                  isDualFontSizePlaceholder
+                                    ? 'ribbon-dual-size-placeholder placeholder:text-slate-500'
+                                    : 'placeholder:text-slate-400'
+                                }`}
                               />
                               <button
                                 type="button"
@@ -12423,6 +12489,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           type="button"
                           disabled={formatDisabled}
                           aria-pressed={isFormAutoFontMixed ? 'mixed' : isAutoFontSize}
+                          onMouseDown={(e) => e.preventDefault()}
                           title={
                             isFormAutoFontMixed
                               ? `Auto Font Size (Mixed — ${formAutoFontToggle.onCount} of ${formAutoFontToggle.totalCount} enabled). Click to enable Auto Font Size for all selected fields.`
@@ -12501,6 +12568,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           type="button"
                           disabled={formatDisabled}
                           aria-pressed={isTypewriterAutoShrinkMixed ? 'mixed' : isTypewriterAutoShrinkOn}
+                          onMouseDown={(e) => e.preventDefault()}
                           title={
                             isTypewriterAutoShrinkMixed
                               ? `Auto Shrink (Mixed — ${typewriterAutoShrinkToggle.onCount} of ${typewriterAutoShrinkToggle.totalCount} enabled). Click to enable Auto Shrink for all selected text boxes.`
@@ -12606,6 +12674,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setCasePos(computeFixedPos(e.currentTarget, 170));
                               setCaseOpen((v) => !v);
@@ -12643,9 +12712,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <button
                                   key={item.mode}
                                   type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
                                   onClick={() => {
                                     onChangeTextCase(item.mode);
                                     setCaseOpen(false);
+                                    onRestoreRichTextFocus?.();
                                   }}
                                   className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-blue-50 hover:text-blue-700"
                                 >
@@ -12664,6 +12735,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setMoreTextPos(computeFixedPos(e.currentTarget, 240));
                               setMoreTextOpen((v) => !v);
@@ -12929,6 +13001,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => {
                             setTextColorPos(computeFixedPos(e.currentTarget, 260));
                             setTextColorOpen((v) => !v);
@@ -13004,13 +13077,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     <button
                                       key={hex}
                                       type="button"
-                                      onClick={() =>
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
                                         applyRibbonStylePatch(
                                           { textColor: hex },
                                           undefined,
                                           { skipPresetSync: true }
-                                        )
-                                      }
+                                        );
+                                        onRestoreRichTextFocus?.();
+                                      }}
                                       style={{ backgroundColor: hex }}
                                       className={`w-5 h-5 rounded border ${
                                         !isTextColorMixed && effectiveTextColorVal === hex
@@ -13060,13 +13135,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       <button
                                         key={hex}
                                         type="button"
-                                        onClick={() =>
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => {
                                           applyRibbonStylePatch(
                                             { textHighlightColor: hex },
                                             undefined,
                                             { skipPresetSync: true }
-                                          )
-                                        }
+                                          );
+                                          onRestoreRichTextFocus?.();
+                                        }}
                                         title={hex === 'transparent' ? 'No Highlight' : hex}
                                         style={{
                                           backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
@@ -13183,6 +13260,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setSpacingPos(computeFixedPos(e.currentTarget, 210));
                               setSpacingOpen((v) => !v);
@@ -13299,7 +13377,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   <button
                                     key={lh}
                                     type="button"
-                                    onClick={() => onUpdateStyle({ lineHeight: lh })}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      onUpdateStyle({ lineHeight: lh });
+                                      onRestoreRichTextFocus?.();
+                                    }}
                                     className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
                                       !isLineSpacingMixed &&
                                       Math.abs(effectiveLineSpacingVal - lh) < 0.0005

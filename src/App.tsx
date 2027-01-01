@@ -3908,6 +3908,7 @@ export default function App() {
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     isReadOnlyRef: activeIsReadOnlyRef,
+    onRestoreRichTextFocus: handleRestoreRichTextFocus,
   });
 
   const hasBlockingModalForInspectZoom =

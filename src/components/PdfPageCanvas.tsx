@@ -1639,7 +1639,7 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
     }
   }, [isEditing, focusNonce, annot.id, onSelectionChange, selectAllOnInitialFocus, cloneEditorRuns]);
 
-  // Restore focus & preserved selection after native toolbar controls (e.g. Font Size <select>)
+  // Restore focus & preserved selection after ribbon controls (e.g. Font Family, Font Size, Color, toggles)
   useEffect(() => {
     if (!isEditing) return;
     if (
@@ -1651,10 +1651,34 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
       requestAnimationFrame(() => {
         const el = editorRef.current;
         if (!el) return;
-        const cur = lastSelectionRef.current;
-        el.focus({ preventScroll: true });
-        resetHiddenAncestorScroll(el);
-        setEditableSelectionOffsets(el, cur.start, cur.end);
+        const activeNow = document.activeElement as HTMLElement | null;
+        const isTypingInRibbonInput = Boolean(
+          activeNow &&
+            activeNow !== el &&
+            activeNow.closest('[data-ribbon-toolbar="true"], [data-ribbon-popover="true"]') &&
+            activeNow.matches(
+              'input:not([type="button"]):not([type="submit"]):not([type="checkbox"]):not([type="radio"]):not([type="color"]), select, textarea'
+            )
+        );
+        if (isTypingInRibbonInput) return;
+        const textLen = latestTextLenRef.current;
+        const cur = {
+          start: Math.max(0, Math.min(textLen, lastSelectionRef.current.start)),
+          end: Math.max(0, Math.min(textLen, lastSelectionRef.current.end)),
+        };
+        suppressSelectionReportRef.current = true;
+        try {
+          if (document.activeElement !== el) {
+            el.focus({ preventScroll: true });
+          }
+          resetHiddenAncestorScroll(el);
+          setEditableSelectionOffsets(el, cur.start, cur.end);
+          lastSelectionRef.current = cur;
+        } finally {
+          queueMicrotask(() => {
+            suppressSelectionReportRef.current = false;
+          });
+        }
         onSelectionChange({
           annotId: annot.id,
           start: cur.start,
@@ -1801,18 +1825,29 @@ const RichTextInlineEditor: React.FC<RichTextInlineEditorProps> = ({
 
     el.replaceChildren(frag);
 
+    const textLenNow = (annot.text || '').length;
     const targetSel = pendingRestoreSelRef.current;
     if (targetSel) {
       pendingRestoreSelRef.current = null;
+      const clampedTarget = {
+        start: Math.max(0, Math.min(textLenNow, targetSel.start)),
+        end: Math.max(0, Math.min(textLenNow, targetSel.end)),
+      };
       if (document.activeElement === el) {
-        setEditableSelectionOffsets(el, targetSel.start, targetSel.end);
-        lastSelectionRef.current = targetSel;
+        setEditableSelectionOffsets(el, clampedTarget.start, clampedTarget.end);
+        lastSelectionRef.current = clampedTarget;
       }
     } else if (document.activeElement === el) {
-      const cur = lastSelectionRef.current;
+      const cur = {
+        start: Math.max(0, Math.min(textLenNow, lastSelectionRef.current.start)),
+        end: Math.max(0, Math.min(textLenNow, lastSelectionRef.current.end)),
+      };
       setEditableSelectionOffsets(el, cur.start, cur.end);
+      lastSelectionRef.current = cur;
     }
-    suppressSelectionReportRef.current = false;
+    queueMicrotask(() => {
+      suppressSelectionReportRef.current = false;
+    });
 
     if (pendingShortcutUndoCaptureRef.current) {
       pendingShortcutUndoCaptureRef.current = false;
