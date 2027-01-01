@@ -43,6 +43,7 @@ import {
   setLineJoin,
   setWordSpacing,
 } from 'pdf-lib';
+import fontkit from '@pdf-lib/fontkit';
 import { sanitizeAndNormalizePdf } from './pdfSanitizer';
 import { getDesktopBridge } from './desktopBridge';
 import {
@@ -79,7 +80,11 @@ import {
   getTypewriterTopTrimPt,
   isTypewriterAutoShrinkEnabled,
 } from './typewriterLayout';
-import { getPdfDashArray } from './styleCapabilities';
+import {
+  extractPrimaryFontFamilyName,
+  getPdfDashArray,
+  isStandardPdfFontFamily,
+} from './styleCapabilities';
 import { mergeAnnotFlags, mergeFieldFlags } from './formFieldFlags';
 import { sortFormFieldsByMode } from './formTabOrder';
 import {
@@ -101,6 +106,7 @@ import {
   runsToPlainText,
   sanitizeAnnotationContent,
   sanitizePdfWinAnsiText,
+  sanitizeTextForCustomFontDetailed,
   sanitizeTextForWinAnsiDetailed,
   serializeRunsToPdfRichTextXhtml,
   splitRunsIntoLines,
@@ -1852,11 +1858,155 @@ export async function applyFlattenedAnnotationsToDoc(
 
   log('Embedded standard PDF font families (Helvetica, Times, Courier)');
 
+  // Embed custom / system TrueType & OpenType font subsets for flattened annotations via @pdf-lib/fontkit
+  const customEmbeddedFonts = new Map<
+    string,
+    { font: PDFFont; missingChars: ReadonlySet<string> }
+  >();
+  const customFontMissingCharsByPdfFont = new WeakMap<PDFFont, ReadonlySet<string>>();
+
+  const makeCustomFontFaceKey = (
+    fontFamily?: string,
+    fontWeight?: 'normal' | 'bold',
+    fontStyle?: 'normal' | 'italic'
+  ): string | null => {
+    if (!fontFamily || isStandardPdfFontFamily(fontFamily)) return null;
+    const primary = extractPrimaryFontFamilyName(fontFamily);
+    if (!primary) return null;
+    return `${primary.toLowerCase()}|${fontWeight === 'bold' ? '1' : '0'}|${
+      fontStyle === 'italic' ? '1' : '0'
+    }`;
+  };
+
+  interface PendingCustomFontFace {
+    family: string;
+    bold: boolean;
+    italic: boolean;
+    chars: Set<string>;
+  }
+  const pendingCustomFaces = new Map<string, PendingCustomFontFace>();
+
+  const recordCustomFaceChars = (
+    style: Partial<AnnotationStyle>,
+    rawText: string | null | undefined
+  ) => {
+    if (!rawText) return;
+    const faceKey = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
+    if (!faceKey) return;
+    const primary = extractPrimaryFontFamilyName(style.fontFamily);
+    if (!primary) return;
+    let entry = pendingCustomFaces.get(faceKey);
+    if (!entry) {
+      entry = {
+        family: primary,
+        bold: style.fontWeight === 'bold',
+        italic: style.fontStyle === 'italic',
+        chars: new Set<string>([' ']),
+      };
+      pendingCustomFaces.set(faceKey, entry);
+    }
+    const normalizedText = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').normalize('NFC');
+    for (const ch of Array.from(normalizedText)) {
+      if (ch === '\n' || ch === '\t') continue;
+      entry.chars.add(ch);
+    }
+  };
+
+  for (const a of annotations) {
+    if (a.type === 'typewriter' || a.type === 'textbox' || a.type === 'callout') {
+      if (a.runs && a.runs.length > 0 && runsToPlainText(a.runs) === (a.text || '')) {
+        for (const run of a.runs) {
+          recordCustomFaceChars({ ...a.style, ...(run.style || {}) }, run.text);
+        }
+      } else {
+        recordCustomFaceChars(a.style, a.text);
+      }
+    } else if (a.type === 'form-textfield') {
+      if (a.runs && a.runs.length > 0 && runsToPlainText(a.runs) === (a.text || '')) {
+        for (const run of a.runs) {
+          recordCustomFaceChars({ ...a.style, ...(run.style || {}) }, run.text);
+        }
+      } else {
+        const rawVal = a.text || a.formField?.defaultValue || '';
+        recordCustomFaceChars(a.style, rawVal);
+        if (a.formField?.password && rawVal) {
+          recordCustomFaceChars(a.style, '*');
+        } else if (rawVal && a.formField?.formatRule && a.formField.formatRule.kind !== 'none') {
+          recordCustomFaceChars(a.style, formatFormFieldValue(rawVal, a.formField.formatRule));
+        }
+      }
+    } else if (a.type === 'form-dropdown') {
+      const rawVal = a.text || a.formField?.defaultValue || '';
+      const opts = a.formField?.options || [];
+      const matched = opts.find(
+        (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
+      );
+      recordCustomFaceChars(a.style, matched ? matched.label : rawVal);
+    } else if (a.type === 'form-listbox') {
+      for (const opt of a.formField?.options || []) {
+        recordCustomFaceChars(a.style, opt.label || opt.exportValue || '');
+      }
+    } else if (a.type === 'form-button') {
+      recordCustomFaceChars(a.style, a.formField?.buttonCaption);
+    }
+  }
+
+  if (pendingCustomFaces.size > 0) {
+    const desktop = getDesktopBridge();
+    if (desktop?.resolveAnnotationFontSubset) {
+      pdfDoc.registerFontkit(fontkit);
+      for (const [faceKey, face] of pendingCustomFaces.entries()) {
+        const dedupedText = Array.from(face.chars).join('');
+        if (!dedupedText) continue;
+        try {
+          const subsetRes = await desktop.resolveAnnotationFontSubset({
+            family: face.family,
+            bold: face.bold,
+            italic: face.italic,
+            text: dedupedText,
+            allowPartial: true,
+          });
+          if (
+            subsetRes &&
+            Array.isArray(subsetRes.fontBytes) &&
+            subsetRes.fontBytes.length > 0
+          ) {
+            const bytes = new Uint8Array(subsetRes.fontBytes);
+            const embeddedFont = await pdfDoc.embedFont(bytes, { subset: false });
+            const missingSet = new Set<string>(subsetRes.missingChars || []);
+            customEmbeddedFonts.set(faceKey, {
+              font: embeddedFont,
+              missingChars: missingSet,
+            });
+            customFontMissingCharsByPdfFont.set(embeddedFont, missingSet);
+            log(
+              `Embedded custom annotation font: ${subsetRes.resolvedFamily} (${subsetRes.postScriptName}, ${bytes.length} bytes, subset=${subsetRes.isSubset})`
+            );
+          }
+        } catch (fontErr) {
+          log(
+            `Custom font subset fallback to Standard 14 for "${face.family}" (bold=${face.bold}, italic=${face.italic}): ${
+              fontErr instanceof Error ? fontErr.message : String(fontErr)
+            }`
+          );
+        }
+      }
+    }
+  }
+
   const pickPdfFont = (
     fontFamily?: string,
     fontWeight?: 'normal' | 'bold',
     fontStyle?: 'normal' | 'italic'
   ): PDFFont => {
+    const customKey = makeCustomFontFaceKey(fontFamily, fontWeight, fontStyle);
+    if (customKey) {
+      const customEntry = customEmbeddedFonts.get(customKey);
+      if (customEntry) {
+        return customEntry.font;
+      }
+    }
+
     const fam = (fontFamily || '').toLowerCase();
     const isBold = fontWeight === 'bold';
     const isItalic = fontStyle === 'italic';
@@ -1888,6 +2038,30 @@ export async function applyFlattenedAnnotationsToDoc(
     if (isBold) return helveticaBold;
     if (isItalic) return helveticaOblique;
     return helvetica;
+  };
+
+  const getCustomFontMeta = (
+    style: AnnotationStyle
+  ): { font: PDFFont; missingChars: ReadonlySet<string> } | null => {
+    const key = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
+    if (!key) return null;
+    return customEmbeddedFonts.get(key) ?? null;
+  };
+
+  const sanitizeFlattenedText = (
+    input: string,
+    font: PDFFont,
+    expandTabs: boolean
+  ): string => {
+    const missingChars = customFontMissingCharsByPdfFont.get(font);
+    if (missingChars) {
+      return sanitizeTextForCustomFontDetailed(input, {
+        font,
+        missingChars,
+        preserveTabs: !expandTabs,
+      }).text;
+    }
+    return sanitizePdfWinAnsiText(input, font, expandTabs);
   };
 
   const pages = pdfDoc.getPages();
@@ -1990,11 +2164,13 @@ export async function applyFlattenedAnnotationsToDoc(
           ? rawAnnot
           : rotateAnnotationsForPages([rawAnnot], [rawAnnot.pageNumber], -pageRot)[0];
 
-      // Stage 3 Export Safety Net: ensure annotation text, runs, and default values are valid WinAnsi
+      // Stage 3 Export Safety Net: ensure annotation text, runs, and default values are valid for their target PDF font
       if (annot.text || (annot.runs && annot.runs.length > 0) || annot.formField?.defaultValue) {
         const origPreview = (annot.text || annot.formField?.defaultValue || '').slice(0, 120);
-        const contentSan = sanitizeAnnotationContent(annot, (st) =>
-          pickPdfFont(st.fontFamily, st.fontWeight, st.fontStyle)
+        const contentSan = sanitizeAnnotationContent(
+          annot,
+          (st) => pickPdfFont(st.fontFamily, st.fontWeight, st.fontStyle),
+          getCustomFontMeta
         );
         let defaultValSanReport: ReturnType<typeof sanitizeTextForWinAnsiDetailed> | null = null;
         let nextDefaultVal = annot.formField?.defaultValue;
@@ -2005,15 +2181,24 @@ export async function applyFlattenedAnnotationsToDoc(
           !annot.text &&
           annot.formField?.defaultValue
         ) {
-          const baseFont = pickPdfFont(
-            annot.style.fontFamily,
-            annot.style.fontWeight,
-            annot.style.fontStyle
-          );
-          defaultValSanReport = sanitizeTextForWinAnsiDetailed(annot.formField.defaultValue, {
-            font: baseFont,
-            preserveTabs: true,
-          });
+          const baseCustomMeta = getCustomFontMeta(annot.style);
+          if (baseCustomMeta) {
+            defaultValSanReport = sanitizeTextForCustomFontDetailed(annot.formField.defaultValue, {
+              font: baseCustomMeta.font,
+              missingChars: baseCustomMeta.missingChars,
+              preserveTabs: true,
+            });
+          } else {
+            const baseFont = pickPdfFont(
+              annot.style.fontFamily,
+              annot.style.fontWeight,
+              annot.style.fontStyle
+            );
+            defaultValSanReport = sanitizeTextForWinAnsiDetailed(annot.formField.defaultValue, {
+              font: baseFont,
+              preserveTabs: true,
+            });
+          }
           if (defaultValSanReport.changed) {
             nextDefaultVal = defaultValSanReport.text;
           }
@@ -2407,7 +2592,7 @@ export async function applyFlattenedAnnotationsToDoc(
             const segSupOrSub =
               segStyle.textScript === 'superscript' || segStyle.textScript === 'subscript';
             const segSize = segSupOrSub ? Math.max(2, segBaseSize * 0.72) : segBaseSize;
-            const safeTxt = sanitizePdfWinAnsiText(seg.text, segPdfFont, false);
+            const safeTxt = sanitizeFlattenedText(seg.text, segPdfFont, false);
             if (!safeTxt) continue;
             if (segSize > lineMaxMetricPt) {
               lineMaxMetricPt = segSize;
@@ -3243,7 +3428,7 @@ export async function applyFlattenedAnnotationsToDoc(
                 segStyle.fontSize,
                 segStyle.textScript
               );
-              const safeStr = sanitizePdfWinAnsiText(seg.text, segFont, false);
+              const safeStr = sanitizeFlattenedText(seg.text, segFont, false);
               if (!safeStr) continue;
               const tokens = safeStr.split(/(\t|[ ]+)/).filter((t) => t.length > 0);
               for (const tok of tokens) {
@@ -3774,7 +3959,7 @@ export async function applyFlattenedAnnotationsToDoc(
               run.style?.fontWeight ?? annot.style.fontWeight,
               run.style?.fontStyle ?? annot.style.fontStyle
             );
-            const cleanText = sanitizePdfWinAnsiText(rawRunText, segFont, true);
+            const cleanText = sanitizeFlattenedText(rawRunText, segFont, true);
             if (cleanText.length > 0) {
               trimmedRuns.push({ ...run, text: cleanText });
             }
@@ -4148,7 +4333,7 @@ export async function applyFlattenedAnnotationsToDoc(
         ) {
           content = formatFormFieldValue(content, annot.formField.formatRule);
         }
-        content = sanitizePdfWinAnsiText(content, activePdfFont, false);
+        content = sanitizeFlattenedText(content, activePdfFont, false);
         if (content) {
           const measureFormStr = (s: string, sz: number): number => {
             const tWidth = Math.max(1, activePdfFont.widthOfTextAtSize(' ', sz) * 4);
@@ -4639,7 +4824,7 @@ export async function applyFlattenedAnnotationsToDoc(
           (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
         );
         let content = matchedOpt ? matchedOpt.label : rawVal;
-        content = sanitizePdfWinAnsiText(content.replace(/\r?\n/g, ' '), activePdfFont, false);
+        content = sanitizeFlattenedText(content.replace(/\r?\n/g, ' '), activePdfFont, false);
         if (content) {
           const maxFormFontSize = annot.style.fontSize ?? 11;
           const effectiveFontSize = computeFormFieldFontSizePt({
@@ -4821,7 +5006,7 @@ export async function applyFlattenedAnnotationsToDoc(
               });
             }
 
-            const cleanLabel = sanitizePdfWinAnsiText(
+            const cleanLabel = sanitizeFlattenedText(
               (opt.label || optVal).replace(/\r?\n/g, ' '),
               activePdfFont,
               false
@@ -4944,7 +5129,7 @@ export async function applyFlattenedAnnotationsToDoc(
         }
 
         const rawCaption = (annot.formField?.buttonCaption ?? '').replace(/\r?\n/g, ' ').trim();
-        const caption = sanitizePdfWinAnsiText(rawCaption, activePdfFont, false);
+        const caption = sanitizeFlattenedText(rawCaption, activePdfFont, false);
         if (caption.length > 0) {
           const padXPt = 2;
           const availW = Math.max(4, w - padXPt * 2);

@@ -1,6 +1,6 @@
 import { AnnotationStyle, PageDimension, PdfAnnotation } from '../types/pdf';
 import { getAnnotationRuns, splitRunsIntoLines } from './richText';
-import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
+import { resolveAnnotationCssFontFamily } from './styleCapabilities';
 
 export type TypewriterResizeHandle =
   | 'nw'
@@ -66,7 +66,7 @@ export function getTypewriterBaselineOffsetPt(
   const ctx = getTwCanvasCtx();
   if (ctx) {
     const resolvedFam = fontFamily
-      ? normalizeToStandardPdfFontFamily(fontFamily)
+      ? resolveAnnotationCssFontFamily(fontFamily)
       : 'Helvetica, Arial, sans-serif';
     const fStyle = fontStyle === 'italic' ? 'italic ' : '';
     const fWeight = fontWeight === 'bold' ? 'bold ' : '';
@@ -158,7 +158,7 @@ export function getTypewriterDescenderBufferPt(
   const ctx = getTwCanvasCtx();
   if (ctx) {
     const resolvedFam = fontFamily
-      ? normalizeToStandardPdfFontFamily(fontFamily)
+      ? resolveAnnotationCssFontFamily(fontFamily)
       : 'Helvetica, Arial, sans-serif';
     const fStyle = fontStyle === 'italic' ? 'italic ' : '';
     const fWeight = fontWeight === 'bold' ? 'bold ' : '';
@@ -197,7 +197,7 @@ export function getTypewriterTopTrimPt(
   const safeFont = Math.max(4, fontSizePt || 12);
   const lh = Math.max(0.8, lineHeight || 1);
   const resolvedFam = fontFamily
-    ? normalizeToStandardPdfFontFamily(fontFamily)
+    ? resolveAnnotationCssFontFamily(fontFamily)
     : 'Helvetica, Arial, sans-serif';
   const fStyle = fontStyle === 'italic' ? 'italic ' : '';
   const fWeight = fontWeight === 'bold' ? 'bold ' : '';
@@ -285,7 +285,7 @@ function measureContentWidthCanvasPt(annot: PdfAnnotation): number {
       const scaleX = (eff.charScaleX ?? 100) / 100;
       const letterSp = eff.letterSpacing ?? 0;
       const wordSp = eff.wordSpacing ?? 0;
-      const fontFam = normalizeToStandardPdfFontFamily(eff.fontFamily);
+      const fontFam = resolveAnnotationCssFontFamily(eff.fontFamily);
       const fontSpec = `${eff.fontStyle === 'italic' ? 'italic ' : ''}${eff.fontWeight === 'bold' ? 'bold ' : ''}${effSz}px ${fontFam}`;
 
       const parts = seg.text.split(/(\t)/);
@@ -335,7 +335,7 @@ function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
 
   const inner = document.createElement('div');
   inner.style.boxSizing = 'border-box';
-  inner.style.fontFamily = normalizeToStandardPdfFontFamily(style.fontFamily);
+  inner.style.fontFamily = resolveAnnotationCssFontFamily(style.fontFamily);
   inner.style.fontSize = `${effBasePt}px`;
   inner.style.fontWeight = style.fontWeight || 'normal';
   inner.style.fontStyle = style.fontStyle || 'normal';
@@ -366,7 +366,7 @@ function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
         const effSz = isSup || isSub ? Math.max(4, baseSz * 0.72) : baseSz;
         const scaleX = eff.charScaleX && eff.charScaleX !== 100 ? eff.charScaleX / 100 : 1;
 
-        span.style.fontFamily = normalizeToStandardPdfFontFamily(eff.fontFamily);
+        span.style.fontFamily = resolveAnnotationCssFontFamily(eff.fontFamily);
         span.style.fontSize = `${effSz}px`;
         span.style.fontWeight = eff.fontWeight || 'normal';
         span.style.fontStyle = eff.fontStyle || 'normal';
@@ -635,7 +635,7 @@ function measurePlaceholderFloorWidthPt(annot: PdfAnnotation): number {
   if (ctx) {
     const fStyle = annot.style.fontStyle === 'italic' ? 'italic ' : '';
     const fWeight = annot.style.fontWeight === 'bold' ? 'bold ' : '';
-    ctx.font = `${fStyle}${fWeight}${fontPt}px ${normalizeToStandardPdfFontFamily(annot.style.fontFamily)}`;
+    ctx.font = `${fStyle}${fWeight}${fontPt}px ${resolveAnnotationCssFontFamily(annot.style.fontFamily)}`;
     sampleW = ctx.measureText('Sample').width;
   }
   return Math.max(24, Math.ceil(sampleW) + 8 + padPt * 2 + borderPt * 2);

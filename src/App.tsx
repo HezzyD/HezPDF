@@ -2115,6 +2115,7 @@ export default function App() {
   >({});
   const rustDocAheadByTabRef = useRef<Set<string>>(new Set());
   const rustStructuralDirtySinceSaveRef = useRef<Set<string>>(new Set());
+  const jsBytesBehindRustAfterDirectSaveRef = useRef<Set<string>>(new Set());
   const rustSyncInFlightByTabRef = useRef<Record<string, Promise<Uint8Array | null>>>({});
   const [rustDocAheadVersion, setRustDocAheadVersion] = useState(0);
 
@@ -2128,7 +2129,12 @@ export default function App() {
     ) => {
       if (!tabId || !workingBytes || workingBytes.byteLength === 0) return;
       // Rust already owns the latest structural revision for this tab; never overwrite it with stale JS bytes
-      if (rustDocAheadByTabRef.current.has(tabId)) return;
+      if (
+        rustDocAheadByTabRef.current.has(tabId) ||
+        jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
+      ) {
+        return;
+      }
       const tabObj = docTabsRef.current.find((t) => t.id === tabId);
       const isHezTab = Boolean(hasEmbeddedHez || tabObj?.hasEmbeddedHez);
       const diskEntry = diskSyncedBytesByTabRef.current[tabId];
@@ -2875,7 +2881,9 @@ export default function App() {
       const isActive = tabId === activeDocTabIdRef.current;
       const tabObj = docTabsRef.current.find((t) => t.id === tabId);
       const currentTabBytes = isActive ? pdfBytesRef.current : tabObj?.pdfBytes ?? null;
-      const needsRustPull = rustDocAheadByTabRef.current.has(tabId);
+      const needsRustPull =
+        rustDocAheadByTabRef.current.has(tabId) ||
+        jsBytesBehindRustAfterDirectSaveRef.current.has(tabId);
       const deferredEntry = deferredDiskHydrationByTabRef.current[tabId];
       const desktop = getDesktopBridge();
       const diskPath =
@@ -2906,7 +2914,10 @@ export default function App() {
 
       const syncPromise: Promise<Uint8Array | null> = (async (): Promise<Uint8Array | null> => {
         try {
-          if (rustDocAheadByTabRef.current.has(tabId)) {
+          if (
+            rustDocAheadByTabRef.current.has(tabId) ||
+            jsBytesBehindRustAfterDirectSaveRef.current.has(tabId)
+          ) {
             if (!desktop?.structuralGetDocBytes) {
               return currentTabBytes;
             }
@@ -2915,6 +2926,7 @@ export default function App() {
               return currentTabBytes;
             }
             rustDocAheadByTabRef.current.delete(tabId);
+            jsBytesBehindRustAfterDirectSaveRef.current.delete(tabId);
             delete deferredDiskHydrationByTabRef.current[tabId];
             deferredNeedsSanitizeByTabRef.current.delete(tabId);
             if (activeDocTabIdRef.current === tabId) {
@@ -3731,6 +3743,7 @@ export default function App() {
         tabId === activeDocTabIdRef.current ? pdfBytesRef.current : tabObj?.pdfBytes ?? null;
       if (
         rustDocAheadByTabRef.current.has(tabId) ||
+        jsBytesBehindRustAfterDirectSaveRef.current.has(tabId) ||
         !currentBytes ||
         Boolean(deferredDiskHydrationByTabRef.current[tabId]) ||
         deferredNeedsSanitizeByTabRef.current.has(tabId)
@@ -3770,6 +3783,7 @@ export default function App() {
     setRichTextSelection,
     richTextRangeStyle,
     richTextMixedKeys,
+    richTextResolvedRunStyles,
     pendingUndoRedoQueueRef,
     jumpToPageRef,
     recordHistory,
@@ -3894,6 +3908,7 @@ export default function App() {
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     isReadOnlyRef: activeIsReadOnlyRef,
+    onRestoreRichTextFocus: handleRestoreRichTextFocus,
   });
 
   const hasBlockingModalForInspectZoom =
@@ -4440,6 +4455,7 @@ export default function App() {
       };
       rustDocAheadByTabRef.current.delete(tabId);
       rustStructuralDirtySinceSaveRef.current.delete(tabId);
+      setRustDocAheadVersion((v) => v + 1);
       dirtyTabIdsRef.current = { ...dirtyTabIdsRef.current, [tabId]: false };
       setDirtyTabIds((prev) => {
         if (!prev[tabId]) return prev;
@@ -4452,6 +4468,11 @@ export default function App() {
     },
     []
   );
+
+  const onDirectRustSaveCommitted = useCallback((tabId: string) => {
+    if (!tabId) return;
+    jsBytesBehindRustAfterDirectSaveRef.current.add(tabId);
+  }, []);
 
   // Pin OFF (docked or floating): closes menu upon any outside click or Escape.
   // Docked + Pin ON & Floating + Pin ON: do not close on outside click or Escape.
@@ -8390,6 +8411,7 @@ export default function App() {
         deferredNeedsSanitizeByTabRef.current.delete(tabId);
         rustDocAheadByTabRef.current.delete(tabId);
         rustStructuralDirtySinceSaveRef.current.delete(tabId);
+        jsBytesBehindRustAfterDirectSaveRef.current.delete(tabId);
         delete rustSyncInFlightByTabRef.current[tabId];
         void deleteUndoBlobsForTab(tabId);
         clearBlueprintSheetMetaCache(tabId);
@@ -13122,7 +13144,9 @@ export default function App() {
     awaitTabSanitizationIfPending,
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
+    rustDocAheadByTabRef,
     rustStructuralDirtySinceSaveRef,
+    onDirectRustSaveCommitted,
     isReadOnlyRef: activeIsReadOnlyRef,
     activeToolRef,
     lockedToolRef,
@@ -15083,6 +15107,15 @@ export default function App() {
           flatEditFontsLoadedRef.current = true;
           flatEditSystemFontsRef.current = valid;
           setFlatEditSystemFonts(valid);
+          // Register browser @font-face for any imported custom .ttf/.otf fonts so regular
+          // Typewriter/Textbox/Callout annotations and Edit Flat PDF preview them accurately.
+          for (const entry of valid) {
+            if (entry.source === 'custom') {
+              void registerCustomFlatEditFontFace(entry).then((css) => {
+                if (css) setFlatEditCustomFontVersion((v) => v + 1);
+              });
+            }
+          }
           return valid;
         })
         .catch((err) => {
@@ -22633,6 +22666,7 @@ export default function App() {
         onOpenInsertionModeModal={() => setInsertionModalOpen(true)}
         richTextRangeStyle={richTextRangeStyle}
         richTextMixedKeys={richTextMixedKeys}
+        richTextResolvedRunStyles={richTextResolvedRunStyles}
         onRestoreRichTextFocus={handleRestoreRichTextFocus}
         pagesPanelOpen={pagesPanelOpen}
         onTogglePagesPanel={handleTogglePagesPanel}

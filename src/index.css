@@ -1537,4 +1537,63 @@ html.dark [data-pdf-viewport="true"] button[data-page-size-pill="true"][aria-exp
   border-color: #60A5FA;
 }
 
+/* Diagonal half-on / half-off mixed toggle state (IconToggleBtn & segmented mixed toggles) */
+.ribbon-mixed-toggle,
+.ribbon-toggle-mixed {
+  background: linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%);
+  border-color: #93C5FD;
+  color: #1E293B;
+}
 
+.ribbon-mixed-toggle:hover,
+.ribbon-toggle-mixed:hover {
+  border-color: #60A5FA;
+}
+
+html.dark .ribbon-mixed-toggle:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *),
+html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-color: #0F0F0F;
+  background-image: linear-gradient(135deg, rgba(59, 130, 246, 0.26) 50%, transparent 50%);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93C5FD;
+}
+
+html.dark .ribbon-mixed-toggle:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover,
+html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover {
+  background-color: #171717;
+  background-image: linear-gradient(135deg, rgba(59, 130, 246, 0.30) 50%, transparent 50%);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #BFDBFE;
+}
+
+/* Higher-contrast muted placeholder for dual mixed font-size readout (e.g. "10/12") */
+.ribbon-dual-size-placeholder::placeholder {
+  color: #64748B;
+}
+
+html.dark .ribbon-dual-size-placeholder:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *)::placeholder {
+  color: #A3A3A3;
+}
+
+/* Disabled N/A ribbon controls (e.g., Line Height <2 lines, unstroked Stroke Width / Line Style) */
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-color: #141414;
+  border-color: #262626;
+  color: #666666;
+  opacity: 0.55;
+}
+
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) .ribbon-seamless-input,
+html.dark .ribbon-na-control:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) .ribbon-seamless-input::placeholder {
+  color: #666666;
+}
+
+/* Mixed multi-color swatch / text-color underline indicator */
+.flat-mixed-swatch {
+  background-image: linear-gradient(135deg, #EF4444 0%, #F59E0B 35%, #3B82F6 70%, #8B5CF6 100%);
+}
+
+html.dark .flat-mixed-swatch:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  background-image: linear-gradient(135deg, #F87171 0%, #FBBF24 35%, #60A5FA 70%, #A78BFA 100%);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.25);
+}

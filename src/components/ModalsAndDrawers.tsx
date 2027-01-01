@@ -206,6 +206,7 @@ import {
   STANDARD_PDF_FONT_TIMES,
   isFormFieldType,
   normalizeToStandardPdfFontFamily,
+  resolveAnnotationCssFontFamily,
   toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
 import {
@@ -11878,7 +11879,7 @@ export const AdjustSnapModal: React.FC<{
   const PREVIEW_W_PT = PREVIEW_W_PX / PT_TO_PX; // 351pt
   const PREVIEW_H_PT = PREVIEW_H_PX / PT_TO_PX; // 72pt
 
-  const normalizedFontFamily = normalizeToStandardPdfFontFamily(previewFontFamily);
+  const normalizedFontFamily = resolveAnnotationCssFontFamily(previewFontFamily);
   const lineH = Math.max(0.8, previewLineHeight || 1);
   const singleLineHeightPt =
     selectedTarget === 'typewriter' ? 12 * lineH : SIGNATURE_REF_TEXT_HEIGHT_PT;

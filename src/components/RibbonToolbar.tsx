@@ -191,6 +191,7 @@ import {
   PRESET_TOP_LEVEL_COLOR_OPACITY_KEYS,
   QUICK_HIGHLIGHT_COLORS,
   QUICK_TEXT_COLORS,
+  formatFontFamilyDisplayLabel,
   formatToolOrTypeLabel,
   getStrokeDashArray,
   isFormFieldType,
@@ -199,8 +200,10 @@ import {
   isTextCapableFormFieldType,
   isTextCapableToolOrType,
   normalizeToStandardPdfFontFamily,
+  resolveAnnotationCssFontFamily,
   toExcelSafeMappingName,
 } from '../utils/styleCapabilities';
+import { registerCustomFlatEditFontFace } from '../utils/customFontRegistry';
 import {
   DEFAULT_FORM_RECOGNITION_OPTIONS,
   FormRecognitionOptions,
@@ -214,7 +217,13 @@ import {
 } from '../utils/stampSymbols';
 import { StampSymbolSvg } from './StampSymbolSvg';
 import { OVERLAY_TIER_Z, OverlayPortal, TOOLBAR_TIER_Z } from '../utils/uiStacking';
-import { markRibbonPointerInteraction } from '../utils/richText';
+import { collectResolvedRunStyles, markRibbonPointerInteraction } from '../utils/richText';
+import {
+  MIXED_SWATCH_GRADIENT,
+  formatMixedListTooltip,
+  summarizeToggle,
+  summarizeValues,
+} from '../utils/mixedSelectionState';
 import {
   DEFAULT_INSPECT_ZOOM_SETTINGS,
   DEFAULT_QUICK_TAG_SETTINGS,
@@ -382,6 +391,7 @@ interface RibbonToolbarProps {
   onOpenInsertionModeModal?: () => void;
   richTextRangeStyle?: AnnotationStyle | null;
   richTextMixedKeys?: Array<keyof AnnotationStyle>;
+  richTextResolvedRunStyles?: AnnotationStyle[] | null;
   onRestoreRichTextFocus?: () => void;
   pagesPanelOpen?: boolean;
   onTogglePagesPanel?: (
@@ -1035,6 +1045,21 @@ const IconRibbonButton: React.FC<IconRibbonButtonProps> = ({
   </button>
 );
 
+function getMixedFontSizePlaceholder(
+  sortedDistinctSizes: readonly number[],
+  includesAuto = false
+): string {
+  if (!includesAuto && sortedDistinctSizes.length === 2) {
+    const a = formatTrimmedNumber(sortedDistinctSizes[0]);
+    const b = formatTrimmedNumber(sortedDistinctSizes[1]);
+    const combined = `${a}/${b}`;
+    if (combined.length <= 7) {
+      return combined;
+    }
+  }
+  return '—';
+}
+
 const IconToggleBtn: React.FC<{
   icon: React.ReactNode;
   title: string;
@@ -1050,19 +1075,15 @@ const IconToggleBtn: React.FC<{
       disabled={disabled}
       title={title}
       aria-pressed={isMixed ? 'mixed' : active}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
-      style={
-        isMixed
-          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
-          : undefined
-      }
       className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
         disabled
           ? 'opacity-40 cursor-not-allowed text-slate-400'
           : active
           ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
           : isMixed
-          ? 'border border-blue-300 text-slate-800 hover:border-blue-400'
+          ? 'ribbon-mixed-toggle border'
           : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
       }`}
     >
@@ -1637,9 +1658,6 @@ const FLAT_SHAPE_QUICK_COLORS = [
   '#EC4899',
 ];
 
-const FLAT_MIXED_SWATCH_GRADIENT =
-  'linear-gradient(135deg, #EF4444 0%, #F59E0B 35%, #3B82F6 70%, #8B5CF6 100%)';
-
 const FLAT_ALIGN_LABELS: Record<'left' | 'center' | 'right', string> = {
   left: 'Left',
   center: 'Center',
@@ -1651,11 +1669,6 @@ const FLAT_LINE_STYLE_LABELS: Record<'solid' | 'dashed' | 'dotted', string> = {
   dashed: 'Dashed',
   dotted: 'Dotted',
 };
-
-function formatMixedListTooltip(values: string[], maxShown = 10): string {
-  if (values.length <= maxShown) return values.join(', ');
-  return `${values.slice(0, maxShown).join(', ')}, +${values.length - maxShown} more`;
-}
 
 function getFlatPathEffectiveOpacityPct(path: {
   fillColorHex: string | null;
@@ -2439,7 +2452,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               >
                 <span
                   className={`truncate font-medium ${
-                    isFontMixed && !textControlsDisabled ? 'text-slate-400 italic' : ''
+                    isFontMixed && !textControlsDisabled ? 'text-slate-500 italic' : ''
                   }`}
                 >
                   {displayFontName}
@@ -2543,6 +2556,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             </div>
 
             {/* Font Size Combobox (6..144 pt) */}
+            {(() => {
+              const flatMixedSizePlaceholder = isSizeMixed
+                ? getMixedFontSizePlaceholder(uniqueFontSizes, false)
+                : '—';
+              const isFlatDualSizePlaceholder =
+                isSizeMixed && flatMixedSizePlaceholder !== '—';
+              return (
             <div ref={sizeTriggerRef} className="relative">
               <div
                 title={
@@ -2562,7 +2582,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   type="text"
                   disabled={textControlsDisabled}
                   value={sizeDraft}
-                  placeholder="—"
+                  placeholder={flatMixedSizePlaceholder}
                   onChange={(e) => setSizeDraft(e.target.value)}
                   onBlur={commitSizeDraft}
                   onKeyDown={(e) => {
@@ -2577,11 +2597,16 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       ? `Mixed font sizes: ${formatMixedListTooltip(uniqueFontSizes.map(String))} pt`
                       : 'Font Size (pt, 6–144)'
                   }
-                  className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                  className={`ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed ${
+                    isFlatDualSizePlaceholder
+                      ? 'ribbon-dual-size-placeholder placeholder:text-slate-500'
+                      : 'placeholder:text-slate-400'
+                  }`}
                 />
                 <button
                   type="button"
                   disabled={textControlsDisabled}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={(e) => {
                     setSizePos(
                       computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 88)
@@ -2609,6 +2634,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       <button
                         key={sz}
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => {
                           setSizeDraft(String(sz));
                           setSizeOpen(false);
@@ -2627,6 +2653,8 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 )}
               </OverlayPortal>
             </div>
+              );
+            })()}
           </div>
 
           {/* Bottom Row: Bold, Italic, Text Color Swatch, Letter Spacing */}
@@ -2679,11 +2707,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 <span className="relative flex flex-col items-center justify-center">
                   <Baseline className="w-3.5 h-3.5" />
                   <span
-                    className="w-3.5 h-[3px] rounded-full -mt-0.5"
+                    className={`w-3.5 h-[3px] rounded-full -mt-0.5 ${
+                      isTextColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
-                      isTextColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
-                        : { backgroundColor: activeColorHex }
+                      isTextColorMixed ? undefined : { backgroundColor: activeColorHex }
                     }
                   />
                 </span>
@@ -2762,7 +2790,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     commitLetterSpacingDraft();
                   }
                 }}
-                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
+                className="ribbon-seamless-input w-11 h-full text-[11px] font-mono tabular-nums bg-transparent focus:outline-none disabled:cursor-not-allowed"
               />
               <span className="text-[9.5px] text-slate-400 select-none">pt</span>
             </div>
@@ -2825,7 +2853,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 isParagraphEditing
                   ? 'border-blue-300 bg-blue-50/40 text-slate-700'
                   : isLineHeightNotApplicable
-                  ? 'border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed'
+                  ? 'ribbon-na-control border-slate-200 bg-slate-100 text-slate-400 opacity-50 cursor-not-allowed'
                   : 'border-slate-200 bg-slate-50 text-slate-500'
               }`}
             >
@@ -2859,7 +2887,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                     commitLineHeightDraft();
                   }
                 }}
-                className="w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                className="ribbon-seamless-input w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
               />
               <span className="text-[9.5px] text-slate-400 select-none">pt</span>
             </div>
@@ -3037,10 +3065,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 >
                   <PenTool className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
-                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    className={`w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden ${
+                      isStrokeColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
                       isStrokeColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        ? undefined
                         : { backgroundColor: activeStrokeColorHex || '#FFFFFF' }
                     }
                   >
@@ -3136,10 +3166,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 >
                   <PaintBucket className="w-3 h-3 text-slate-500 shrink-0" />
                   <span
-                    className="w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden"
+                    className={`w-3.5 h-3.5 rounded-[2px] border border-slate-300 shrink-0 relative overflow-hidden ${
+                      isFillColorMixed ? 'flat-mixed-swatch' : ''
+                    }`}
                     style={
                       isFillColorMixed
-                        ? { background: FLAT_MIXED_SWATCH_GRADIENT }
+                        ? undefined
                         : { backgroundColor: activeFillColorHex || '#FFFFFF' }
                     }
                   >
@@ -3225,7 +3257,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                   }
                   className={`flex items-center h-[24px] w-[68px] rounded border overflow-hidden ${
                     isStrokePropsNotApplicable
-                      ? 'bg-slate-100 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
+                      ? 'ribbon-na-control bg-slate-100 border-slate-200 text-slate-400 opacity-50 cursor-not-allowed'
                       : strokeWidthOpen
                       ? 'bg-white border-blue-400 text-slate-800'
                       : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
@@ -3245,7 +3277,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                         setStrokeWidthOpen(false);
                       }
                     }}
-                    className="w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                    className="ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
                   />
                   <span className="text-[9.5px] text-slate-400 pr-0.5 select-none">pt</span>
                   <button
@@ -3317,7 +3349,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                 }
                 className={`inline-flex h-[24px] rounded border p-0.5 shrink-0 ${
                   isStrokePropsNotApplicable
-                    ? 'border-slate-200 bg-slate-100 opacity-50 cursor-not-allowed'
+                    ? 'ribbon-na-control border-slate-200 bg-slate-100 opacity-50 cursor-not-allowed'
                     : 'border-slate-300 bg-slate-100'
                 }`}
               >
@@ -3350,18 +3382,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           : `Line Style: ${st.label}`
                       }
                       onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
-                      style={
-                        isStyleMixedBtn
-                          ? { background: 'linear-gradient(135deg, #DBEAFE 50%, #FFFFFF 50%)' }
-                          : undefined
-                      }
                       className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors ${
                         isStrokePropsNotApplicable || isBusy
                           ? 'text-slate-400 cursor-not-allowed'
                           : isStyleActive
                           ? 'bg-blue-600 text-white shadow-2xs cursor-pointer'
                           : isStyleMixedBtn
-                          ? 'border border-blue-300 text-slate-800 hover:border-blue-400 cursor-pointer'
+                          ? 'ribbon-mixed-toggle border cursor-pointer'
                           : 'text-slate-600 hover:text-slate-900 cursor-pointer'
                       }`}
                     >
@@ -3400,7 +3427,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                       commitShapeOpacityDraft();
                     }
                   }}
-                  className="w-10 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none"
+                  className="ribbon-seamless-input w-10 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none"
                 />
                 <span className="text-[9.5px] text-slate-400 select-none">%</span>
               </div>
@@ -3629,6 +3656,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onOpenInsertionModeModal,
   richTextRangeStyle = null,
   richTextMixedKeys = [],
+  richTextResolvedRunStyles = null,
   onRestoreRichTextFocus,
   pagesPanelOpen = false,
   onTogglePagesPanel,
@@ -3869,6 +3897,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [snapDropPos, setSnapDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [fontDropOpen, setFontDropOpen] = useState(false);
   const [fontDropPos, setFontDropPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [annotFontSearch, setAnnotFontSearch] = useState('');
+  const [loadingAnnotFonts, setLoadingAnnotFonts] = useState(false);
+  const [loadingAnnotFontFile, setLoadingAnnotFontFile] = useState(false);
   const [moreTextOpen, setMoreTextOpen] = useState(false);
   const [moreTextPos, setMoreTextPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [textColorOpen, setTextColorOpen] = useState(false);
@@ -3909,6 +3940,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [fontSizeFocused, setFontSizeFocused] = useState(false);
   const [lineSpacingDraft, setLineSpacingDraft] = useState<string>('1');
   const [lineSpacingFocused, setLineSpacingFocused] = useState(false);
+  const [charScaleDraft, setCharScaleDraft] = useState<string>('100');
+  const [charScaleFocused, setCharScaleFocused] = useState(false);
+  const [letterSpacingDraft, setLetterSpacingDraft] = useState<string>('0');
+  const [letterSpacingFocused, setLetterSpacingFocused] = useState(false);
+  const [wordSpacingDraft, setWordSpacingDraft] = useState<string>('0');
+  const [wordSpacingFocused, setWordSpacingFocused] = useState(false);
+  const [spaceBeforeDraft, setSpaceBeforeDraft] = useState<string>('0');
+  const [spaceBeforeFocused, setSpaceBeforeFocused] = useState(false);
+  const [spaceAfterDraft, setSpaceAfterDraft] = useState<string>('0');
+  const [spaceAfterFocused, setSpaceAfterFocused] = useState(false);
+  const [formBorderWidthDraft, setFormBorderWidthDraft] = useState<string>('1');
+  const [formBorderWidthFocused, setFormBorderWidthFocused] = useState(false);
+  const formBorderWidthDirtyRef = useRef(false);
+  const [formMaxLenDraft, setFormMaxLenDraft] = useState<string>('');
+  const [formMaxLenFocused, setFormMaxLenFocused] = useState(false);
+  const formMaxLenDirtyRef = useRef(false);
+  const [formBtnCaptionDraft, setFormBtnCaptionDraft] = useState<string>('');
+  const [formBtnCaptionFocused, setFormBtnCaptionFocused] = useState(false);
+  const formBtnCaptionDirtyRef = useRef(false);
+  const [formBtnUrlDraft, setFormBtnUrlDraft] = useState<string>('');
+  const [formBtnUrlFocused, setFormBtnUrlFocused] = useState(false);
+  const formBtnUrlDirtyRef = useRef(false);
+  const [formBtnPageDraft, setFormBtnPageDraft] = useState<string>('1');
+  const [formBtnPageFocused, setFormBtnPageFocused] = useState(false);
+  const formBtnPageDirtyRef = useRef(false);
   const [measureFontOpen, setMeasureFontOpen] = useState(false);
   const [measureFontPos, setMeasureFontPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [measureFontDraft, setMeasureFontDraft] = useState<string>('12');
@@ -3917,6 +3973,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const [measureAdvFontPos, setMeasureAdvFontPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [measureAdvFontDraft, setMeasureAdvFontDraft] = useState<string>('12');
   const [measureAdvFontFocused, setMeasureAdvFontFocused] = useState(false);
+  const [measurePaperValDraft, setMeasurePaperValDraft] = useState<string>('1');
+  const [measurePaperValFocused, setMeasurePaperValFocused] = useState(false);
+  const [measureRealValDraft, setMeasureRealValDraft] = useState<string>('1');
+  const [measureRealValFocused, setMeasureRealValFocused] = useState(false);
   const [startCapOpen, setStartCapOpen] = useState(false);
   const [startCapPos, setStartCapPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const [endCapOpen, setEndCapOpen] = useState(false);
@@ -4875,7 +4935,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     }
   };
 
-  const selectedMeasureAnnot = selectedAnnotations.find((a) => a.type === 'distance');
+  const selectedMeasureAnnots = selectedAnnotations.filter((a) => a.type === 'distance');
+  const selectedMeasureAnnot = selectedMeasureAnnots[0];
   const effectiveDistanceScale = selectedMeasureAnnot?.distanceScale || distanceScale;
   const effectiveMeasureSettings: MeasureSettings = {
     ...DEFAULT_MEASURE_SETTINGS,
@@ -4888,13 +4949,105 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       12,
   };
 
+  const measurePaperValSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) => (a.distanceScale || distanceScale).paperValue,
+    { formatLabel: (v) => String(Math.round(v * 1000) / 1000), sort: (a, b) => a - b }
+  );
+  const measurePaperUnitSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) => (a.distanceScale || distanceScale).paperUnit
+  );
+  const measureRealValSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) => (a.distanceScale || distanceScale).realValue,
+    { formatLabel: (v) => String(Math.round(v * 1000) / 1000), sort: (a, b) => a - b }
+  );
+  const measureRealUnitSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) => (a.distanceScale || distanceScale).realUnit
+  );
+  const isMeasureScaleMixed =
+    measurePaperValSummary.isMixed ||
+    measurePaperUnitSummary.isMixed ||
+    measureRealValSummary.isMixed ||
+    measureRealUnitSummary.isMixed;
+  const measureScaleMixedTooltip = isMeasureScaleMixed
+    ? `Mixed scales: ${formatMixedListTooltip(
+        selectedMeasureAnnots.map((a) => {
+          const s = a.distanceScale || distanceScale;
+          return `${Math.round(s.paperValue * 1000) / 1000} ${s.paperUnit} = ${Math.round(s.realValue * 1000) / 1000} ${s.realUnit}`;
+        })
+      )}`
+    : '';
+  const measureDisplayModeSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) => a.measureSettings?.displayMode ?? measureSettings.displayMode ?? DEFAULT_MEASURE_SETTINGS.displayMode,
+    { formatLabel: (v) => (v === 'fraction' ? 'Fraction' : 'Decimal') }
+  );
+  const selectedFractionMeasureAnnots = selectedMeasureAnnots.filter(
+    (a) =>
+      (a.measureSettings?.displayMode ??
+        measureSettings.displayMode ??
+        DEFAULT_MEASURE_SETTINGS.displayMode) === 'fraction'
+  );
+  const measureFractionPrecSummary = summarizeValues(
+    selectedFractionMeasureAnnots,
+    (a) =>
+      a.measureSettings?.fractionPrecision ??
+      measureSettings.fractionPrecision ??
+      DEFAULT_MEASURE_SETTINGS.fractionPrecision,
+    {
+      formatLabel: (v) => (v === 'none' ? 'None' : `1/${v}`),
+      sort: (a, b) => (a === 'none' ? 0 : Number(a)) - (b === 'none' ? 0 : Number(b)),
+    }
+  );
+  const showMeasureFractionSelect =
+    selectedMeasureAnnots.length > 0
+      ? selectedFractionMeasureAnnots.length > 0
+      : effectiveMeasureSettings.displayMode === 'fraction';
+  const measureFontSizeSummary = summarizeValues(
+    selectedMeasureAnnots,
+    (a) =>
+      Math.round(
+        (a.style.fontSize ??
+          a.measureSettings?.fontSize ??
+          measureSettings.fontSize ??
+          12) * 10
+      ) / 10,
+    { formatLabel: (v) => String(v), sort: (a, b) => a - b }
+  );
+  const measureScaleWithZoomToggle = summarizeToggle(
+    selectedMeasureAnnots,
+    (a) =>
+      (a.measureSettings?.scaleWithZoom ??
+        measureSettings.scaleWithZoom ??
+        DEFAULT_MEASURE_SETTINGS.scaleWithZoom) !== false
+  );
+  const measureRotateWithLineToggle = summarizeToggle(
+    selectedMeasureAnnots,
+    (a) =>
+      (a.measureSettings?.textRotationMode ??
+        measureSettings.textRotationMode ??
+        DEFAULT_MEASURE_SETTINGS.textRotationMode) === 'line'
+  );
+  const measureRecalcOnRotateToggle = summarizeToggle(
+    selectedMeasureAnnots,
+    (a) =>
+      (a.measureSettings?.recalculateOnRotate ??
+        measureSettings.recalculateOnRotate ??
+        DEFAULT_MEASURE_SETTINGS.recalculateOnRotate) !== false
+  );
+
   const capLinkList = capScopeTools.map((t) =>
     getCapLinkSettingsForTool(toolCapLinkSettings, t)
   );
-  const allCapTypeLinked = capLinkList.length > 0 && capLinkList.every((s) => s.linkCapType);
-  const someCapTypeLinked = capLinkList.some((s) => s.linkCapType);
-  const allCapAlignLinked = capLinkList.length > 0 && capLinkList.every((s) => s.linkCapAlign);
-  const someCapAlignLinked = capLinkList.some((s) => s.linkCapAlign);
+  const capTypeLinkToggle = summarizeToggle(capLinkList, (s) => s.linkCapType);
+  const capAlignLinkToggle = summarizeToggle(capLinkList, (s) => s.linkCapAlign);
+  const allCapTypeLinked = capTypeLinkToggle.allOn;
+  const someCapTypeLinked = capTypeLinkToggle.someOn;
+  const allCapAlignLinked = capAlignLinkToggle.allOn;
+  const someCapAlignLinked = capAlignLinkToggle.someOn;
   const primaryCapAction = capLinkList[0]?.ribbonButtonAction ?? 'both';
   const isMixedCapTools = capScopeTools.length > 1;
 
@@ -4906,7 +5059,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
   const snapToolKey: ToolId = (() => {
     if (selectedAnnotations.length > 0) {
-      const t = selectedAnnotations[0].type;
+      const primary =
+        selectedAnnotations.find((a) => a.type !== 'signature' && a.type !== 'image-stamp') ||
+        selectedAnnotations[0];
+      const t = primary.type;
       if (t === 'signature') return 'signature';
       if (t === 'image-stamp') return 'stamp';
       if (t === 'ink') return 'rect';
@@ -4929,12 +5085,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   const canUseWritingLine = allowsWritingLineTarget(snapToolKey);
   const supportsAngleSnap = isAngleSnapTool(snapToolKey);
 
+  const allSelectedSigOrStamp =
+    selectedAnnotations.length > 0 &&
+    selectedAnnotations.every((a) => a.type === 'signature' || a.type === 'image-stamp');
+
   const formatTool: ToolId | null = (() => {
     if (activeFillFormField) {
       return activeFillFormField.type as ToolId;
     }
     if (selectedAnnotations.length > 0) {
-      const t = selectedAnnotations[0].type;
+      const primary =
+        selectedAnnotations.find((a) => a.type !== 'signature' && a.type !== 'image-stamp') ||
+        selectedAnnotations[0];
+      const t = primary.type;
       if (t === 'signature') return 'signature';
       if (t === 'image-stamp') return 'stamp';
       if (t === 'ink') return lastCreationTool;
@@ -5173,12 +5336,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       toolFormFieldDefaults?.[formatTool as FormFieldToolId]?.shrinkToFit
   );
 
+  const formAutoFontToggle = summarizeToggle(
+    selectedFormTextAnnots,
+    (a) => Boolean(a.formField?.shrinkToFit) || a.style.fontSize === 0
+  );
+  const isFormAutoFontMixed = isOnlyFormTextField && formAutoFontToggle.isMixed;
+
   const isAutoFontSize =
     isOnlyFormTextField &&
     (selectedFormTextAnnots.length > 0
-      ? selectedFormTextAnnots.every(
-          (a) => Boolean(a.formField?.shrinkToFit) || a.style.fontSize === 0
-        )
+      ? formAutoFontToggle.allOn
       : toolDefaultAutoFontSize || effectiveStyle.fontSize === 0);
 
   const selectedFormTextFieldsOnly =
@@ -5211,54 +5378,71 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         isExistingSelection: false,
         derivedMaxPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
         isMixedDerivedMax: false,
+        derivedMaxTooltipList: '',
+        derivedMaxUniqueSizes: [isToolMulti ? Math.min(12, targetMax) : targetMax],
         currentRenderedPt: isToolMulti ? Math.min(12, targetMax) : targetMax,
+        isMixedRenderedPt: false,
+        renderedPtTooltipList: '',
         isMultiline: isToolMulti,
       };
     }
 
-    const derivedList = selectedFormTextAnnots.map((a) => {
-      const pSize = getKnownPageSizePt(a.pageNumber);
-      const bW = getEffectiveFieldBorderWidthPt(a.style);
-      const isMulti = a.type === 'form-textfield' && Boolean(a.formField?.multiline);
-      return deriveAutoMaxFontSizePt(a.height * pSize.height, bW, isMulti);
-    });
-    const firstMax = derivedList[0];
-    const isMixedDerivedMax = derivedList.some((v) => Math.abs(v - firstMax) > 0.15);
-
-    const primary = targetFormTextAnnot || selectedFormTextAnnots[0];
-    const primaryPage = getKnownPageSizePt(primary.pageNumber);
-    const primaryBorderW = getEffectiveFieldBorderWidthPt(primary.style);
-    const primaryMulti =
-      primary.type === 'form-textfield' && Boolean(primary.formField?.multiline);
-    const primaryBoxW = Math.max(
-      12,
-      primary.width * primaryPage.width -
-        (primary.type === 'form-dropdown' ? 14 : primary.type === 'form-button' ? 8 : 0)
+    const derivedSummary = summarizeValues(
+      selectedFormTextAnnots,
+      (a) => {
+        const pSize = getKnownPageSizePt(a.pageNumber);
+        const bW = getEffectiveFieldBorderWidthPt(a.style);
+        const isMulti = a.type === 'form-textfield' && Boolean(a.formField?.multiline);
+        return Math.round(deriveAutoMaxFontSizePt(a.height * pSize.height, bW, isMulti) * 10) / 10;
+      },
+      { formatLabel: (v) => formatTrimmedNumber(v), sort: (a, b) => a - b }
     );
-    const primaryBoxH = Math.max(4, primary.height * primaryPage.height);
-    const primaryText =
-      primary.type === 'form-button'
-        ? primary.formField?.buttonCaption || ''
-        : primary.text || primary.formField?.defaultValue || '';
-    const currentRenderedPt = computeFormFieldFontSizePt({
-      text: primaryText,
-      boxWidthPt: primaryBoxW,
-      boxHeightPt: primaryBoxH,
-      maxFontSizePt: primary.style.fontSize > 0 ? primary.style.fontSize : 0,
-      shrinkToFit: true,
-      multiline: primaryMulti,
-      borderWidthPt: primaryBorderW,
-      lineHeight: primaryMulti ? 1.12 : 1.15,
-      fontFamily: primary.style.fontFamily,
-      fontWeight: primary.style.fontWeight === 'bold' ? 'bold' : 'normal',
-      fontStyle: primary.style.fontStyle === 'italic' ? 'italic' : 'normal',
-    });
+    const firstMax = derivedSummary.value ?? derivedSummary.uniqueValues[0] ?? 11;
+    const isMixedDerivedMax = derivedSummary.isMixed;
+
+    const renderedSummary = summarizeValues(
+      selectedFormTextAnnots,
+      (a) => {
+        const pPage = getKnownPageSizePt(a.pageNumber);
+        const pBorderW = getEffectiveFieldBorderWidthPt(a.style);
+        const pMulti = a.type === 'form-textfield' && Boolean(a.formField?.multiline);
+        const pBoxW = Math.max(
+          12,
+          a.width * pPage.width - (a.type === 'form-dropdown' ? 14 : a.type === 'form-button' ? 8 : 0)
+        );
+        const pBoxH = Math.max(4, a.height * pPage.height);
+        const pText =
+          a.type === 'form-button'
+            ? a.formField?.buttonCaption || ''
+            : a.text || a.formField?.defaultValue || '';
+        const pt = computeFormFieldFontSizePt({
+          text: pText,
+          boxWidthPt: pBoxW,
+          boxHeightPt: pBoxH,
+          maxFontSizePt: a.style.fontSize > 0 ? a.style.fontSize : 0,
+          shrinkToFit: true,
+          multiline: pMulti,
+          borderWidthPt: pBorderW,
+          lineHeight: pMulti ? 1.12 : 1.15,
+          fontFamily: a.style.fontFamily,
+          fontWeight: a.style.fontWeight === 'bold' ? 'bold' : 'normal',
+          fontStyle: a.style.fontStyle === 'italic' ? 'italic' : 'normal',
+        });
+        return Math.round(pt * 10) / 10;
+      },
+      { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+    );
+    const currentRenderedPt = renderedSummary.value ?? renderedSummary.uniqueValues[0] ?? firstMax;
 
     return {
       isExistingSelection: true,
       derivedMaxPt: firstMax,
       isMixedDerivedMax,
+      derivedMaxTooltipList: derivedSummary.tooltipList,
+      derivedMaxUniqueSizes: derivedSummary.uniqueValues,
       currentRenderedPt,
+      isMixedRenderedPt: renderedSummary.isMixed,
+      renderedPtTooltipList: renderedSummary.tooltipList,
       isMultiline: isSelectedAutoMultiline,
     };
   })();
@@ -5269,25 +5453,42 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     (selectedAnnotations.length > 0
       ? selectedTypewriterAnnots.length === selectedAnnotations.length
       : formatTool === 'typewriter');
+  const typewriterAutoShrinkToggle = summarizeToggle(selectedTypewriterAnnots, (a) =>
+    isTypewriterAutoShrinkEnabled(a)
+  );
+  const isTypewriterAutoShrinkMixed = isTypewriterTarget && typewriterAutoShrinkToggle.isMixed;
   const isTypewriterAutoShrinkOn =
     isTypewriterTarget &&
     (selectedTypewriterAnnots.length > 0
-      ? selectedTypewriterAnnots.every((a) => isTypewriterAutoShrinkEnabled(a))
+      ? typewriterAutoShrinkToggle.allOn
       : effectiveStyle.autoShrink !== false);
   const typewriterShrinkReadout = (() => {
-    if (!isTypewriterTarget || !isTypewriterAutoShrinkOn || selectedTypewriterAnnots.length === 0) {
+    if (
+      !isTypewriterTarget ||
+      !isTypewriterAutoShrinkOn ||
+      isTypewriterAutoShrinkMixed ||
+      selectedTypewriterAnnots.length === 0
+    ) {
       return null;
     }
-    const primary = selectedTypewriterAnnots[0];
-    const pSize = getKnownPageSizePt(primary.pageNumber);
-    const twLocal = resolveTypewriterLocalSizePt(primary, pSize.width, pSize.height);
-    const fitScale = computeTypewriterFitScale(primary, twLocal.localWidthPt, twLocal.localHeightPt);
-    if (fitScale >= 0.995) return null;
-    const basePt = primary.style.fontSize || 12;
-    const renderedPt = Math.round(basePt * fitScale * 10) / 10;
+    const entries = selectedTypewriterAnnots.map((a) => {
+      const pSize = getKnownPageSizePt(a.pageNumber);
+      const twLocal = resolveTypewriterLocalSizePt(a, pSize.width, pSize.height);
+      const fitScale = computeTypewriterFitScale(a, twLocal.localWidthPt, twLocal.localHeightPt);
+      const basePt = Math.round((a.style.fontSize || 12) * 10) / 10;
+      const renderedPt = Math.round((a.style.fontSize || 12) * fitScale * 10) / 10;
+      return { fitScale, basePt, renderedPt };
+    });
+    if (!entries.some((e) => e.fitScale < 0.995)) return null;
+    const summary = summarizeValues(entries, (e) => e.renderedPt, {
+      formatLabel: (v) => `${formatTrimmedNumber(v)}pt`,
+      sort: (a, b) => a - b,
+    });
     return {
-      renderedPt,
-      basePt: Math.round(basePt * 10) / 10,
+      isMixed: summary.isMixed,
+      tooltipList: summary.tooltipList,
+      renderedPt: summary.value ?? entries[0].renderedPt,
+      basePt: entries[0].basePt,
     };
   })();
   const selectedBoxPaddingAnnots = selectedAnnotations.filter(
@@ -5298,38 +5499,57 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     (selectedAnnotations.length > 0
       ? selectedBoxPaddingAnnots.length === selectedAnnotations.length
       : formatTool === 'typewriter' || formatTool === 'textbox' || formatTool === 'callout');
+  const selectedVisibleBoxPadAnnots = selectedBoxPaddingAnnots.filter((a) =>
+    a.type === 'typewriter'
+      ? hasTypewriterBoxBackgroundOrBorder(a.style)
+      : hasTextboxBoxBackgroundOrBorder(a.style, a.type === 'callout')
+  );
   const boxPadHasBorderOrFill =
     isBoxPaddingTarget &&
     (selectedBoxPaddingAnnots.length > 0
-      ? selectedBoxPaddingAnnots.some((a) =>
-          a.type === 'typewriter'
-            ? hasTypewriterBoxBackgroundOrBorder(a.style)
-            : hasTextboxBoxBackgroundOrBorder(a.style, a.type === 'callout')
-        )
+      ? selectedVisibleBoxPadAnnots.length > 0
       : formatTool === 'typewriter'
       ? hasTypewriterBoxBackgroundOrBorder(effectiveStyle)
       : hasTextboxBoxBackgroundOrBorder(effectiveStyle, formatTool === 'callout'));
-  const twEffectivePaddingPt = (() => {
-    const primary = selectedBoxPaddingAnnots[0];
-    const fallbackPt =
-      primary && (primary.type === 'textbox' || primary.type === 'callout')
-        ? TEXTBOX_INNER_PADDING_PT
-        : 2;
-    const raw = primary ? primary.style.paddingPt ?? fallbackPt : effectiveStyle.paddingPt ?? 2;
-    const clamped = Math.max(-12, Math.min(72, Number.isFinite(raw) ? raw : fallbackPt));
+  const normalizeBoxPadPt = (raw: number | undefined, fallbackPt: number): number => {
+    const clamped = Math.max(-12, Math.min(72, Number.isFinite(raw ?? NaN) ? (raw as number) : fallbackPt));
     const rounded = Math.round(clamped * 1000) / 1000;
     return rounded === 0 ? 0 : rounded;
-  })();
+  };
   const formatTwPaddingPt = (v: number): string => {
     const clamped = Math.max(-12, Math.min(72, Number.isFinite(v) ? v : 2));
     const rounded = Math.round(clamped * 1000) / 1000;
     return String(rounded === 0 ? 0 : rounded);
   };
+  const boxPadSummary = summarizeValues(
+    selectedVisibleBoxPadAnnots,
+    (a) =>
+      normalizeBoxPadPt(
+        a.style.paddingPt,
+        a.type === 'textbox' || a.type === 'callout' ? TEXTBOX_INNER_PADDING_PT : 2
+      ),
+    { formatLabel: (v) => formatTwPaddingPt(v), sort: (a, b) => a - b }
+  );
+  const isBoxPadMixed = boxPadSummary.isMixed;
+  const twEffectivePaddingPt = (() => {
+    if (selectedVisibleBoxPadAnnots.length > 0 && boxPadSummary.value !== undefined) {
+      return boxPadSummary.value;
+    }
+    const primary = selectedVisibleBoxPadAnnots[0] || selectedBoxPaddingAnnots[0];
+    const fallbackPt =
+      primary && (primary.type === 'textbox' || primary.type === 'callout')
+        ? TEXTBOX_INNER_PADDING_PT
+        : 2;
+    return normalizeBoxPadPt(
+      primary ? primary.style.paddingPt : effectiveStyle.paddingPt,
+      fallbackPt
+    );
+  })();
   useEffect(() => {
     if (!twPadFocused) {
-      setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+      setTwPadDraft(!boxPadHasBorderOrFill || isBoxPadMixed ? '' : formatTwPaddingPt(twEffectivePaddingPt));
     }
-  }, [twEffectivePaddingPt, twPadFocused]);
+  }, [twEffectivePaddingPt, twPadFocused, boxPadHasBorderOrFill, isBoxPadMixed]);
   useEffect(() => {
     if (!boxPadHasBorderOrFill && twPadOpen) {
       setTwPadOpen(false);
@@ -5337,7 +5557,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   }, [boxPadHasBorderOrFill, twPadOpen]);
   const commitTwPaddingDraft = (raw: string) => {
     const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
-    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (cleaned === '') {
+      setTwPadDraft(!boxPadHasBorderOrFill || isBoxPadMixed ? '' : formatTwPaddingPt(twEffectivePaddingPt));
+      return;
+    }
+    const parsed = Number(cleaned);
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(-12, Math.min(72, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
@@ -5345,81 +5569,385 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       onUpdateStyle({ paddingPt: normalized });
       setTwPadDraft(String(normalized));
     } else {
-      setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+      setTwPadDraft(!boxPadHasBorderOrFill || isBoxPadMixed ? '' : formatTwPaddingPt(twEffectivePaddingPt));
     }
   };
 
+  const selectedStrokeCapableAnnots = selectedAnnotations.filter((a) =>
+    isStylePropertyValidForType(a.type, 'strokeWidth')
+  );
+  const selectedVisibleStrokeAnnots = selectedStrokeCapableAnnots.filter((a) => {
+    const sc = (a.style.strokeColor || '').trim().toLowerCase();
+    const op = a.style.borderOpacity ?? 1;
+    const sw = a.style.strokeWidth ?? 0;
+    return Boolean(sc && sc !== 'transparent' && sc !== 'none' && op > 0.005 && sw > 0);
+  });
+  const isStrokeStyleNA =
+    selectedAnnotations.length > 0 && selectedVisibleStrokeAnnots.length === 0;
+  const lineWidthSummary = summarizeValues(
+    selectedVisibleStrokeAnnots,
+    (a) => {
+      const raw = a.style.strokeWidth ?? 2;
+      const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : 2));
+      return Math.round(clamped * 1000) / 1000;
+    },
+    { formatLabel: (v) => formatTrimmedNumber(v), sort: (a, b) => a - b }
+  );
+  const isLineWidthMixed = lineWidthSummary.isMixed;
+  const lineStyleSummary = summarizeValues(
+    selectedVisibleStrokeAnnots,
+    (a) => a.style.lineStyle || 'solid',
+    { formatLabel: (v) => LINE_STYLE_OPTIONS.find((o) => o.value === v)?.label || v }
+  );
+  const isLineStyleMixed = lineStyleSummary.isMixed;
+  const effectiveLineStyleVal =
+    selectedVisibleStrokeAnnots.length > 0
+      ? lineStyleSummary.value ?? 'solid'
+      : effectiveStyle.lineStyle || 'solid';
+
   const effectiveStrokeWidthPt = (() => {
+    if (selectedVisibleStrokeAnnots.length > 0 && lineWidthSummary.value !== undefined) {
+      return lineWidthSummary.value;
+    }
     const raw = effectiveStyle.strokeWidth ?? 2;
     const clamped = Math.max(0, Math.min(72, Number.isFinite(raw) ? raw : 2));
     return Math.round(clamped * 1000) / 1000;
   })();
   useEffect(() => {
     if (!lineWidthFocused) {
-      setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+      setLineWidthDraft(
+        isStrokeStyleNA || isLineWidthMixed ? '' : formatTrimmedNumber(effectiveStrokeWidthPt)
+      );
     }
-  }, [effectiveStrokeWidthPt, lineWidthFocused]);
+  }, [effectiveStrokeWidthPt, lineWidthFocused, isStrokeStyleNA, isLineWidthMixed]);
+  useEffect(() => {
+    if (isStrokeStyleNA && lineWidthOpen) setLineWidthOpen(false);
+    if (isStrokeStyleNA && lineStyleOpen) setLineStyleOpen(false);
+  }, [isStrokeStyleNA, lineWidthOpen, lineStyleOpen]);
   const commitLineWidthDraft = (raw: string) => {
     const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
-    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (cleaned === '') {
+      setLineWidthDraft(
+        isStrokeStyleNA || isLineWidthMixed ? '' : formatTrimmedNumber(effectiveStrokeWidthPt)
+      );
+      return;
+    }
+    const parsed = Number(cleaned);
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(0.1, Math.min(72, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
       onUpdateStyle({ strokeWidth: rounded });
       setLineWidthDraft(formatTrimmedNumber(rounded));
     } else {
-      setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+      setLineWidthDraft(
+        isStrokeStyleNA || isLineWidthMixed ? '' : formatTrimmedNumber(effectiveStrokeWidthPt)
+      );
     }
   };
 
+  const selectedTextAnnots = effectiveSelectedAnnotations.filter((a) =>
+    isTextCapableToolOrType(a.type)
+  );
+  const hasActiveRichTextRuns =
+    selectedAnnotations.length <= 1 &&
+    Boolean(richTextResolvedRunStyles && richTextResolvedRunStyles.length > 0);
+  const effectiveInlineStyleItems: AnnotationStyle[] = hasActiveRichTextRuns
+    ? richTextResolvedRunStyles!
+    : selectedTextAnnots.flatMap((a) => collectResolvedRunStyles(a));
+
+  const lineSpacingSummary = summarizeValues(
+    selectedTextAnnots,
+    (a) => {
+      const raw = a.style.lineHeight ?? 1;
+      const clamped = Math.max(1, Math.min(5, Number.isFinite(raw) ? raw : 1));
+      return Math.round(clamped * 1000) / 1000;
+    },
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}x`, sort: (a, b) => a - b }
+  );
+  const isLineSpacingMixed = lineSpacingSummary.isMixed;
   const effectiveLineSpacingVal = (() => {
+    if (selectedTextAnnots.length > 0 && lineSpacingSummary.value !== undefined) {
+      return lineSpacingSummary.value;
+    }
     const raw = effectiveStyle.lineHeight ?? 1;
     const clamped = Math.max(1, Math.min(5, Number.isFinite(raw) ? raw : 1));
     return Math.round(clamped * 1000) / 1000;
   })();
   useEffect(() => {
     if (!lineSpacingFocused) {
-      setLineSpacingDraft(formatTrimmedNumber(effectiveLineSpacingVal));
+      setLineSpacingDraft(isLineSpacingMixed ? '' : formatTrimmedNumber(effectiveLineSpacingVal));
     }
-  }, [effectiveLineSpacingVal, lineSpacingFocused]);
+  }, [effectiveLineSpacingVal, lineSpacingFocused, isLineSpacingMixed]);
   const commitLineSpacingDraft = (raw: string) => {
     const cleaned = raw.trim().replace(/\s*x$/i, '').trim();
-    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (cleaned === '') {
+      setLineSpacingDraft(isLineSpacingMixed ? '' : formatTrimmedNumber(effectiveLineSpacingVal));
+      return;
+    }
+    const parsed = Number(cleaned);
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(1, Math.min(5, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
       onUpdateStyle({ lineHeight: rounded });
       setLineSpacingDraft(formatTrimmedNumber(rounded));
     } else {
-      setLineSpacingDraft(formatTrimmedNumber(effectiveLineSpacingVal));
+      setLineSpacingDraft(isLineSpacingMixed ? '' : formatTrimmedNumber(effectiveLineSpacingVal));
     }
   };
 
+  const charScaleSummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) => Math.round(Math.max(50, Math.min(200, s.charScaleX ?? 100)) * 100) / 100,
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}%`, sort: (a, b) => a - b }
+  );
+  const isCharScaleMixed = charScaleSummary.isMixed || richTextMixedKeys.includes('charScaleX');
+  const effectiveCharScaleVal =
+    effectiveInlineStyleItems.length > 0 && charScaleSummary.value !== undefined
+      ? charScaleSummary.value
+      : Math.round(Math.max(50, Math.min(200, effectiveStyle.charScaleX ?? 100)) * 100) / 100;
+  useEffect(() => {
+    if (!charScaleFocused) {
+      setCharScaleDraft(isCharScaleMixed ? '' : formatTrimmedNumber(effectiveCharScaleVal));
+    }
+  }, [effectiveCharScaleVal, charScaleFocused, isCharScaleMixed]);
+  const commitCharScaleDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/%$/, '').trim();
+    if (cleaned === '') {
+      setCharScaleDraft(isCharScaleMixed ? '' : formatTrimmedNumber(effectiveCharScaleVal));
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(50, Math.min(200, parsed));
+      const rounded = Math.round(clamped * 100) / 100;
+      onUpdateStyle({ charScaleX: rounded });
+      setCharScaleDraft(formatTrimmedNumber(rounded));
+    } else {
+      setCharScaleDraft(isCharScaleMixed ? '' : formatTrimmedNumber(effectiveCharScaleVal));
+    }
+  };
+
+  const letterSpacingSummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) => Math.round((s.letterSpacing ?? 0) * 100) / 100,
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+  );
+  const isLetterSpacingMixed =
+    letterSpacingSummary.isMixed || richTextMixedKeys.includes('letterSpacing');
+  const effectiveLetterSpacingVal =
+    effectiveInlineStyleItems.length > 0 && letterSpacingSummary.value !== undefined
+      ? letterSpacingSummary.value
+      : Math.round((effectiveStyle.letterSpacing ?? 0) * 100) / 100;
+  useEffect(() => {
+    if (!letterSpacingFocused) {
+      setLetterSpacingDraft(
+        isLetterSpacingMixed ? '' : formatTrimmedNumber(effectiveLetterSpacingVal)
+      );
+    }
+  }, [effectiveLetterSpacingVal, letterSpacingFocused, isLetterSpacingMixed]);
+  const commitLetterSpacingDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    if (cleaned === '') {
+      setLetterSpacingDraft(
+        isLetterSpacingMixed ? '' : formatTrimmedNumber(effectiveLetterSpacingVal)
+      );
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(-2, Math.min(12, parsed));
+      const rounded = Math.round(clamped * 100) / 100;
+      onUpdateStyle({ letterSpacing: rounded });
+      setLetterSpacingDraft(formatTrimmedNumber(rounded));
+    } else {
+      setLetterSpacingDraft(
+        isLetterSpacingMixed ? '' : formatTrimmedNumber(effectiveLetterSpacingVal)
+      );
+    }
+  };
+
+  const wordSpacingSummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) => Math.round((s.wordSpacing ?? 0) * 100) / 100,
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+  );
+  const isWordSpacingMixed =
+    wordSpacingSummary.isMixed || richTextMixedKeys.includes('wordSpacing');
+  const effectiveWordSpacingVal =
+    effectiveInlineStyleItems.length > 0 && wordSpacingSummary.value !== undefined
+      ? wordSpacingSummary.value
+      : Math.round((effectiveStyle.wordSpacing ?? 0) * 100) / 100;
+  useEffect(() => {
+    if (!wordSpacingFocused) {
+      setWordSpacingDraft(isWordSpacingMixed ? '' : formatTrimmedNumber(effectiveWordSpacingVal));
+    }
+  }, [effectiveWordSpacingVal, wordSpacingFocused, isWordSpacingMixed]);
+  const commitWordSpacingDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    if (cleaned === '') {
+      setWordSpacingDraft(isWordSpacingMixed ? '' : formatTrimmedNumber(effectiveWordSpacingVal));
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(-2, Math.min(24, parsed));
+      const rounded = Math.round(clamped * 100) / 100;
+      onUpdateStyle({ wordSpacing: rounded });
+      setWordSpacingDraft(formatTrimmedNumber(rounded));
+    } else {
+      setWordSpacingDraft(isWordSpacingMixed ? '' : formatTrimmedNumber(effectiveWordSpacingVal));
+    }
+  };
+
+  const spaceBeforeSummary = summarizeValues(
+    selectedTextAnnots,
+    (a) => Math.round(Math.max(0, a.style.spaceBefore ?? 0) * 100) / 100,
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+  );
+  const isSpaceBeforeMixed = spaceBeforeSummary.isMixed;
+  const effectiveSpaceBeforeVal =
+    selectedTextAnnots.length > 0 && spaceBeforeSummary.value !== undefined
+      ? spaceBeforeSummary.value
+      : Math.round(Math.max(0, effectiveStyle.spaceBefore ?? 0) * 100) / 100;
+  useEffect(() => {
+    if (!spaceBeforeFocused) {
+      setSpaceBeforeDraft(isSpaceBeforeMixed ? '' : formatTrimmedNumber(effectiveSpaceBeforeVal));
+    }
+  }, [effectiveSpaceBeforeVal, spaceBeforeFocused, isSpaceBeforeMixed]);
+  const commitSpaceBeforeDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    if (cleaned === '') {
+      setSpaceBeforeDraft(isSpaceBeforeMixed ? '' : formatTrimmedNumber(effectiveSpaceBeforeVal));
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(0, Math.min(48, parsed));
+      const rounded = Math.round(clamped * 100) / 100;
+      onUpdateStyle({ spaceBefore: rounded });
+      setSpaceBeforeDraft(formatTrimmedNumber(rounded));
+    } else {
+      setSpaceBeforeDraft(isSpaceBeforeMixed ? '' : formatTrimmedNumber(effectiveSpaceBeforeVal));
+    }
+  };
+
+  const spaceAfterSummary = summarizeValues(
+    selectedTextAnnots,
+    (a) => Math.round(Math.max(0, a.style.spaceAfter ?? 0) * 100) / 100,
+    { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+  );
+  const isSpaceAfterMixed = spaceAfterSummary.isMixed;
+  const effectiveSpaceAfterVal =
+    selectedTextAnnots.length > 0 && spaceAfterSummary.value !== undefined
+      ? spaceAfterSummary.value
+      : Math.round(Math.max(0, effectiveStyle.spaceAfter ?? 0) * 100) / 100;
+  useEffect(() => {
+    if (!spaceAfterFocused) {
+      setSpaceAfterDraft(isSpaceAfterMixed ? '' : formatTrimmedNumber(effectiveSpaceAfterVal));
+    }
+  }, [effectiveSpaceAfterVal, spaceAfterFocused, isSpaceAfterMixed]);
+  const commitSpaceAfterDraft = (raw: string) => {
+    const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
+    if (cleaned === '') {
+      setSpaceAfterDraft(isSpaceAfterMixed ? '' : formatTrimmedNumber(effectiveSpaceAfterVal));
+      return;
+    }
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) {
+      const clamped = Math.max(0, Math.min(48, parsed));
+      const rounded = Math.round(clamped * 100) / 100;
+      onUpdateStyle({ spaceAfter: rounded });
+      setSpaceAfterDraft(formatTrimmedNumber(rounded));
+    } else {
+      setSpaceAfterDraft(isSpaceAfterMixed ? '' : formatTrimmedNumber(effectiveSpaceAfterVal));
+    }
+  };
+
+  const isMeasureFontMixed = measureFontSizeSummary.isMixed;
   const effectiveMeasureFontSizePt = (() => {
+    if (selectedMeasureAnnots.length > 0 && measureFontSizeSummary.value !== undefined) {
+      return measureFontSizeSummary.value;
+    }
     const raw = effectiveMeasureSettings.fontSize ?? 12;
     const clamped = Math.max(4, Math.min(200, Number.isFinite(raw) ? raw : 12));
     return Math.round(clamped * 1000) / 1000;
   })();
   useEffect(() => {
     if (!measureFontFocused) {
-      setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+      setMeasureFontDraft(isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt));
     }
-  }, [effectiveMeasureFontSizePt, measureFontFocused]);
+  }, [effectiveMeasureFontSizePt, measureFontFocused, isMeasureFontMixed]);
   useEffect(() => {
     if (!measureAdvFontFocused) {
-      setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+      setMeasureAdvFontDraft(
+        isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+      );
     }
-  }, [effectiveMeasureFontSizePt, measureAdvFontFocused]);
+  }, [effectiveMeasureFontSizePt, measureAdvFontFocused, isMeasureFontMixed]);
+  useEffect(() => {
+    if (!measurePaperValFocused) {
+      setMeasurePaperValDraft(
+        measurePaperValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+      );
+    }
+  }, [effectiveDistanceScale.paperValue, measurePaperValFocused, measurePaperValSummary.isMixed]);
+  useEffect(() => {
+    if (!measureRealValFocused) {
+      setMeasureRealValDraft(
+        measureRealValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.realValue)
+      );
+    }
+  }, [effectiveDistanceScale.realValue, measureRealValFocused, measureRealValSummary.isMixed]);
   const commitMeasureFontSizeDraft = (raw: string, setDraft: (s: string) => void) => {
     const cleaned = raw.trim().replace(/\s*pt$/i, '').trim();
-    const parsed = cleaned === '' ? NaN : Number(cleaned);
+    if (cleaned === '') {
+      setDraft(isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt));
+      return;
+    }
+    const parsed = Number(cleaned);
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(4, Math.min(200, parsed));
       const rounded = Math.round(clamped * 1000) / 1000;
       onMeasureSettingsChange({ fontSize: rounded });
       setDraft(formatTrimmedNumber(rounded));
     } else {
-      setDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+      setDraft(isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt));
+    }
+  };
+  const commitMeasurePaperValDraft = (raw: string) => {
+    const cleaned = raw.trim();
+    if (cleaned === '') {
+      setMeasurePaperValDraft(
+        measurePaperValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+      );
+      return;
+    }
+    const val = parseFloat(cleaned);
+    if (Number.isFinite(val) && val > 0) {
+      onDistanceScaleChange({ ...effectiveDistanceScale, paperValue: val });
+      setMeasurePaperValDraft(formatTrimmedNumber(val));
+    } else {
+      setMeasurePaperValDraft(
+        measurePaperValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+      );
+    }
+  };
+  const commitMeasureRealValDraft = (raw: string) => {
+    const cleaned = raw.trim();
+    if (cleaned === '') {
+      setMeasureRealValDraft(
+        measureRealValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.realValue)
+      );
+      return;
+    }
+    const val = parseFloat(cleaned);
+    if (Number.isFinite(val) && val > 0) {
+      onDistanceScaleChange({ ...effectiveDistanceScale, realValue: val });
+      setMeasureRealValDraft(formatTrimmedNumber(val));
+    } else {
+      setMeasureRealValDraft(
+        measureRealValSummary.isMixed ? '' : formatTrimmedNumber(effectiveDistanceScale.realValue)
+      );
     }
   };
 
@@ -6000,16 +6528,282 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
     );
   };
 
-  const isMixedFontFamily = richTextMixedKeys.includes('fontFamily');
-  const isMixedFontSize = richTextMixedKeys.includes('fontSize');
+  const hasFormFieldFontTarget = Boolean(
+    activeFillFormField ||
+      (effectiveSelectedAnnotations.length > 0
+        ? effectiveSelectedAnnotations.some((a) => isFormFieldType(a.type))
+        : isFormFieldType(activeTool))
+  );
+  const allowCustomAnnotationFonts = !hasFormFieldFontTarget;
+
+  const fontFamilySummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) =>
+      allowCustomAnnotationFonts
+        ? formatFontFamilyDisplayLabel(s.fontFamily)
+        : FONT_FAMILY_OPTIONS.find((f) => f.value === normalizeToStandardPdfFontFamily(s.fontFamily))
+            ?.label || 'Helvetica',
+    { normalizeKey: (v) => v.trim().toLowerCase() }
+  );
+  const isMixedFontFamily =
+    fontFamilySummary.isMixed || richTextMixedKeys.includes('fontFamily');
+
+  const fontSizeSummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) => Math.round((s.fontSize || 12) * 1000) / 1000,
+    { formatLabel: (v) => formatTrimmedNumber(v), sort: (a, b) => a - b }
+  );
+  const isMixedFontSize =
+    isFormAutoFontMixed || fontSizeSummary.isMixed || richTextMixedKeys.includes('fontSize');
+  const fontSizeMixedTooltip = (() => {
+    if (isFormAutoFontMixed) {
+      const labels = selectedFormTextAnnots.map((a) =>
+        Boolean(a.formField?.shrinkToFit) || a.style.fontSize === 0
+          ? 'Auto'
+          : `${formatTrimmedNumber(Math.round((a.style.fontSize || 12) * 1000) / 1000)}pt`
+      );
+      return `Mixed font sizes: ${formatMixedListTooltip(labels)}`;
+    }
+    if (fontSizeSummary.isMixed) {
+      return `Mixed font sizes: ${fontSizeSummary.tooltipList} pt`;
+    }
+    if (richTextMixedKeys.includes('fontSize')) {
+      return 'Mixed font sizes';
+    }
+    return '';
+  })();
   const currentFontSizeVal = isMixedFontSize
     ? ''
+    : effectiveInlineStyleItems.length > 0 && fontSizeSummary.value !== undefined
+    ? fontSizeSummary.value
     : Math.round((effectiveStyle.fontSize || 12) * 1000) / 1000;
 
-  const normalizedFontFamily = normalizeToStandardPdfFontFamily(effectiveStyle.fontFamily);
+  const primaryInlineFontFamily =
+    effectiveInlineStyleItems.length > 0 && !isMixedFontFamily
+      ? effectiveInlineStyleItems[0].fontFamily
+      : effectiveStyle.fontFamily;
+  const normalizedFontFamily = normalizeToStandardPdfFontFamily(primaryInlineFontFamily);
+  const resolvedAnnotationFontFamily = allowCustomAnnotationFonts
+    ? resolveAnnotationCssFontFamily(primaryInlineFontFamily)
+    : normalizedFontFamily;
   const activeFontLabel = isMixedFontFamily
     ? 'Mixed'
-    : FONT_FAMILY_OPTIONS.find((f) => f.value === normalizedFontFamily)?.label || 'Helvetica';
+    : fontFamilySummary.value ??
+      (allowCustomAnnotationFonts
+        ? formatFontFamilyDisplayLabel(primaryInlineFontFamily)
+        : FONT_FAMILY_OPTIONS.find((f) => f.value === normalizedFontFamily)?.label || 'Helvetica');
+
+  const boldToggle = summarizeToggle(effectiveInlineStyleItems, (s) => s.fontWeight === 'bold');
+  const isBoldMixed = boldToggle.isMixed || richTextMixedKeys.includes('fontWeight');
+  const isBoldActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isBoldMixed && boldToggle.allOn
+      : effectiveStyle.fontWeight === 'bold';
+
+  const italicToggle = summarizeToggle(effectiveInlineStyleItems, (s) => s.fontStyle === 'italic');
+  const isItalicMixed = italicToggle.isMixed || richTextMixedKeys.includes('fontStyle');
+  const isItalicActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isItalicMixed && italicToggle.allOn
+      : effectiveStyle.fontStyle === 'italic';
+
+  const underlineToggle = summarizeToggle(effectiveInlineStyleItems, (s) => Boolean(s.underline));
+  const isUnderlineMixed = underlineToggle.isMixed || richTextMixedKeys.includes('underline');
+  const isUnderlineActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isUnderlineMixed && underlineToggle.allOn
+      : Boolean(effectiveStyle.underline);
+
+  const strikeToggle = summarizeToggle(effectiveInlineStyleItems, (s) => Boolean(s.strikethrough));
+  const isStrikeMixed = strikeToggle.isMixed || richTextMixedKeys.includes('strikethrough');
+  const isStrikeActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isStrikeMixed && strikeToggle.allOn
+      : Boolean(effectiveStyle.strikethrough);
+
+  const supToggle = summarizeToggle(
+    effectiveInlineStyleItems,
+    (s) => s.textScript === 'superscript'
+  );
+  const subToggle = summarizeToggle(
+    effectiveInlineStyleItems,
+    (s) => s.textScript === 'subscript'
+  );
+  const isSupMixed = supToggle.isMixed;
+  const isSubMixed = subToggle.isMixed;
+  const isSupActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isSupMixed && supToggle.allOn
+      : effectiveStyle.textScript === 'superscript';
+  const isSubActive =
+    effectiveInlineStyleItems.length > 0
+      ? !isSubMixed && subToggle.allOn
+      : effectiveStyle.textScript === 'subscript';
+
+  const textColorSummary = summarizeValues(effectiveInlineStyleItems, (s) =>
+    (s.textColor || '#0F172A').trim().toUpperCase()
+  );
+  const isTextColorMixed = textColorSummary.isMixed || richTextMixedKeys.includes('textColor');
+  const effectiveTextColorVal =
+    effectiveInlineStyleItems.length > 0 && textColorSummary.value !== undefined
+      ? textColorSummary.value
+      : (effectiveStyle.textColor || '#0F172A').trim().toUpperCase();
+
+  const textHighlightSummary = summarizeValues(
+    effectiveInlineStyleItems,
+    (s) => {
+      const raw = (s.textHighlightColor || 'transparent').trim();
+      return !raw || raw.toLowerCase() === 'transparent' ? 'transparent' : raw.toUpperCase();
+    },
+    { formatLabel: (v) => (v === 'transparent' ? 'None' : v) }
+  );
+  const isTextHighlightMixed =
+    textHighlightSummary.isMixed || richTextMixedKeys.includes('textHighlightColor');
+  const effectiveTextHighlightVal =
+    effectiveInlineStyleItems.length > 0 && textHighlightSummary.value !== undefined
+      ? textHighlightSummary.value
+      : effectiveStyle.textHighlightColor || 'transparent';
+
+  const bulletListToggle = summarizeToggle(
+    selectedTextAnnots,
+    (a) => a.style.listType === 'bullet'
+  );
+  const numberListToggle = summarizeToggle(
+    selectedTextAnnots,
+    (a) => a.style.listType === 'number'
+  );
+  const isBulletListActive =
+    selectedTextAnnots.length > 0 ? bulletListToggle.allOn : effectiveStyle.listType === 'bullet';
+  const isNumberListActive =
+    selectedTextAnnots.length > 0 ? numberListToggle.allOn : effectiveStyle.listType === 'number';
+  const canDecreaseIndent =
+    selectedTextAnnots.length > 0
+      ? selectedTextAnnots.some((a) => (a.style.textIndentLevel ?? 0) > 0)
+      : (effectiveStyle.textIndentLevel ?? 0) > 0;
+  const canIncreaseIndent =
+    selectedTextAnnots.length > 0
+      ? selectedTextAnnots.some((a) => (a.style.textIndentLevel ?? 0) < 6)
+      : (effectiveStyle.textIndentLevel ?? 0) < 6;
+
+  const hAlignLabels: Record<string, string> = {
+    left: 'Left',
+    center: 'Center',
+    right: 'Right',
+    justify: 'Justify',
+  };
+  const textAlignSummary = summarizeValues(
+    selectedTextAnnots,
+    (a) => a.style.textAlign || 'left',
+    { formatLabel: (v) => hAlignLabels[v] || v }
+  );
+  const vAlignLabels: Record<string, string> = {
+    top: 'Top',
+    middle: 'Middle',
+    bottom: 'Bottom',
+  };
+  const verticalAlignSummary = summarizeValues(
+    selectedTextAnnots,
+    (a) => a.style.verticalAlign || 'top',
+    { formatLabel: (v) => vAlignLabels[v] || v }
+  );
+
+  const annotSystemFontGroups = useMemo(() => {
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        label: string;
+        representative: SystemFontEntry;
+        hasCustom: boolean;
+        stretchBadge: string | null;
+        searchTerms: string[];
+      }
+    >();
+
+    for (const font of flatEditSystemFonts) {
+      const label = (font.displayName || font.family || '').trim();
+      if (!label) continue;
+      const key = label.toLowerCase();
+      const score = (e: SystemFontEntry) =>
+        (e.source === 'custom' ? -10000 : 0) +
+        Math.abs((e.weight ?? 400) - 400) +
+        (e.italic ? 500 : 0);
+      const stretchBadge =
+        font.stretch &&
+        font.stretch.toLowerCase() !== 'normal' &&
+        !label.toLowerCase().includes(font.stretch.toLowerCase())
+          ? font.stretch
+          : null;
+      const terms = [label, font.family, font.stretch || '', font.postScriptName].filter(Boolean);
+
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, {
+          key,
+          label,
+          representative: font,
+          hasCustom: font.source === 'custom',
+          stretchBadge,
+          searchTerms: terms,
+        });
+      } else {
+        if (font.source === 'custom') existing.hasCustom = true;
+        if (!existing.stretchBadge && stretchBadge) existing.stretchBadge = stretchBadge;
+        for (const t of terms) {
+          if (!existing.searchTerms.includes(t)) existing.searchTerms.push(t);
+        }
+        if (score(font) < score(existing.representative)) {
+          existing.representative = font;
+        }
+      }
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => {
+      if (a.hasCustom !== b.hasCustom) return a.hasCustom ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+  }, [flatEditSystemFonts]);
+
+  const filteredAnnotStandardFonts = useMemo(() => {
+    const q = annotFontSearch.trim().toLowerCase();
+    if (!q) return FONT_FAMILY_OPTIONS;
+    const qCompact = q.replace(/\s+/g, '');
+    return FONT_FAMILY_OPTIONS.filter((f) => {
+      const lower = f.label.toLowerCase();
+      return lower.includes(q) || lower.replace(/\s+/g, '').includes(qCompact);
+    });
+  }, [annotFontSearch]);
+
+  const filteredAnnotSystemFonts = useMemo(() => {
+    const q = annotFontSearch.trim().toLowerCase();
+    if (!q) return annotSystemFontGroups;
+    const qCompact = q.replace(/\s+/g, '');
+    return annotSystemFontGroups.filter((group) =>
+      group.searchTerms.some((term) => {
+        const lower = term.toLowerCase();
+        return lower.includes(q) || lower.replace(/\s+/g, '').includes(qCompact);
+      })
+    );
+  }, [annotSystemFontGroups, annotFontSearch]);
+
+  const handleLoadAnnotFontFromDropdown = async () => {
+    if (!onLoadFlatEditFontFile || loadingAnnotFontFile) return;
+    setLoadingAnnotFontFile(true);
+    try {
+      const loaded = await onLoadFlatEditFontFile();
+      if (loaded) {
+        void registerCustomFlatEditFontFace(loaded);
+        const label = (loaded.displayName || loaded.family || '').trim();
+        if (label) {
+          applyRibbonStylePatch({ fontFamily: resolveAnnotationCssFontFamily(label) });
+        }
+        setFontDropOpen(false);
+        onRestoreRichTextFocus?.();
+      }
+    } finally {
+      setLoadingAnnotFontFile(false);
+    }
+  };
 
   const handleToolbarMouseDownCapture = (e: React.MouseEvent<HTMLElement>) => {
     markRibbonPointerInteraction();
@@ -6019,32 +6813,48 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
       target.closest('input, select, textarea, option, [contenteditable="true"]')
     );
     const activeEl = document.activeElement as HTMLElement | null;
-    if (!isNativeInputOrSelect && activeEl?.dataset?.richTextEditor === 'true') {
+    const isInlineTextEditorActive = Boolean(
+      activeEl &&
+        (activeEl.dataset?.richTextEditor === 'true' ||
+          (activeEl.hasAttribute('data-form-field-id') &&
+            (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')))
+    );
+    if (!isNativeInputOrSelect && isInlineTextEditorActive) {
       e.preventDefault();
     }
   };
 
-  const matchingPresetIdx = SCALE_PRESETS.findIndex(
-    (p) =>
-      p.scale.paperValue === effectiveDistanceScale.paperValue &&
-      p.scale.paperUnit === effectiveDistanceScale.paperUnit &&
-      p.scale.realValue === effectiveDistanceScale.realValue &&
-      p.scale.realUnit === effectiveDistanceScale.realUnit
-  );
+  const matchingPresetIdx = isMeasureScaleMixed
+    ? -1
+    : SCALE_PRESETS.findIndex(
+        (p) =>
+          p.scale.paperValue === effectiveDistanceScale.paperValue &&
+          p.scale.paperUnit === effectiveDistanceScale.paperUnit &&
+          p.scale.realValue === effectiveDistanceScale.realValue &&
+          p.scale.realUnit === effectiveDistanceScale.realUnit
+      );
 
   const renderDistanceScaleInputs = (compact?: boolean) => (
     <div className={`flex items-center gap-2 ${compact ? 'text-[11px]' : ''}`}>
       <select
         aria-label="Scale preset"
-        value={matchingPresetIdx >= 0 ? String(matchingPresetIdx) : 'custom'}
+        title={isMeasureScaleMixed ? measureScaleMixedTooltip : 'Scale Preset'}
+        value={isMeasureScaleMixed ? '__mixed__' : matchingPresetIdx >= 0 ? String(matchingPresetIdx) : 'custom'}
         onChange={(e) => {
           const idx = Number(e.target.value);
           if (!Number.isNaN(idx) && SCALE_PRESETS[idx]) {
             onDistanceScaleChange({ ...SCALE_PRESETS[idx].scale });
           }
         }}
-        className="px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded text-slate-800"
+        className={`px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded ${
+          isMeasureScaleMixed ? 'text-slate-500 italic' : 'text-slate-800'
+        }`}
       >
+        {isMeasureScaleMixed && (
+          <option value="__mixed__" disabled>
+            Mixed
+          </option>
+        )}
         {SCALE_PRESETS.map((p, i) => (
           <option key={p.label} value={String(i)}>
             {p.label}
@@ -6055,30 +6865,81 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
       <div className="flex items-center gap-1 bg-slate-50 border border-slate-300 rounded px-1.5 py-0.5">
         <input
-          type="number"
-          min={0.001}
-          step="any"
+          type="text"
+          inputMode="decimal"
           aria-label="Paper distance value"
-          value={effectiveDistanceScale.paperValue}
-          onChange={(e) => {
-            const val = parseFloat(e.target.value);
-            if (!Number.isNaN(val) && val > 0) {
-              onDistanceScaleChange({ ...effectiveDistanceScale, paperValue: val });
+          title={
+            measurePaperValSummary.isMixed
+              ? `Mixed paper values: ${measurePaperValSummary.tooltipList}`
+              : 'Paper distance value'
+          }
+          placeholder="—"
+          value={
+            measurePaperValFocused
+              ? measurePaperValDraft
+              : measurePaperValSummary.isMixed
+              ? ''
+              : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+          }
+          onFocus={(e) => {
+            setMeasurePaperValDraft(
+              measurePaperValSummary.isMixed
+                ? ''
+                : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+            );
+            setMeasurePaperValFocused(true);
+            const el = e.currentTarget;
+            window.requestAnimationFrame(() => {
+              if (document.activeElement === el) el.select();
+            });
+          }}
+          onChange={(e) => setMeasurePaperValDraft(e.target.value)}
+          onBlur={() => {
+            setMeasurePaperValFocused(false);
+            commitMeasurePaperValDraft(measurePaperValDraft);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitMeasurePaperValDraft(measurePaperValDraft);
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setMeasurePaperValDraft(
+                measurePaperValSummary.isMixed
+                  ? ''
+                  : formatTrimmedNumber(effectiveDistanceScale.paperValue)
+              );
+              setMeasurePaperValFocused(false);
+              e.currentTarget.blur();
             }
           }}
-          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
         />
         <select
           aria-label="Paper unit"
-          value={effectiveDistanceScale.paperUnit}
-          onChange={(e) =>
+          title={
+            measurePaperUnitSummary.isMixed
+              ? `Mixed paper units: ${measurePaperUnitSummary.tooltipList}`
+              : 'Paper unit'
+          }
+          value={measurePaperUnitSummary.isMixed ? '__mixed__' : effectiveDistanceScale.paperUnit}
+          onChange={(e) => {
+            if (e.target.value === '__mixed__') return;
             onDistanceScaleChange({
               ...effectiveDistanceScale,
               paperUnit: e.target.value as PaperUnit,
-            })
-          }
-          className="text-xs font-mono bg-transparent text-slate-700 focus:outline-none"
+            });
+          }}
+          className={`text-xs font-mono bg-transparent focus:outline-none ${
+            measurePaperUnitSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-700'
+          }`}
         >
+          {measurePaperUnitSummary.isMixed && (
+            <option value="__mixed__" disabled>
+              Mixed
+            </option>
+          )}
           <option value="in">in</option>
           <option value="mm">mm</option>
           <option value="cm">cm</option>
@@ -6088,30 +6949,81 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
         <span className="text-slate-400 px-1 font-mono">=</span>
 
         <input
-          type="number"
-          min={0.001}
-          step="any"
+          type="text"
+          inputMode="decimal"
           aria-label="Real-world distance value"
-          value={effectiveDistanceScale.realValue}
-          onChange={(e) => {
-            const val = parseFloat(e.target.value);
-            if (!Number.isNaN(val) && val > 0) {
-              onDistanceScaleChange({ ...effectiveDistanceScale, realValue: val });
+          title={
+            measureRealValSummary.isMixed
+              ? `Mixed real-world values: ${measureRealValSummary.tooltipList}`
+              : 'Real-world distance value'
+          }
+          placeholder="—"
+          value={
+            measureRealValFocused
+              ? measureRealValDraft
+              : measureRealValSummary.isMixed
+              ? ''
+              : formatTrimmedNumber(effectiveDistanceScale.realValue)
+          }
+          onFocus={(e) => {
+            setMeasureRealValDraft(
+              measureRealValSummary.isMixed
+                ? ''
+                : formatTrimmedNumber(effectiveDistanceScale.realValue)
+            );
+            setMeasureRealValFocused(true);
+            const el = e.currentTarget;
+            window.requestAnimationFrame(() => {
+              if (document.activeElement === el) el.select();
+            });
+          }}
+          onChange={(e) => setMeasureRealValDraft(e.target.value)}
+          onBlur={() => {
+            setMeasureRealValFocused(false);
+            commitMeasureRealValDraft(measureRealValDraft);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitMeasureRealValDraft(measureRealValDraft);
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setMeasureRealValDraft(
+                measureRealValSummary.isMixed
+                  ? ''
+                  : formatTrimmedNumber(effectiveDistanceScale.realValue)
+              );
+              setMeasureRealValFocused(false);
+              e.currentTarget.blur();
             }
           }}
-          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 focus:outline-none focus:border-blue-500"
+          className="w-14 px-1 py-0.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
         />
         <select
           aria-label="Real-world unit"
-          value={effectiveDistanceScale.realUnit}
-          onChange={(e) =>
+          title={
+            measureRealUnitSummary.isMixed
+              ? `Mixed real-world units: ${measureRealUnitSummary.tooltipList}`
+              : 'Real-world unit'
+          }
+          value={measureRealUnitSummary.isMixed ? '__mixed__' : effectiveDistanceScale.realUnit}
+          onChange={(e) => {
+            if (e.target.value === '__mixed__') return;
             onDistanceScaleChange({
               ...effectiveDistanceScale,
               realUnit: e.target.value as DistanceUnit,
-            })
-          }
-          className="text-xs font-mono bg-transparent text-slate-700 focus:outline-none"
+            });
+          }}
+          className={`text-xs font-mono bg-transparent focus:outline-none ${
+            measureRealUnitSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-700'
+          }`}
         >
+          {measureRealUnitSummary.isMixed && (
+            <option value="__mixed__" disabled>
+              Mixed
+            </option>
+          )}
           <option value="in">in</option>
           <option value="ft">ft</option>
           <option value="mm">mm</option>
@@ -9562,8 +10474,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             {/* 2. BORDER & FILL SECTION — Dense 2-High Tool-Specific Presets + Color Palette Modal Trigger */}
             {!activeFillFormField &&
               !isAreaSelectFormatActive &&
-              formatTool !== 'signature' &&
-              formatTool !== 'stamp' && (
+              !allSelectedSigOrStamp &&
+              (selectedAnnotations.length > 0 || (formatTool !== 'signature' && formatTool !== 'stamp')) && (
               <RibbonGroup label="Border & Fill" compact>
                 <div
                   className={`flex items-center gap-1 ${
@@ -9687,23 +10599,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               isFormMode &&
               isOnlyFormFieldTarget &&
               (() => {
-                const primaryFfAnnot =
-                  selectedAnnotations.find((a) => isFormFieldType(a.type)) || null;
-                const curBorderColor = effectiveStyle.strokeColor || 'transparent';
-                const curBorderOpacity =
-                  effectiveStyle.borderOpacity ?? (curBorderColor === 'transparent' ? 0 : 1);
-                const hasVisibleBorder = Boolean(
-                  curBorderColor && curBorderColor !== 'transparent' && curBorderOpacity > 0
+                const selectedFormBorderFields = selectedAnnotations.filter((a) =>
+                  isFormFieldType(a.type)
                 );
-                const curBorderWidth =
-                  primaryFfAnnot?.formField?.borderWidth ?? effectiveStyle.strokeWidth ?? 1;
-                const curBorderStyle: FormBorderStyle =
-                  primaryFfAnnot?.formField?.borderStyle ??
-                  effectiveStyle.formBorderStyle ??
-                  (effectiveStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
+                const primaryFfAnnot = selectedFormBorderFields[0] || null;
                 const isRadioOnlyTarget =
-                  selectedAnnotations.length > 0
-                    ? selectedAnnotations.every((a) => a.type === 'form-radio')
+                  selectedFormBorderFields.length > 0
+                    ? selectedFormBorderFields.every((a) => a.type === 'form-radio')
                     : formatTool === 'form-radio';
                 const styleOptions: Array<{ value: FormBorderStyle; label: string }> = [
                   { value: 'solid', label: 'Solid' },
@@ -9714,8 +10616,93 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     ? [{ value: 'underline' as FormBorderStyle, label: 'Underline' }]
                     : []),
                 ];
+                const getFieldBorderWidth = (a: PdfAnnotation): number => {
+                  const raw = a.formField?.borderWidth ?? a.style.strokeWidth ?? 1;
+                  return Math.round(Math.max(0, Math.min(20, Number.isFinite(raw) ? raw : 1)) * 100) / 100;
+                };
+                const getFieldBorderStyle = (a: PdfAnnotation): FormBorderStyle =>
+                  a.formField?.borderStyle ??
+                  a.style.formBorderStyle ??
+                  (a.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
+                const fieldHasVisibleBorder = (a: PdfAnnotation): boolean => {
+                  const sc = (a.style.strokeColor || '').trim().toLowerCase();
+                  const op = a.style.borderOpacity ?? (sc === 'transparent' ? 0 : 1);
+                  const bw = getFieldBorderWidth(a);
+                  return Boolean(sc && sc !== 'transparent' && sc !== 'none' && op > 0 && bw > 0);
+                };
+
+                const visibleBorderFields = selectedFormBorderFields.filter(fieldHasVisibleBorder);
+                const curBorderColor = effectiveStyle.strokeColor || 'transparent';
+                const curBorderOpacity =
+                  effectiveStyle.borderOpacity ?? (curBorderColor === 'transparent' ? 0 : 1);
+                const defaultBorderWidth =
+                  Math.round(
+                    Math.max(0, Math.min(20, Number(effectiveStyle.strokeWidth ?? 1))) * 100
+                  ) / 100;
+                const hasVisibleBorder =
+                  selectedFormBorderFields.length > 0
+                    ? visibleBorderFields.length > 0
+                    : Boolean(
+                        curBorderColor &&
+                          curBorderColor !== 'transparent' &&
+                          curBorderOpacity > 0 &&
+                          defaultBorderWidth > 0
+                      );
+
+                const formBorderWidthSummary = summarizeValues(
+                  selectedFormBorderFields,
+                  getFieldBorderWidth,
+                  { formatLabel: (v) => `${formatTrimmedNumber(v)}pt`, sort: (a, b) => a - b }
+                );
+                const formBorderStyleSummary = summarizeValues(
+                  selectedFormBorderFields,
+                  getFieldBorderStyle,
+                  { formatLabel: (s) => styleOptions.find((o) => o.value === s)?.label || s }
+                );
+                const isFormBorderWidthMixed = formBorderWidthSummary.isMixed;
+                const isFormBorderStyleMixed = formBorderStyleSummary.isMixed;
+
+                const curBorderWidth =
+                  selectedFormBorderFields.length > 0 && formBorderWidthSummary.value !== undefined
+                    ? formBorderWidthSummary.value
+                    : primaryFfAnnot
+                    ? getFieldBorderWidth(primaryFfAnnot)
+                    : defaultBorderWidth;
+                const curBorderStyle: FormBorderStyle =
+                  selectedFormBorderFields.length > 0 && formBorderStyleSummary.value !== undefined
+                    ? formBorderStyleSummary.value
+                    : primaryFfAnnot
+                    ? getFieldBorderStyle(primaryFfAnnot)
+                    : effectiveStyle.formBorderStyle ??
+                      (effectiveStyle.lineStyle === 'dashed' ? 'dashed' : 'solid');
                 const curStyleLabel =
                   styleOptions.find((o) => o.value === curBorderStyle)?.label || 'Solid';
+
+                const borderBadgeText = !hasVisibleBorder
+                  ? 'None'
+                  : isFormBorderWidthMixed && isFormBorderStyleMixed
+                  ? 'Mixed'
+                  : isFormBorderWidthMixed
+                  ? `Mixed · ${curStyleLabel}`
+                  : isFormBorderStyleMixed
+                  ? `${formatTrimmedNumber(curBorderWidth)}pt · Mixed`
+                  : `${formatTrimmedNumber(curBorderWidth)}pt · ${curStyleLabel}`;
+
+                const borderTriggerTooltip = (() => {
+                  const mixedParts: string[] = [];
+                  if (isFormBorderWidthMixed) {
+                    mixedParts.push(`Mixed border widths: ${formBorderWidthSummary.tooltipList}`);
+                  }
+                  if (isFormBorderStyleMixed) {
+                    mixedParts.push(`Mixed border styles: ${formBorderStyleSummary.tooltipList}`);
+                  }
+                  if (mixedParts.length > 0) return mixedParts.join(' • ');
+                  if (!hasVisibleBorder) {
+                    return 'No visible border — click to configure border width & style or edit border color';
+                  }
+                  return `Border Width & Style (${formatTrimmedNumber(curBorderWidth)} pt, ${curStyleLabel})`;
+                })();
+
                 const applyFormBorderWidth = (rawW: number) => {
                   if (!Number.isFinite(rawW)) return;
                   const clampedW = Math.max(0, Math.min(20, Math.round(rawW * 100) / 100));
@@ -9746,11 +10733,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           setFormBorderPos(computeFixedPos(e.currentTarget, 248));
                           setFormBorderOpen((v) => !v);
                         }}
-                        title={
-                          hasVisibleBorder
-                            ? `Border Width & Style (${Number(curBorderWidth.toFixed(2))} pt, ${curStyleLabel})`
-                            : 'Current preset has no border — click to pre-configure width & style or edit border color'
-                        }
+                        title={borderTriggerTooltip}
                         className={`flex flex-col items-center justify-center gap-0.5 h-[62px] min-w-[66px] px-2 rounded border transition-colors ${
                           formBorderOpen
                             ? 'bg-blue-600 border-blue-600 text-white'
@@ -9767,7 +10750,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           }`}
                           aria-hidden="true"
                         >
-                          {curBorderStyle === 'underline' ? (
+                          {!isFormBorderStyleMixed && curBorderStyle === 'underline' ? (
                             <line
                               x1="2"
                               y1="13"
@@ -9798,7 +10781,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   : '#94A3B8'
                               }
                               strokeWidth={Math.max(1.1, Math.min(2.6, curBorderWidth || 1.1))}
-                              strokeDasharray={curBorderStyle === 'dashed' ? '3 2' : undefined}
+                              strokeDasharray={
+                                !isFormBorderStyleMixed && curBorderStyle === 'dashed'
+                                  ? '3 2'
+                                  : undefined
+                              }
                             />
                           )}
                         </svg>
@@ -9810,12 +10797,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           className={`text-[9px] font-mono leading-none tabular-nums ${
                             formBorderOpen
                               ? 'text-blue-100'
+                              : isFormBorderWidthMixed || isFormBorderStyleMixed
+                              ? 'italic text-slate-500'
                               : hasVisibleBorder
                               ? 'text-slate-500'
                               : 'text-slate-400'
                           }`}
                         >
-                          {Number(curBorderWidth.toFixed(2))}pt · {curStyleLabel}
+                          {borderBadgeText}
                         </span>
                       </button>
 
@@ -9835,12 +10824,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           >
                             {/* Border Width */}
                             <div className="space-y-1.5">
-                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                Border Width (pt)
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Border Width (pt)
+                                </span>
+                                {isFormBorderWidthMixed && (
+                                  <span
+                                    title={`Mixed border widths: ${formBorderWidthSummary.tooltipList}`}
+                                    className="text-[9.5px] italic text-slate-500"
+                                  >
+                                    Mixed
+                                  </span>
+                                )}
                               </div>
                               <div className="flex items-center gap-1">
                                 {[0, 1, 2, 3].map((w) => {
-                                  const active = Math.abs(curBorderWidth - w) < 0.001;
+                                  const active =
+                                    !isFormBorderWidthMixed &&
+                                    Math.abs(curBorderWidth - w) < 0.001;
                                   return (
                                     <button
                                       key={w}
@@ -9856,19 +10857,70 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     </button>
                                   );
                                 })}
-                                <div className="flex items-center gap-0.5 pl-1">
+                                <div
+                                  title={
+                                    isFormBorderWidthMixed
+                                      ? `Mixed border widths: ${formBorderWidthSummary.tooltipList}`
+                                      : 'Custom Border Width (pt)'
+                                  }
+                                  className="flex items-center gap-0.5 pl-1"
+                                >
                                   <input
-                                    type="number"
+                                    type="text"
+                                    inputMode="decimal"
                                     aria-label="Custom Border Width"
-                                    min={0}
-                                    max={20}
-                                    step={0.5}
-                                    value={Number(curBorderWidth.toFixed(2))}
+                                    placeholder={isFormBorderWidthMixed ? '—' : undefined}
+                                    value={
+                                      formBorderWidthFocused
+                                        ? formBorderWidthDraft
+                                        : isFormBorderWidthMixed
+                                        ? ''
+                                        : formatTrimmedNumber(curBorderWidth)
+                                    }
+                                    onFocus={(e) => {
+                                      formBorderWidthDirtyRef.current = false;
+                                      setFormBorderWidthDraft(
+                                        isFormBorderWidthMixed
+                                          ? ''
+                                          : formatTrimmedNumber(curBorderWidth)
+                                      );
+                                      setFormBorderWidthFocused(true);
+                                      const el = e.currentTarget;
+                                      window.requestAnimationFrame(() => {
+                                        if (document.activeElement === el) el.select();
+                                      });
+                                    }}
                                     onChange={(e) => {
-                                      const v = parseFloat(e.target.value);
+                                      formBorderWidthDirtyRef.current = true;
+                                      setFormBorderWidthDraft(e.target.value);
+                                    }}
+                                    onBlur={() => {
+                                      setFormBorderWidthFocused(false);
+                                      if (!formBorderWidthDirtyRef.current) return;
+                                      const cleaned = formBorderWidthDraft
+                                        .trim()
+                                        .replace(/\s*pt$/i, '')
+                                        .trim();
+                                      if (!cleaned) return;
+                                      const v = Number(cleaned);
                                       if (Number.isFinite(v)) applyFormBorderWidth(v);
                                     }}
-                                    className="w-[54px] h-[24px] px-1.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        formBorderWidthDirtyRef.current = false;
+                                        setFormBorderWidthDraft(
+                                          isFormBorderWidthMixed
+                                            ? ''
+                                            : formatTrimmedNumber(curBorderWidth)
+                                        );
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      }
+                                    }}
+                                    className="w-[54px] h-[24px] px-1.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
                                   />
                                   <span className="text-[10px] text-slate-500">pt</span>
                                 </div>
@@ -9877,20 +10929,44 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                             {/* Border Style */}
                             <div className="space-y-1.5">
-                              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                Border Style
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                  Border Style
+                                </span>
+                                {isFormBorderStyleMixed && (
+                                  <span
+                                    title={`Mixed border styles: ${formBorderStyleSummary.tooltipList}`}
+                                    className="text-[9.5px] italic text-slate-500"
+                                  >
+                                    Mixed
+                                  </span>
+                                )}
                               </div>
                               <div className="grid grid-cols-3 gap-1">
                                 {styleOptions.map((opt) => {
-                                  const active = curBorderStyle === opt.value;
+                                  const active =
+                                    !isFormBorderStyleMixed && curBorderStyle === opt.value;
+                                  const isRepresentedMixed =
+                                    isFormBorderStyleMixed &&
+                                    selectedFormBorderFields.some(
+                                      (a) => getFieldBorderStyle(a) === opt.value
+                                    );
                                   return (
                                     <button
                                       key={opt.value}
                                       type="button"
+                                      aria-pressed={isRepresentedMixed ? 'mixed' : active}
+                                      title={
+                                        isFormBorderStyleMixed
+                                          ? `Mixed border styles: ${formBorderStyleSummary.tooltipList}`
+                                          : opt.label
+                                      }
                                       onClick={() => applyFormBorderStyle(opt.value)}
                                       className={`h-[24px] px-1.5 rounded border text-[10.5px] font-medium transition-colors ${
                                         active
                                           ? 'bg-blue-600 border-blue-600 text-white'
+                                          : isRepresentedMixed
+                                          ? 'ribbon-mixed-toggle'
                                           : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                                       }`}
                                     >
@@ -9903,7 +10979,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                             {!hasVisibleBorder && (
                               <div className="text-[10.5px] leading-snug text-slate-500 bg-slate-50 border border-slate-200/80 rounded px-2 py-1.5">
-                                Current preset has no border — width &amp; style will take effect once a border color is set.
+                                Current selection has no visible border — width &amp; style will take effect once a border color and width &gt; 0 are set.
                               </div>
                             )}
 
@@ -9932,8 +11008,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             {!activeFillFormField &&
               !isAreaSelectFormatActive &&
               !isOnlyFormFieldTarget &&
-              formatTool !== 'signature' &&
-              formatTool !== 'stamp' &&
+              !allSelectedSigOrStamp &&
+              (selectedAnnotations.length > 0 || (formatTool !== 'signature' && formatTool !== 'stamp')) &&
               (!ctx.hasContext || ctx.showLineWidth || ctx.showLineStyle) && (
               <RibbonGroup label="Line Style">
                 <div
@@ -9951,47 +11027,62 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <div
                         ref={lineWidthRef}
                         className="relative w-full"
-                        title="Line Thickness / Border Width (click to type or choose a preset)"
+                        title={
+                          isStrokeStyleNA
+                            ? 'Line Thickness — Not applicable (no selected object has a visible border)'
+                            : isLineWidthMixed
+                            ? `Mixed line widths: ${lineWidthSummary.tooltipList} pt`
+                            : 'Line Thickness / Border Width (click to type or choose a preset)'
+                        }
                       >
                         <div
                           onMouseDown={(e) => {
-                            if (formatDisabled || !ctx.showLineWidth) return;
+                            if (formatDisabled || !ctx.showLineWidth || isStrokeStyleNA) return;
                             const target = e.target as HTMLElement;
                             if (target.closest('button') || target === lineWidthInputRef.current) return;
                             e.preventDefault();
                             lineWidthInputRef.current?.focus();
                           }}
-                          className={`flex items-center justify-between w-full rounded border border-slate-300 bg-white text-slate-800 ${
+                          className={`flex items-center justify-between w-full rounded border ${
                             isBoxPaddingTarget
                               ? 'gap-1 h-[17px] px-1.5 text-[10px]'
                               : 'gap-2 h-[24px] px-2 text-[11px]'
                           } ${
-                            formatDisabled || !ctx.showLineWidth
-                              ? 'opacity-40 cursor-not-allowed'
-                              : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+                            formatDisabled || !ctx.showLineWidth || isStrokeStyleNA
+                              ? 'ribbon-na-control border-slate-200 bg-slate-50 text-slate-400 opacity-55 cursor-not-allowed'
+                              : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
                           }`}
                         >
                           <span className="flex items-center gap-1.5 min-w-0 flex-1">
-                            <span
-                              className={`${isBoxPaddingTarget ? 'w-4' : 'w-5'} bg-current rounded-full shrink-0 pointer-events-none`}
-                              style={{
-                                height: `${Math.max(1, Math.min(isBoxPaddingTarget ? 4 : 5, effectiveStrokeWidthPt))}px`,
-                              }}
-                            />
+                            {!isStrokeStyleNA && !isLineWidthMixed && (
+                              <span
+                                className={`${isBoxPaddingTarget ? 'w-4' : 'w-5'} bg-current rounded-full shrink-0 pointer-events-none`}
+                                style={{
+                                  height: `${Math.max(1, Math.min(isBoxPaddingTarget ? 4 : 5, effectiveStrokeWidthPt))}px`,
+                                }}
+                              />
+                            )}
                             <input
                               ref={lineWidthInputRef}
                               type="text"
                               inputMode="decimal"
-                              disabled={formatDisabled || !ctx.showLineWidth}
+                              placeholder="—"
+                              disabled={formatDisabled || !ctx.showLineWidth || isStrokeStyleNA}
                               value={
-                                lineWidthFocused
+                                isStrokeStyleNA
+                                  ? ''
+                                  : lineWidthFocused
                                   ? lineWidthDraft
+                                  : isLineWidthMixed
+                                  ? ''
                                   : `${formatTrimmedNumber(effectiveStrokeWidthPt)}pt`
                               }
                               onFocus={(e) => {
                                 const inputEl = e.currentTarget;
                                 lineWidthCancelBlurRef.current = false;
-                                setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                setLineWidthDraft(
+                                  isLineWidthMixed ? '' : formatTrimmedNumber(effectiveStrokeWidthPt)
+                                );
                                 setLineWidthFocused(true);
                                 window.requestAnimationFrame(() => {
                                   if (document.activeElement === inputEl) {
@@ -10004,7 +11095,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 setLineWidthFocused(false);
                                 if (lineWidthCancelBlurRef.current) {
                                   lineWidthCancelBlurRef.current = false;
-                                  setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                  setLineWidthDraft(
+                                    isStrokeStyleNA || isLineWidthMixed
+                                      ? ''
+                                      : formatTrimmedNumber(effectiveStrokeWidthPt)
+                                  );
                                   return;
                                 }
                                 commitLineWidthDraft(lineWidthDraft);
@@ -10021,22 +11116,27 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   e.preventDefault();
                                   e.stopPropagation();
                                   lineWidthCancelBlurRef.current = true;
-                                  setLineWidthDraft(formatTrimmedNumber(effectiveStrokeWidthPt));
+                                  setLineWidthDraft(
+                                    isStrokeStyleNA || isLineWidthMixed
+                                      ? ''
+                                      : formatTrimmedNumber(effectiveStrokeWidthPt)
+                                  );
                                   setLineWidthOpen(false);
                                   (e.currentTarget as HTMLInputElement).blur();
                                 }
                               }}
                               aria-label="Line Thickness (pt)"
-                              className={`ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums leading-none text-slate-800 disabled:cursor-not-allowed ${
+                              className={`ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums leading-none text-slate-800 placeholder:text-slate-400 disabled:cursor-not-allowed ${
                                 isBoxPaddingTarget ? 'text-[10px]' : 'text-[11px]'
                               }`}
                             />
                           </span>
                           <button
                             type="button"
-                            disabled={formatDisabled || !ctx.showLineWidth}
+                            disabled={formatDisabled || !ctx.showLineWidth || isStrokeStyleNA}
                             onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
+                              if (isStrokeStyleNA) return;
                               setLineWidthPos(
                                 computeFixedPos(lineWidthRef.current || e.currentTarget, 150)
                               );
@@ -10051,7 +11151,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           </button>
                         </div>
 
-                        <OverlayPortal id="ribbon-line-width-menu" open={lineWidthOpen}>
+                        <OverlayPortal id="ribbon-line-width-menu" open={lineWidthOpen && !isStrokeStyleNA}>
                           {({ zIndex, bringToFront }) => (
                             <div
                               ref={lineWidthMenuRef}
@@ -10074,7 +11174,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   lineWidthInputRef.current?.blur();
                                 }}
                                 className={`w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                  Math.abs(effectiveStrokeWidthPt - w) < 0.0005
+                                  !isLineWidthMixed && Math.abs(effectiveStrokeWidthPt - w) < 0.0005
                                     ? 'bg-blue-50 text-blue-700 font-semibold'
                                     : 'text-slate-700'
                                 }`}
@@ -10099,43 +11199,64 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <div ref={lineStyleRef} className="relative w-full">
                         <button
                           type="button"
-                          disabled={formatDisabled || !ctx.showLineStyle}
+                          disabled={formatDisabled || !ctx.showLineStyle || isStrokeStyleNA}
                           onClick={(e) => {
+                            if (isStrokeStyleNA) return;
                             setLineStylePos(computeFixedPos(e.currentTarget, 150));
                             setLineStyleOpen((v) => !v);
                           }}
-                          title="Line Style (Solid, Dashed, Dotted)"
-                          className={`flex items-center justify-between w-full rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 disabled:opacity-40 ${
+                          title={
+                            isStrokeStyleNA
+                              ? 'Line Style — Not applicable (no selected object has a visible border)'
+                              : isLineStyleMixed
+                              ? `Mixed line styles: ${lineStyleSummary.tooltipList}`
+                              : 'Line Style (Solid, Dashed, Dotted)'
+                          }
+                          className={`flex items-center justify-between w-full rounded border ${
                             isBoxPaddingTarget
                               ? 'gap-1 h-[17px] px-1.5 text-[10px]'
                               : 'gap-1.5 h-[24px] px-2 text-[11px]'
+                          } ${
+                            formatDisabled || !ctx.showLineStyle || isStrokeStyleNA
+                              ? 'ribbon-na-control border-slate-200 bg-slate-50 text-slate-400 opacity-55 cursor-not-allowed'
+                              : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-800'
                           }`}
                         >
-                          <svg
-                            width={isBoxPaddingTarget ? '26' : '32'}
-                            height={isBoxPaddingTarget ? '6' : '8'}
-                            viewBox="0 0 32 8"
-                            className="shrink-0"
+                          {!isStrokeStyleNA && !isLineStyleMixed && (
+                            <svg
+                              width={isBoxPaddingTarget ? '26' : '32'}
+                              height={isBoxPaddingTarget ? '6' : '8'}
+                              viewBox="0 0 32 8"
+                              className="shrink-0"
+                            >
+                              <line
+                                x1="0"
+                                y1="4"
+                                x2="32"
+                                y2="4"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeDasharray={getStrokeDashArray(effectiveLineStyleVal, 2)}
+                              />
+                            </svg>
+                          )}
+                          <span
+                            className={`truncate text-[10px] leading-none ${
+                              isStrokeStyleNA
+                                ? 'text-slate-400'
+                                : isLineStyleMixed
+                                ? 'italic text-slate-500'
+                                : 'capitalize'
+                            }`}
                           >
-                            <line
-                              x1="0"
-                              y1="4"
-                              x2="32"
-                              y2="4"
-                              stroke="currentColor"
-                              strokeWidth="2"
-                              strokeDasharray={getStrokeDashArray(effectiveStyle.lineStyle, 2)}
-                            />
-                          </svg>
-                          <span className="capitalize truncate text-[10px] leading-none">
-                            {effectiveStyle.lineStyle || 'solid'}
+                            {isStrokeStyleNA ? '—' : isLineStyleMixed ? 'Mixed' : effectiveLineStyleVal}
                           </span>
                           <ChevronDown
                             className={`${isBoxPaddingTarget ? 'w-2.5 h-2.5' : 'w-3 h-3'} text-slate-400 shrink-0`}
                           />
                         </button>
 
-                        <OverlayPortal id="ribbon-line-style-menu" open={lineStyleOpen}>
+                        <OverlayPortal id="ribbon-line-style-menu" open={lineStyleOpen && !isStrokeStyleNA}>
                           {({ zIndex, bringToFront }) => (
                             <div
                               ref={lineStyleMenuRef}
@@ -10154,7 +11275,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   setLineStyleOpen(false);
                                 }}
                                 className={`w-full px-2.5 py-1.5 flex items-center gap-2.5 text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                  (effectiveStyle.lineStyle || 'solid') === opt.value
+                                  !isLineStyleMixed && effectiveLineStyleVal === opt.value
                                     ? 'bg-blue-50 text-blue-700 font-semibold'
                                     : 'text-slate-700'
                                 }`}
@@ -10185,9 +11306,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         ref={twPadRef}
                         className="relative w-full"
                         title={
-                          boxPadHasBorderOrFill
-                            ? 'Box Padding — space between text and border or fill (negative values tighten; click to type or choose a preset)'
-                            : 'Box Padding — space between text and border/fill. Add a border or background fill to adjust.'
+                          !boxPadHasBorderOrFill
+                            ? 'Box Padding — Not applicable (add a border or background fill to adjust)'
+                            : isBoxPadMixed
+                            ? `Mixed box padding: ${boxPadSummary.tooltipList} pt`
+                            : 'Box Padding — space between text and border or fill (negative values tighten; click to type or choose a preset)'
                         }
                       >
                         <div
@@ -10198,10 +11321,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             e.preventDefault();
                             twPadInputRef.current?.focus();
                           }}
-                          className={`flex items-center justify-between w-full gap-1 h-[17px] px-1.5 rounded border border-slate-300 bg-white text-[10px] text-slate-800 ${
+                          className={`flex items-center justify-between w-full gap-1 h-[17px] px-1.5 rounded border text-[10px] ${
                             !boxPadHasBorderOrFill || formatDisabled
-                              ? 'opacity-40 cursor-not-allowed'
-                              : 'hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
+                              ? 'ribbon-na-control border-slate-200 bg-slate-50 text-slate-400 opacity-55 cursor-not-allowed'
+                              : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white cursor-text'
                           }`}
                         >
                           <span className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -10209,7 +11332,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               width="16"
                               height="10"
                               viewBox="0 0 16 10"
-                              className="w-4 h-[10px] text-slate-800 shrink-0 pointer-events-none"
+                              className="w-4 h-[10px] text-current shrink-0 pointer-events-none"
                               aria-hidden="true"
                             >
                               <rect
@@ -10236,16 +11359,23 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               ref={twPadInputRef}
                               type="text"
                               inputMode="decimal"
+                              placeholder="—"
                               disabled={formatDisabled || !boxPadHasBorderOrFill}
                               value={
-                                twPadFocused
+                                !boxPadHasBorderOrFill
+                                  ? ''
+                                  : twPadFocused
                                   ? twPadDraft
+                                  : isBoxPadMixed
+                                  ? ''
                                   : `${formatTwPaddingPt(twEffectivePaddingPt)}pt`
                               }
                               onFocus={(e) => {
                                 const inputEl = e.currentTarget;
                                 twPadCancelBlurRef.current = false;
-                                setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                setTwPadDraft(
+                                  isBoxPadMixed ? '' : formatTwPaddingPt(twEffectivePaddingPt)
+                                );
                                 setTwPadFocused(true);
                                 window.requestAnimationFrame(() => {
                                   if (document.activeElement === inputEl) {
@@ -10258,7 +11388,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 setTwPadFocused(false);
                                 if (twPadCancelBlurRef.current) {
                                   twPadCancelBlurRef.current = false;
-                                  setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                  setTwPadDraft(
+                                    !boxPadHasBorderOrFill || isBoxPadMixed
+                                      ? ''
+                                      : formatTwPaddingPt(twEffectivePaddingPt)
+                                  );
                                   return;
                                 }
                                 commitTwPaddingDraft(twPadDraft);
@@ -10275,13 +11409,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   e.preventDefault();
                                   e.stopPropagation();
                                   twPadCancelBlurRef.current = true;
-                                  setTwPadDraft(formatTwPaddingPt(twEffectivePaddingPt));
+                                  setTwPadDraft(
+                                    !boxPadHasBorderOrFill || isBoxPadMixed
+                                      ? ''
+                                      : formatTwPaddingPt(twEffectivePaddingPt)
+                                  );
                                   setTwPadOpen(false);
                                   (e.currentTarget as HTMLInputElement).blur();
                                 }
                               }}
                               aria-label="Box Padding (pt)"
-                              className="ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums text-[10px] leading-none text-slate-800 disabled:cursor-not-allowed"
+                              className="ribbon-seamless-input flex-1 min-w-0 w-full bg-transparent border-0 outline-none p-0 m-0 font-mono tabular-nums text-[10px] leading-none text-slate-800 placeholder:text-slate-400 disabled:cursor-not-allowed"
                             />
                           </span>
                           <button
@@ -10333,7 +11471,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     twPadInputRef.current?.blur();
                                   }}
                                   className={`w-full px-2.5 py-1.5 flex items-center gap-2 text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                    Math.abs(twEffectivePaddingPt - padOpt) < 0.0005
+                                    !isBoxPadMixed && Math.abs(twEffectivePaddingPt - padOpt) < 0.0005
                                       ? 'bg-blue-50 text-blue-700 font-semibold'
                                       : 'text-slate-700'
                                   }`}
@@ -10408,18 +11546,26 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : `${allCapTypeLinked ? 'Cap Symbol' : 'Edge/Center'} Linked Only (click to link both)`
                   : `Start & End Caps Decoupled for ${capScopeLabel} (click to link both)`;
 
-              const uniqueStartCaps =
+              const startCapSummary = summarizeValues(
+                selectedCapAnnotations,
+                getEffectiveAnnotStartCap,
+                { formatLabel: (v) => LINE_CAP_OPTIONS.find((o) => o.value === v)?.label || 'None' }
+              );
+              const endCapSummary = summarizeValues(
+                selectedCapAnnotations,
+                getEffectiveAnnotEndCap,
+                { formatLabel: (v) => LINE_CAP_OPTIONS.find((o) => o.value === v)?.label || 'None' }
+              );
+              const isMixedStartCap = startCapSummary.isMixed;
+              const isMixedEndCap = endCapSummary.isMixed;
+              const displayStartCap: LineCapStyle =
                 selectedCapAnnotations.length > 0
-                  ? Array.from(new Set(selectedCapAnnotations.map(getEffectiveAnnotStartCap)))
-                  : [effectiveStyle.lineStartCap || 'none'];
-              const uniqueEndCaps =
+                  ? startCapSummary.value ?? 'none'
+                  : effectiveStyle.lineStartCap || 'none';
+              const displayEndCap: LineCapStyle =
                 selectedCapAnnotations.length > 0
-                  ? Array.from(new Set(selectedCapAnnotations.map(getEffectiveAnnotEndCap)))
-                  : [effectiveStyle.lineEndCap || 'none'];
-              const isMixedStartCap = uniqueStartCaps.length > 1;
-              const isMixedEndCap = uniqueEndCaps.length > 1;
-              const displayStartCap: LineCapStyle = uniqueStartCaps[0] || 'none';
-              const displayEndCap: LineCapStyle = uniqueEndCaps[0] || 'none';
+                  ? endCapSummary.value ?? 'none'
+                  : effectiveStyle.lineEndCap || 'none';
 
               return (
                 <RibbonGroup label="Line Caps">
@@ -10434,11 +11580,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             setStartCapPos(computeFixedPos(e.currentTarget, 264));
                             setStartCapOpen((v) => !v);
                           }}
-                          title="Start Line Cap"
+                          title={
+                            isMixedStartCap
+                              ? `Mixed start line caps: ${startCapSummary.tooltipList}`
+                              : 'Start Line Cap'
+                          }
                           className="flex items-center justify-between gap-1.5 w-[96px] h-[24px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800"
                         >
-                          <LineCapPreviewSvg cap={displayStartCap} side="start" />
-                          <span className="text-[11px] truncate">
+                          {!isMixedStartCap && <LineCapPreviewSvg cap={displayStartCap} side="start" />}
+                          <span
+                            className={`text-[11px] truncate ${
+                              isMixedStartCap ? 'italic text-slate-500' : ''
+                            }`}
+                          >
                             {isMixedStartCap
                               ? 'Mixed'
                               : LINE_CAP_OPTIONS.find((o) => o.value === displayStartCap)?.label ||
@@ -10472,9 +11626,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       )
                                     : [];
                                 const isSelected =
-                                  selectedAnnotations.length > 0
+                                  !isMixedStartCap &&
+                                  (selectedAnnotations.length > 0
                                     ? matchingAnnots.length > 0
-                                    : (effectiveStyle.lineStartCap || 'none') === opt.value;
+                                    : (effectiveStyle.lineStartCap || 'none') === opt.value);
                                 const prefAlign =
                                   selectedAnnotations.length > 0
                                     ? matchingAnnots.length > 0
@@ -10573,11 +11728,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             setEndCapPos(computeFixedPos(e.currentTarget, 264));
                             setEndCapOpen((v) => !v);
                           }}
-                          title="End Line Cap"
+                          title={
+                            isMixedEndCap
+                              ? `Mixed end line caps: ${endCapSummary.tooltipList}`
+                              : 'End Line Cap'
+                          }
                           className="flex items-center justify-between gap-1.5 w-[96px] h-[24px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800"
                         >
-                          <LineCapPreviewSvg cap={displayEndCap} side="end" />
-                          <span className="text-[11px] truncate">
+                          {!isMixedEndCap && <LineCapPreviewSvg cap={displayEndCap} side="end" />}
+                          <span
+                            className={`text-[11px] truncate ${
+                              isMixedEndCap ? 'italic text-slate-500' : ''
+                            }`}
+                          >
                             {isMixedEndCap
                               ? 'Mixed'
                               : LINE_CAP_OPTIONS.find((o) => o.value === displayEndCap)?.label ||
@@ -10611,9 +11774,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       )
                                     : [];
                                 const isSelected =
-                                  selectedAnnotations.length > 0
+                                  !isMixedEndCap &&
+                                  (selectedAnnotations.length > 0
                                     ? matchingAnnots.length > 0
-                                    : (effectiveStyle.lineEndCap || 'none') === opt.value;
+                                    : (effectiveStyle.lineEndCap || 'none') === opt.value);
                                 const prefAlign =
                                   selectedAnnotations.length > 0
                                     ? matchingAnnots.length > 0
@@ -10813,58 +11977,246 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => {
-                            setFontDropPos(computeFixedPos(e.currentTarget, 190));
-                            setFontDropOpen((v) => !v);
+                            const widthEst = allowCustomAnnotationFonts ? 256 : 190;
+                            setFontDropPos(computeFixedPos(e.currentTarget, widthEst));
+                            setFontDropOpen((prev) => {
+                              const next = !prev;
+                              if (next && allowCustomAnnotationFonts) {
+                                setAnnotFontSearch('');
+                                if (flatEditSystemFonts.length === 0 && onEnsureFlatEditSystemFonts) {
+                                  setLoadingAnnotFonts(true);
+                                  void onEnsureFlatEditSystemFonts().finally(() =>
+                                    setLoadingAnnotFonts(false)
+                                  );
+                                }
+                              }
+                              return next;
+                            });
                           }}
-                          title="Font Family"
+                          title={
+                            isMixedFontFamily
+                              ? fontFamilySummary.tooltipList
+                                ? `Mixed fonts: ${fontFamilySummary.tooltipList}`
+                                : 'Mixed fonts'
+                              : allowCustomAnnotationFonts
+                              ? `Font Family (${activeFontLabel})`
+                              : `Form Field Font Family (${activeFontLabel} — Standard 14 PDF fonts)`
+                          }
                           className="flex items-center justify-between gap-1.5 w-[132px] h-[24px] px-2 bg-white border border-slate-300 rounded text-[11px] text-slate-900 hover:border-slate-400"
                         >
-                          <span className="truncate">{activeFontLabel}</span>
+                          <span
+                            className={`truncate ${
+                              isMixedFontFamily ? 'italic text-slate-500' : ''
+                            }`}
+                          >
+                            {activeFontLabel}
+                          </span>
                           <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
                         </button>
 
                         <OverlayPortal id="ribbon-font-menu" open={fontDropOpen}>
-                          {({ zIndex, bringToFront }) => (
-                            <div
-                              ref={fontDropListRef}
-                              data-ribbon-popover="true"
-                              onMouseDownCapture={handleToolbarMouseDownCapture}
-                              onPointerDownCapture={bringToFront}
-                              style={{ top: fontDropPos.top, left: fontDropPos.left, zIndex }}
-                              className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 max-h-60 overflow-y-auto"
-                            >
-                            {FONT_FAMILY_OPTIONS.map((f) => (
-                              <button
-                                key={f.label}
-                                type="button"
-                                style={{ fontFamily: f.value }}
-                                onClick={() => {
-                                  applyRibbonStylePatch({ fontFamily: f.value });
-                                  setFontDropOpen(false);
-                                }}
-                                className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                  !isMixedFontFamily && normalizedFontFamily === f.value
-                                    ? 'bg-blue-50 text-blue-700 font-semibold'
-                                    : 'text-slate-800'
-                                }`}
+                          {({ zIndex, bringToFront }) =>
+                            allowCustomAnnotationFonts ? (
+                              <div
+                                ref={fontDropListRef}
+                                data-ribbon-popover="true"
+                                onMouseDownCapture={handleToolbarMouseDownCapture}
+                                onPointerDownCapture={bringToFront}
+                                style={{ top: fontDropPos.top, left: fontDropPos.left, zIndex }}
+                                className="fixed w-64 bg-white border border-slate-200 rounded-md shadow-2xl overflow-hidden flex flex-col"
                               >
-                                {f.label}
-                              </button>
-                            ))}
-                          </div>
-                          )}
+                                <div className="p-2 border-b border-slate-100">
+                                  <div className="relative">
+                                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                    <input
+                                      type="text"
+                                      value={annotFontSearch}
+                                      onChange={(e) => setAnnotFontSearch(e.target.value)}
+                                      placeholder="Search fonts..."
+                                      autoFocus
+                                      className="w-full h-7 pl-7 pr-2 rounded border border-slate-300 bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                                    />
+                                  </div>
+                                </div>
+
+                                <div className="max-h-64 overflow-y-auto">
+                                  {filteredAnnotStandardFonts.length > 0 && (
+                                    <div className="py-1 border-b border-slate-100">
+                                      <div className="px-2.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                                        Standard PDF Fonts
+                                      </div>
+                                      {filteredAnnotStandardFonts.map((f) => {
+                                        const isActive =
+                                          !isMixedFontFamily &&
+                                          resolvedAnnotationFontFamily === f.value;
+                                        return (
+                                          <button
+                                            key={f.label}
+                                            type="button"
+                                            style={{ fontFamily: f.value }}
+                                            onMouseDown={(e) => e.preventDefault()}
+                                            onClick={() => {
+                                              applyRibbonStylePatch({ fontFamily: f.value });
+                                              setFontDropOpen(false);
+                                              onRestoreRichTextFocus?.();
+                                            }}
+                                            className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                                              isActive
+                                                ? 'bg-blue-50 text-blue-700 font-semibold'
+                                                : 'text-slate-800'
+                                            }`}
+                                          >
+                                            {f.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  <div className="py-1">
+                                    <div className="px-2.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+                                      System &amp; Custom Fonts
+                                    </div>
+                                    {loadingAnnotFonts ? (
+                                      <div className="flex items-center justify-center gap-2 py-5 text-xs text-slate-500">
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                                        <span>Loading fonts...</span>
+                                      </div>
+                                    ) : filteredAnnotSystemFonts.length === 0 ? (
+                                      <div className="px-3 py-4 text-center text-xs text-slate-500">
+                                        {flatEditSystemFonts.length === 0
+                                          ? 'No system fonts available'
+                                          : 'No matching fonts'}
+                                      </div>
+                                    ) : (
+                                      <div className="divide-y divide-slate-100">
+                                        {filteredAnnotSystemFonts.map((group) => {
+                                          const cssFamily = resolveAnnotationCssFontFamily(
+                                            group.label
+                                          );
+                                          const isActive =
+                                            !isMixedFontFamily &&
+                                            resolvedAnnotationFontFamily.toLowerCase() ===
+                                              cssFamily.toLowerCase();
+                                          return (
+                                            <button
+                                              key={group.key}
+                                              type="button"
+                                              onMouseDown={(e) => e.preventDefault()}
+                                              onClick={() => {
+                                                if (group.representative.source === 'custom') {
+                                                  void registerCustomFlatEditFontFace(
+                                                    group.representative
+                                                  );
+                                                }
+                                                applyRibbonStylePatch({ fontFamily: cssFamily });
+                                                setFontDropOpen(false);
+                                                onRestoreRichTextFocus?.();
+                                              }}
+                                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                                                isActive
+                                                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                                                  : 'text-slate-700'
+                                              }`}
+                                            >
+                                              <span
+                                                className="truncate font-medium"
+                                                style={{ fontFamily: cssFamily }}
+                                              >
+                                                {group.label}
+                                              </span>
+                                              <div className="flex items-center gap-1 shrink-0">
+                                                {group.stretchBadge && (
+                                                  <span className="text-[9.5px] px-1 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                                                    {group.stretchBadge}
+                                                  </span>
+                                                )}
+                                                {group.hasCustom && (
+                                                  <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
+                                                    Custom
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {onLoadFlatEditFontFile && (
+                                  <div className="p-1.5 border-t border-slate-200 bg-slate-50">
+                                    <button
+                                      type="button"
+                                      disabled={loadingAnnotFontFile}
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => void handleLoadAnnotFontFromDropdown()}
+                                      className="w-full flex items-center justify-center gap-1.5 h-7 px-2 rounded border border-slate-300 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-xs font-semibold text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
+                                    >
+                                      {loadingAnnotFontFile ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <FolderOpen className="w-3.5 h-3.5 text-blue-600" />
+                                      )}
+                                      <span>Load .ttf / .otf File...</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div
+                                ref={fontDropListRef}
+                                data-ribbon-popover="true"
+                                onMouseDownCapture={handleToolbarMouseDownCapture}
+                                onPointerDownCapture={bringToFront}
+                                style={{ top: fontDropPos.top, left: fontDropPos.left, zIndex }}
+                                className="fixed w-48 bg-white border border-slate-200 rounded-md shadow-xl py-1 max-h-60 overflow-y-auto"
+                              >
+                                {FONT_FAMILY_OPTIONS.map((f) => (
+                                  <button
+                                    key={f.label}
+                                    type="button"
+                                    style={{ fontFamily: f.value }}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      applyRibbonStylePatch({ fontFamily: f.value });
+                                      setFontDropOpen(false);
+                                      onRestoreRichTextFocus?.();
+                                    }}
+                                    className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
+                                      !isMixedFontFamily && normalizedFontFamily === f.value
+                                        ? 'bg-blue-50 text-blue-700 font-semibold'
+                                        : 'text-slate-800'
+                                    }`}
+                                  >
+                                    {f.label}
+                                  </button>
+                                ))}
+                              </div>
+                            )
+                          }
                         </OverlayPortal>
                       </div>
 
                       {/* Font Size: ALargeSmall icon + seamless typable point-size combobox + dedicated Auto (Shrink-to-Fit) toggle & live readout for form fields */}
                       {isAutoFontSize && autoFontMetrics?.isExistingSelection && autoFontMetrics.isMultiline ? (
                         <div
-                          title="Multiline Auto (0 Tf) is capped at 12 pt in Chrome and Foxit"
+                          title={
+                            autoFontMetrics.isMixedDerivedMax
+                              ? `Mixed max font sizes: ${autoFontMetrics.derivedMaxTooltipList} pt (Multiline Auto is capped at 12 pt in Chrome and Foxit)`
+                              : 'Multiline Auto (0 Tf) is capped at 12 pt in Chrome and Foxit'
+                          }
                           className="flex items-center gap-1 bg-slate-100 border border-slate-300 rounded px-1.5 h-[24px] text-[10.5px] font-mono tabular-nums text-slate-600 select-none cursor-not-allowed"
                         >
                           <ALargeSmall className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          <span>Max {autoFontMetrics.derivedMaxPt}pt</span>
+                          <span>
+                            {autoFontMetrics.isMixedDerivedMax
+                              ? 'Max —'
+                              : `Max ${autoFontMetrics.derivedMaxPt}pt`}
+                          </span>
                         </div>
                       ) : (() => {
                         const isAutoSingleLineEdit =
@@ -10887,10 +12239,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           ? null
                           : Number(currentFontSizeVal) || 12;
                         const fontSizeDisplayText = isFontSizeMixed
-                          ? 'Mixed'
+                          ? ''
                           : isAutoFontSize && !isAutoSingleLineEdit
                           ? 'Auto'
                           : `${formatTrimmedNumber(activeNumericFontPt ?? 12)}pt`;
+                        const mixedFontSizePlaceholder = isFontSizeMixed
+                          ? isAutoSingleLineEdit
+                            ? getMixedFontSizePlaceholder(
+                                autoFontMetrics?.derivedMaxUniqueSizes ?? [],
+                                false
+                              )
+                            : getMixedFontSizePlaceholder(
+                                fontSizeSummary.uniqueValues,
+                                isFormAutoFontMixed || isAutoFontSize
+                              )
+                          : undefined;
+                        const isDualFontSizePlaceholder = Boolean(
+                          mixedFontSizePlaceholder && mixedFontSizePlaceholder !== '—'
+                        );
 
                         const applyNumericFontSize = (nextSz: number) => {
                           const clamped = Math.max(4, Math.min(200, nextSz));
@@ -10952,9 +12318,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               }}
                               title={
                                 isAutoSingleLineEdit
-                                  ? autoFontMetrics?.isExistingSelection
+                                  ? autoFontMetrics?.isMixedDerivedMax
+                                    ? `Mixed max font sizes: ${autoFontMetrics.derivedMaxTooltipList} pt`
+                                    : autoFontMetrics?.isExistingSelection
                                     ? 'Max Font Size (pt) — adjusts field height around the writing line while keeping Auto (0 Tf) enabled'
                                     : 'Target Max Font Size (pt) — sizes newly clicked Auto text fields to this max height'
+                                  : isFontSizeMixed
+                                  ? fontSizeMixedTooltip || 'Mixed font sizes'
                                   : isAutoFontSize
                                   ? 'Auto Font Size active (type or select a point size to switch to fixed size)'
                                   : 'Font Size (pt) — click to type or choose a preset'
@@ -10977,7 +12347,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 inputMode="decimal"
                                 aria-label={isAutoFontSize ? 'Max Font Size (pt)' : 'Font Size'}
                                 disabled={formatDisabled}
-                                placeholder={isFontSizeMixed ? 'Mixed' : undefined}
+                                placeholder={mixedFontSizePlaceholder}
                                 value={fontSizeFocused ? fontSizeDraft : fontSizeDisplayText}
                                 onFocus={(e) => {
                                   const inputEl = e.currentTarget;
@@ -11022,7 +12392,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     onRestoreRichTextFocus?.();
                                   }
                                 }}
-                                className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 placeholder:text-slate-500 disabled:cursor-not-allowed"
+                                className={`ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 disabled:cursor-not-allowed ${
+                                  isDualFontSizePlaceholder
+                                    ? 'ribbon-dual-size-placeholder placeholder:text-slate-500'
+                                    : 'placeholder:text-slate-400'
+                                }`}
                               />
                               <button
                                 type="button"
@@ -11071,7 +12445,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         onRestoreRichTextFocus?.();
                                       }}
                                       className={`w-full px-2.5 py-1.5 text-left text-xs hover:bg-blue-50 hover:text-blue-700 ${
-                                        isAutoFontSize
+                                        isAutoFontSize && !isFormAutoFontMixed
                                           ? 'bg-blue-50 text-blue-700 font-semibold'
                                           : 'text-slate-700'
                                       }`}
@@ -11093,6 +12467,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         onRestoreRichTextFocus?.();
                                       }}
                                       className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
+                                        !isFontSizeMixed &&
                                         activeNumericFontPt !== null &&
                                         Math.abs(activeNumericFontPt - sz) < 0.0005
                                           ? 'bg-blue-50 text-blue-700 font-semibold'
@@ -11113,9 +12488,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
-                          aria-pressed={isAutoFontSize}
+                          aria-pressed={isFormAutoFontMixed ? 'mixed' : isAutoFontSize}
+                          onMouseDown={(e) => e.preventDefault()}
                           title={
-                            isAutoFontSize
+                            isFormAutoFontMixed
+                              ? `Auto Font Size (Mixed — ${formAutoFontToggle.onCount} of ${formAutoFontToggle.totalCount} enabled). Click to enable Auto Font Size for all selected fields.`
+                              : isAutoFontSize
                               ? 'Auto Font Size (Shrink-to-Fit) is ON (/DA 0 Tf). Click to switch to a fixed font size.'
                               : 'Enable Auto Font Size (Shrink-to-Fit) — text automatically scales down to fit the field (/DA 0 Tf)'
                           }
@@ -11158,6 +12536,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           className={`h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors shrink-0 ${
                             isAutoFontSize
                               ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
+                              : isFormAutoFontMixed
+                              ? 'ribbon-mixed-toggle'
                               : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
                           }`}
                         >
@@ -11165,13 +12545,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         </button>
                       )}
 
-                      {isAutoFontSize && autoFontMetrics?.isExistingSelection && (
+                      {isAutoFontSize && !isFormAutoFontMixed && autoFontMetrics?.isExistingSelection && (
                         <span
-                          title={`Live rendered font size: ${autoFontMetrics.currentRenderedPt} pt (Max ${autoFontMetrics.derivedMaxPt} pt)`}
+                          title={
+                            autoFontMetrics.isMixedRenderedPt
+                              ? `Mixed rendered font sizes: ${autoFontMetrics.renderedPtTooltipList}`
+                              : `Live rendered font size: ${autoFontMetrics.currentRenderedPt} pt (Max ${autoFontMetrics.derivedMaxPt} pt)`
+                          }
                           className="h-[24px] inline-flex items-center px-1.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono tabular-nums text-slate-600 shrink-0 select-none"
                         >
-                          {autoFontMetrics.isMultiline ||
-                          autoFontMetrics.currentRenderedPt < autoFontMetrics.derivedMaxPt - 0.05
+                          {autoFontMetrics.isMixedRenderedPt
+                            ? '—'
+                            : autoFontMetrics.isMultiline ||
+                              autoFontMetrics.currentRenderedPt < autoFontMetrics.derivedMaxPt - 0.05
                             ? `Cur ${autoFontMetrics.currentRenderedPt}pt`
                             : `${autoFontMetrics.currentRenderedPt}pt`}
                         </span>
@@ -11181,9 +12567,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
-                          aria-pressed={isTypewriterAutoShrinkOn}
+                          aria-pressed={isTypewriterAutoShrinkMixed ? 'mixed' : isTypewriterAutoShrinkOn}
+                          onMouseDown={(e) => e.preventDefault()}
                           title={
-                            isTypewriterAutoShrinkOn
+                            isTypewriterAutoShrinkMixed
+                              ? `Auto Shrink (Mixed — ${typewriterAutoShrinkToggle.onCount} of ${typewriterAutoShrinkToggle.totalCount} enabled). Click to enable Auto Shrink for all selected text boxes.`
+                              : isTypewriterAutoShrinkOn
                               ? 'Auto Shrink is ON — resizing smaller shrinks text to fit. Click to turn OFF and restore full font size without clipping.'
                               : 'Enable Auto Shrink — automatically scales text down when resized smaller than natural text size'
                           }
@@ -11194,6 +12583,8 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           className={`h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors shrink-0 whitespace-nowrap ${
                             isTypewriterAutoShrinkOn
                               ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
+                              : isTypewriterAutoShrinkMixed
+                              ? 'ribbon-mixed-toggle'
                               : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
                           }`}
                         >
@@ -11203,10 +12594,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                       {typewriterShrinkReadout && (
                         <span
-                          title={`Live shrunk font size: ${typewriterShrinkReadout.renderedPt} pt (Base ${typewriterShrinkReadout.basePt} pt)`}
+                          title={
+                            typewriterShrinkReadout.isMixed
+                              ? `Mixed shrunk font sizes: ${typewriterShrinkReadout.tooltipList}`
+                              : `Live shrunk font size: ${typewriterShrinkReadout.renderedPt} pt (Base ${typewriterShrinkReadout.basePt} pt)`
+                          }
                           className="h-[24px] inline-flex items-center px-1.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-mono tabular-nums text-slate-600 shrink-0 select-none"
                         >
-                          {typewriterShrinkReadout.renderedPt}pt
+                          {typewriterShrinkReadout.isMixed
+                            ? '—'
+                            : `${typewriterShrinkReadout.renderedPt}pt`}
                         </span>
                       )}
                     </div>
@@ -11215,23 +12612,37 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <div className="flex items-center gap-0.5">
                       <IconToggleBtn
                         icon={<Bold className="w-3.5 h-3.5" />}
-                        title="Bold"
+                        title={
+                          isBoldMixed
+                            ? hasActiveRichTextRuns
+                              ? 'Bold (Mixed selection — click to make all Bold)'
+                              : `Bold (Mixed — ${boldToggle.onCount} of ${boldToggle.totalCount} bold)`
+                            : 'Bold'
+                        }
                         disabled={formatDisabled}
-                        active={effectiveStyle.fontWeight === 'bold'}
+                        active={isBoldActive}
+                        mixed={isBoldMixed}
                         onClick={() =>
                           applyRibbonStylePatch({
-                            fontWeight: effectiveStyle.fontWeight === 'bold' ? 'normal' : 'bold',
+                            fontWeight: isBoldActive ? 'normal' : 'bold',
                           })
                         }
                       />
                       <IconToggleBtn
                         icon={<Italic className="w-3.5 h-3.5" />}
-                        title="Italic"
+                        title={
+                          isItalicMixed
+                            ? hasActiveRichTextRuns
+                              ? 'Italic (Mixed selection — click to make all Italic)'
+                              : `Italic (Mixed — ${italicToggle.onCount} of ${italicToggle.totalCount} italic)`
+                            : 'Italic'
+                        }
                         disabled={formatDisabled}
-                        active={effectiveStyle.fontStyle === 'italic'}
+                        active={isItalicActive}
+                        mixed={isItalicMixed}
                         onClick={() =>
                           applyRibbonStylePatch({
-                            fontStyle: effectiveStyle.fontStyle === 'italic' ? 'normal' : 'italic',
+                            fontStyle: isItalicActive ? 'normal' : 'italic',
                           })
                         }
                       />
@@ -11242,10 +12653,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         )) && (
                         <IconToggleBtn
                           icon={<Underline className="w-3.5 h-3.5" />}
-                          title="Underline"
+                          title={
+                            isUnderlineMixed
+                              ? hasActiveRichTextRuns
+                                ? 'Underline (Mixed selection — click to underline all)'
+                                : `Underline (Mixed — ${underlineToggle.onCount} of ${underlineToggle.totalCount} underlined)`
+                              : 'Underline'
+                          }
                           disabled={formatDisabled}
-                          active={Boolean(effectiveStyle.underline)}
-                          onClick={() => onUpdateStyle({ underline: !effectiveStyle.underline })}
+                          active={isUnderlineActive}
+                          mixed={isUnderlineMixed}
+                          onClick={() => onUpdateStyle({ underline: !isUnderlineActive })}
                         />
                       )}
 
@@ -11256,6 +12674,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setCasePos(computeFixedPos(e.currentTarget, 170));
                               setCaseOpen((v) => !v);
@@ -11293,9 +12712,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <button
                                   key={item.mode}
                                   type="button"
+                                  onMouseDown={(e) => e.preventDefault()}
                                   onClick={() => {
                                     onChangeTextCase(item.mode);
                                     setCaseOpen(false);
+                                    onRestoreRichTextFocus?.();
                                   }}
                                   className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-blue-50 hover:text-blue-700"
                                 >
@@ -11314,6 +12735,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setMoreTextPos(computeFixedPos(e.currentTarget, 240));
                               setMoreTextOpen((v) => !v);
@@ -11321,8 +12743,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             title="More Font Options (Strikethrough, Superscript, Subscript, Scale & Spacing)"
                             className={`w-[24px] h-[24px] flex items-center justify-center rounded transition-colors shrink-0 ${
                               moreTextOpen ||
-                              effectiveStyle.strikethrough ||
-                              (effectiveStyle.textScript && effectiveStyle.textScript !== 'normal')
+                              isStrikeActive ||
+                              isStrikeMixed ||
+                              isSupActive ||
+                              isSupMixed ||
+                              isSubActive ||
+                              isSubMixed
                                 ? 'bg-blue-100 text-blue-700 ring-1 ring-blue-300'
                                 : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
                             }`}
@@ -11343,83 +12769,223 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               <div className="flex items-center gap-1 border-b border-slate-100 pb-2">
                                 <IconToggleBtn
                                   icon={<Strikethrough className="w-3.5 h-3.5" />}
-                                  title="Strikethrough"
-                                  active={Boolean(effectiveStyle.strikethrough)}
+                                  title={
+                                    isStrikeMixed
+                                      ? hasActiveRichTextRuns
+                                        ? 'Strikethrough (Mixed selection)'
+                                        : `Strikethrough (Mixed — ${strikeToggle.onCount} of ${strikeToggle.totalCount} active)`
+                                      : 'Strikethrough'
+                                  }
+                                  active={isStrikeActive}
+                                  mixed={isStrikeMixed}
                                   onClick={() =>
-                                    onUpdateStyle({ strikethrough: !effectiveStyle.strikethrough })
+                                    onUpdateStyle({ strikethrough: !isStrikeActive })
                                   }
                                 />
                                 <IconToggleBtn
                                   icon={<Superscript className="w-3.5 h-3.5" />}
-                                  title="Superscript (X²)"
-                                  active={effectiveStyle.textScript === 'superscript'}
+                                  title={
+                                    isSupMixed
+                                      ? hasActiveRichTextRuns
+                                        ? 'Superscript (Mixed selection)'
+                                        : `Superscript (Mixed — ${supToggle.onCount} of ${supToggle.totalCount} active)`
+                                      : 'Superscript (X²)'
+                                  }
+                                  active={isSupActive}
+                                  mixed={isSupMixed}
                                   onClick={() =>
                                     onUpdateStyle({
-                                      textScript:
-                                        effectiveStyle.textScript === 'superscript'
-                                          ? 'normal'
-                                          : 'superscript',
+                                      textScript: isSupActive ? 'normal' : 'superscript',
                                     })
                                   }
                                 />
                                 <IconToggleBtn
                                   icon={<Subscript className="w-3.5 h-3.5" />}
-                                  title="Subscript (X₂)"
-                                  active={effectiveStyle.textScript === 'subscript'}
+                                  title={
+                                    isSubMixed
+                                      ? hasActiveRichTextRuns
+                                        ? 'Subscript (Mixed selection)'
+                                        : `Subscript (Mixed — ${subToggle.onCount} of ${subToggle.totalCount} active)`
+                                      : 'Subscript (X₂)'
+                                  }
+                                  active={isSubActive}
+                                  mixed={isSubMixed}
                                   onClick={() =>
                                     onUpdateStyle({
-                                      textScript:
-                                        effectiveStyle.textScript === 'subscript'
-                                          ? 'normal'
-                                          : 'subscript',
+                                      textScript: isSubActive ? 'normal' : 'subscript',
                                     })
                                   }
                                 />
                               </div>
 
-                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <label
+                                title={
+                                  isCharScaleMixed
+                                    ? `Mixed horizontal scales: ${charScaleSummary.tooltipList || 'Mixed'}`
+                                    : 'Horizontal Scale (%)'
+                                }
+                                className="flex items-center justify-between gap-2 text-[11px] text-slate-700"
+                              >
                                 <span>Horizontal Scale (%)</span>
                                 <input
-                                  type="number"
-                                  min={50}
-                                  max={200}
-                                  step={5}
-                                  value={effectiveStyle.charScaleX ?? 100}
-                                  onChange={(e) => {
-                                    const v = Math.max(50, Math.min(200, Number(e.target.value) || 100));
-                                    onUpdateStyle({ charScaleX: v });
+                                  type="text"
+                                  inputMode="decimal"
+                                  aria-label="Horizontal Scale (%)"
+                                  placeholder={isCharScaleMixed ? '—' : undefined}
+                                  value={
+                                    charScaleFocused
+                                      ? charScaleDraft
+                                      : isCharScaleMixed
+                                      ? ''
+                                      : formatTrimmedNumber(effectiveCharScaleVal)
+                                  }
+                                  onFocus={(e) => {
+                                    setCharScaleDraft(
+                                      isCharScaleMixed
+                                        ? ''
+                                        : formatTrimmedNumber(effectiveCharScaleVal)
+                                    );
+                                    setCharScaleFocused(true);
+                                    const el = e.currentTarget;
+                                    window.requestAnimationFrame(() => {
+                                      if (document.activeElement === el) el.select();
+                                    });
                                   }}
-                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                  onChange={(e) => setCharScaleDraft(e.target.value)}
+                                  onBlur={() => {
+                                    setCharScaleFocused(false);
+                                    commitCharScaleDraft(charScaleDraft);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitCharScaleDraft(charScaleDraft);
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setCharScaleDraft(
+                                        isCharScaleMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveCharScaleVal)
+                                      );
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    }
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded placeholder:text-slate-400"
                                 />
                               </label>
 
-                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <label
+                                title={
+                                  isLetterSpacingMixed
+                                    ? `Mixed character spacings: ${letterSpacingSummary.tooltipList || 'Mixed'}`
+                                    : 'Character Spacing (pt)'
+                                }
+                                className="flex items-center justify-between gap-2 text-[11px] text-slate-700"
+                              >
                                 <span>Character Spacing (pt)</span>
                                 <input
-                                  type="number"
-                                  min={-2}
-                                  max={12}
-                                  step={0.5}
-                                  value={effectiveStyle.letterSpacing ?? 0}
-                                  onChange={(e) =>
-                                    onUpdateStyle({ letterSpacing: Number(e.target.value) || 0 })
+                                  type="text"
+                                  inputMode="decimal"
+                                  aria-label="Character Spacing (pt)"
+                                  placeholder={isLetterSpacingMixed ? '—' : undefined}
+                                  value={
+                                    letterSpacingFocused
+                                      ? letterSpacingDraft
+                                      : isLetterSpacingMixed
+                                      ? ''
+                                      : formatTrimmedNumber(effectiveLetterSpacingVal)
                                   }
-                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                  onFocus={(e) => {
+                                    setLetterSpacingDraft(
+                                      isLetterSpacingMixed
+                                        ? ''
+                                        : formatTrimmedNumber(effectiveLetterSpacingVal)
+                                    );
+                                    setLetterSpacingFocused(true);
+                                    const el = e.currentTarget;
+                                    window.requestAnimationFrame(() => {
+                                      if (document.activeElement === el) el.select();
+                                    });
+                                  }}
+                                  onChange={(e) => setLetterSpacingDraft(e.target.value)}
+                                  onBlur={() => {
+                                    setLetterSpacingFocused(false);
+                                    commitLetterSpacingDraft(letterSpacingDraft);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitLetterSpacingDraft(letterSpacingDraft);
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setLetterSpacingDraft(
+                                        isLetterSpacingMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveLetterSpacingVal)
+                                      );
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    }
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded placeholder:text-slate-400"
                                 />
                               </label>
 
-                              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700">
+                              <label
+                                title={
+                                  isWordSpacingMixed
+                                    ? `Mixed word spacings: ${wordSpacingSummary.tooltipList || 'Mixed'}`
+                                    : 'Word Spacing (pt)'
+                                }
+                                className="flex items-center justify-between gap-2 text-[11px] text-slate-700"
+                              >
                                 <span>Word Spacing (pt)</span>
                                 <input
-                                  type="number"
-                                  min={-2}
-                                  max={24}
-                                  step={0.5}
-                                  value={effectiveStyle.wordSpacing ?? 0}
-                                  onChange={(e) =>
-                                    onUpdateStyle({ wordSpacing: Number(e.target.value) || 0 })
+                                  type="text"
+                                  inputMode="decimal"
+                                  aria-label="Word Spacing (pt)"
+                                  placeholder={isWordSpacingMixed ? '—' : undefined}
+                                  value={
+                                    wordSpacingFocused
+                                      ? wordSpacingDraft
+                                      : isWordSpacingMixed
+                                      ? ''
+                                      : formatTrimmedNumber(effectiveWordSpacingVal)
                                   }
-                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                  onFocus={(e) => {
+                                    setWordSpacingDraft(
+                                      isWordSpacingMixed
+                                        ? ''
+                                        : formatTrimmedNumber(effectiveWordSpacingVal)
+                                    );
+                                    setWordSpacingFocused(true);
+                                    const el = e.currentTarget;
+                                    window.requestAnimationFrame(() => {
+                                      if (document.activeElement === el) el.select();
+                                    });
+                                  }}
+                                  onChange={(e) => setWordSpacingDraft(e.target.value)}
+                                  onBlur={() => {
+                                    setWordSpacingFocused(false);
+                                    commitWordSpacingDraft(wordSpacingDraft);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitWordSpacingDraft(wordSpacingDraft);
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setWordSpacingDraft(
+                                        isWordSpacingMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveWordSpacingVal)
+                                      );
+                                      (e.currentTarget as HTMLInputElement).blur();
+                                    }
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded placeholder:text-slate-400"
                                 />
                               </label>
                             </div>
@@ -11435,15 +13001,28 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <button
                           type="button"
                           disabled={formatDisabled}
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={(e) => {
                             setTextColorPos(computeFixedPos(e.currentTarget, 260));
                             setTextColorOpen((v) => !v);
                           }}
-                          title={
-                            isOnlyFormTextField
+                          title={(() => {
+                            const parts: string[] = [];
+                            if (isTextColorMixed) {
+                              parts.push(
+                                `Mixed text colors: ${textColorSummary.tooltipList || 'Mixed'}`
+                              );
+                            }
+                            if (!isOnlyFormTextField && isTextHighlightMixed) {
+                              parts.push(
+                                `Mixed highlights: ${textHighlightSummary.tooltipList || 'Mixed'}`
+                              );
+                            }
+                            if (parts.length > 0) return parts.join(' • ');
+                            return isOnlyFormTextField
                               ? 'Text Color'
-                              : 'Text Color & Text Background Highlight'
-                          }
+                              : 'Text Color & Text Background Highlight';
+                          })()}
                           className={`flex items-center gap-0.5 px-1.5 h-[24px] rounded border transition-colors ${
                             textColorOpen
                               ? 'bg-blue-50 border-blue-400 text-blue-700'
@@ -11454,7 +13033,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             <Baseline className="w-3.5 h-3.5" />
                             <span
                               className="w-3.5 h-[3px] rounded-full -mt-0.5"
-                              style={{ backgroundColor: effectiveStyle.textColor || '#0F172A' }}
+                              style={{
+                                background: isTextColorMixed
+                                  ? MIXED_SWATCH_GRADIENT
+                                  : effectiveTextColorVal,
+                              }}
                             />
                           </span>
                           <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
@@ -11476,24 +13059,36 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             <div className={isOnlyFormTextField ? 'space-y-1.5' : 'grid grid-cols-2 gap-3'}>
                               {/* Text Color */}
                               <div className="space-y-1.5">
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                  Text Color
-                                </span>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                    Text Color
+                                  </span>
+                                  {isTextColorMixed && (
+                                    <span
+                                      title={`Mixed text colors: ${textColorSummary.tooltipList || 'Mixed'}`}
+                                      className="text-[9.5px] italic text-slate-500"
+                                    >
+                                      Mixed
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="grid grid-cols-4 gap-1">
                                   {QUICK_TEXT_COLORS.map((hex) => (
                                     <button
                                       key={hex}
                                       type="button"
-                                      onClick={() =>
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => {
                                         applyRibbonStylePatch(
                                           { textColor: hex },
                                           undefined,
                                           { skipPresetSync: true }
-                                        )
-                                      }
+                                        );
+                                        onRestoreRichTextFocus?.();
+                                      }}
                                       style={{ backgroundColor: hex }}
                                       className={`w-5 h-5 rounded border ${
-                                        (effectiveStyle.textColor || '#0F172A').toUpperCase() === hex
+                                        !isTextColorMixed && effectiveTextColorVal === hex
                                           ? 'ring-2 ring-blue-600 ring-offset-1'
                                           : 'border-slate-300'
                                       }`}
@@ -11503,7 +13098,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <input
                                   type="color"
                                   aria-label="Custom Text Color"
-                                  value={effectiveStyle.textColor || '#0F172A'}
+                                  value={
+                                    /^#[0-9A-F]{6}$/i.test(effectiveTextColorVal)
+                                      ? effectiveTextColorVal
+                                      : '#0F172A'
+                                  }
                                   onChange={(e) =>
                                     applyRibbonStylePatch(
                                       { textColor: e.target.value.toUpperCase() },
@@ -11518,27 +13117,41 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               {/* Text Highlight Color */}
                               {!isOnlyFormTextField && (
                                 <div className="space-y-1.5 border-l border-slate-100 pl-3">
-                                  <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                                    Highlight
-                                  </span>
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                      Highlight
+                                    </span>
+                                    {isTextHighlightMixed && (
+                                      <span
+                                        title={`Mixed highlights: ${textHighlightSummary.tooltipList || 'Mixed'}`}
+                                        className="text-[9.5px] italic text-slate-500"
+                                      >
+                                        Mixed
+                                      </span>
+                                    )}
+                                  </div>
                                   <div className="grid grid-cols-4 gap-1">
                                     {QUICK_HIGHLIGHT_COLORS.map((hex) => (
                                       <button
                                         key={hex}
                                         type="button"
-                                        onClick={() =>
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => {
                                           applyRibbonStylePatch(
                                             { textHighlightColor: hex },
                                             undefined,
                                             { skipPresetSync: true }
-                                          )
-                                        }
+                                          );
+                                          onRestoreRichTextFocus?.();
+                                        }}
                                         title={hex === 'transparent' ? 'No Highlight' : hex}
                                         style={{
                                           backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
                                         }}
                                         className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
-                                          (effectiveStyle.textHighlightColor || 'transparent') === hex
+                                          !isTextHighlightMixed &&
+                                          effectiveTextHighlightVal.toUpperCase() ===
+                                            (hex === 'transparent' ? 'TRANSPARENT' : hex.toUpperCase())
                                             ? 'ring-2 ring-blue-600 ring-offset-1'
                                             : 'border-slate-300'
                                         }`}
@@ -11551,9 +13164,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     type="color"
                                     aria-label="Custom Text Highlight Color"
                                     value={
-                                      effectiveStyle.textHighlightColor &&
-                                      effectiveStyle.textHighlightColor !== 'transparent'
-                                        ? effectiveStyle.textHighlightColor
+                                      !isTextHighlightMixed &&
+                                      /^#[0-9A-F]{6}$/i.test(effectiveTextHighlightVal)
+                                        ? effectiveTextHighlightVal
                                         : '#FFED00'
                                     }
                                     onChange={(e) =>
@@ -11590,24 +13203,30 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <div className="flex items-center gap-0.5">
                         <IconToggleBtn
                           icon={<List className="w-3.5 h-3.5" />}
-                          title="Bulleted List"
+                          title={
+                            bulletListToggle.isMixed
+                              ? `Bulleted List (Mixed — ${bulletListToggle.onCount} of ${bulletListToggle.totalCount} active)`
+                              : 'Bulleted List'
+                          }
                           disabled={formatDisabled}
-                          active={effectiveStyle.listType === 'bullet'}
+                          active={isBulletListActive}
+                          mixed={bulletListToggle.isMixed}
                           onClick={() =>
-                            onToggleTextList(
-                              effectiveStyle.listType === 'bullet' ? 'none' : 'bullet'
-                            )
+                            onToggleTextList(isBulletListActive ? 'none' : 'bullet')
                           }
                         />
                         <IconToggleBtn
                           icon={<ListOrdered className="w-3.5 h-3.5" />}
-                          title="Numbered List"
+                          title={
+                            numberListToggle.isMixed
+                              ? `Numbered List (Mixed — ${numberListToggle.onCount} of ${numberListToggle.totalCount} active)`
+                              : 'Numbered List'
+                          }
                           disabled={formatDisabled}
-                          active={effectiveStyle.listType === 'number'}
+                          active={isNumberListActive}
+                          mixed={numberListToggle.isMixed}
                           onClick={() =>
-                            onToggleTextList(
-                              effectiveStyle.listType === 'number' ? 'none' : 'number'
-                            )
+                            onToggleTextList(isNumberListActive ? 'none' : 'number')
                           }
                         />
 
@@ -11616,7 +13235,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <IconToggleBtn
                           icon={<IndentDecrease className="w-3.5 h-3.5" />}
                           title="Decrease Indent"
-                          disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) <= 0}
+                          disabled={formatDisabled || !canDecreaseIndent}
                           onClick={() =>
                             onUpdateStyle({
                               textIndentLevel: Math.max(0, (effectiveStyle.textIndentLevel ?? 0) - 1),
@@ -11626,7 +13245,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         <IconToggleBtn
                           icon={<IndentIncrease className="w-3.5 h-3.5" />}
                           title="Increase Indent"
-                          disabled={formatDisabled || (effectiveStyle.textIndentLevel ?? 0) >= 6}
+                          disabled={formatDisabled || !canIncreaseIndent}
                           onClick={() =>
                             onUpdateStyle({
                               textIndentLevel: Math.min(6, (effectiveStyle.textIndentLevel ?? 0) + 1),
@@ -11641,11 +13260,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={(e) => {
                               setSpacingPos(computeFixedPos(e.currentTarget, 210));
                               setSpacingOpen((v) => !v);
                             }}
-                            title="Line and Paragraph Spacing"
+                            title={
+                              isLineSpacingMixed
+                                ? `Mixed line spacings: ${lineSpacingSummary.tooltipList}`
+                                : 'Line and Paragraph Spacing'
+                            }
                             className={`flex items-center gap-0.5 px-1 h-[24px] rounded transition-colors ${
                               spacingOpen
                                 ? 'bg-blue-100 text-blue-700'
@@ -11676,7 +13300,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     e.preventDefault();
                                     lineSpacingInputRef.current?.focus();
                                   }}
-                                  title="Custom Line Spacing (1–5x, up to 3 decimal places)"
+                                  title={
+                                    isLineSpacingMixed
+                                      ? `Mixed line spacings: ${lineSpacingSummary.tooltipList}`
+                                      : 'Custom Line Spacing (1–5x, up to 3 decimal places)'
+                                  }
                                   className="flex items-center h-[20px] w-[58px] px-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 cursor-text"
                                 >
                                   <input
@@ -11684,16 +13312,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     type="text"
                                     inputMode="decimal"
                                     aria-label="Line Spacing"
+                                    placeholder={isLineSpacingMixed ? '—' : undefined}
                                     value={
                                       lineSpacingFocused
                                         ? lineSpacingDraft
+                                        : isLineSpacingMixed
+                                        ? ''
                                         : `${formatTrimmedNumber(effectiveLineSpacingVal)}x`
                                     }
                                     onFocus={(e) => {
                                       const inputEl = e.currentTarget;
                                       lineSpacingCancelBlurRef.current = false;
                                       setLineSpacingDraft(
-                                        formatTrimmedNumber(effectiveLineSpacingVal)
+                                        isLineSpacingMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveLineSpacingVal)
                                       );
                                       setLineSpacingFocused(true);
                                       window.requestAnimationFrame(() => {
@@ -11708,7 +13341,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       if (lineSpacingCancelBlurRef.current) {
                                         lineSpacingCancelBlurRef.current = false;
                                         setLineSpacingDraft(
-                                          formatTrimmedNumber(effectiveLineSpacingVal)
+                                          isLineSpacingMixed
+                                            ? ''
+                                            : formatTrimmedNumber(effectiveLineSpacingVal)
                                         );
                                         return;
                                       }
@@ -11726,12 +13361,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         e.stopPropagation();
                                         lineSpacingCancelBlurRef.current = true;
                                         setLineSpacingDraft(
-                                          formatTrimmedNumber(effectiveLineSpacingVal)
+                                          isLineSpacingMixed
+                                            ? ''
+                                            : formatTrimmedNumber(effectiveLineSpacingVal)
                                         );
                                         (e.currentTarget as HTMLInputElement).blur();
                                       }
                                     }}
-                                    className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right font-mono tabular-nums text-[11px] leading-none text-slate-800"
+                                    className="ribbon-seamless-input w-full min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-right font-mono tabular-nums text-[11px] leading-none text-slate-800 placeholder:text-slate-400"
                                   />
                                 </div>
                               </div>
@@ -11740,8 +13377,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   <button
                                     key={lh}
                                     type="button"
-                                    onClick={() => onUpdateStyle({ lineHeight: lh })}
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      onUpdateStyle({ lineHeight: lh });
+                                      onRestoreRichTextFocus?.();
+                                    }}
                                     className={`py-1 rounded border text-[11px] font-mono tabular-nums ${
+                                      !isLineSpacingMixed &&
                                       Math.abs(effectiveLineSpacingVal - lh) < 0.0005
                                         ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -11752,36 +13394,116 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 ))}
                               </div>
                               <div className="border-t border-slate-100 pt-2 space-y-1.5">
-                                <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                <label
+                                  title={
+                                    isSpaceBeforeMixed
+                                      ? `Mixed space before: ${spaceBeforeSummary.tooltipList}`
+                                      : 'Space Before (pt)'
+                                  }
+                                  className="flex items-center justify-between text-[11px] text-slate-700"
+                                >
                                   <span>Space Before (pt)</span>
                                   <input
-                                    type="number"
-                                    min={0}
-                                    max={48}
-                                    step={2}
-                                    value={effectiveStyle.spaceBefore ?? 0}
-                                    onChange={(e) =>
-                                      onUpdateStyle({
-                                        spaceBefore: Math.max(0, Number(e.target.value) || 0),
-                                      })
+                                    type="text"
+                                    inputMode="decimal"
+                                    aria-label="Space Before (pt)"
+                                    placeholder={isSpaceBeforeMixed ? '—' : undefined}
+                                    value={
+                                      spaceBeforeFocused
+                                        ? spaceBeforeDraft
+                                        : isSpaceBeforeMixed
+                                        ? ''
+                                        : formatTrimmedNumber(effectiveSpaceBeforeVal)
                                     }
-                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                    onFocus={(e) => {
+                                      setSpaceBeforeDraft(
+                                        isSpaceBeforeMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveSpaceBeforeVal)
+                                      );
+                                      setSpaceBeforeFocused(true);
+                                      const el = e.currentTarget;
+                                      window.requestAnimationFrame(() => {
+                                        if (document.activeElement === el) el.select();
+                                      });
+                                    }}
+                                    onChange={(e) => setSpaceBeforeDraft(e.target.value)}
+                                    onBlur={() => {
+                                      setSpaceBeforeFocused(false);
+                                      commitSpaceBeforeDraft(spaceBeforeDraft);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        commitSpaceBeforeDraft(spaceBeforeDraft);
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        setSpaceBeforeDraft(
+                                          isSpaceBeforeMixed
+                                            ? ''
+                                            : formatTrimmedNumber(effectiveSpaceBeforeVal)
+                                        );
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      }
+                                    }}
+                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded placeholder:text-slate-400"
                                   />
                                 </label>
-                                <label className="flex items-center justify-between text-[11px] text-slate-700">
+                                <label
+                                  title={
+                                    isSpaceAfterMixed
+                                      ? `Mixed space after: ${spaceAfterSummary.tooltipList}`
+                                      : 'Space After (pt)'
+                                  }
+                                  className="flex items-center justify-between text-[11px] text-slate-700"
+                                >
                                   <span>Space After (pt)</span>
                                   <input
-                                    type="number"
-                                    min={0}
-                                    max={48}
-                                    step={2}
-                                    value={effectiveStyle.spaceAfter ?? 0}
-                                    onChange={(e) =>
-                                      onUpdateStyle({
-                                        spaceAfter: Math.max(0, Number(e.target.value) || 0),
-                                      })
+                                    type="text"
+                                    inputMode="decimal"
+                                    aria-label="Space After (pt)"
+                                    placeholder={isSpaceAfterMixed ? '—' : undefined}
+                                    value={
+                                      spaceAfterFocused
+                                        ? spaceAfterDraft
+                                        : isSpaceAfterMixed
+                                        ? ''
+                                        : formatTrimmedNumber(effectiveSpaceAfterVal)
                                     }
-                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded"
+                                    onFocus={(e) => {
+                                      setSpaceAfterDraft(
+                                        isSpaceAfterMixed
+                                          ? ''
+                                          : formatTrimmedNumber(effectiveSpaceAfterVal)
+                                      );
+                                      setSpaceAfterFocused(true);
+                                      const el = e.currentTarget;
+                                      window.requestAnimationFrame(() => {
+                                        if (document.activeElement === el) el.select();
+                                      });
+                                    }}
+                                    onChange={(e) => setSpaceAfterDraft(e.target.value)}
+                                    onBlur={() => {
+                                      setSpaceAfterFocused(false);
+                                      commitSpaceAfterDraft(spaceAfterDraft);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        commitSpaceAfterDraft(spaceAfterDraft);
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      } else if (e.key === 'Escape') {
+                                        e.preventDefault();
+                                        setSpaceAfterDraft(
+                                          isSpaceAfterMixed
+                                            ? ''
+                                            : formatTrimmedNumber(effectiveSpaceAfterVal)
+                                        );
+                                        (e.currentTarget as HTMLInputElement).blur();
+                                      }
+                                    }}
+                                    className="w-14 px-1.5 py-0.5 text-xs font-mono tabular-nums bg-slate-50 border border-slate-300 rounded placeholder:text-slate-400"
                                   />
                                 </label>
                               </div>
@@ -11796,32 +13518,80 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <div className="flex items-center gap-0.5">
                       <IconToggleBtn
                         icon={<AlignLeft className="w-3.5 h-3.5" />}
-                        title="Align Text Left"
+                        title={
+                          textAlignSummary.isMixed
+                            ? `Mixed horizontal alignments: ${textAlignSummary.tooltipList}`
+                            : 'Align Text Left'
+                        }
                         disabled={formatDisabled}
-                        active={(effectiveStyle.textAlign || 'left') === 'left'}
+                        active={
+                          selectedTextAnnots.length > 0
+                            ? !textAlignSummary.isMixed && textAlignSummary.value === 'left'
+                            : (effectiveStyle.textAlign || 'left') === 'left'
+                        }
+                        mixed={
+                          textAlignSummary.isMixed &&
+                          selectedTextAnnots.some((a) => (a.style.textAlign || 'left') === 'left')
+                        }
                         onClick={() => applyRibbonStylePatch({ textAlign: 'left' })}
                       />
                       <IconToggleBtn
                         icon={<AlignCenter className="w-3.5 h-3.5" />}
-                        title="Center Text"
+                        title={
+                          textAlignSummary.isMixed
+                            ? `Mixed horizontal alignments: ${textAlignSummary.tooltipList}`
+                            : 'Center Text'
+                        }
                         disabled={formatDisabled}
-                        active={effectiveStyle.textAlign === 'center'}
+                        active={
+                          selectedTextAnnots.length > 0
+                            ? !textAlignSummary.isMixed && textAlignSummary.value === 'center'
+                            : effectiveStyle.textAlign === 'center'
+                        }
+                        mixed={
+                          textAlignSummary.isMixed &&
+                          selectedTextAnnots.some((a) => a.style.textAlign === 'center')
+                        }
                         onClick={() => applyRibbonStylePatch({ textAlign: 'center' })}
                       />
                       <IconToggleBtn
                         icon={<AlignRight className="w-3.5 h-3.5" />}
-                        title="Align Text Right"
+                        title={
+                          textAlignSummary.isMixed
+                            ? `Mixed horizontal alignments: ${textAlignSummary.tooltipList}`
+                            : 'Align Text Right'
+                        }
                         disabled={formatDisabled}
-                        active={effectiveStyle.textAlign === 'right'}
+                        active={
+                          selectedTextAnnots.length > 0
+                            ? !textAlignSummary.isMixed && textAlignSummary.value === 'right'
+                            : effectiveStyle.textAlign === 'right'
+                        }
+                        mixed={
+                          textAlignSummary.isMixed &&
+                          selectedTextAnnots.some((a) => a.style.textAlign === 'right')
+                        }
                         onClick={() => applyRibbonStylePatch({ textAlign: 'right' })}
                       />
                       {!isOnlyFormTextField && (
                         <>
                           <IconToggleBtn
                             icon={<AlignJustify className="w-3.5 h-3.5" />}
-                            title="Justify Text"
+                            title={
+                              textAlignSummary.isMixed
+                                ? `Mixed horizontal alignments: ${textAlignSummary.tooltipList}`
+                                : 'Justify Text'
+                            }
                             disabled={formatDisabled}
-                            active={effectiveStyle.textAlign === 'justify'}
+                            active={
+                              selectedTextAnnots.length > 0
+                                ? !textAlignSummary.isMixed && textAlignSummary.value === 'justify'
+                                : effectiveStyle.textAlign === 'justify'
+                            }
+                            mixed={
+                              textAlignSummary.isMixed &&
+                              selectedTextAnnots.some((a) => a.style.textAlign === 'justify')
+                            }
                             onClick={() => onUpdateStyle({ textAlign: 'justify' })}
                           />
 
@@ -11835,9 +13605,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <line x1="4.5" y1="8.4" x2="9.5" y2="8.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                               </svg>
                             }
-                            title="Align Text Top"
+                            title={
+                              verticalAlignSummary.isMixed
+                                ? `Mixed vertical alignments: ${verticalAlignSummary.tooltipList}`
+                                : 'Align Text Top'
+                            }
                             disabled={formatDisabled}
-                            active={(effectiveStyle.verticalAlign || 'top') === 'top'}
+                            active={
+                              selectedTextAnnots.length > 0
+                                ? !verticalAlignSummary.isMixed && verticalAlignSummary.value === 'top'
+                                : (effectiveStyle.verticalAlign || 'top') === 'top'
+                            }
+                            mixed={
+                              verticalAlignSummary.isMixed &&
+                              selectedTextAnnots.some((a) => (a.style.verticalAlign || 'top') === 'top')
+                            }
                             onClick={() => onUpdateStyle({ verticalAlign: 'top' })}
                           />
                           <IconToggleBtn
@@ -11848,9 +13630,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <line x1="4.5" y1="9.5" x2="9.5" y2="9.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                               </svg>
                             }
-                            title="Center Text Vertically"
+                            title={
+                              verticalAlignSummary.isMixed
+                                ? `Mixed vertical alignments: ${verticalAlignSummary.tooltipList}`
+                                : 'Center Text Vertically'
+                            }
                             disabled={formatDisabled}
-                            active={effectiveStyle.verticalAlign === 'middle'}
+                            active={
+                              selectedTextAnnots.length > 0
+                                ? !verticalAlignSummary.isMixed &&
+                                  verticalAlignSummary.value === 'middle'
+                                : effectiveStyle.verticalAlign === 'middle'
+                            }
+                            mixed={
+                              verticalAlignSummary.isMixed &&
+                              selectedTextAnnots.some((a) => a.style.verticalAlign === 'middle')
+                            }
                             onClick={() => onUpdateStyle({ verticalAlign: 'middle' })}
                           />
                           <IconToggleBtn
@@ -11861,9 +13656,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 <line x1="2" y1="11.8" x2="12" y2="11.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
                               </svg>
                             }
-                            title="Align Text Bottom"
+                            title={
+                              verticalAlignSummary.isMixed
+                                ? `Mixed vertical alignments: ${verticalAlignSummary.tooltipList}`
+                                : 'Align Text Bottom'
+                            }
                             disabled={formatDisabled}
-                            active={effectiveStyle.verticalAlign === 'bottom'}
+                            active={
+                              selectedTextAnnots.length > 0
+                                ? !verticalAlignSummary.isMixed &&
+                                  verticalAlignSummary.value === 'bottom'
+                                : effectiveStyle.verticalAlign === 'bottom'
+                            }
+                            mixed={
+                              verticalAlignSummary.isMixed &&
+                              selectedTextAnnots.some((a) => a.style.verticalAlign === 'bottom')
+                            }
                             onClick={() => onUpdateStyle({ verticalAlign: 'bottom' })}
                           />
                         </>
@@ -11891,22 +13699,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                 {ctx.showTextboxAutoGrow && (() => {
                   const selectedTextboxes = selectedAnnotations.filter((a) => a.type === 'textbox');
+                  const autoGrowRightToggle = summarizeToggle(selectedTextboxes, (a) =>
+                    Boolean(a.style.autoGrowRight)
+                  );
+                  const autoGrowDownToggle = summarizeToggle(selectedTextboxes, (a) =>
+                    Boolean(a.style.autoGrowDown)
+                  );
                   const autoGrowRightOn =
                     selectedTextboxes.length > 0
-                      ? selectedTextboxes.every((a) => Boolean(a.style.autoGrowRight))
+                      ? autoGrowRightToggle.allOn
                       : Boolean(effectiveStyle.autoGrowRight);
-                  const autoGrowRightMixed =
-                    selectedTextboxes.length > 1 &&
-                    selectedTextboxes.some((a) => Boolean(a.style.autoGrowRight)) &&
-                    !autoGrowRightOn;
+                  const autoGrowRightMixed = autoGrowRightToggle.isMixed;
                   const autoGrowDownOn =
                     selectedTextboxes.length > 0
-                      ? selectedTextboxes.every((a) => Boolean(a.style.autoGrowDown))
+                      ? autoGrowDownToggle.allOn
                       : Boolean(effectiveStyle.autoGrowDown);
-                  const autoGrowDownMixed =
-                    selectedTextboxes.length > 1 &&
-                    selectedTextboxes.some((a) => Boolean(a.style.autoGrowDown)) &&
-                    !autoGrowDownOn;
+                  const autoGrowDownMixed = autoGrowDownToggle.isMixed;
 
                   const toggleAutoGrowMarginPopover = (el: HTMLElement) => {
                     if (autoGrowMarginOpen) {
@@ -11930,14 +13738,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
-                            aria-pressed={autoGrowRightOn}
-                            title="Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)"
+                            aria-pressed={autoGrowRightMixed ? 'mixed' : autoGrowRightOn}
+                            title={
+                              autoGrowRightMixed
+                                ? `Auto Grow Sides (Mixed — ${autoGrowRightToggle.onCount} of ${autoGrowRightToggle.totalCount} enabled)`
+                                : 'Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)'
+                            }
                             onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
                             className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowRightOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowRightMixed
-                                ? 'bg-amber-50 border-amber-400 text-amber-800'
+                                ? 'ribbon-mixed-toggle'
                                 : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
@@ -11946,7 +13758,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 autoGrowRightOn
                                   ? 'bg-blue-600 border-blue-600 text-white'
                                   : autoGrowRightMixed
-                                  ? 'bg-amber-500 border-amber-500 text-white'
+                                  ? 'bg-blue-500 border-blue-500 text-white'
                                   : 'bg-white border-slate-400'
                               }`}
                             >
@@ -11967,11 +13779,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
                             className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
                               autoGrowMarginOpen
-                                ? 'bg-amber-100 border-amber-400 text-amber-800'
+                                ? 'bg-blue-100 border-blue-400 text-blue-800'
                                 : autoGrowRightOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
                                 : autoGrowRightMixed
-                                ? 'bg-amber-50 border-amber-400 text-amber-800 hover:bg-amber-100'
+                                ? 'ribbon-mixed-toggle'
                                 : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
                             }`}
                           >
@@ -11984,14 +13796,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                           <button
                             type="button"
                             disabled={formatDisabled}
-                            aria-pressed={autoGrowDownOn}
-                            title="Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)"
+                            aria-pressed={autoGrowDownMixed ? 'mixed' : autoGrowDownOn}
+                            title={
+                              autoGrowDownMixed
+                                ? `Auto Grow Height (Mixed — ${autoGrowDownToggle.onCount} of ${autoGrowDownToggle.totalCount} enabled)`
+                                : 'Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)'
+                            }
                             onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
                             className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowDownOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowDownMixed
-                                ? 'bg-amber-50 border-amber-400 text-amber-800'
+                                ? 'ribbon-mixed-toggle'
                                 : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
@@ -12000,7 +13816,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 autoGrowDownOn
                                   ? 'bg-blue-600 border-blue-600 text-white'
                                   : autoGrowDownMixed
-                                  ? 'bg-amber-500 border-amber-500 text-white'
+                                  ? 'bg-blue-500 border-blue-500 text-white'
                                   : 'bg-white border-slate-400'
                               }`}
                             >
@@ -12021,11 +13837,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
                             className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
                               autoGrowMarginOpen
-                                ? 'bg-amber-100 border-amber-400 text-amber-800'
+                                ? 'bg-blue-100 border-blue-400 text-blue-800'
                                 : autoGrowDownOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 hover:bg-blue-100'
                                 : autoGrowDownMixed
-                                ? 'bg-amber-50 border-amber-400 text-amber-800 hover:bg-amber-100'
+                                ? 'ribbon-mixed-toggle'
                                 : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
                             }`}
                           >
@@ -12056,34 +13872,69 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     <div className="flex items-center gap-1.5">
                       <select
                         aria-label="Measurement Display Format"
-                        value={effectiveMeasureSettings.displayMode}
-                        onChange={(e) =>
+                        title={
+                          measureDisplayModeSummary.isMixed
+                            ? `Mixed display formats: ${measureDisplayModeSummary.tooltipList}`
+                            : 'Measurement Display Format'
+                        }
+                        value={
+                          measureDisplayModeSummary.isMixed
+                            ? '__mixed__'
+                            : effectiveMeasureSettings.displayMode
+                        }
+                        onChange={(e) => {
+                          if (e.target.value === '__mixed__') return;
                           onMeasureSettingsChange({
                             displayMode: e.target.value as 'decimal' | 'fraction',
-                          })
-                        }
-                        className="px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                          });
+                        }}
+                        className={`px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                          measureDisplayModeSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                        }`}
                       >
+                        {measureDisplayModeSummary.isMixed && (
+                          <option value="__mixed__" disabled>
+                            Mixed
+                          </option>
+                        )}
                         <option value="decimal">Decimal</option>
                         <option value="fraction">
-                          {effectiveDistanceScale.realUnit === 'ft'
+                          {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
                             ? "Fractions (ft' in\")"
                             : 'Fractions'}
                         </option>
                       </select>
 
-                      {effectiveMeasureSettings.displayMode === 'fraction' && (
+                      {showMeasureFractionSelect && (
                         <select
                           aria-label="Fraction Rounding"
-                          title="Fraction Rounding Precision"
-                          value={effectiveMeasureSettings.fractionPrecision}
-                          onChange={(e) =>
+                          title={
+                            measureFractionPrecSummary.isMixed
+                              ? `Mixed fraction rounding: ${measureFractionPrecSummary.tooltipList}`
+                              : 'Fraction Rounding Precision'
+                          }
+                          value={
+                            measureFractionPrecSummary.isMixed
+                              ? '__mixed__'
+                              : selectedFractionMeasureAnnots.length > 0 && measureFractionPrecSummary.value
+                              ? measureFractionPrecSummary.value
+                              : effectiveMeasureSettings.fractionPrecision
+                          }
+                          onChange={(e) => {
+                            if (e.target.value === '__mixed__') return;
                             onMeasureSettingsChange({
                               fractionPrecision: e.target.value as FractionPrecision,
-                            })
-                          }
-                          className="px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                            });
+                          }}
+                          className={`px-1.5 h-[24px] text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                            measureFractionPrecSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                          }`}
                         >
+                          {measureFractionPrecSummary.isMixed && (
+                            <option value="__mixed__" disabled>
+                              Mixed
+                            </option>
+                          )}
                           {FRACTION_PRECISION_OPTIONS.map((opt) => (
                             <option key={opt.value} value={opt.value}>
                               {opt.label}
@@ -12100,7 +13951,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             e.preventDefault();
                             measureFontInputRef.current?.focus();
                           }}
-                          title="Measurement Text Size (pt) — click to type or choose a preset"
+                          title={
+                            isMeasureFontMixed
+                              ? `Mixed measurement text sizes: ${measureFontSizeSummary.tooltipList} pt`
+                              : 'Measurement Text Size (pt) — click to type or choose a preset'
+                          }
                           className="flex items-center gap-1 bg-white border border-slate-300 hover:bg-slate-50 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white rounded px-1.5 h-[24px] cursor-text"
                         >
                           <ALargeSmall className="w-3.5 h-3.5 text-slate-500 shrink-0 pointer-events-none" />
@@ -12108,16 +13963,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             ref={measureFontInputRef}
                             type="text"
                             inputMode="decimal"
+                            placeholder="—"
                             aria-label="Measurement Text Size"
                             value={
                               measureFontFocused
                                 ? measureFontDraft
+                                : isMeasureFontMixed
+                                ? ''
                                 : `${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt`
                             }
                             onFocus={(e) => {
                               const inputEl = e.currentTarget;
                               measureFontCancelBlurRef.current = false;
-                              setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                              setMeasureFontDraft(
+                                isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                              );
                               setMeasureFontFocused(true);
                               window.requestAnimationFrame(() => {
                                 if (document.activeElement === inputEl) {
@@ -12130,7 +13990,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               setMeasureFontFocused(false);
                               if (measureFontCancelBlurRef.current) {
                                 measureFontCancelBlurRef.current = false;
-                                setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                                setMeasureFontDraft(
+                                  isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                                );
                                 return;
                               }
                               commitMeasureFontSizeDraft(measureFontDraft, setMeasureFontDraft);
@@ -12147,12 +14009,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 e.preventDefault();
                                 e.stopPropagation();
                                 measureFontCancelBlurRef.current = true;
-                                setMeasureFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                                setMeasureFontDraft(
+                                  isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                                );
                                 setMeasureFontOpen(false);
                                 (e.currentTarget as HTMLInputElement).blur();
                               }
                             }}
-                            className="ribbon-seamless-input w-[44px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900"
+                            className="ribbon-seamless-input w-[44px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-[11px] font-mono tabular-nums leading-none text-slate-900 placeholder:text-slate-400"
                           />
                           <button
                             type="button"
@@ -12193,7 +14057,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     measureFontInputRef.current?.blur();
                                   }}
                                   className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
-                                    Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
+                                    !isMeasureFontMixed && Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
                                       ? 'bg-blue-50 text-blue-700 font-semibold'
                                       : 'text-slate-700'
                                   }`}
@@ -12208,54 +14072,81 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onMeasureSettingsChange({
-                            scaleWithZoom: !effectiveMeasureSettings.scaleWithZoom,
-                          })
-                        }
-                        title={
-                          effectiveMeasureSettings.scaleWithZoom
-                            ? 'Fixed to PDF (Typical for printing) — Scales with PDF zoom (click for Fixed size on screen)'
-                            : 'Fixed size on screen (Not for printing) — Constant screen size regardless of zoom (click for Fixed to PDF)'
-                        }
-                        className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
-                          effectiveMeasureSettings.scaleWithZoom
-                            ? 'bg-blue-50 border-blue-300 text-blue-700'
-                            : 'bg-slate-100 border-slate-300 text-slate-700'
-                        }`}
-                      >
-                        {effectiveMeasureSettings.scaleWithZoom
-                          ? 'Fixed to PDF'
-                          : 'Fixed size on screen'}
-                      </button>
+                      {(() => {
+                        const zoomOn =
+                          selectedMeasureAnnots.length > 0
+                            ? measureScaleWithZoomToggle.allOn
+                            : Boolean(effectiveMeasureSettings.scaleWithZoom);
+                        const zoomMixed = measureScaleWithZoomToggle.isMixed;
+                        const rotOn =
+                          selectedMeasureAnnots.length > 0
+                            ? measureRotateWithLineToggle.allOn
+                            : effectiveMeasureSettings.textRotationMode === 'line';
+                        const rotMixed = measureRotateWithLineToggle.isMixed;
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              aria-pressed={zoomMixed ? 'mixed' : zoomOn}
+                              onClick={() =>
+                                onMeasureSettingsChange({
+                                  scaleWithZoom: !zoomOn,
+                                })
+                              }
+                              title={
+                                zoomMixed
+                                  ? `Fixed to PDF (Mixed — ${measureScaleWithZoomToggle.onCount} of ${measureScaleWithZoomToggle.totalCount} enabled)`
+                                  : zoomOn
+                                  ? 'Fixed to PDF (Typical for printing) — Scales with PDF zoom (click for Fixed size on screen)'
+                                  : 'Fixed size on screen (Not for printing) — Constant screen size regardless of zoom (click for Fixed to PDF)'
+                              }
+                              className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                                zoomOn
+                                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                                  : zoomMixed
+                                  ? 'ribbon-mixed-toggle'
+                                  : 'bg-slate-100 border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              {zoomMixed
+                                ? 'Fixed to PDF'
+                                : zoomOn
+                                ? 'Fixed to PDF'
+                                : 'Fixed size on screen'}
+                            </button>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onMeasureSettingsChange({
-                            textRotationMode:
-                              effectiveMeasureSettings.textRotationMode === 'line'
-                                ? 'upright'
-                                : 'line',
-                          })
-                        }
-                        title={
-                          effectiveMeasureSettings.textRotationMode === 'line'
-                            ? 'Text rotates cleanly along line (click to keep always upright)'
-                            : 'Text stays upright (click to rotate along line)'
-                        }
-                        className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
-                          effectiveMeasureSettings.textRotationMode === 'line'
-                            ? 'bg-blue-50 border-blue-300 text-blue-700'
-                            : 'bg-slate-100 border-slate-300 text-slate-700'
-                        }`}
-                      >
-                        {effectiveMeasureSettings.textRotationMode === 'line'
-                          ? 'Rotate w/ Line'
-                          : 'Always Upright'}
-                      </button>
+                            <button
+                              type="button"
+                              aria-pressed={rotMixed ? 'mixed' : rotOn}
+                              onClick={() =>
+                                onMeasureSettingsChange({
+                                  textRotationMode: rotOn ? 'upright' : 'line',
+                                })
+                              }
+                              title={
+                                rotMixed
+                                  ? `Rotate w/ Line (Mixed — ${measureRotateWithLineToggle.onCount} of ${measureRotateWithLineToggle.totalCount} enabled)`
+                                  : rotOn
+                                  ? 'Text rotates cleanly along line (click to keep always upright)'
+                                  : 'Text stays upright (click to rotate along line)'
+                              }
+                              className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                                rotOn
+                                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                                  : rotMixed
+                                  ? 'ribbon-mixed-toggle'
+                                  : 'bg-slate-100 border-slate-300 text-slate-700'
+                              }`}
+                            >
+                              {rotMixed
+                                ? 'Rotate w/ Line'
+                                : rotOn
+                                ? 'Rotate w/ Line'
+                                : 'Always Upright'}
+                            </button>
+                          </>
+                        );
+                      })()}
 
                       <button
                         type="button"
@@ -12288,8 +14179,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               );
               const defaultMarkTool: 'form-checkbox' | 'form-radio' | null =
                 formatTool === 'form-checkbox' || formatTool === 'form-radio' ? formatTool : null;
+              const markStyleLabels: Record<FormCheckMarkStyle, string> = {
+                check: 'Check',
+                cross: 'Cross',
+                circle: 'Circle',
+                square: 'Square',
+                diamond: 'Diamond',
+                star: 'Star',
+              };
+              const markStyleSummary = summarizeValues(
+                selectedMarkFields,
+                (a) =>
+                  (a.formField?.markStyle ||
+                    (a.type === 'form-radio' ? 'circle' : 'check')) as FormCheckMarkStyle,
+                { formatLabel: (m) => markStyleLabels[m] || m }
+              );
               const markValue: FormCheckMarkStyle =
-                selectedMarkFields.length > 0
+                selectedMarkFields.length > 0 && markStyleSummary.value
+                  ? markStyleSummary.value
+                  : selectedMarkFields.length > 0
                   ? selectedMarkFields[0].formField?.markStyle ||
                     (selectedMarkFields[0].type === 'form-radio' ? 'circle' : 'check')
                   : (defaultMarkTool
@@ -12312,8 +14220,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       <select
                         aria-label="Mark Style"
                         disabled={markDisabled}
-                        value={markValue}
+                        title={
+                          markStyleSummary.isMixed
+                            ? `Mixed mark styles: ${markStyleSummary.tooltipList}`
+                            : 'Mark Style'
+                        }
+                        value={markStyleSummary.isMixed ? '__mixed__' : markValue}
                         onChange={(e) => {
+                          if (e.target.value === '__mixed__') return;
                           const nextMark = e.target.value as FormCheckMarkStyle;
                           if (selectedMarkFields.length > 0) {
                             if (!onUpdateFormFieldAnnotation) return;
@@ -12331,8 +14245,15 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             });
                           }
                         }}
-                        className="px-1.5 h-[22px] text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                        className={`px-1.5 h-[22px] text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                          markStyleSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                        }`}
                       >
+                        {markStyleSummary.isMixed && (
+                          <option value="__mixed__" disabled>
+                            Mixed
+                          </option>
+                        )}
                         <option value="check">Check (✓)</option>
                         <option value="cross">Cross (✕)</option>
                         <option value="circle">Circle (●)</option>
@@ -12462,25 +14383,35 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                 const flagGroups = getCategorizedFlagsForTypes(flagTargetTypes, {
                   isEditableDropdown: allEditableDropdowns,
                 });
-                const activeFlagCount = allSelectedAreFormFields
-                  ? isSingleFormField && singleSelectedFormField
-                    ? countActiveFormFieldFlags(
-                        singleSelectedFormField.type,
-                        singleSelectedFormField.formField
-                      )
-                    : flagGroups.reduce(
-                        (acc, group) =>
-                          acc +
-                          group.flags.filter((def) =>
-                            selectedFormFields.every((a) =>
-                              getFormFieldFlagChecked(def.key, a.formField)
-                            )
-                          ).length,
-                        0
-                      )
-                  : activeFormTool
-                  ? countActiveFormFieldFlags(activeFormTool, ff)
-                  : 0;
+                const activeFlagLabels: string[] = [];
+                const mixedFlagLabels: string[] = [];
+                let activeFlagCount = 0;
+                let mixedFlagCount = 0;
+                if (allSelectedAreFormFields) {
+                  if (isSingleFormField && singleSelectedFormField) {
+                    activeFlagCount = countActiveFormFieldFlags(
+                      singleSelectedFormField.type,
+                      singleSelectedFormField.formField
+                    );
+                  } else {
+                    for (const group of flagGroups) {
+                      for (const def of group.flags) {
+                        const cnt = selectedFormFields.filter((a) =>
+                          getFormFieldFlagChecked(def.key, a.formField)
+                        ).length;
+                        if (cnt === selectedFormFields.length) {
+                          activeFlagCount += 1;
+                          activeFlagLabels.push(def.label);
+                        } else if (cnt > 0) {
+                          mixedFlagCount += 1;
+                          mixedFlagLabels.push(`${def.label} (${cnt}/${selectedFormFields.length})`);
+                        }
+                      }
+                    }
+                  }
+                } else if (activeFormTool) {
+                  activeFlagCount = countActiveFormFieldFlags(activeFormTool, ff);
+                }
 
                 const handleToggleCatalogFlag = (
                   key: Parameters<typeof buildFormFieldFlagPatch>[0],
@@ -12519,40 +14450,174 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                   Boolean(singleSelectedFormField) &&
                   singleSelectedFormField?.type === 'form-textfield';
 
-                const formatBadge = isTextTool ? getFormatBadgeLabel(ff.formatRule) : null;
+                const selectedTextFormFields = allSelectedAreFormFields
+                  ? selectedFormFields.filter((a) => a.type === 'form-textfield')
+                  : [];
+                const formatBadgeSummary = summarizeValues(
+                  selectedTextFormFields,
+                  (a) => getFormatBadgeLabel(a.formField?.formatRule) || 'None'
+                );
+                const isFormatBadgeMixed = isTextTool && formatBadgeSummary.isMixed;
+                const formatBadge = isTextTool
+                  ? isFormatBadgeMixed
+                    ? 'Mixed'
+                    : getFormatBadgeLabel(ff.formatRule)
+                  : null;
                 const calcBadge = isSingleTextField
                   ? getCalcBadgeLabel(singleSelectedFormField?.formField?.calculationRule)
                   : null;
-                const hasMaxLength = typeof ff.maxLength === 'number' && ff.maxLength > 0;
-                const textBehaviorCount = isTextTool
-                  ? [
-                      hasMaxLength,
-                      Boolean(ff.multiline),
-                      ff.scrollLongText === false,
-                      Boolean(ff.comb) && hasMaxLength,
-                      Boolean(ff.password),
-                      Boolean(ff.richText),
-                      Boolean(ff.doNotSpellCheck),
-                    ].filter(Boolean).length
-                  : 0;
-                const hasActiveTextOptions = Boolean(formatBadge) || textBehaviorCount > 0;
 
-                const btnActionType: FormButtonActionType = ff.buttonActionType ?? 'none';
-                const btnActionShortLabel =
-                  btnActionType === 'reset'
-                    ? 'Reset'
-                    : btnActionType === 'print'
-                    ? 'Print'
-                    : btnActionType === 'uri'
-                    ? 'URL'
-                    : btnActionType === 'goto'
-                    ? `Pg ${ff.buttonActionPage ?? 1}`
-                    : null;
+                const maxLengthSummary = summarizeValues(
+                  selectedTextFormFields,
+                  (a) =>
+                    typeof a.formField?.maxLength === 'number' && a.formField.maxLength > 0
+                      ? a.formField.maxLength
+                      : undefined,
+                  {
+                    normalizeKey: (v) => (v === undefined ? '__none__' : String(v)),
+                    formatLabel: (v) => (v === undefined ? 'None' : String(v)),
+                  }
+                );
+                const multilineToggle = summarizeToggle(selectedTextFormFields, (a) =>
+                  Boolean(a.formField?.multiline)
+                );
+                const scrollToggle = summarizeToggle(
+                  selectedTextFormFields,
+                  (a) => a.formField?.scrollLongText !== false
+                );
+                const combToggle = summarizeToggle(
+                  selectedTextFormFields,
+                  (a) =>
+                    Boolean(a.formField?.comb) &&
+                    typeof a.formField?.maxLength === 'number' &&
+                    a.formField.maxLength > 0
+                );
+                const passwordToggle = summarizeToggle(selectedTextFormFields, (a) =>
+                  Boolean(a.formField?.password)
+                );
+                const richTextToggle = summarizeToggle(selectedTextFormFields, (a) =>
+                  Boolean(a.formField?.richText)
+                );
+                const spellCheckToggle = summarizeToggle(
+                  selectedTextFormFields,
+                  (a) => !a.formField?.doNotSpellCheck
+                );
+
+                const hasMaxLength = typeof ff.maxLength === 'number' && ff.maxLength > 0;
+                const anyTextFieldHasMaxLength =
+                  selectedTextFormFields.length > 0
+                    ? selectedTextFormFields.some(
+                        (a) =>
+                          typeof a.formField?.maxLength === 'number' && a.formField.maxLength > 0
+                      )
+                    : hasMaxLength;
+                const textBehaviorCount = isTextTool
+                  ? selectedTextFormFields.length > 1
+                    ? [
+                        anyTextFieldHasMaxLength,
+                        multilineToggle.someOn,
+                        scrollToggle.onCount < scrollToggle.totalCount,
+                        combToggle.someOn,
+                        passwordToggle.someOn,
+                        richTextToggle.someOn,
+                        spellCheckToggle.onCount < spellCheckToggle.totalCount,
+                      ].filter(Boolean).length
+                    : [
+                        hasMaxLength,
+                        Boolean(ff.multiline),
+                        ff.scrollLongText === false,
+                        Boolean(ff.comb) && hasMaxLength,
+                        Boolean(ff.password),
+                        Boolean(ff.richText),
+                        Boolean(ff.doNotSpellCheck),
+                      ].filter(Boolean).length
+                  : 0;
+                const hasActiveTextOptions =
+                  Boolean(formatBadge) || isFormatBadgeMixed || textBehaviorCount > 0;
+
+                const selectedChoiceFields = allSelectedAreFormFields
+                  ? selectedFormFields.filter(
+                      (a) => a.type === 'form-dropdown' || a.type === 'form-listbox'
+                    )
+                  : [];
+                const choiceOptionsSummary = summarizeValues(selectedChoiceFields, (a) =>
+                  JSON.stringify(a.formField?.options || [])
+                );
+                const isChoiceOptionsMixed = choiceOptionsSummary.isMixed;
+                const sortOptionsToggle = summarizeToggle(selectedChoiceFields, (a) =>
+                  Boolean(a.formField?.sortOptions)
+                );
+                const allowCustomTextToggle = summarizeToggle(selectedChoiceFields, (a) =>
+                  Boolean(a.formField?.allowCustomText)
+                );
+                const autoWidthToggle = summarizeToggle(
+                  selectedChoiceFields,
+                  (a) => a.formField?.autoWidth !== false
+                );
+                const multiSelectToggle = summarizeToggle(selectedChoiceFields, (a) =>
+                  Boolean(a.formField?.multiSelect)
+                );
+                const commitSelToggle = summarizeToggle(selectedChoiceFields, (a) =>
+                  Boolean(a.formField?.commitOnSelChange)
+                );
+
+                const selectedButtonFields = allSelectedAreFormFields
+                  ? selectedFormFields.filter((a) => a.type === 'form-button')
+                  : [];
+                const btnActionLabels: Record<FormButtonActionType, string> = {
+                  none: 'None',
+                  reset: 'Reset Form',
+                  print: 'Print',
+                  uri: 'Open URL',
+                  goto: 'Go to Page',
+                };
+                const btnCaptionSummary = summarizeValues(
+                  selectedButtonFields,
+                  (a) => a.formField?.buttonCaption ?? '',
+                  { formatLabel: (v) => (v.trim() ? v : '(empty)') }
+                );
+                const btnActionSummary = summarizeValues(
+                  selectedButtonFields,
+                  (a) => (a.formField?.buttonActionType ?? 'none') as FormButtonActionType,
+                  { formatLabel: (v) => btnActionLabels[v] || v }
+                );
+                const btnUrlSummary = summarizeValues(
+                  selectedButtonFields,
+                  (a) => a.formField?.buttonActionUrl ?? '',
+                  { formatLabel: (v) => (v.trim() ? v : '(empty)') }
+                );
+                const btnPageSummary = summarizeValues(
+                  selectedButtonFields,
+                  (a) => a.formField?.buttonActionPage ?? 1,
+                  { formatLabel: (v) => `Page ${v}`, sort: (a, b) => a - b }
+                );
+
+                const btnActionType: FormButtonActionType =
+                  selectedButtonFields.length > 0 && btnActionSummary.value
+                    ? btnActionSummary.value
+                    : ff.buttonActionType ?? 'none';
+                const btnActionShortLabel = btnActionSummary.isMixed
+                  ? 'Mixed'
+                  : btnActionType === 'reset'
+                  ? 'Reset'
+                  : btnActionType === 'print'
+                  ? 'Print'
+                  : btnActionType === 'uri'
+                  ? 'URL'
+                  : btnActionType === 'goto'
+                  ? btnPageSummary.isMixed
+                    ? 'Pg Mixed'
+                    : `Pg ${btnPageSummary.value ?? ff.buttonActionPage ?? 1}`
+                  : null;
                 const btnHasConfig =
-                  Boolean((ff.buttonCaption || '').trim()) || btnActionType !== 'none';
+                  btnActionSummary.isMixed ||
+                  btnCaptionSummary.isMixed ||
+                  Boolean((ff.buttonCaption || '').trim()) ||
+                  btnActionType !== 'none';
 
                 const identityDisabled = !singleSelectedFormField;
-                const identityDisabledTitle = allSelectedAreFormFields
+                const isMultiFormSelection = selectedFormFields.length > 1;
+                const identityDisabledTitle = isMultiFormSelection
                   ? 'Select a single field to edit its name or tooltip'
                   : 'Select a field to edit its name or tooltip';
                 const optionsGroupLabel = isTextTool
@@ -12606,7 +14671,13 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   onUpdateFieldName(nextName);
                                 }
                               }}
-                              placeholder={identityDisabled ? 'Select field...' : 'Field_Name'}
+                              placeholder={
+                                isMultiFormSelection
+                                  ? 'Multiple selected'
+                                  : identityDisabled
+                                  ? 'Select field...'
+                                  : 'Field_Name'
+                              }
                               className="w-28 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed"
                             />
                           </label>
@@ -12654,7 +14725,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 });
                               }}
                               placeholder={
-                                identityDisabled
+                                isMultiFormSelection
+                                  ? 'Multiple selected'
+                                  : identityDisabled
                                   ? 'Select a field to edit tooltip...'
                                   : 'Hover help / screen reader description (/TU)...'
                               }
@@ -12684,13 +14757,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   setFormFormatOpen((v) => !v);
                                 }}
                                 title={
-                                  isEditingDefaults
+                                  isFormatBadgeMixed
+                                    ? `Mixed formats: ${formatBadgeSummary.tooltipList}`
+                                    : isEditingDefaults
                                     ? 'Configure default display format, range validation & text behavior for new text fields'
                                     : 'Configure display format, range validation & text behavior (/AA /F, /K, /V, /MaxLen, /Ff)'
                                 }
                                 className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                   formFormatOpen
                                     ? 'bg-blue-600 border-blue-600 text-white'
+                                    : isFormatBadgeMixed
+                                    ? 'ribbon-mixed-toggle'
                                     : hasActiveTextOptions
                                     ? 'bg-blue-50/80 border-blue-300 text-blue-800 hover:bg-blue-100'
                                     : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
@@ -12707,7 +14784,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   )}
                                 </div>
                                 <span className="flex items-center gap-0.5 max-w-[116px]">
-                                  <span className="truncate">
+                                  <span
+                                    className={`truncate ${
+                                      isFormatBadgeMixed && !formFormatOpen ? 'italic' : ''
+                                    }`}
+                                  >
                                     {formatBadge
                                       ? `Text · ${formatBadge}`
                                       : textBehaviorCount > 0
@@ -12749,6 +14830,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                       <FormFormatCalcControls
                                         fieldName={singleSelectedFormField?.fieldName}
                                         formField={ff}
+                                        selectedFormFields={
+                                          allSelectedAreFormFields
+                                            ? selectedTextFormFields
+                                            : undefined
+                                        }
                                         allAnnotations={allAnnotations}
                                         calculationOrder={calculationOrder}
                                         onChangeCalculationOrder={onChangeCalculationOrder}
@@ -12767,54 +14853,143 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                           </span>
                                           <label
                                             className="flex items-center gap-1.5 text-[10.5px] font-medium text-slate-600"
-                                            title="Maximum character length (/MaxLen)"
+                                            title={
+                                              maxLengthSummary.isMixed
+                                                ? `Mixed max lengths: ${maxLengthSummary.tooltipList}`
+                                                : 'Maximum character length (/MaxLen)'
+                                            }
                                           >
                                             <span>Max Length</span>
                                             <input
-                                              type="number"
-                                              min={0}
-                                              max={9999}
-                                              value={ff.maxLength ?? ''}
-                                              onChange={(e) => {
-                                                const raw = e.target.value.trim();
-                                                const parsed = raw
-                                                  ? Math.max(1, parseInt(raw, 10) || 0)
-                                                  : undefined;
-                                                applyRepeatableFormPatch({
-                                                  maxLength: parsed,
-                                                  ...(parsed ? {} : { comb: false }),
-                                                });
+                                              type="text"
+                                              inputMode="numeric"
+                                              aria-label="Max Length"
+                                              value={
+                                                formMaxLenFocused
+                                                  ? formMaxLenDraft
+                                                  : maxLengthSummary.isMixed
+                                                  ? ''
+                                                  : selectedTextFormFields.length > 0
+                                                  ? maxLengthSummary.value !== undefined
+                                                    ? String(maxLengthSummary.value)
+                                                    : ''
+                                                  : ff.maxLength ?? ''
+                                              }
+                                              onFocus={() => {
+                                                formMaxLenDirtyRef.current = false;
+                                                const initVal = maxLengthSummary.isMixed
+                                                  ? ''
+                                                  : selectedTextFormFields.length > 0
+                                                  ? maxLengthSummary.value !== undefined
+                                                    ? String(maxLengthSummary.value)
+                                                    : ''
+                                                  : ff.maxLength !== undefined
+                                                  ? String(ff.maxLength)
+                                                  : '';
+                                                setFormMaxLenDraft(initVal);
+                                                setFormMaxLenFocused(true);
                                               }}
-                                              placeholder="∞"
-                                              className="w-16 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                              onChange={(e) => {
+                                                formMaxLenDirtyRef.current = true;
+                                                setFormMaxLenDraft(e.target.value);
+                                              }}
+                                              onBlur={() => {
+                                                setFormMaxLenFocused(false);
+                                                if (!formMaxLenDirtyRef.current) return;
+                                                const raw = formMaxLenDraft.trim();
+                                                if (raw === '') {
+                                                  if (!maxLengthSummary.isMixed) {
+                                                    applyRepeatableFormPatch({
+                                                      maxLength: undefined,
+                                                      comb: false,
+                                                    });
+                                                  }
+                                                  return;
+                                                }
+                                                const parsed = parseInt(raw, 10);
+                                                if (Number.isFinite(parsed) && parsed > 0) {
+                                                  applyRepeatableFormPatch({
+                                                    maxLength: Math.min(9999, parsed),
+                                                  });
+                                                } else if (parsed === 0) {
+                                                  applyRepeatableFormPatch({
+                                                    maxLength: undefined,
+                                                    comb: false,
+                                                  });
+                                                }
+                                              }}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  (e.currentTarget as HTMLInputElement).blur();
+                                                } else if (e.key === 'Escape') {
+                                                  e.preventDefault();
+                                                  formMaxLenDirtyRef.current = false;
+                                                  (e.currentTarget as HTMLInputElement).blur();
+                                                }
+                                              }}
+                                              placeholder={maxLengthSummary.isMixed ? '—' : '∞'}
+                                              className="w-16 h-[22px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
                                             />
                                           </label>
                                         </div>
 
                                         <div className="grid grid-cols-2 gap-x-2 gap-y-1.5">
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              multilineToggle.isMixed
+                                                ? `Multiline (Mixed — ${multilineToggle.onCount} of ${multilineToggle.totalCount} fields)`
+                                                : 'Allow multiple lines of text'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={Boolean(ff.multiline)}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({
-                                                  multiline: e.target.checked,
-                                                })
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = multilineToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? multilineToggle.allOn
+                                                  : Boolean(ff.multiline)
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? multilineToggle.allOn
+                                                    : Boolean(ff.multiline);
+                                                applyRepeatableFormPatch({ multiline: !cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Multiline</span>
                                           </label>
 
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              scrollToggle.isMixed
+                                                ? `Scroll long text (Mixed — ${scrollToggle.onCount} of ${scrollToggle.totalCount} fields)`
+                                                : 'Allow scrolling when text exceeds field width'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={ff.scrollLongText !== false}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({
-                                                  scrollLongText: e.target.checked,
-                                                })
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = scrollToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? scrollToggle.allOn
+                                                  : ff.scrollLongText !== false
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? scrollToggle.allOn
+                                                    : ff.scrollLongText !== false;
+                                                applyRepeatableFormPatch({ scrollLongText: !cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Scroll long text</span>
@@ -12822,65 +14997,126 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                                           <label
                                             title={
-                                              hasMaxLength
-                                                ? 'Divide field into equally spaced character boxes (/Ff Comb)'
-                                                : 'Set a Max Length first to enable Comb of characters'
+                                              !anyTextFieldHasMaxLength
+                                                ? 'Set a Max Length on at least one selected field to enable Comb of characters'
+                                                : combToggle.isMixed
+                                                ? `Comb of characters (Mixed — ${combToggle.onCount} of ${combToggle.totalCount} fields)`
+                                                : 'Divide field into equally spaced character boxes (/Ff Comb)'
                                             }
                                             className={`flex items-center gap-1.5 text-[11px] ${
-                                              hasMaxLength
+                                              anyTextFieldHasMaxLength
                                                 ? 'text-slate-700 cursor-pointer hover:text-slate-950'
                                                 : 'text-slate-400 opacity-60 cursor-not-allowed'
                                             }`}
                                           >
                                             <input
                                               type="checkbox"
-                                              disabled={!hasMaxLength}
-                                              checked={Boolean(ff.comb) && hasMaxLength}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({ comb: e.target.checked })
+                                              disabled={!anyTextFieldHasMaxLength}
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = combToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? combToggle.allOn
+                                                  : Boolean(ff.comb) && hasMaxLength
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? combToggle.allOn
+                                                    : Boolean(ff.comb) && hasMaxLength;
+                                                applyRepeatableFormPatch({ comb: !cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Comb of characters</span>
                                           </label>
 
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              passwordToggle.isMixed
+                                                ? `Password (Mixed — ${passwordToggle.onCount} of ${passwordToggle.totalCount} fields)`
+                                                : 'Mask characters as password dots'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={Boolean(ff.password)}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({
-                                                  password: e.target.checked,
-                                                })
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = passwordToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? passwordToggle.allOn
+                                                  : Boolean(ff.password)
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? passwordToggle.allOn
+                                                    : Boolean(ff.password);
+                                                applyRepeatableFormPatch({ password: !cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Password</span>
                                           </label>
 
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              richTextToggle.isMixed
+                                                ? `Allow Rich Text (Mixed — ${richTextToggle.onCount} of ${richTextToggle.totalCount} fields)`
+                                                : 'Allow styled rich text inside field'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={Boolean(ff.richText)}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({
-                                                  richText: e.target.checked,
-                                                })
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = richTextToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? richTextToggle.allOn
+                                                  : Boolean(ff.richText)
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? richTextToggle.allOn
+                                                    : Boolean(ff.richText);
+                                                applyRepeatableFormPatch({ richText: !cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Allow Rich Text</span>
                                           </label>
 
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              spellCheckToggle.isMixed
+                                                ? `Check Spelling (Mixed — ${spellCheckToggle.onCount} of ${spellCheckToggle.totalCount} fields)`
+                                                : 'Enable spell-checking for typed text'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={!ff.doNotSpellCheck}
-                                              onChange={(e) =>
-                                                applyRepeatableFormPatch({
-                                                  doNotSpellCheck: !e.target.checked,
-                                                })
+                                              ref={(el) => {
+                                                if (el) el.indeterminate = spellCheckToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedTextFormFields.length > 0
+                                                  ? spellCheckToggle.allOn
+                                                  : !ff.doNotSpellCheck
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedTextFormFields.length > 0
+                                                    ? spellCheckToggle.allOn
+                                                    : !ff.doNotSpellCheck;
+                                                applyRepeatableFormPatch({ doNotSpellCheck: cur });
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Check Spelling</span>
@@ -13012,13 +15248,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 setFormChoicesOpen((v) => !v);
                               }}
                               title={
-                                isEditingDefaults
+                                isChoiceOptionsMixed
+                                  ? 'Selected fields have different option lists — click to inspect or unify items'
+                                  : isEditingDefaults
                                   ? 'Configure default list items & choice options for new fields'
                                   : 'Add, edit, reorder items and configure choice options (/Opt, /Ff)'
                               }
                               className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                 formChoicesOpen
                                   ? 'bg-blue-600 border-blue-600 text-white'
+                                  : isChoiceOptionsMixed
+                                  ? 'ribbon-mixed-toggle'
                                   : choiceOptions.length > 0
                                   ? 'bg-blue-50/80 border-blue-300 text-blue-800 hover:bg-blue-100'
                                   : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
@@ -13026,15 +15266,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             >
                               <div className="flex items-center gap-1">
                                 <List className="w-3.5 h-3.5 shrink-0" />
-                                {choiceOptions.length > 0 && (
+                                {(isChoiceOptionsMixed || choiceOptions.length > 0) && (
                                   <span
                                     className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
                                       formChoicesOpen
                                         ? 'bg-white/20 text-white'
+                                        : isChoiceOptionsMixed
+                                        ? 'bg-amber-500 text-white'
                                         : 'bg-blue-600 text-white'
                                     }`}
                                   >
-                                    {choiceOptions.length}
+                                    {isChoiceOptionsMixed ? 'Mixed' : choiceOptions.length}
                                   </span>
                                 )}
                               </div>
@@ -13106,10 +15348,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         <span className="text-[10px] text-slate-400">
                                           {isEditingDefaults
                                             ? `Defaults · ${choiceOptions.length}`
+                                            : isChoiceOptionsMixed
+                                            ? 'Mixed lists'
                                             : `${choiceOptions.length} items`}
                                         </span>
                                       </div>
                                     </div>
+
+                                    {isChoiceOptionsMixed && (
+                                      <div className="px-2 py-1.5 rounded bg-amber-50 border border-amber-200 text-[10.5px] text-amber-900 leading-snug">
+                                        Selected fields have different option lists — editing here applies to all selected fields.
+                                      </div>
+                                    )}
 
                                     {/* Add new choice row */}
                                     <div className="flex items-center gap-1">
@@ -13346,15 +15596,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         Choice Options
                                       </div>
                                       <div className="grid grid-cols-2 gap-x-2 gap-y-1.5">
-                                        <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                        <label
+                                          title={
+                                            sortOptionsToggle.isMixed
+                                              ? `Sort items (Mixed — ${sortOptionsToggle.onCount} of ${sortOptionsToggle.totalCount} fields)`
+                                              : 'Alphabetically sort options'
+                                          }
+                                          className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                        >
                                           <input
                                             type="checkbox"
-                                            checked={Boolean(ff.sortOptions)}
-                                            onChange={(e) =>
-                                              applyRepeatableFormPatch({
-                                                sortOptions: e.target.checked,
-                                              })
+                                            ref={(el) => {
+                                              if (el) el.indeterminate = sortOptionsToggle.isMixed;
+                                            }}
+                                            checked={
+                                              selectedChoiceFields.length > 0
+                                                ? sortOptionsToggle.allOn
+                                                : Boolean(ff.sortOptions)
                                             }
+                                            onChange={() => {
+                                              const cur =
+                                                selectedChoiceFields.length > 0
+                                                  ? sortOptionsToggle.allOn
+                                                  : Boolean(ff.sortOptions);
+                                              applyRepeatableFormPatch({ sortOptions: !cur });
+                                            }}
                                             className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                           />
                                           <span>Sort items</span>
@@ -13362,32 +15628,66 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
                                         {activeFormTool === 'form-dropdown' && (
                                           <>
-                                            <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                            <label
+                                              title={
+                                                allowCustomTextToggle.isMixed
+                                                  ? `Allow custom text (Mixed — ${allowCustomTextToggle.onCount} of ${allowCustomTextToggle.totalCount} fields)`
+                                                  : 'Allow users to type custom text not in the list'
+                                              }
+                                              className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                            >
                                               <input
                                                 type="checkbox"
-                                                checked={Boolean(ff.allowCustomText)}
-                                                onChange={(e) =>
-                                                  applyRepeatableFormPatch({
-                                                    allowCustomText: e.target.checked,
-                                                  })
+                                                ref={(el) => {
+                                                  if (el)
+                                                    el.indeterminate =
+                                                      allowCustomTextToggle.isMixed;
+                                                }}
+                                                checked={
+                                                  selectedChoiceFields.length > 0
+                                                    ? allowCustomTextToggle.allOn
+                                                    : Boolean(ff.allowCustomText)
                                                 }
+                                                onChange={() => {
+                                                  const cur =
+                                                    selectedChoiceFields.length > 0
+                                                      ? allowCustomTextToggle.allOn
+                                                      : Boolean(ff.allowCustomText);
+                                                  applyRepeatableFormPatch({
+                                                    allowCustomText: !cur,
+                                                  });
+                                                }}
                                                 className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                               />
                                               <span>Allow custom text</span>
                                             </label>
 
                                             <label
-                                              title="Automatically size dropdown width to fit its longest option and font size"
+                                              title={
+                                                autoWidthToggle.isMixed
+                                                  ? `Auto-Width (Mixed — ${autoWidthToggle.onCount} of ${autoWidthToggle.totalCount} fields)`
+                                                  : 'Automatically size dropdown width to fit its longest option and font size'
+                                              }
                                               className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
                                             >
                                               <input
                                                 type="checkbox"
-                                                checked={ff.autoWidth !== false}
-                                                onChange={(e) =>
-                                                  applyRepeatableFormPatch({
-                                                    autoWidth: e.target.checked,
-                                                  })
+                                                ref={(el) => {
+                                                  if (el)
+                                                    el.indeterminate = autoWidthToggle.isMixed;
+                                                }}
+                                                checked={
+                                                  selectedChoiceFields.length > 0
+                                                    ? autoWidthToggle.allOn
+                                                    : ff.autoWidth !== false
                                                 }
+                                                onChange={() => {
+                                                  const cur =
+                                                    selectedChoiceFields.length > 0
+                                                      ? autoWidthToggle.allOn
+                                                      : ff.autoWidth !== false;
+                                                  applyRepeatableFormPatch({ autoWidth: !cur });
+                                                }}
                                                 className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                               />
                                               <span>Auto-Width</span>
@@ -13396,16 +15696,32 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         )}
 
                                         {activeFormTool === 'form-listbox' && (
-                                          <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                          <label
+                                            title={
+                                              multiSelectToggle.isMixed
+                                                ? `Multiple selection (Mixed — ${multiSelectToggle.onCount} of ${multiSelectToggle.totalCount} fields)`
+                                                : 'Allow selecting multiple items at once'
+                                            }
+                                            className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                          >
                                             <input
                                               type="checkbox"
-                                              checked={Boolean(ff.multiSelect)}
-                                              onChange={(e) =>
-                                                handleToggleCatalogFlag(
-                                                  'multiSelect',
-                                                  e.target.checked
-                                                )
+                                              ref={(el) => {
+                                                if (el)
+                                                  el.indeterminate = multiSelectToggle.isMixed;
+                                              }}
+                                              checked={
+                                                selectedChoiceFields.length > 0
+                                                  ? multiSelectToggle.allOn
+                                                  : Boolean(ff.multiSelect)
                                               }
+                                              onChange={() => {
+                                                const cur =
+                                                  selectedChoiceFields.length > 0
+                                                    ? multiSelectToggle.allOn
+                                                    : Boolean(ff.multiSelect);
+                                                handleToggleCatalogFlag('multiSelect', !cur);
+                                              }}
                                               className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                             />
                                             <span>Multiple selection</span>
@@ -13413,15 +15729,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         )}
                                       </div>
 
-                                      <label className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950">
+                                      <label
+                                        title={
+                                          commitSelToggle.isMixed
+                                            ? `Commit selected value immediately (Mixed — ${commitSelToggle.onCount} of ${commitSelToggle.totalCount} fields)`
+                                            : 'Commit choice immediately on selection change'
+                                        }
+                                        className="flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer hover:text-slate-950"
+                                      >
                                         <input
                                           type="checkbox"
-                                          checked={Boolean(ff.commitOnSelChange)}
-                                          onChange={(e) =>
-                                            applyRepeatableFormPatch({
-                                              commitOnSelChange: e.target.checked,
-                                            })
+                                          ref={(el) => {
+                                            if (el) el.indeterminate = commitSelToggle.isMixed;
+                                          }}
+                                          checked={
+                                            selectedChoiceFields.length > 0
+                                              ? commitSelToggle.allOn
+                                              : Boolean(ff.commitOnSelChange)
                                           }
+                                          onChange={() => {
+                                            const cur =
+                                              selectedChoiceFields.length > 0
+                                                ? commitSelToggle.allOn
+                                                : Boolean(ff.commitOnSelChange);
+                                            applyRepeatableFormPatch({ commitOnSelChange: !cur });
+                                          }}
                                           className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
                                         />
                                         <span>Commit selected value immediately</span>
@@ -13448,13 +15780,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 setFormButtonOpen((v) => !v);
                               }}
                               title={
-                                isEditingDefaults
+                                btnActionSummary.isMixed
+                                  ? `Mixed button actions: ${btnActionSummary.tooltipList}`
+                                  : isEditingDefaults
                                   ? 'Configure default caption & click action for new buttons'
                                   : 'Configure button caption & click action (/MK /CA, /A)'
                               }
                               className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                 formButtonOpen
                                   ? 'bg-blue-600 border-blue-600 text-white'
+                                  : btnActionSummary.isMixed
+                                  ? 'ribbon-mixed-toggle'
                                   : btnHasConfig
                                   ? 'bg-blue-50/80 border-blue-300 text-blue-800 hover:bg-blue-100'
                                   : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
@@ -13471,7 +15807,11 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 )}
                               </div>
                               <span className="flex items-center gap-0.5 max-w-[110px]">
-                                <span className="truncate">
+                                <span
+                                  className={`truncate ${
+                                    btnActionSummary.isMixed && !formButtonOpen ? 'italic' : ''
+                                  }`}
+                                >
                                   {btnActionShortLabel
                                     ? `Button · ${btnActionShortLabel}`
                                     : 'Button'}
@@ -13484,6 +15824,18 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               {({ zIndex, bringToFront }) => {
                                 const isHezCreatedButton =
                                   isEditingDefaults || ff.originalFlags === undefined;
+                                const effectiveBtnCaption =
+                                  selectedButtonFields.length > 0 && !btnCaptionSummary.isMixed
+                                    ? btnCaptionSummary.value ?? ''
+                                    : ff.buttonCaption ?? '';
+                                const effectiveBtnUrl =
+                                  selectedButtonFields.length > 0 && !btnUrlSummary.isMixed
+                                    ? btnUrlSummary.value ?? ''
+                                    : ff.buttonActionUrl ?? '';
+                                const effectiveBtnPage =
+                                  selectedButtonFields.length > 0 && !btnPageSummary.isMixed
+                                    ? btnPageSummary.value ?? 1
+                                    : ff.buttonActionPage ?? 1;
                                 return (
                                   <div
                                     ref={formButtonMenuRef}
@@ -13512,30 +15864,76 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     <div className="p-3 space-y-2.5">
                                       <label
                                         className="flex flex-col gap-1 text-[10.5px] font-medium text-slate-600"
-                                        title="Button label caption (/MK /CA)"
+                                        title={
+                                          btnCaptionSummary.isMixed
+                                            ? `Mixed captions: ${btnCaptionSummary.tooltipList}`
+                                            : 'Button label caption (/MK /CA)'
+                                        }
                                       >
                                         <span>Caption</span>
                                         <input
                                           type="text"
-                                          value={ff.buttonCaption ?? ''}
-                                          onChange={(e) =>
-                                            applyRepeatableFormPatch({
-                                              buttonCaption: e.target.value,
-                                            })
+                                          value={
+                                            formBtnCaptionFocused
+                                              ? formBtnCaptionDraft
+                                              : btnCaptionSummary.isMixed
+                                              ? ''
+                                              : effectiveBtnCaption
                                           }
-                                          placeholder="Button"
-                                          className="w-full h-[26px] px-2 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                          onFocus={() => {
+                                            formBtnCaptionDirtyRef.current = false;
+                                            setFormBtnCaptionDraft(
+                                              btnCaptionSummary.isMixed ? '' : effectiveBtnCaption
+                                            );
+                                            setFormBtnCaptionFocused(true);
+                                          }}
+                                          onChange={(e) => {
+                                            formBtnCaptionDirtyRef.current = true;
+                                            setFormBtnCaptionDraft(e.target.value);
+                                          }}
+                                          onBlur={() => {
+                                            setFormBtnCaptionFocused(false);
+                                            if (!formBtnCaptionDirtyRef.current) return;
+                                            if (
+                                              btnCaptionSummary.isMixed &&
+                                              formBtnCaptionDraft.trim() === ''
+                                            ) {
+                                              return;
+                                            }
+                                            applyRepeatableFormPatch({
+                                              buttonCaption: formBtnCaptionDraft,
+                                            });
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              (e.currentTarget as HTMLInputElement).blur();
+                                            } else if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              formBtnCaptionDirtyRef.current = false;
+                                              (e.currentTarget as HTMLInputElement).blur();
+                                            }
+                                          }}
+                                          placeholder={btnCaptionSummary.isMixed ? '—' : 'Button'}
+                                          className="w-full h-[26px] px-2 text-[11px] bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
                                         />
                                       </label>
 
                                       <label
                                         className="flex flex-col gap-1 text-[10.5px] font-medium text-slate-600"
-                                        title="Click action executed in Fill Mode and exported as PDF /A action"
+                                        title={
+                                          btnActionSummary.isMixed
+                                            ? `Mixed button actions: ${btnActionSummary.tooltipList}`
+                                            : 'Click action executed in Fill Mode and exported as PDF /A action'
+                                        }
                                       >
                                         <span>Action</span>
                                         <select
-                                          value={btnActionType}
+                                          value={
+                                            btnActionSummary.isMixed ? '__mixed__' : btnActionType
+                                          }
                                           onChange={(e) => {
+                                            if (e.target.value === '__mixed__') return;
                                             const nextAction =
                                               e.target.value as FormButtonActionType;
                                             const autoScreenOnly =
@@ -13549,8 +15947,17 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                                 : {}),
                                             });
                                           }}
-                                          className="w-full h-[26px] px-1.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                          className={`w-full h-[26px] px-1.5 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
+                                            btnActionSummary.isMixed
+                                              ? 'text-slate-500 italic'
+                                              : 'text-slate-800'
+                                          }`}
                                         >
+                                          {btnActionSummary.isMixed && (
+                                            <option value="__mixed__" disabled>
+                                              Mixed
+                                            </option>
+                                          )}
                                           <option value="none">None</option>
                                           <option value="reset">Reset Form</option>
                                           <option value="print">Print</option>
@@ -13559,54 +15966,131 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                         </select>
                                       </label>
 
-                                      {btnActionType === 'uri' && (
+                                      {!btnActionSummary.isMixed && btnActionType === 'uri' && (
                                         <label
                                           className="flex flex-col gap-1 text-[10.5px] font-medium text-slate-600"
-                                          title="External URL (http://, https://, or mailto:)"
+                                          title={
+                                            btnUrlSummary.isMixed
+                                              ? `Mixed URLs: ${btnUrlSummary.tooltipList}`
+                                              : 'External URL (http://, https://, or mailto:)'
+                                          }
                                         >
                                           <span>URL</span>
                                           <input
                                             type="text"
-                                            value={ff.buttonActionUrl ?? ''}
-                                            onChange={(e) =>
-                                              applyRepeatableFormPatch({
-                                                buttonActionUrl: e.target.value,
-                                              })
+                                            value={
+                                              formBtnUrlFocused
+                                                ? formBtnUrlDraft
+                                                : btnUrlSummary.isMixed
+                                                ? ''
+                                                : effectiveBtnUrl
                                             }
-                                            placeholder="https://example.com or mailto:..."
-                                            className="w-full h-[26px] px-2 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                            onFocus={() => {
+                                              formBtnUrlDirtyRef.current = false;
+                                              setFormBtnUrlDraft(
+                                                btnUrlSummary.isMixed ? '' : effectiveBtnUrl
+                                              );
+                                              setFormBtnUrlFocused(true);
+                                            }}
+                                            onChange={(e) => {
+                                              formBtnUrlDirtyRef.current = true;
+                                              setFormBtnUrlDraft(e.target.value);
+                                            }}
+                                            onBlur={() => {
+                                              setFormBtnUrlFocused(false);
+                                              if (!formBtnUrlDirtyRef.current) return;
+                                              if (
+                                                btnUrlSummary.isMixed &&
+                                                formBtnUrlDraft.trim() === ''
+                                              ) {
+                                                return;
+                                              }
+                                              applyRepeatableFormPatch({
+                                                buttonActionUrl: formBtnUrlDraft,
+                                              });
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                (e.currentTarget as HTMLInputElement).blur();
+                                              } else if (e.key === 'Escape') {
+                                                e.preventDefault();
+                                                formBtnUrlDirtyRef.current = false;
+                                                (e.currentTarget as HTMLInputElement).blur();
+                                              }
+                                            }}
+                                            placeholder={
+                                              btnUrlSummary.isMixed
+                                                ? '—'
+                                                : 'https://example.com or mailto:...'
+                                            }
+                                            className="w-full h-[26px] px-2 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
                                           />
                                         </label>
                                       )}
 
-                                      {btnActionType === 'goto' && (
+                                      {!btnActionSummary.isMixed && btnActionType === 'goto' && (
                                         <label
                                           className="flex items-center justify-between gap-2 text-[10.5px] font-medium text-slate-600"
-                                          title="Target page number (1-based)"
+                                          title={
+                                            btnPageSummary.isMixed
+                                              ? `Mixed target pages: ${btnPageSummary.tooltipList}`
+                                              : 'Target page number (1-based)'
+                                          }
                                         >
                                           <span>Target Page</span>
                                           <div className="flex items-center gap-1.5">
                                             <input
-                                              type="number"
-                                              min={1}
-                                              max={Math.max(1, numPages || 999)}
-                                              value={ff.buttonActionPage ?? 1}
+                                              type="text"
+                                              inputMode="numeric"
+                                              aria-label="Target Page"
+                                              placeholder={btnPageSummary.isMixed ? '—' : undefined}
+                                              value={
+                                                formBtnPageFocused
+                                                  ? formBtnPageDraft
+                                                  : btnPageSummary.isMixed
+                                                  ? ''
+                                                  : String(effectiveBtnPage)
+                                              }
+                                              onFocus={() => {
+                                                formBtnPageDirtyRef.current = false;
+                                                setFormBtnPageDraft(
+                                                  btnPageSummary.isMixed
+                                                    ? ''
+                                                    : String(effectiveBtnPage)
+                                                );
+                                                setFormBtnPageFocused(true);
+                                              }}
                                               onChange={(e) => {
-                                                const parsed = parseInt(e.target.value, 10);
-                                                const clamped = Number.isFinite(parsed)
-                                                  ? Math.max(
-                                                      1,
-                                                      Math.min(
-                                                        Math.max(1, numPages || 999),
-                                                        parsed
-                                                      )
-                                                    )
-                                                  : 1;
+                                                formBtnPageDirtyRef.current = true;
+                                                setFormBtnPageDraft(e.target.value);
+                                              }}
+                                              onBlur={() => {
+                                                setFormBtnPageFocused(false);
+                                                if (!formBtnPageDirtyRef.current) return;
+                                                const raw = formBtnPageDraft.trim();
+                                                if (!raw) return;
+                                                const parsed = parseInt(raw, 10);
+                                                if (!Number.isFinite(parsed)) return;
+                                                const clamped = Math.max(
+                                                  1,
+                                                  Math.min(Math.max(1, numPages || 999), parsed)
+                                                );
                                                 applyRepeatableFormPatch({
                                                   buttonActionPage: clamped,
                                                 });
                                               }}
-                                              className="w-16 h-[24px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-blue-500"
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  (e.currentTarget as HTMLInputElement).blur();
+                                                } else if (e.key === 'Escape') {
+                                                  e.preventDefault();
+                                                  formBtnPageDirtyRef.current = false;
+                                                  (e.currentTarget as HTMLInputElement).blur();
+                                                }
+                                              }}
+                                              className="w-16 h-[24px] px-1.5 text-[11px] font-mono bg-white border border-slate-300 rounded text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
                                             />
                                             <span className="text-[10px] text-slate-400">
                                               / {Math.max(1, numPages || 1)}
@@ -13634,32 +16118,48 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               setFormFlagsPos(computeFixedPos(e.currentTarget, 316));
                               setFormFlagsOpen((v) => !v);
                             }}
-                            title={
-                              isEditingDefaults
+                            title={(() => {
+                              if (mixedFlagCount > 0) {
+                                const parts: string[] = [];
+                                if (activeFlagLabels.length > 0) {
+                                  parts.push(`Active on all: ${activeFlagLabels.join(', ')}`);
+                                }
+                                parts.push(`Mixed flags: ${formatMixedListTooltip(mixedFlagLabels)}`);
+                                return parts.join(' • ');
+                              }
+                              return isEditingDefaults
                                 ? 'Configure default PDF AcroForm flags (/Ff) for newly placed fields'
                                 : isSingleFormField
                                 ? 'Configure PDF AcroForm flags (/Ff) for this field'
-                                : `Configure shared PDF AcroForm flags (/Ff) across ${selectedFormFields.length} selected fields`
-                            }
+                                : `Configure shared PDF AcroForm flags (/Ff) across ${selectedFormFields.length} selected fields`;
+                            })()}
                             className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                               formFlagsOpen
                                 ? 'bg-blue-600 border-blue-600 text-white'
-                                : activeFlagCount > 0
+                                : mixedFlagCount > 0 && activeFlagCount === 0
+                                ? 'ribbon-mixed-toggle'
+                                : activeFlagCount > 0 || mixedFlagCount > 0
                                 ? 'bg-blue-50/80 border-blue-300 text-blue-800 hover:bg-blue-100'
                                 : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
                             }`}
                           >
                             <div className="flex items-center gap-1">
                               <Flag className="w-3.5 h-3.5 shrink-0" />
-                              {activeFlagCount > 0 && (
+                              {(activeFlagCount > 0 || mixedFlagCount > 0) && (
                                 <span
                                   className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
                                     formFlagsOpen
                                       ? 'bg-white/20 text-white'
+                                      : mixedFlagCount > 0
+                                      ? 'bg-amber-500 text-white'
                                       : 'bg-blue-600 text-white'
                                   }`}
                                 >
-                                  {activeFlagCount}
+                                  {mixedFlagCount > 0
+                                    ? activeFlagCount > 0
+                                      ? `${activeFlagCount}+`
+                                      : 'Mixed'
+                                    : activeFlagCount}
                                 </span>
                               )}
                             </div>
@@ -13720,19 +16220,24 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                           const isCombDisabled =
                                             def.key === 'comb' &&
                                             (allSelectedAreFormFields
-                                              ? selectedFormFields.some(
+                                              ? !selectedFormFields.some(
                                                   (a) =>
                                                     a.type === 'form-textfield' &&
-                                                    !(
-                                                      typeof a.formField?.maxLength === 'number' &&
-                                                      a.formField.maxLength > 0
-                                                    )
+                                                    typeof a.formField?.maxLength === 'number' &&
+                                                    a.formField.maxLength > 0
                                                 )
                                               : activeFormTool === 'form-textfield' &&
                                                 !hasMaxLength);
                                           return (
                                             <label
                                               key={`${group.category}_${def.key}`}
+                                              title={
+                                                isCombDisabled
+                                                  ? 'Set a Max Length on at least one selected text field to enable Comb'
+                                                  : isIndeterminate
+                                                  ? `${def.label} (Mixed — ${checkedCount} of ${totalTargets} fields)`
+                                                  : def.description
+                                              }
                                               className={`flex items-start gap-2 px-1.5 py-1 rounded transition-colors ${
                                                 isCombDisabled
                                                   ? 'opacity-50 cursor-not-allowed'
@@ -13746,17 +16251,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                                 ref={(el) => {
                                                   if (el) el.indeterminate = isIndeterminate;
                                                 }}
-                                                onChange={(e) =>
-                                                  handleToggleCatalogFlag(
-                                                    def.key,
-                                                    e.target.checked
-                                                  )
+                                                onChange={() =>
+                                                  handleToggleCatalogFlag(def.key, !isAllChecked)
                                                 }
                                                 className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
                                               />
                                               <div className="min-w-0 leading-tight">
                                                 <div className="text-[11px] font-medium text-slate-800">
                                                   {def.label}
+                                                  {isIndeterminate && (
+                                                    <span className="ml-1.5 text-[9.5px] font-normal italic text-slate-500">
+                                                      ({checkedCount}/{totalTargets})
+                                                    </span>
+                                                  )}
                                                 </div>
                                                 <div className="text-[10px] text-slate-500 leading-snug">
                                                   {def.description}
@@ -14789,31 +17296,69 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
 
             <select
               aria-label="Measurement Display Format"
-              value={effectiveMeasureSettings.displayMode}
-              onChange={(e) =>
+              title={
+                measureDisplayModeSummary.isMixed
+                  ? `Mixed display formats: ${measureDisplayModeSummary.tooltipList}`
+                  : 'Measurement Display Format'
+              }
+              value={
+                measureDisplayModeSummary.isMixed
+                  ? '__mixed__'
+                  : effectiveMeasureSettings.displayMode
+              }
+              onChange={(e) => {
+                if (e.target.value === '__mixed__') return;
                 onMeasureSettingsChange({
                   displayMode: e.target.value as 'decimal' | 'fraction',
-                })
-              }
-              className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800"
+                });
+              }}
+              className={`px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded ${
+                measureDisplayModeSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+              }`}
             >
+              {measureDisplayModeSummary.isMixed && (
+                <option value="__mixed__" disabled>
+                  Mixed
+                </option>
+              )}
               <option value="decimal">Decimal</option>
               <option value="fraction">
-                {effectiveDistanceScale.realUnit === 'ft' ? "Fractions (ft' in\")" : 'Fractions'}
+                {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
+                  ? "Fractions (ft' in\")"
+                  : 'Fractions'}
               </option>
             </select>
 
-            {effectiveMeasureSettings.displayMode === 'fraction' && (
+            {showMeasureFractionSelect && (
               <select
                 aria-label="Fraction Rounding"
-                value={effectiveMeasureSettings.fractionPrecision}
-                onChange={(e) =>
+                title={
+                  measureFractionPrecSummary.isMixed
+                    ? `Mixed fraction rounding: ${measureFractionPrecSummary.tooltipList}`
+                    : 'Fraction Rounding Precision'
+                }
+                value={
+                  measureFractionPrecSummary.isMixed
+                    ? '__mixed__'
+                    : selectedFractionMeasureAnnots.length > 0 && measureFractionPrecSummary.value
+                    ? measureFractionPrecSummary.value
+                    : effectiveMeasureSettings.fractionPrecision
+                }
+                onChange={(e) => {
+                  if (e.target.value === '__mixed__') return;
                   onMeasureSettingsChange({
                     fractionPrecision: e.target.value as FractionPrecision,
-                  })
-                }
-                className="px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded text-slate-800"
+                  });
+                }}
+                className={`px-1.5 py-0.5 text-[11px] bg-white border border-slate-300 rounded ${
+                  measureFractionPrecSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                }`}
               >
+                {measureFractionPrecSummary.isMixed && (
+                  <option value="__mixed__" disabled>
+                    Mixed
+                  </option>
+                )}
                 {FRACTION_PRECISION_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
                     {opt.label}
@@ -14841,7 +17386,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
           </div>
           <span className="hidden xl:inline text-[11px] text-slate-500 whitespace-nowrap">
             Drag between two points on any page to measure in{' '}
-            <strong className="font-mono text-slate-700">{effectiveDistanceScale.realUnit}</strong>
+            <strong className="font-mono text-slate-700">
+              {measureRealUnitSummary.isMixed ? 'mixed units' : effectiveDistanceScale.realUnit}
+            </strong>
           </span>
         </div>
       )}
@@ -14893,46 +17440,89 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
+                aria-pressed={
+                  measureDisplayModeSummary.isMixed
+                    ? 'mixed'
+                    : effectiveMeasureSettings.displayMode === 'decimal'
+                }
+                title={
+                  measureDisplayModeSummary.isMixed
+                    ? `Mixed display formats: ${measureDisplayModeSummary.tooltipList}`
+                    : undefined
+                }
                 onClick={() => onMeasureSettingsChange({ displayMode: 'decimal' })}
                 className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
-                  effectiveMeasureSettings.displayMode === 'decimal'
+                  measureDisplayModeSummary.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : effectiveMeasureSettings.displayMode === 'decimal'
                     ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Decimal ({effectiveDistanceScale.realUnit})
+                Decimal ({measureRealUnitSummary.isMixed ? 'mixed' : effectiveDistanceScale.realUnit})
               </button>
               <button
                 type="button"
+                aria-pressed={
+                  measureDisplayModeSummary.isMixed
+                    ? 'mixed'
+                    : effectiveMeasureSettings.displayMode === 'fraction'
+                }
+                title={
+                  measureDisplayModeSummary.isMixed
+                    ? `Mixed display formats: ${measureDisplayModeSummary.tooltipList}`
+                    : undefined
+                }
                 onClick={() => onMeasureSettingsChange({ displayMode: 'fraction' })}
                 className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
-                  effectiveMeasureSettings.displayMode === 'fraction'
+                  measureDisplayModeSummary.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : effectiveMeasureSettings.displayMode === 'fraction'
                     ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                {effectiveDistanceScale.realUnit === 'ft'
+                {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
                   ? "Fractions (ft' in\")"
                   : 'Fractions'}
               </button>
             </div>
 
-            {effectiveMeasureSettings.displayMode === 'fraction' && (
+            {showMeasureFractionSelect && (
               <label className="flex items-center justify-between gap-2 text-[11px] text-slate-700 pt-0.5">
                 <span>
-                  {effectiveDistanceScale.realUnit === 'ft'
+                  {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
                     ? 'Round inches to:'
                     : 'Round fraction to:'}
                 </span>
                 <select
-                  value={effectiveMeasureSettings.fractionPrecision}
-                  onChange={(e) =>
+                  title={
+                    measureFractionPrecSummary.isMixed
+                      ? `Mixed fraction rounding: ${measureFractionPrecSummary.tooltipList}`
+                      : undefined
+                  }
+                  value={
+                    measureFractionPrecSummary.isMixed
+                      ? '__mixed__'
+                      : selectedFractionMeasureAnnots.length > 0 && measureFractionPrecSummary.value
+                      ? measureFractionPrecSummary.value
+                      : effectiveMeasureSettings.fractionPrecision
+                  }
+                  onChange={(e) => {
+                    if (e.target.value === '__mixed__') return;
                     onMeasureSettingsChange({
                       fractionPrecision: e.target.value as FractionPrecision,
-                    })
-                  }
-                  className="px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded text-slate-800"
+                    });
+                  }}
+                  className={`px-2 py-1 text-xs bg-slate-50 border border-slate-300 rounded ${
+                    measureFractionPrecSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
+                  }`}
                 >
+                  {measureFractionPrecSummary.isMixed && (
+                    <option value="__mixed__" disabled>
+                      Mixed
+                    </option>
+                  )}
                   {FRACTION_PRECISION_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
@@ -14950,7 +17540,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             </span>
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-slate-700">
-                {!effectiveMeasureSettings.scaleWithZoom
+                {!measureScaleWithZoomToggle.isMixed && !effectiveMeasureSettings.scaleWithZoom && !isMeasureFontMixed
                   ? `Text Size (${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt @ ${Math.round(scale * 100)}%):`
                   : 'Text Size:'}
               </span>
@@ -14962,23 +17552,32 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     e.preventDefault();
                     measureAdvFontInputRef.current?.focus();
                   }}
-                  title="Measurement Text Size (pt) — click to type or choose a preset"
+                  title={
+                    isMeasureFontMixed
+                      ? `Mixed measurement text sizes: ${measureFontSizeSummary.tooltipList} pt`
+                      : 'Measurement Text Size (pt) — click to type or choose a preset'
+                  }
                   className="flex items-center gap-1 px-2 py-1 bg-slate-50 border border-slate-300 hover:bg-white focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500/30 focus-within:bg-white rounded cursor-text"
                 >
                   <input
                     ref={measureAdvFontInputRef}
                     type="text"
                     inputMode="decimal"
+                    placeholder="—"
                     aria-label="Measurement Text Size"
                     value={
                       measureAdvFontFocused
                         ? measureAdvFontDraft
+                        : isMeasureFontMixed
+                        ? ''
                         : `${formatTrimmedNumber(effectiveMeasureFontSizePt)}pt`
                     }
                     onFocus={(e) => {
                       const inputEl = e.currentTarget;
                       measureAdvFontCancelBlurRef.current = false;
-                      setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                      setMeasureAdvFontDraft(
+                        isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                      );
                       setMeasureAdvFontFocused(true);
                       window.requestAnimationFrame(() => {
                         if (document.activeElement === inputEl) {
@@ -14991,7 +17590,9 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                       setMeasureAdvFontFocused(false);
                       if (measureAdvFontCancelBlurRef.current) {
                         measureAdvFontCancelBlurRef.current = false;
-                        setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                        setMeasureAdvFontDraft(
+                          isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                        );
                         return;
                       }
                       commitMeasureFontSizeDraft(measureAdvFontDraft, setMeasureAdvFontDraft);
@@ -15008,12 +17609,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         e.preventDefault();
                         e.stopPropagation();
                         measureAdvFontCancelBlurRef.current = true;
-                        setMeasureAdvFontDraft(formatTrimmedNumber(effectiveMeasureFontSizePt));
+                        setMeasureAdvFontDraft(
+                          isMeasureFontMixed ? '' : formatTrimmedNumber(effectiveMeasureFontSizePt)
+                        );
                         setMeasureAdvFontOpen(false);
                         (e.currentTarget as HTMLInputElement).blur();
                       }
                     }}
-                    className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-xs font-mono tabular-nums leading-none text-slate-800"
+                    className="ribbon-seamless-input w-[46px] min-w-0 bg-transparent border-0 outline-none p-0 m-0 text-xs font-mono tabular-nums leading-none text-slate-800 placeholder:text-slate-400"
                   />
                   <button
                     type="button"
@@ -15054,7 +17657,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             measureAdvFontInputRef.current?.blur();
                           }}
                           className={`w-full px-2.5 py-1.5 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 ${
-                            Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
+                            !isMeasureFontMixed && Math.abs(effectiveMeasureFontSizePt - sz) < 0.0005
                               ? 'bg-blue-50 text-blue-700 font-semibold'
                               : 'text-slate-700'
                           }`}
@@ -15070,30 +17673,60 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                title="Fixed to PDF — Typical for printing: text remains locked to PDF geometry and scales with zoom."
+                aria-pressed={
+                  measureScaleWithZoomToggle.isMixed
+                    ? 'mixed'
+                    : selectedMeasureAnnots.length > 0
+                    ? measureScaleWithZoomToggle.allOn
+                    : Boolean(effectiveMeasureSettings.scaleWithZoom)
+                }
+                title={
+                  measureScaleWithZoomToggle.isMixed
+                    ? `Fixed to PDF (Mixed — ${measureScaleWithZoomToggle.onCount} of ${measureScaleWithZoomToggle.totalCount} enabled)`
+                    : 'Fixed to PDF — Typical for printing: text remains locked to PDF geometry and scales with zoom.'
+                }
                 onClick={() => onMeasureSettingsChange({ scaleWithZoom: true })}
                 className={`py-1.5 px-2 rounded border text-left transition-colors ${
-                  effectiveMeasureSettings.scaleWithZoom
+                  measureScaleWithZoomToggle.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : (selectedMeasureAnnots.length > 0
+                        ? measureScaleWithZoomToggle.allOn
+                        : effectiveMeasureSettings.scaleWithZoom)
                     ? 'bg-blue-50 border-blue-500 text-blue-700'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <div className={`text-[11px] leading-tight ${effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
                   Fixed to PDF
                 </div>
                 <div className="text-[9px] text-slate-500 mt-0.5">Typical for printing</div>
               </button>
               <button
                 type="button"
-                title="Fixed size on screen — Not for printing: text stays a fixed pixel size regardless of zoom."
+                aria-pressed={
+                  measureScaleWithZoomToggle.isMixed
+                    ? 'mixed'
+                    : selectedMeasureAnnots.length > 0
+                    ? !measureScaleWithZoomToggle.someOn
+                    : !effectiveMeasureSettings.scaleWithZoom
+                }
+                title={
+                  measureScaleWithZoomToggle.isMixed
+                    ? `Fixed size on screen (Mixed — ${measureScaleWithZoomToggle.totalCount - measureScaleWithZoomToggle.onCount} of ${measureScaleWithZoomToggle.totalCount} enabled)`
+                    : 'Fixed size on screen — Not for printing: text stays a fixed pixel size regardless of zoom.'
+                }
                 onClick={() => onMeasureSettingsChange({ scaleWithZoom: false })}
                 className={`py-1.5 px-2 rounded border text-left transition-colors ${
-                  !effectiveMeasureSettings.scaleWithZoom
+                  measureScaleWithZoomToggle.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : (selectedMeasureAnnots.length > 0
+                        ? !measureScaleWithZoomToggle.someOn
+                        : !effectiveMeasureSettings.scaleWithZoom)
                     ? 'bg-blue-50 border-blue-500 text-blue-700'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <div className={`text-[11px] leading-tight ${!effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && !effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
                   Fixed size on screen
                 </div>
                 <div className="text-[9px] text-slate-500 mt-0.5">Not for printing</div>
@@ -15109,9 +17742,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
+                aria-pressed={
+                  measureRotateWithLineToggle.isMixed
+                    ? 'mixed'
+                    : selectedMeasureAnnots.length > 0
+                    ? measureRotateWithLineToggle.allOn
+                    : effectiveMeasureSettings.textRotationMode === 'line'
+                }
+                title={
+                  measureRotateWithLineToggle.isMixed
+                    ? `Rotate Along Line (Mixed — ${measureRotateWithLineToggle.onCount} of ${measureRotateWithLineToggle.totalCount} enabled)`
+                    : undefined
+                }
                 onClick={() => onMeasureSettingsChange({ textRotationMode: 'line' })}
                 className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
-                  effectiveMeasureSettings.textRotationMode === 'line'
+                  measureRotateWithLineToggle.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : (selectedMeasureAnnots.length > 0
+                        ? measureRotateWithLineToggle.allOn
+                        : effectiveMeasureSettings.textRotationMode === 'line')
                     ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
@@ -15120,9 +17769,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </button>
               <button
                 type="button"
+                aria-pressed={
+                  measureRotateWithLineToggle.isMixed
+                    ? 'mixed'
+                    : selectedMeasureAnnots.length > 0
+                    ? !measureRotateWithLineToggle.someOn
+                    : effectiveMeasureSettings.textRotationMode === 'upright'
+                }
+                title={
+                  measureRotateWithLineToggle.isMixed
+                    ? `Always Upright (Mixed — ${measureRotateWithLineToggle.totalCount - measureRotateWithLineToggle.onCount} of ${measureRotateWithLineToggle.totalCount} enabled)`
+                    : undefined
+                }
                 onClick={() => onMeasureSettingsChange({ textRotationMode: 'upright' })}
                 className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
-                  effectiveMeasureSettings.textRotationMode === 'upright'
+                  measureRotateWithLineToggle.isMixed
+                    ? 'ribbon-mixed-toggle'
+                    : (selectedMeasureAnnots.length > 0
+                        ? !measureRotateWithLineToggle.someOn
+                        : effectiveMeasureSettings.textRotationMode === 'upright')
                     ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
@@ -15131,13 +17796,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </button>
             </div>
 
-            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+            <label
+              title={
+                measureRecalcOnRotateToggle.isMixed
+                  ? `Fix measurement text on page rotation (Mixed — ${measureRecalcOnRotateToggle.onCount} of ${measureRecalcOnRotateToggle.totalCount} enabled)`
+                  : undefined
+              }
+              className="flex items-start gap-2 pt-1 cursor-pointer select-none"
+            >
               <input
                 type="checkbox"
-                checked={effectiveMeasureSettings.recalculateOnRotate}
-                onChange={(e) =>
-                  onMeasureSettingsChange({ recalculateOnRotate: e.target.checked })
+                ref={(el) => {
+                  if (el) el.indeterminate = measureRecalcOnRotateToggle.isMixed;
+                }}
+                checked={
+                  selectedMeasureAnnots.length > 0
+                    ? measureRecalcOnRotateToggle.allOn
+                    : Boolean(effectiveMeasureSettings.recalculateOnRotate)
                 }
+                onChange={() => {
+                  const curAllOn =
+                    selectedMeasureAnnots.length > 0
+                      ? measureRecalcOnRotateToggle.allOn
+                      : Boolean(effectiveMeasureSettings.recalculateOnRotate);
+                  onMeasureSettingsChange({ recalculateOnRotate: !curAllOn });
+                }}
                 className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
               />
               <span className="text-[11px] text-slate-700 leading-snug">
@@ -15405,12 +18088,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
               Independent Link Controls (Start &amp; End)
             </span>
-            <label className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100">
+            <label
+              title={
+                capTypeLinkToggle.isMixed
+                  ? `Link Cap Symbol Choice (Mixed — ${capTypeLinkToggle.onCount} of ${capTypeLinkToggle.totalCount} tools linked)`
+                  : 'Keep Start & End cap shapes synchronized'
+              }
+              className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100"
+            >
               <input
                 type="checkbox"
+                ref={(el) => {
+                  if (el) el.indeterminate = capTypeLinkToggle.isMixed;
+                }}
                 checked={allCapTypeLinked}
-                onChange={(e) =>
-                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapType: e.target.checked })
+                onChange={() =>
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapType: !allCapTypeLinked })
                 }
                 className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
               />
@@ -15424,12 +18117,22 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
               </div>
             </label>
 
-            <label className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100">
+            <label
+              title={
+                capAlignLinkToggle.isMixed
+                  ? `Link Edge / Center Setting (Mixed — ${capAlignLinkToggle.onCount} of ${capAlignLinkToggle.totalCount} tools linked)`
+                  : 'Keep Edge vs. Center anchor placement synchronized'
+              }
+              className="flex items-start gap-2 cursor-pointer select-none p-1.5 rounded hover:bg-slate-50 border border-slate-100"
+            >
               <input
                 type="checkbox"
+                ref={(el) => {
+                  if (el) el.indeterminate = capAlignLinkToggle.isMixed;
+                }}
                 checked={allCapAlignLinked}
-                onChange={(e) =>
-                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapAlign: e.target.checked })
+                onChange={() =>
+                  onUpdateToolCapLinkSettings(capScopeTools, { linkCapAlign: !allCapAlignLinked })
                 }
                 className="w-3.5 h-3.5 mt-0.5 accent-blue-600 rounded shrink-0"
               />

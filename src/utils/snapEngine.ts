@@ -21,7 +21,7 @@ import {
   VectorLineSnapTarget,
 } from '../types/pdf';
 import { expandTabsInString, measureSingleLineWithTabs } from './richText';
-import { normalizeToStandardPdfFontFamily } from './styleCapabilities';
+import { resolveAnnotationCssFontFamily } from './styleCapabilities';
 import {
   computeTypewriterFitScale,
   getTypewriterBaselineOffsetPt,
@@ -4382,7 +4382,7 @@ export function measureTypewriterTextWidthPt(
   }
   const fStyle = options?.fontStyle === 'italic' ? 'italic ' : '';
   const fWeight = options?.fontWeight === 'bold' ? 'bold ' : '';
-  const resolvedFamily = normalizeToStandardPdfFontFamily(fontFamily);
+  const resolvedFamily = resolveAnnotationCssFontFamily(fontFamily);
   ctx.font = `${fStyle}${fWeight}${fontSizePt}px ${resolvedFamily}`;
   const tabStopWidth = Math.max(
     8,

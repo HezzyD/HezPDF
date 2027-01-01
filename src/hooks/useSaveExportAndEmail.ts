@@ -153,7 +153,9 @@ export interface UseSaveExportAndEmailParams {
   ) => Promise<Uint8Array | null>;
   ensureTabBytesSyncedFromRust?: (tabId: string | null) => Promise<Uint8Array | null>;
   markTabRustDocAhead?: (tabId: string) => void;
+  rustDocAheadByTabRef?: React.MutableRefObject<Set<string>>;
   rustStructuralDirtySinceSaveRef?: React.MutableRefObject<Set<string>>;
+  onDirectRustSaveCommitted?: (tabId: string) => void;
   isReadOnlyRef?: React.MutableRefObject<boolean>;
   activeToolRef?: React.MutableRefObject<ToolId>;
   lockedToolRef?: React.MutableRefObject<ToolId | null>;
@@ -293,7 +295,9 @@ export function useSaveExportAndEmail({
   markTabClean,
   awaitTabSanitizationIfPending,
   ensureTabBytesSyncedFromRust,
+  rustDocAheadByTabRef,
   rustStructuralDirtySinceSaveRef,
+  onDirectRustSaveCommitted,
   isReadOnlyRef,
   activeToolRef,
   lockedToolRef,
@@ -302,6 +306,51 @@ export function useSaveExportAndEmail({
   setNativeDialogOverlay,
   showToast,
 }: UseSaveExportAndEmailParams) {
+  const canUseDirectRustSave = useCallback(
+    (params: {
+      tabId: string;
+      tab: PdfDocumentTab | undefined;
+      isActiveTab: boolean;
+      options?: { flattenFormFields?: boolean };
+    }): boolean => {
+      const desktop = getDesktopBridge();
+      if (!desktop?.saveDocSourceToPath) return false;
+      const { tabId, tab, isActiveTab, options } = params;
+      if (!tab) return false;
+      if (Object.prototype.hasOwnProperty.call(bgSanitizePromisesRef.current, tabId)) {
+        return false;
+      }
+      const hasRustChange = Boolean(
+        rustDocAheadByTabRef?.current.has(tabId) ||
+          rustStructuralDirtySinceSaveRef?.current.has(tabId)
+      );
+      if (!hasRustChange) return false;
+      if (tab.hasEmbeddedHez) return false;
+      if (options?.flattenFormFields !== undefined) return false;
+      const liveAnnots = isActiveTab ? annotationsRef.current : tab.annotations || [];
+      const liveOcr = isActiveTab ? ocrBlocksRef.current : tab.ocrBlocks || [];
+      const liveQueues = isActiveTab ? pageQueuesRef.current : tab.pageQueues || [];
+      const livePrintHistory = isActiveTab ? printHistoryRef.current : tab.printHistory || [];
+      if (
+        liveAnnots.length > 0 ||
+        liveOcr.length > 0 ||
+        liveQueues.length > 0 ||
+        livePrintHistory.length > 0
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [
+      bgSanitizePromisesRef,
+      rustDocAheadByTabRef,
+      rustStructuralDirtySinceSaveRef,
+      annotationsRef,
+      ocrBlocksRef,
+      pageQueuesRef,
+      printHistoryRef,
+    ]
+  );
   const [saveUiState, setSaveUiState] = useState<{
     phase: 'idle' | 'saving' | 'saved';
     fileName: string;
@@ -880,6 +929,88 @@ export function useSaveExportAndEmail({
 
   // Save a single dirty tab during desktop window-close confirmation (returns false if cancelled or failed)
   const saveDirtyTabForClose = async (tab: PdfDocumentTab): Promise<boolean> => {
+    const desktop = getDesktopBridge();
+    const isActiveTab = activeDocTabIdRef.current === tab.id;
+    const suggestedName = resolveOutputPdfFilename(
+      generalSettingsRef.current.saveAsFilenameTemplate,
+      tab.fileName,
+      '{name}'
+    );
+
+    // Minimal-diff direct-write fast path for pure Rust flat-PDF / structural edits
+    if (
+      desktop?.saveDocSourceToPath &&
+      canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab })
+    ) {
+      const directCleanSnapshot = {
+        pdfBytes: isActiveTab ? pdfBytesRef.current : tab.pdfBytes,
+        annotations: [],
+        ocrBlocks: [],
+        pageQueues: [],
+      };
+      try {
+        if (tab.filePath) {
+          await desktop.saveDocSourceToPath(tab.id, tab.filePath.trim());
+          const now = Date.now();
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) =>
+              t.id === tab.id ? { ...t, updatedAt: now } : t
+            );
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          onDirectRustSaveCommitted?.(tab.id);
+          markTabClean(tab.id, directCleanSnapshot);
+          return true;
+        }
+        if (desktop.pickSavePathDialog) {
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+          try {
+            const picked = await desktop.pickSavePathDialog({
+              defaultName: suggestedName,
+              defaultDir: dirnameFromPath(tab.filePath),
+            });
+            if (!picked) {
+              return false;
+            }
+            setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+            await desktop.saveDocSourceToPath(tab.id, picked.filePath);
+            const nextName = picked.fileName || suggestedName;
+            const now = Date.now();
+            if (activeDocTabIdRef.current === tab.id) {
+              fileNameRef.current = nextName;
+              setFileName(nextName);
+            }
+            persistTabFilePath(tab.id, picked.filePath);
+            setDocTabs((prevTabs) => {
+              const nextTabs = prevTabs.map((t) => {
+                if (t.id !== tab.id) return t;
+                const updated: PdfDocumentTab = {
+                  ...t,
+                  fileName: nextName,
+                  filePath: picked.filePath,
+                  updatedAt: now,
+                };
+                void savePersistedTabState(extractTabStateForStorage(updated));
+                return updated;
+              });
+              docTabsRef.current = nextTabs;
+              return nextTabs;
+            });
+            onDirectRustSaveCommitted?.(tab.id);
+            markTabClean(tab.id, directCleanSnapshot);
+            return true;
+          } finally {
+            setNativeDialogOverlay?.(null);
+          }
+        }
+      } catch (err) {
+        console.error(`Direct Rust save on close failed for "${tab.fileName}":`, err);
+        showToast(`Failed to save ${tab.fileName || 'document.pdf'}.`);
+        return false;
+      }
+    }
+
     const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
     const syncedBytes = ensureTabBytesSyncedFromRust
       ? await ensureTabBytesSyncedFromRust(tab.id)
@@ -887,13 +1018,7 @@ export function useSaveExportAndEmail({
     const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
     if (!workingBytes) return true;
 
-    const desktop = getDesktopBridge();
     const stepLogs: string[] = [];
-    const suggestedName = resolveOutputPdfFilename(
-      generalSettingsRef.current.saveAsFilenameTemplate,
-      tab.fileName,
-      '{name}'
-    );
     const cleanSnapshot = {
       pdfBytes: workingBytes,
       annotations: tab.annotations || [],
@@ -1246,6 +1371,10 @@ export function useSaveExportAndEmail({
       const stepLogs: string[] = [];
       const activeTab = docTabsRef.current.find((t) => t.id === tabId);
       const defaultDir = dirnameFromPath(activeTab?.filePath);
+      const useDirectRustSave = Boolean(
+        desktop.saveDocSourceToPath &&
+          canUseDirectRustSave({ tabId, tab: activeTab, isActiveTab: true, options })
+      );
       setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
       try {
         const pickStartMs = performance.now();
@@ -1256,6 +1385,62 @@ export function useSaveExportAndEmail({
           defaultName: suggestedName,
           defaultDir,
         });
+
+        // Minimal-diff direct-write Save As fast path: skip JS byte copy & pdf-lib re-serialization
+        if (useDirectRustSave && desktop.saveDocSourceToPath) {
+          const picked = await pickPromise;
+          const pickElapsedMs = Math.round(performance.now() - pickStartMs);
+          stepLogs.push(
+            `[${new Date().toISOString()}] Native Save As path picker resolved in ${pickElapsedMs}ms (${
+              picked ? picked.filePath : 'cancelled'
+            })`
+          );
+          if (!picked) {
+            resetSaveUi();
+            return { saved: false };
+          }
+          const nextName = picked.fileName || suggestedName;
+          beginSaveUi(nextName);
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+          stepLogs.push(
+            `[${new Date().toISOString()}] Direct-writing Rust PDF source to Save As path (${picked.filePath})`
+          );
+          const bytesWritten = await desktop.saveDocSourceToPath(tabId, picked.filePath);
+          stepLogs.push(
+            `[${new Date().toISOString()}] Direct-write Save As succeeded (${bytesWritten} bytes)`
+          );
+          const now = Date.now();
+          if (activeDocTabIdRef.current === tabId) {
+            fileNameRef.current = nextName;
+            setFileName(nextName);
+          }
+          persistTabFilePath(tabId, picked.filePath);
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== tabId) return t;
+              const updated: PdfDocumentTab = {
+                ...t,
+                fileName: nextName,
+                filePath: picked.filePath,
+                updatedAt: now,
+              };
+              void savePersistedTabState(extractTabStateForStorage(updated));
+              return updated;
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          onDirectRustSaveCommitted?.(tabId);
+          markTabClean(tabId);
+          markSaveUiSaved(nextName, 1500);
+          showToast(`Saved ${nextName}`);
+          return {
+            saved: true,
+            fileName: nextName,
+            filePath: picked.filePath,
+          };
+        }
+
         const buildPromise = (async () => {
           await new Promise<void>((resolve) => setTimeout(resolve, 750));
           const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
@@ -2391,6 +2576,42 @@ export function useSaveExportAndEmail({
       };
 
       try {
+        const targetFilePath = activeTab.filePath.trim();
+
+        // Minimal-diff direct-write fast path for pure Rust flat-PDF / structural edits:
+        // skips JS IPC byte sync, pdf-lib re-serialization, and /HezProject injection.
+        if (
+          desktop.saveDocSourceToPath &&
+          targetFilePath.length > 0 &&
+          canUseDirectRustSave({ tabId, tab: activeTab, isActiveTab: true, options })
+        ) {
+          releasedReadOnlySiblings = await releaseReadOnlySiblingHandlesForPath(targetFilePath);
+          stepLogs.push(
+            `[${new Date().toISOString()}] Direct-writing Rust PDF source in-place (${targetFilePath})`
+          );
+          const bytesWritten = await desktop.saveDocSourceToPath(tabId, targetFilePath);
+          inPlaceWriteSucceeded = true;
+          stepLogs.push(
+            `[${new Date().toISOString()}] Direct-write in-place save succeeded (${bytesWritten} bytes)`
+          );
+          const now = Date.now();
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) =>
+              t.id === tabId ? { ...t, updatedAt: now } : t
+            );
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          onDirectRustSaveCommitted?.(tabId);
+          markTabClean(tabId);
+          markSaveUiSaved(outName, 1500);
+          return {
+            saved: true,
+            fileName: outName,
+            filePath: activeTab.filePath,
+          };
+        }
+
         const sanitizedBytes = await awaitTabSanitizationIfPending(tabId, 'saving');
         const syncedBytes = ensureTabBytesSyncedFromRust
           ? await ensureTabBytesSyncedFromRust(tabId)
@@ -2400,7 +2621,6 @@ export function useSaveExportAndEmail({
           resetSaveUi();
           return { saved: false };
         }
-        const targetFilePath = activeTab.filePath.trim();
         const liveAnnotations = annotationsRef.current;
         const liveViewMode = viewModeRef.current || viewMode;
         const resolvedFlattenFormFields = options?.flattenFormFields ?? (liveViewMode !== 'form');
@@ -2707,6 +2927,65 @@ export function useSaveExportAndEmail({
     const stepLogs: string[] = [];
     setIsBusy(true);
     try {
+      const suggestedName = resolveOutputPdfFilename(
+        generalSettingsRef.current.saveAsFilenameTemplate,
+        tab.fileName,
+        '{name}'
+      );
+
+      // Minimal-diff direct-write Save As fast path for pure Rust flat-PDF / structural edits
+      if (
+        desktop?.pickSavePathDialog &&
+        desktop?.saveDocSourceToPath &&
+        canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab: false })
+      ) {
+        setNativeDialogOverlay?.({ kind: 'save-as', phase: 'picking' });
+        try {
+          const picked = await desktop.pickSavePathDialog({
+            defaultName: suggestedName,
+            defaultDir: dirnameFromPath(tab.filePath),
+          });
+          if (!picked) {
+            return { saved: false };
+          }
+          setNativeDialogOverlay?.({ kind: 'save-as', phase: 'writing' });
+          await desktop.saveDocSourceToPath(tab.id, picked.filePath);
+          const nextName = picked.fileName || suggestedName;
+          const now = Date.now();
+          persistTabFilePath(tab.id, picked.filePath);
+          setDocTabs((prevTabs) => {
+            const nextTabs = prevTabs.map((t) => {
+              if (t.id !== tab.id) return t;
+              const updated: PdfDocumentTab = {
+                ...t,
+                fileName: nextName,
+                filePath: picked.filePath,
+                updatedAt: now,
+              };
+              void savePersistedTabState(extractTabStateForStorage(updated));
+              return updated;
+            });
+            docTabsRef.current = nextTabs;
+            return nextTabs;
+          });
+          onDirectRustSaveCommitted?.(tab.id);
+          markTabClean(tab.id, {
+            pdfBytes: tab.pdfBytes,
+            annotations: [],
+            ocrBlocks: [],
+            pageQueues: [],
+          });
+          showToast(`Saved ${nextName}`);
+          return {
+            saved: true,
+            fileName: nextName,
+            filePath: picked.filePath,
+          };
+        } finally {
+          setNativeDialogOverlay?.(null);
+        }
+      }
+
       const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
       const syncedBytes = ensureTabBytesSyncedFromRust
         ? await ensureTabBytesSyncedFromRust(tab.id)
@@ -2714,11 +2993,6 @@ export function useSaveExportAndEmail({
       const workingBytes = syncedBytes ?? sanitizedBytes ?? tab.pdfBytes;
       if (!workingBytes) return { saved: false };
 
-      const suggestedName = resolveOutputPdfFilename(
-        generalSettingsRef.current.saveAsFilenameTemplate,
-        tab.fileName,
-        '{name}'
-      );
       const cleanSnapshot = {
         pdfBytes: workingBytes,
         annotations: tab.annotations || [],
@@ -2935,6 +3209,44 @@ export function useSaveExportAndEmail({
     const stepLogs: string[] = [];
     setIsBusy(true);
     try {
+      // Minimal-diff direct-write in-place Save fast path for pure Rust flat-PDF / structural edits
+      if (
+        canOverwriteDesktop &&
+        desktop?.saveDocSourceToPath &&
+        tab.filePath &&
+        canUseDirectRustSave({ tabId: tab.id, tab, isActiveTab: false })
+      ) {
+        const outName =
+          tab.fileName ||
+          resolveOutputPdfFilename(
+            generalSettingsRef.current.saveAsFilenameTemplate,
+            tab.fileName,
+            '{name}'
+          );
+        await desktop.saveDocSourceToPath(tab.id, tab.filePath.trim());
+        const now = Date.now();
+        setDocTabs((prevTabs) => {
+          const nextTabs = prevTabs.map((t) =>
+            t.id === tab.id ? { ...t, updatedAt: now } : t
+          );
+          docTabsRef.current = nextTabs;
+          return nextTabs;
+        });
+        onDirectRustSaveCommitted?.(tab.id);
+        markTabClean(tab.id, {
+          pdfBytes: tab.pdfBytes,
+          annotations: [],
+          ocrBlocks: [],
+          pageQueues: [],
+        });
+        showToast(`Saved ${outName}`);
+        return {
+          saved: true,
+          fileName: outName,
+          filePath: tab.filePath,
+        };
+      }
+
       const sanitizedBytes = await awaitTabSanitizationIfPending(tab.id, 'saving');
       const syncedBytes = ensureTabBytesSyncedFromRust
         ? await ensureTabBytesSyncedFromRust(tab.id)
