@@ -5161,8 +5161,8 @@ fn compute_consistent_letter_spacing_pt(
         return None;
     }
 
-    let mut rounded = (median * 100.0).round() / 100.0;
-    if rounded.abs() < 0.05 {
+    let mut rounded = (median * 10_000.0).round() / 10_000.0;
+    if rounded.abs() < 0.0005 {
         rounded = 0.0;
     }
     Some(rounded as f32)
@@ -11118,17 +11118,31 @@ mod tests {
             None
         );
 
-        // Normal untracked text (0.0 extra and +/-0.04 snap to 0.0)
+        // Normal untracked text (sub-0.0005pt f32 noise snaps to 0.0)
         let untracked = [
             mk_g(0.0, 0.0, 6.0),
-            mk_g(6.04, 0.0, 5.0),
-            mk_g(11.00, 0.0, 7.0),
-            mk_g(18.02, 0.0, 6.0),
+            mk_g(6.0004, 0.0, 5.0),
+            mk_g(11.0000, 0.0, 7.0),
+            mk_g(18.0002, 0.0, 6.0),
         ];
         assert_eq!(
             compute_consistent_letter_spacing_pt(&untracked, (1.0, 0.0)),
             Some(0.0)
         );
+
+        // Fine tracking values (0.025, 0.125, 0.0625) preserve 4-decimal precision without snapping to 0.0
+        for expected in [0.025_f64, 0.125_f64, 0.0625_f64] {
+            let fine = [
+                mk_g(0.0, 0.0, 6.0),
+                mk_g(6.0 + expected, 0.0, 5.0),
+                mk_g(11.0 + expected * 2.0, 0.0, 7.0),
+                mk_g(18.0 + expected * 3.0, 0.0, 6.0),
+            ];
+            assert_eq!(
+                compute_consistent_letter_spacing_pt(&fine, (1.0, 0.0)),
+                Some(expected as f32)
+            );
+        }
 
         // Consistent +2.0pt tracking along 90-deg rotated baseline with a word Break
         let rotated_tracked = [
@@ -11451,6 +11465,39 @@ mod tests {
         assert_eq!(
             find_line(&step3_insp, "Untracked After").item.letter_spacing_pt,
             Some(0.0)
+        );
+
+        // 5. Fine fractional tracking round-trip: 0.125 pt reinspects within +/-0.005 pt
+        //    and equals 0.125 when rounded to 3 decimals, while untracked text stays Some(0.0).
+        let cleared_hello = find_line(&step3_insp, "Hello Worlds");
+        let step4_bytes = run_update_with_preservation(
+            &pdfium,
+            bindings,
+            &step3_bytes,
+            4,
+            &cleared_hello.item.object_paths,
+            "Hello Worlds",
+            true,
+            Some(0.125),
+        );
+        let step4_insp = inspect_bytes(&pdfium, bindings, &step4_bytes, 5);
+        let fine_val = find_line(&step4_insp, "Hello Worlds")
+            .item
+            .letter_spacing_pt
+            .expect("expected Some letterSpacingPt for 0.125 pt tracking");
+        assert!(
+            (fine_val - 0.125).abs() <= 0.005,
+            "Expected ~0.125 pt after round-trip, got {fine_val}"
+        );
+        assert_eq!(
+            ((fine_val as f64) * 1000.0).round() / 1000.0,
+            0.125,
+            "Expected 0.125 pt rounded to 3 decimals, got {fine_val}"
+        );
+        assert_eq!(
+            find_line(&step4_insp, "Untracked After").item.letter_spacing_pt,
+            Some(0.0),
+            "Untracked line must remain Some(0.0)"
         );
     }
 }
