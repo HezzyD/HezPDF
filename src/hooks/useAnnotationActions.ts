@@ -2137,7 +2137,10 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
             if (
               singleRichSel &&
               singleRichSel.annotId === a.id &&
-              (a.type === 'typewriter' || a.type === 'textbox' || a.type === 'callout')
+              (a.type === 'typewriter' ||
+                a.type === 'textbox' ||
+                a.type === 'callout' ||
+                (a.type === 'form-textfield' && Boolean(a.formField?.richText)))
             ) {
               const { inlinePatch, boxPatch } = splitStylePatchByScope(validPatch);
               let nextAnnot: PdfAnnotation = a;
@@ -2782,6 +2785,50 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
       setAnnotations,
       setUndoStack,
       setRedoStack,
+    ]
+  );
+
+  const handleAdjustTextIndent = useCallback(
+    (delta: 1 | -1) => {
+      if (selectedAnnotationIds.length === 0) {
+        const curLevel = activeStyle.textIndentLevel ?? 0;
+        handleUpdateStyle({
+          textIndentLevel: Math.max(0, Math.min(6, curLevel + delta)),
+        });
+        return;
+      }
+      const idSet = new Set(selectedAnnotationIds);
+      commitAnnotationsEdit((prev) =>
+        prev.map((a) => {
+          if (!idSet.has(a.id) || !isTextCapableToolOrType(a.type)) return a;
+          const curLevel = a.style.textIndentLevel ?? 0;
+          const nextLevel = Math.max(0, Math.min(6, curLevel + delta));
+          if (nextLevel === curLevel) return a;
+          const nextA: PdfAnnotation = {
+            ...a,
+            style: { ...a.style, textIndentLevel: nextLevel },
+          };
+          if (a.type === 'typewriter') {
+            return applyTypewriterTextLayout(a, nextA, pageDimensions[a.pageNumber]);
+          }
+          if (a.type === 'textbox' || a.type === 'callout') {
+            return applyTextboxAutoGrow(
+              nextA,
+              pageDimensions[a.pageNumber],
+              Boolean(toolSnapSettings.textbox?.circleSnapEnabled)
+            );
+          }
+          return nextA;
+        })
+      );
+    },
+    [
+      selectedAnnotationIds,
+      activeStyle.textIndentLevel,
+      handleUpdateStyle,
+      commitAnnotationsEdit,
+      pageDimensions,
+      toolSnapSettings,
     ]
   );
 
@@ -3780,6 +3827,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     handleRichTextShortcut,
     handleChangeTextCase,
     handleToggleTextList,
+    handleAdjustTextIndent,
     handleAlignSelected,
     handleNudgeStepChange,
     handleReorderSelected,

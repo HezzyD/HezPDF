@@ -956,6 +956,8 @@ export function useSaveExportAndEmail({
         previousViewMode: isActiveTab
           ? previousViewModeRef?.current ?? previousViewMode
           : tab.previousViewMode,
+        isReadOnly: isActiveTab && isReadOnlyRef ? isReadOnlyRef.current : Boolean(tab.isReadOnly),
+        isDuplicateReadOnlyClone: Boolean(tab.isDuplicateReadOnlyClone),
         activeTool: isActiveTab && activeToolRef ? activeToolRef.current : tab.activeTool,
         lockedTool: isActiveTab && lockedToolRef ? lockedToolRef.current : tab.lockedTool,
         activeTab: isActiveTab && activeTabRef ? activeTabRef.current : tab.activeTab,
@@ -963,6 +965,9 @@ export function useSaveExportAndEmail({
           isActiveTab && lastNonContextualTabRef
             ? lastNonContextualTabRef.current
             : tab.lastNonContextualTab,
+        ...(tab.flatJoinedParagraphs && tab.flatJoinedParagraphs.length > 0
+          ? { flatJoinedParagraphs: tab.flatJoinedParagraphs }
+          : {}),
       };
 
       if (targetLabel) {

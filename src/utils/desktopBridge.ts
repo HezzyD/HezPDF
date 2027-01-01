@@ -675,6 +675,7 @@ export interface FlatTextLineObject {
   isItalic: boolean;
   detectedAlign: 'left' | 'center' | 'right';
   baselineYNorm?: number;
+  letterSpacingPt?: number | null;
 }
 
 export interface FlatImageObject {

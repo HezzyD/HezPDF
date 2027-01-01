@@ -283,6 +283,56 @@ export function collectResolvedRunStyles(
   return collectResolvedRunStylesFromRuns(getAnnotationRuns(annot), annot.style, range);
 }
 
+function normalizeInlineStyleForComparison(
+  key: keyof AnnotationStyle,
+  val: unknown
+): unknown {
+  if (key === 'textColor') {
+    return String(val || '#0F172A').trim().toUpperCase();
+  }
+  if (key === 'textHighlightColor') {
+    const s = String(val || '').trim();
+    if (!s || s.toLowerCase() === 'transparent' || s.toLowerCase() === 'none') {
+      return 'transparent';
+    }
+    return s.toUpperCase();
+  }
+  if (key === 'fontFamily') {
+    const raw = String(val || 'Helvetica').trim();
+    const first = (raw.split(',')[0] || raw)
+      .replace(/^["']+|["']+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (first === 'helvetica' || first === 'arial' || first === 'sans-serif') {
+      return 'helvetica';
+    }
+    if (first === 'times' || first === 'times new roman' || first === 'serif') {
+      return 'times';
+    }
+    if (first === 'courier' || first === 'courier new' || first === 'monospace') {
+      return 'courier';
+    }
+    return first || 'helvetica';
+  }
+  if (key === 'fontSize') {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 12;
+  }
+  if (key === 'charScaleX') {
+    const n = Number(val ?? 100);
+    return Number.isFinite(n) ? Math.round(Math.max(50, Math.min(200, n)) * 100) / 100 : 100;
+  }
+  if (key === 'letterSpacing' || key === 'wordSpacing') {
+    const n = Number(val ?? 0);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+  if (key === 'underline' || key === 'strikethrough') {
+    return Boolean(val);
+  }
+  return val;
+}
+
 export function extractRangeStyleWithMeta(
   runs: RichTextRun[],
   baseStyle: AnnotationStyle,
@@ -301,8 +351,10 @@ export function extractRangeStyleWithMeta(
   for (let i = 1; i < resolvedRunStyles.length; i++) {
     const resolved = resolvedRunStyles[i];
     for (const k of INLINE_STYLE_KEYS) {
-      const aVal = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
-      const bVal = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const aRaw = firstResolved[k] !== undefined ? firstResolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const bRaw = resolved[k] !== undefined ? resolved[k] : INLINE_STYLE_DEFAULTS[k];
+      const aVal = normalizeInlineStyleForComparison(k, aRaw);
+      const bVal = normalizeInlineStyleForComparison(k, bRaw);
       if (aVal !== bVal) {
         mixedSet.add(k);
       }

@@ -44,6 +44,10 @@ export interface FormFormatCalcControlsProps {
   calculationOrder?: string[];
   /** Emits FormFieldConfig patch when format, validation, calculation, rawAaScripts, or readOnly changes */
   onChangeFormField: (patch: Partial<FormFieldConfig>) => void;
+  /** Optional per-target patch builder for multi-select edits so sub-options & /AA scripts merge cleanly per field */
+  onPatchFormFieldEach?: (
+    buildPatch: (targetFormField: FormFieldConfig) => Partial<FormFieldConfig>
+  ) => void;
   /** Emits updated /AcroForm /CO field name array when the user reorders calculated fields */
   onChangeCalculationOrder?: (nextOrder: string[]) => void;
   /** Which sections to render: 'format' (Format + Validation), 'calculate' (Calculation + /CO), or 'all' / 'both' */
@@ -188,6 +192,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
   allAnnotations,
   calculationOrder,
   onChangeFormField,
+  onPatchFormFieldEach,
   onChangeCalculationOrder,
   section = 'all',
   compact = false,
@@ -407,43 +412,93 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
     return validateSimplifiedFieldExpression(exprDraft);
   }, [exprDraft]);
 
+  const applyPerTargetFormFieldPatch = (
+    buildPatch: (targetFormField: FormFieldConfig) => Partial<FormFieldConfig>
+  ) => {
+    if (onPatchFormFieldEach) {
+      onPatchFormFieldEach(buildPatch);
+    } else {
+      onChangeFormField(buildPatch(formField || {}));
+    }
+  };
+
   const commitFormatRule = (nextRule: FormFormatRule) => {
     const isNumericKind = nextRule.kind === 'number' || nextRule.kind === 'percent';
-    const nextValidation = isNumericKind ? validationRule : undefined;
-    const nextConfig: FormFieldConfig = {
-      ...(formField || {}),
-      formatRule: nextRule.kind === 'none' ? undefined : nextRule,
-      validationRule: nextValidation,
-    };
-    const nextRawAa = buildUpdatedAaScripts(rawAaScripts, 'format', {
-      ...nextConfig,
-      formatRule: nextRule,
-    });
-    onChangeFormField({
-      formatRule: nextRule.kind === 'none' ? undefined : nextRule,
-      ...(isNumericKind ? {} : { validationRule: undefined }),
-      rawAaScripts: nextRawAa,
+    applyPerTargetFormFieldPatch((targetFf) => {
+      const nextValidation = isNumericKind ? targetFf.validationRule : undefined;
+      const nextConfig: FormFieldConfig = {
+        ...targetFf,
+        formatRule: nextRule.kind === 'none' ? undefined : nextRule,
+        validationRule: nextValidation,
+      };
+      const nextRawAa = buildUpdatedAaScripts(targetFf.rawAaScripts, 'format', {
+        ...nextConfig,
+        formatRule: nextRule,
+      });
+      return {
+        formatRule: nextRule.kind === 'none' ? undefined : nextRule,
+        ...(isNumericKind ? {} : { validationRule: undefined }),
+        rawAaScripts: nextRawAa,
+      };
     });
   };
 
-  const commitValidationRule = (nextMin: number | undefined, nextMax: number | undefined) => {
-    const nextVal: FormValidationRule | undefined =
-      nextMin !== undefined || nextMax !== undefined
-        ? {
-            min: nextMin,
-            max: nextMax,
-            includeMin: true,
-            includeMax: true,
-          }
-        : undefined;
-    const nextConfig: FormFieldConfig = {
-      ...(formField || {}),
-      validationRule: nextVal,
-    };
-    const nextRawAa = buildUpdatedAaScripts(rawAaScripts, 'validation', nextConfig);
-    onChangeFormField({
-      validationRule: nextVal,
-      rawAaScripts: nextRawAa,
+  const commitFormatRulePatch = (partial: Record<string, unknown>) => {
+    applyPerTargetFormFieldPatch((targetFf) => {
+      const baseRule =
+        targetFf.formatRule && targetFf.formatRule.kind === formatRule.kind
+          ? targetFf.formatRule
+          : formatRule;
+      const mergedRule = {
+        ...baseRule,
+        ...partial,
+      } as FormFormatRule;
+      const isNumericKind = mergedRule.kind === 'number' || mergedRule.kind === 'percent';
+      const nextValidation = isNumericKind ? targetFf.validationRule : undefined;
+      const nextConfig: FormFieldConfig = {
+        ...targetFf,
+        formatRule: mergedRule.kind === 'none' ? undefined : mergedRule,
+        validationRule: nextValidation,
+      };
+      const nextRawAa = buildUpdatedAaScripts(targetFf.rawAaScripts, 'format', {
+        ...nextConfig,
+        formatRule: mergedRule,
+      });
+      return {
+        formatRule: mergedRule.kind === 'none' ? undefined : mergedRule,
+        ...(isNumericKind ? {} : { validationRule: undefined }),
+        rawAaScripts: nextRawAa,
+      };
+    });
+  };
+
+  const commitValidationPatch = (patch: {
+    min?: number | undefined;
+    max?: number | undefined;
+    clearAll?: boolean;
+  }) => {
+    applyPerTargetFormFieldPatch((targetFf) => {
+      const curVal = targetFf.validationRule;
+      const nextMin = patch.clearAll ? undefined : 'min' in patch ? patch.min : curVal?.min;
+      const nextMax = patch.clearAll ? undefined : 'max' in patch ? patch.max : curVal?.max;
+      const nextVal: FormValidationRule | undefined =
+        nextMin !== undefined || nextMax !== undefined
+          ? {
+              min: nextMin,
+              max: nextMax,
+              includeMin: curVal?.includeMin ?? true,
+              includeMax: curVal?.includeMax ?? true,
+            }
+          : undefined;
+      const nextConfig: FormFieldConfig = {
+        ...targetFf,
+        validationRule: nextVal,
+      };
+      const nextRawAa = buildUpdatedAaScripts(targetFf.rawAaScripts, 'validation', nextConfig);
+      return {
+        validationRule: nextVal,
+        rawAaScripts: nextRawAa,
+      };
     });
   };
 
@@ -829,7 +884,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                     }
                     onChange={(e) => {
                       if (e.target.value === '__mixed__') return;
-                      commitFormatRule({ ...formatRule, decimals: Number(e.target.value) });
+                      commitFormatRulePatch({ decimals: Number(e.target.value) });
                     }}
                     className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
                       numDecimalsSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
@@ -865,7 +920,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                     }
                     onChange={(e) => {
                       if (e.target.value === '__mixed__') return;
-                      commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) });
+                      commitFormatRulePatch({ sepStyle: Number(e.target.value) });
                     }}
                     className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
                       numSepSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
@@ -909,11 +964,11 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                       if (val === '__custom__') {
                         setCustomCurrencyMode(true);
                         if (!formatRule.currency) {
-                          commitFormatRule({ ...formatRule, currency: '$' });
+                          commitFormatRulePatch({ currency: '$' });
                         }
                       } else {
                         setCustomCurrencyMode(false);
-                        commitFormatRule({ ...formatRule, currency: val });
+                        commitFormatRulePatch({ currency: val });
                       }
                     }}
                     className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
@@ -953,7 +1008,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                     }
                     onChange={(e) => {
                       if (e.target.value === '__mixed__') return;
-                      commitFormatRule({ ...formatRule, negStyle: Number(e.target.value) });
+                      commitFormatRulePatch({ negStyle: Number(e.target.value) });
                     }}
                     className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
                       numNegSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
@@ -980,7 +1035,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                         maxLength={8}
                         value={formatRule.currency}
                         onChange={(e) =>
-                          commitFormatRule({ ...formatRule, currency: e.target.value })
+                          commitFormatRulePatch({ currency: e.target.value })
                         }
                         placeholder="e.g. CHF "
                         className="w-full h-[26px] px-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500"
@@ -1006,7 +1061,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                         aria-pressed={
                           numPrependSummary.isMixed ? 'mixed' : formatRule.currencyPrepend
                         }
-                        onClick={() => commitFormatRule({ ...formatRule, currencyPrepend: true })}
+                        onClick={() => commitFormatRulePatch({ currencyPrepend: true })}
                         className={`h-[24px] text-[11px] font-medium transition-colors ${
                           numPrependSummary.isMixed
                             ? 'ribbon-mixed-toggle'
@@ -1022,7 +1077,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                         aria-pressed={
                           numPrependSummary.isMixed ? 'mixed' : !formatRule.currencyPrepend
                         }
-                        onClick={() => commitFormatRule({ ...formatRule, currencyPrepend: false })}
+                        onClick={() => commitFormatRulePatch({ currencyPrepend: false })}
                         className={`h-[24px] text-[11px] font-medium transition-colors border-l border-slate-300 ${
                           numPrependSummary.isMixed
                             ? 'ribbon-mixed-toggle'
@@ -1060,7 +1115,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                   }
                   onChange={(e) => {
                     if (e.target.value === '__mixed__') return;
-                    commitFormatRule({ ...formatRule, decimals: Number(e.target.value) });
+                    commitFormatRulePatch({ decimals: Number(e.target.value) });
                   }}
                   className={`w-full h-[26px] px-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
                     numDecimalsSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
@@ -1096,7 +1151,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                   }
                   onChange={(e) => {
                     if (e.target.value === '__mixed__') return;
-                    commitFormatRule({ ...formatRule, sepStyle: Number(e.target.value) });
+                    commitFormatRulePatch({ sepStyle: Number(e.target.value) });
                   }}
                   className={`w-full h-[26px] px-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-blue-500 ${
                     numSepSummary.isMixed ? 'text-slate-500 italic' : 'text-slate-800'
@@ -1272,7 +1327,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                       maxDirtyRef.current = false;
                       setMinDraft('');
                       setMaxDraft('');
-                      commitValidationRule(undefined, undefined);
+                      commitValidationPatch({ clearAll: true });
                     }}
                     className="text-[10px] font-medium text-blue-600 hover:underline"
                   >
@@ -1322,13 +1377,13 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                       const trimmed = minDraft.trim();
                       if (trimmed === '') {
                         if (!minValSummary.isMixed) {
-                          commitValidationRule(undefined, maxValSummary.value);
+                          commitValidationPatch({ min: undefined });
                         }
                         return;
                       }
                       const parsed = parseOptionalNumber(trimmed);
                       if (parsed !== undefined) {
-                        commitValidationRule(parsed, maxValSummary.value);
+                        commitValidationPatch({ min: parsed });
                       } else {
                         setMinDraft(
                           !minValSummary.isMixed && minValSummary.value !== undefined
@@ -1397,13 +1452,13 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                       const trimmed = maxDraft.trim();
                       if (trimmed === '') {
                         if (!maxValSummary.isMixed) {
-                          commitValidationRule(minValSummary.value, undefined);
+                          commitValidationPatch({ max: undefined });
                         }
                         return;
                       }
                       const parsed = parseOptionalNumber(trimmed);
                       if (parsed !== undefined) {
-                        commitValidationRule(minValSummary.value, parsed);
+                        commitValidationPatch({ max: parsed });
                       } else {
                         setMaxDraft(
                           !maxValSummary.isMixed && maxValSummary.value !== undefined
