@@ -23,9 +23,15 @@ pub(crate) struct PreservedInlineImage {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PreservedType3Font {
+    pub root: Object,
+    pub objects: HashMap<ObjectId, Object>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PagePreservationSnapshot {
     pub page_index: usize,
-    pub type3_fonts: HashMap<Vec<u8>, Object>,
+    pub type3_fonts: HashMap<Vec<u8>, PreservedType3Font>,
     pub type3_blocks: Vec<PreservedType3Block>,
     pub inline_images: Vec<PreservedInlineImage>,
 }
@@ -94,9 +100,55 @@ fn is_token_at(bytes: &[u8], pos: usize, token: &[u8]) -> bool {
 fn has_inline_image_bytes(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 2 <= bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if is_token_at(bytes, i, b"BI") {
             let mut j = i + 2;
             while j + 2 <= bytes.len() {
+                if bytes[j] == b'%' {
+                    while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if bytes[j] == b'(' {
+                    j += 1;
+                    let mut depth = 1usize;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'\\' {
+                            j = (j + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[j] == b'(' {
+                            depth += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
                 if is_token_at(bytes, j, b"ID") {
                     return true;
                 }
@@ -196,7 +248,9 @@ pub(crate) fn extract_and_blank_inline_images(bytes: &[u8]) -> (Vec<u8>, Vec<Pre
             break;
         };
 
-        // Expand backward to capture an immediately wrapping `q <args> cm ` when present
+        // Expand backward to capture an immediately wrapping `q <state+cm ops> ... Q`
+        // only when a matching `Q` immediately follows `EI` and every token between
+        // `q` and `BI` is purely graphics-state/matrix setup (including at least one `cm`).
         let mut block_start = bi_start;
         let prefix = &bytes[..bi_start];
         let trimmed_prefix_len = prefix
@@ -204,26 +258,35 @@ pub(crate) fn extract_and_blank_inline_images(bytes: &[u8]) -> (Vec<u8>, Vec<Pre
             .rposition(|&b| !is_pdf_whitespace(b))
             .map(|p| p + 1)
             .unwrap_or(0);
-        let mut captured_q_wrap = false;
-        if let Some(q_rel) = prefix[..trimmed_prefix_len]
-            .iter()
-            .rposition(|&b| b == b'q')
-        {
-            if is_token_at(prefix, q_rel, b"q") {
-                let between = &prefix[q_rel + 1..trimmed_prefix_len];
-                if between.len() < 128 && between.windows(2).any(|w| w == b"cm") {
-                    block_start = q_rel;
-                    captured_q_wrap = true;
-                }
-            }
+        let mut after = block_end;
+        while after < bytes.len() && is_pdf_whitespace(bytes[after]) {
+            after += 1;
         }
-        if captured_q_wrap {
-            let mut after = block_end;
-            while after < bytes.len() && is_pdf_whitespace(bytes[after]) {
-                after += 1;
-            }
-            if after < bytes.len() && is_token_at(bytes, after, b"Q") {
-                block_end = after + 1;
+        let has_trailing_q = after < bytes.len() && is_token_at(bytes, after, b"Q");
+        let mut captured_q_wrap = false;
+        if has_trailing_q {
+            if let Some(q_rel) = prefix[..trimmed_prefix_len]
+                .iter()
+                .rposition(|&b| b == b'q')
+            {
+                if is_token_at(prefix, q_rel, b"q") {
+                    let between = &prefix[q_rel + 1..trimmed_prefix_len];
+                    if between.len() < 128 {
+                        if let Ok(decoded_between) = Content::decode(between) {
+                            let ops = &decoded_between.operations;
+                            let has_cm = ops.iter().any(|op| op.operator == "cm");
+                            let all_state = !ops.is_empty()
+                                && ops
+                                    .iter()
+                                    .all(|op| is_non_drawing_state_op(op.operator.as_str()));
+                            if has_cm && all_state {
+                                block_start = q_rel;
+                                block_end = after + 1;
+                                captured_q_wrap = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -267,7 +330,103 @@ fn resolve_inherited_page_resources<'a>(
     None
 }
 
-fn collect_type3_fonts(doc: &Document, resources: Option<&Dictionary>) -> HashMap<Vec<u8>, Object> {
+fn collect_transitive_objects(
+    doc: &Document,
+    obj: &Object,
+    out: &mut HashMap<ObjectId, Object>,
+) {
+    match obj {
+        Object::Reference(id) => {
+            if out.contains_key(id) {
+                return;
+            }
+            if let Ok(resolved) = doc.get_object(*id) {
+                let cloned = resolved.clone();
+                out.insert(*id, cloned.clone());
+                collect_transitive_objects(doc, &cloned, out);
+            }
+        }
+        Object::Array(items) => {
+            for item in items {
+                collect_transitive_objects(doc, item, out);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (k, v) in dict.iter() {
+                if k == b"Parent" {
+                    continue;
+                }
+                collect_transitive_objects(doc, v, out);
+            }
+        }
+        Object::Stream(stream) => {
+            for (k, v) in stream.dict.iter() {
+                if k == b"Parent" {
+                    continue;
+                }
+                collect_transitive_objects(doc, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clone_object_into_doc(
+    target_doc: &mut Document,
+    obj: &Object,
+    src_objects: &HashMap<ObjectId, Object>,
+    id_map: &mut HashMap<ObjectId, ObjectId>,
+) -> Object {
+    match obj {
+        Object::Reference(old_id) => {
+            if let Some(&new_id) = id_map.get(old_id) {
+                return Object::Reference(new_id);
+            }
+            let Some(src_obj) = src_objects.get(old_id) else {
+                return Object::Null;
+            };
+            let new_id = target_doc.new_object_id();
+            id_map.insert(*old_id, new_id);
+            let cloned = clone_object_into_doc(target_doc, src_obj, src_objects, id_map);
+            target_doc.objects.insert(new_id, cloned);
+            Object::Reference(new_id)
+        }
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|item| clone_object_into_doc(target_doc, item, src_objects, id_map))
+                .collect(),
+        ),
+        Object::Dictionary(dict) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in dict.iter() {
+                if k == b"Parent" {
+                    continue;
+                }
+                let cloned_v = clone_object_into_doc(target_doc, v, src_objects, id_map);
+                new_dict.set(k.clone(), cloned_v);
+            }
+            Object::Dictionary(new_dict)
+        }
+        Object::Stream(stream) => {
+            let mut new_dict = Dictionary::new();
+            for (k, v) in stream.dict.iter() {
+                if k == b"Parent" {
+                    continue;
+                }
+                let cloned_v = clone_object_into_doc(target_doc, v, src_objects, id_map);
+                new_dict.set(k.clone(), cloned_v);
+            }
+            Object::Stream(Stream::new(new_dict, stream.content.clone()))
+        }
+        other => other.clone(),
+    }
+}
+
+fn collect_type3_fonts(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+) -> HashMap<Vec<u8>, PreservedType3Font> {
     let mut out = HashMap::new();
     let Some(res_dict) = resources else {
         return out;
@@ -286,7 +445,15 @@ fn collect_type3_fonts(doc: &Document, resources: Option<&Dictionary>) -> HashMa
                 .and_then(|o| doc.dereference(o).ok())
                 .is_some_and(|(_, o)| matches!(o, Object::Name(n) if n.as_slice() == b"Type3"));
             if is_type3 {
-                out.insert(font_key.clone(), entry.clone());
+                let mut objects = HashMap::new();
+                collect_transitive_objects(doc, entry, &mut objects);
+                out.insert(
+                    font_key.clone(),
+                    PreservedType3Font {
+                        root: entry.clone(),
+                        objects,
+                    },
+                );
             }
         }
     }
@@ -296,20 +463,28 @@ fn collect_type3_fonts(doc: &Document, resources: Option<&Dictionary>) -> HashMa
 #[derive(Clone)]
 struct GraphicsState {
     ctm: [f64; 6],
+    fill_cs_op: Option<Operation>,
+    stroke_cs_op: Option<Operation>,
     fill_color_op: Option<Operation>,
     stroke_color_op: Option<Operation>,
     gs_op: Option<Operation>,
     cur_font: Option<(Vec<u8>, f32)>,
+    tl: f64,
+    text_state_map: HashMap<String, Operation>,
 }
 
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: IDENTITY_MAT,
+            fill_cs_op: None,
+            stroke_cs_op: None,
             fill_color_op: None,
             stroke_color_op: None,
             gs_op: None,
             cur_font: None,
+            tl: 0.0,
+            text_state_map: HashMap::new(),
         }
     }
 }
@@ -327,8 +502,6 @@ pub(crate) fn extract_type3_blocks_from_ops(
     let mut in_bt = false;
     let mut tm = IDENTITY_MAT;
     let mut tlm = IDENTITY_MAT;
-    let mut tl: f64 = 0.0;
-    let mut text_state_map: HashMap<String, Operation> = HashMap::new();
     let mut blocks = Vec::new();
 
     for op in ops {
@@ -344,8 +517,24 @@ pub(crate) fn extract_type3_blocks_from_ops(
                     gs.ctm = mul_affine(gs.ctm, m);
                 }
             }
-            "rg" | "g" | "k" | "sc" | "scn" => gs.fill_color_op = Some(op.clone()),
-            "RG" | "G" | "K" | "SC" | "SCN" => gs.stroke_color_op = Some(op.clone()),
+            "cs" => {
+                gs.fill_cs_op = Some(op.clone());
+                gs.fill_color_op = None;
+            }
+            "CS" => {
+                gs.stroke_cs_op = Some(op.clone());
+                gs.stroke_color_op = None;
+            }
+            "rg" | "g" | "k" => {
+                gs.fill_cs_op = None;
+                gs.fill_color_op = Some(op.clone());
+            }
+            "RG" | "G" | "K" => {
+                gs.stroke_cs_op = None;
+                gs.stroke_color_op = Some(op.clone());
+            }
+            "sc" | "scn" => gs.fill_color_op = Some(op.clone()),
+            "SC" | "SCN" => gs.stroke_color_op = Some(op.clone()),
             "gs" => gs.gs_op = Some(op.clone()),
             "Tf" => {
                 if op.operands.len() >= 2 {
@@ -385,7 +574,7 @@ pub(crate) fn extract_type3_blocks_from_ops(
                     if let (Some(tx), Some(ty)) =
                         (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
                     {
-                        tl = -ty;
+                        gs.tl = -ty;
                         tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
                         tm = tlm;
                     }
@@ -393,19 +582,19 @@ pub(crate) fn extract_type3_blocks_from_ops(
             }
             "TL" => {
                 if let Some(v) = op.operands.first().and_then(obj_to_f64) {
-                    tl = v;
+                    gs.tl = v;
                 }
             }
             "T*" if in_bt => {
-                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -tl]);
+                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
                 tm = tlm;
             }
             "Tc" | "Tw" | "Tz" | "Tr" | "Ts" => {
-                text_state_map.insert(op.operator.clone(), op.clone());
+                gs.text_state_map.insert(op.operator.clone(), op.clone());
             }
             "Tj" | "TJ" | "'" | "\"" if in_bt => {
                 if op.operator == "'" || op.operator == "\"" {
-                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -tl]);
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
                     tm = tlm;
                 }
                 if let Some((ref fkey, fsize)) = gs.cur_font {
@@ -415,14 +604,20 @@ pub(crate) fn extract_type3_blocks_from_ops(
                         if let Some(ref gso) = gs.gs_op {
                             color_ops.push(gso.clone());
                         }
+                        if let Some(ref fcs) = gs.fill_cs_op {
+                            color_ops.push(fcs.clone());
+                        }
                         if let Some(ref fco) = gs.fill_color_op {
                             color_ops.push(fco.clone());
+                        }
+                        if let Some(ref scs) = gs.stroke_cs_op {
+                            color_ops.push(scs.clone());
                         }
                         if let Some(ref sco) = gs.stroke_color_op {
                             color_ops.push(sco.clone());
                         }
                         let mut text_state_ops: Vec<Operation> =
-                            text_state_map.values().cloned().collect();
+                            gs.text_state_map.values().cloned().collect();
                         text_state_ops.sort_by(|a, b| a.operator.cmp(&b.operator));
                         blocks.push(PreservedType3Block {
                             ordinal: blocks.len(),
@@ -471,9 +666,56 @@ fn is_non_drawing_state_op(op_name: &str) -> bool {
     )
 }
 
+fn is_valid_inside_bt_op(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "Tc" | "Tw"
+            | "Tz"
+            | "TL"
+            | "Tf"
+            | "Tr"
+            | "Ts"
+            | "Td"
+            | "TD"
+            | "Tm"
+            | "T*"
+            | "Tj"
+            | "TJ"
+            | "'"
+            | "\""
+            | "rg"
+            | "RG"
+            | "g"
+            | "G"
+            | "k"
+            | "K"
+            | "cs"
+            | "CS"
+            | "sc"
+            | "SC"
+            | "scn"
+            | "SCN"
+            | "gs"
+            | "w"
+            | "J"
+            | "j"
+            | "M"
+            | "d"
+            | "ri"
+            | "i"
+            | "BMC"
+            | "BDC"
+            | "EMC"
+            | "MP"
+            | "DP"
+    )
+}
+
 /// Strips malformed unclosed `BT` stubs emitted by PDFium's `CPDF_PageContentGenerator`
-/// when it encounters a Type 3 font (any `BT` that hits another `BT`, `q`, or EOF before `ET`).
-/// Also drops an immediately preceding orphan `q <graphics-state-only ops>` wrapper.
+/// when it encounters a Type 3 font (any `BT` that hits a non-text operator, `BT`, `q`, `Q`,
+/// or EOF before `ET`). Drops an immediately preceding orphan `q <graphics-state-only ops>`
+/// wrapper only when the stub terminates at EOF, `q`, or `BT` so trailing `Q`/`Do`/path ops
+/// remain intact and balanced.
 pub(crate) fn strip_malformed_unclosed_bt_stubs(ops: &[Operation]) -> Vec<Operation> {
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
     let mut i = 0usize;
@@ -485,38 +727,38 @@ pub(crate) fn strip_malformed_unclosed_bt_stubs(ops: &[Operation]) -> Vec<Operat
             continue;
         }
 
-        // Look ahead for ET before next BT, q, or EOF
+        // Look ahead for ET before any non-text-object operator or EOF
         let mut closed = false;
         let mut scan = i + 1;
         while scan < ops.len() {
-            match ops[scan].operator.as_str() {
-                "ET" => {
-                    closed = true;
-                    break;
-                }
-                "BT" | "q" => {
-                    break;
-                }
-                _ => {
-                    scan += 1;
-                }
+            let op_name = ops[scan].operator.as_str();
+            if op_name == "ET" {
+                closed = true;
+                break;
             }
+            if !is_valid_inside_bt_op(op_name) {
+                break;
+            }
+            scan += 1;
         }
 
         if closed {
             out.extend(ops[i..=scan].iter().cloned());
             i = scan + 1;
         } else {
-            // Unclosed BT stub: pop immediately preceding orphan `q <state-only ops>`
-            if let Some(last_q_idx) = out.iter().rposition(|op| op.operator == "q") {
-                let only_state = out[last_q_idx + 1..]
-                    .iter()
-                    .all(|op| is_non_drawing_state_op(op.operator.as_str()));
-                if only_state {
-                    out.truncate(last_q_idx);
+            let drop_orphan_q =
+                scan == ops.len() || matches!(ops[scan].operator.as_str(), "q" | "BT");
+            if drop_orphan_q {
+                if let Some(last_q_idx) = out.iter().rposition(|op| op.operator == "q") {
+                    let only_state = out[last_q_idx + 1..]
+                        .iter()
+                        .all(|op| is_non_drawing_state_op(op.operator.as_str()));
+                    if only_state {
+                        out.truncate(last_q_idx);
+                    }
                 }
             }
-            // Skip through the broken BT stub up to (not including) the next q/BT
+            // Skip only the broken BT stub, preserving `ops[scan]`
             i = scan;
         }
     }
@@ -590,7 +832,7 @@ pub(crate) fn capture_page_preservation_snapshot(
 fn ensure_page_resources_have_type3_fonts(
     doc: &mut Document,
     page_id: ObjectId,
-    type3_fonts: &HashMap<Vec<u8>, Object>,
+    type3_fonts: &HashMap<Vec<u8>, PreservedType3Font>,
 ) -> Result<(), String> {
     if type3_fonts.is_empty() {
         return Ok(());
@@ -600,16 +842,22 @@ fn ensure_page_resources_have_type3_fonts(
         .map_err(|e| format!("Failed to read page dictionary: {e}"))?
         .clone();
 
-    let (res_ref_opt, mut res_dict) = match page_dict.get(b"Resources") {
+    let (res_ref_opt, mut res_dict, inherited_resources) = match page_dict.get(b"Resources") {
         Ok(Object::Reference(rid)) => {
             let d = doc
                 .get_dictionary(*rid)
                 .map_err(|e| format!("Failed to read Resources dict: {e}"))?
                 .clone();
-            (Some(*rid), d)
+            (Some(*rid), d, false)
         }
-        Ok(Object::Dictionary(d)) => (None, d.clone()),
-        _ => (None, Dictionary::new()),
+        Ok(Object::Dictionary(d)) => (None, d.clone(), false),
+        _ => (
+            None,
+            resolve_inherited_page_resources(doc, page_id)
+                .cloned()
+                .unwrap_or_default(),
+            true,
+        ),
     };
 
     let (font_ref_opt, mut font_dict) = match res_dict.get(b"Font") {
@@ -618,16 +866,34 @@ fn ensure_page_resources_have_type3_fonts(
                 .get_dictionary(*fid)
                 .map_err(|e| format!("Failed to read Font dict: {e}"))?
                 .clone();
-            (Some(*fid), d)
+            let target_fid = if inherited_resources { None } else { Some(*fid) };
+            (target_fid, d)
         }
         Ok(Object::Dictionary(d)) => (None, d.clone()),
         _ => (None, Dictionary::new()),
     };
 
     let mut changed = false;
-    for (k, v) in type3_fonts {
-        if !font_dict.has(k.as_slice()) {
-            font_dict.set(k.clone(), v.clone());
+    let mut id_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    for (k, preserved_font) in type3_fonts {
+        let already_valid_type3 = font_dict.get(k.as_slice()).ok().is_some_and(|existing| {
+            doc.dereference(existing).ok().is_some_and(|(_, o)| match o {
+                Object::Dictionary(d) => d
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|s| doc.dereference(s).ok())
+                    .is_some_and(|(_, s)| matches!(s, Object::Name(n) if n.as_slice() == b"Type3")),
+                _ => false,
+            })
+        });
+        if !already_valid_type3 {
+            let cloned_root = clone_object_into_doc(
+                doc,
+                &preserved_font.root,
+                &preserved_font.objects,
+                &mut id_map,
+            );
+            font_dict.set(k.clone(), cloned_root);
             changed = true;
         }
     }
@@ -669,11 +935,15 @@ pub(crate) fn apply_page_preservation_to_bytes(
         return Ok(pdf_bytes.to_vec());
     };
 
-    ensure_page_resources_have_type3_fonts(&mut doc, page_id, &snapshot.type3_fonts)?;
-
     let post_content_bytes = doc.get_page_content(page_id);
     let post_has_inline = has_inline_image_bytes(&post_content_bytes);
-    let (clean_post, _) = if post_has_inline {
+    if snapshot.type3_blocks.is_empty() && post_has_inline {
+        return Ok(pdf_bytes.to_vec());
+    }
+
+    ensure_page_resources_have_type3_fonts(&mut doc, page_id, &snapshot.type3_fonts)?;
+
+    let (clean_post, post_inline_images) = if post_has_inline {
         extract_and_blank_inline_images(&post_content_bytes)
     } else {
         (post_content_bytes.clone(), Vec::new())
@@ -717,11 +987,14 @@ pub(crate) fn apply_page_preservation_to_bytes(
     .encode()
     .map_err(|e| format!("Failed to encode preserved content stream: {e}"))?;
 
-    if !snapshot.inline_images.is_empty() && !post_has_inline {
-        for img in &snapshot.inline_images {
-            encoded.push(b'\n');
-            encoded.extend_from_slice(&img.raw_block);
-        }
+    let images_to_inject = if !post_inline_images.is_empty() {
+        &post_inline_images
+    } else {
+        &snapshot.inline_images
+    };
+    for img in images_to_inject {
+        encoded.push(b'\n');
+        encoded.extend_from_slice(&img.raw_block);
     }
 
     let mut new_stream = Stream::new(Dictionary::new(), encoded);
@@ -847,8 +1120,16 @@ q 0 0 0 rg BT 1 0 0 1 20 680 Tm /F1 12 Tf (After) Tj ET Q\n";
         let mut pdf_bytes = Vec::new();
         doc.save_to(&mut pdf_bytes).expect("save synthetic pdf");
 
+        let mut t3_objects = HashMap::new();
+        collect_transitive_objects(&doc, &Object::Reference(t3_id), &mut t3_objects);
         let mut t3_fonts = HashMap::new();
-        t3_fonts.insert(b"R27".to_vec(), Object::Reference(t3_id));
+        t3_fonts.insert(
+            b"R27".to_vec(),
+            PreservedType3Font {
+                root: Object::Reference(t3_id),
+                objects: t3_objects,
+            },
+        );
         let snap = PagePreservationSnapshot {
             page_index: 0,
             type3_fonts: t3_fonts,
@@ -885,5 +1166,340 @@ q 0 0 0 rg BT 1 0 0 1 20 680 Tm /F1 12 Tf (After) Tj ET Q\n";
         assert_eq!(imgs.len(), 1);
         assert!(!has_inline_image_bytes(&clean));
         assert!(has_inline_image_bytes(&imgs[0].raw_block));
+    }
+
+    #[test]
+    fn preserved_inline_image_survives_and_ignores_literal_text() {
+        assert!(!has_inline_image_bytes(b"BT (BI foo ID bar) Tj ET\n"));
+        assert!(!has_inline_image_bytes(b"% BI /W 1 ID abc EI\n"));
+        assert!(!has_inline_image_bytes(b"BT (escaped \\( BI ID) Tj ET\n"));
+
+        let inline_stream =
+            b"q 1 0 0 1 0 0 cm BI /CS /RGB /BPC 8 /W 2 /H 1 ID \x01\x02\x03\x04\x05\x06 EI Q\n";
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), inline_stream.to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save inline image pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pdf_bytes.clone())),
+            0,
+        )
+        .expect("capture snap")
+        .expect("should detect inline image");
+        assert_eq!(snap.inline_images.len(), 1);
+
+        // Case 1: inline-only page where PDFium preserved BI..ID..EI
+        let out_inline_only =
+            apply_page_preservation_to_bytes(&pdf_bytes, &snap, &PreservationEdits::default())
+                .expect("apply preservation inline only");
+        let reloaded_only = Document::load_mem(&out_inline_only).expect("reload inline only");
+        let p_only = *reloaded_only.get_pages().get(&1).expect("page 1");
+        assert!(
+            has_inline_image_bytes(&reloaded_only.get_page_content(p_only)),
+            "Expected inline image to survive when PDFium preserves it"
+        );
+
+        // Case 2: inline image alongside a Type 3 block where PDFium also preserved BI..ID..EI
+        let mut snap_with_t3 = snap;
+        snap_with_t3.type3_blocks.push(PreservedType3Block {
+            ordinal: 0,
+            ctm: IDENTITY_MAT,
+            tm: IDENTITY_MAT,
+            eff_origin: (0.0, 0.0),
+            font_key: b"R27".to_vec(),
+            font_size: 12.0,
+            color_ops: vec![],
+            text_state_ops: vec![],
+            show_op: Operation::new("Tj", vec![Object::string_literal("a")]),
+        });
+        let out_both = apply_page_preservation_to_bytes(
+            &pdf_bytes,
+            &snap_with_t3,
+            &PreservationEdits::default(),
+        )
+        .expect("apply preservation with type3");
+        let reloaded_both = Document::load_mem(&out_both).expect("reload with type3");
+        let p_both = *reloaded_both.get_pages().get(&1).expect("page 1");
+        assert!(
+            has_inline_image_bytes(&reloaded_both.get_page_content(p_both)),
+            "Expected post-edit inline image to be re-injected alongside Type 3 block"
+        );
+    }
+
+    #[test]
+    fn type3_font_deep_clones_and_preserves_inherited_resources() {
+        let char_proc_data = b"100 0 d0 0 0 50 50 re f".to_vec();
+
+        // Source PDF with inherited /Resources containing /F1 and Type 3 /R27 -> indirect /CharProcs /a
+        let mut src_doc = Document::with_version("1.5");
+        let src_pages_id = src_doc.new_object_id();
+        let glyph_stream_id =
+            src_doc.add_object(Stream::new(Dictionary::new(), char_proc_data.clone()));
+        let char_procs_id = src_doc.add_object(dictionary! {
+            "a" => glyph_stream_id,
+        });
+        let t3_id = src_doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "FontMatrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+            "CharProcs" => char_procs_id,
+        });
+        let src_f1_id = src_doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let src_content_id = src_doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT 1 0 0 1 10 10 Tm /R27 12 Tf (a) Tj ET\n".to_vec(),
+        ));
+        let src_page_id = src_doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => src_pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => src_content_id,
+        });
+        src_doc.objects.insert(
+            src_pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![src_page_id.into()],
+                "Count" => 1,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! {
+                        "F1" => src_f1_id,
+                        "R27" => t3_id,
+                    }
+                },
+            }),
+        );
+        let src_catalog_id = src_doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => src_pages_id,
+        });
+        src_doc.trailer.set("Root", src_catalog_id);
+
+        let mut src_bytes = Vec::new();
+        src_doc.save_to(&mut src_bytes).expect("save src pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(src_bytes)),
+            0,
+        )
+        .expect("capture t3 snap")
+        .expect("expected t3 snapshot");
+        assert!(snap.type3_fonts.contains_key(b"R27".as_slice()));
+
+        // Post-edit PDF: Type 3 font and its CharProcs objects are completely gone;
+        // page still inherits /Resources with /F1 from /Pages.
+        let mut post_doc = Document::with_version("1.5");
+        let post_pages_id = post_doc.new_object_id();
+        let post_f1_id = post_doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let post_content_id = post_doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT 1 0 0 1 10 20 Tm /F1 12 Tf (Edited) Tj ET\n".to_vec(),
+        ));
+        let post_page_id = post_doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => post_pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => post_content_id,
+        });
+        post_doc.objects.insert(
+            post_pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![post_page_id.into()],
+                "Count" => 1,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! {
+                        "F1" => post_f1_id,
+                    }
+                },
+            }),
+        );
+        let post_catalog_id = post_doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => post_pages_id,
+        });
+        post_doc.trailer.set("Root", post_catalog_id);
+
+        let mut post_bytes = Vec::new();
+        post_doc.save_to(&mut post_bytes).expect("save post pdf");
+
+        let preserved_bytes = apply_page_preservation_to_bytes(
+            &post_bytes,
+            &snap,
+            &PreservationEdits::default(),
+        )
+        .expect("apply preservation");
+        let reloaded = Document::load_mem(&preserved_bytes).expect("reload preserved pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let res = resolve_inherited_page_resources(&reloaded, p_id).expect("page resources");
+        let fonts_obj = res.get(b"Font").expect("Font dict");
+        let (_, Object::Dictionary(fonts_dict)) = reloaded.dereference(fonts_obj).expect("deref Font")
+        else {
+            panic!("Expected Font dictionary");
+        };
+
+        // Inherited /F1 must survive
+        assert!(fonts_dict.has(b"F1"), "Inherited /F1 font must be preserved");
+        // /R27 must resolve to a valid deep-cloned Type3 dict with intact /CharProcs /a stream
+        let r27_ref = fonts_dict.get(b"R27").expect("/R27 entry");
+        let (_, Object::Dictionary(r27_dict)) = reloaded.dereference(r27_ref).expect("deref /R27")
+        else {
+            panic!("Expected /R27 dictionary");
+        };
+        let subtype = r27_dict.get(b"Subtype").expect("Subtype");
+        assert!(matches!(subtype, Object::Name(n) if n.as_slice() == b"Type3"));
+        let cp_ref = r27_dict.get(b"CharProcs").expect("CharProcs");
+        let (_, Object::Dictionary(cp_dict)) = reloaded.dereference(cp_ref).expect("deref CharProcs")
+        else {
+            panic!("Expected CharProcs dictionary");
+        };
+        let glyph_ref = cp_dict.get(b"a").expect("CharProcs /a");
+        let (_, Object::Stream(glyph_stream)) =
+            reloaded.dereference(glyph_ref).expect("deref glyph stream")
+        else {
+            panic!("Expected glyph stream");
+        };
+        assert_eq!(glyph_stream.content, char_proc_data);
+
+        // Parent /Pages /Resources must remain untouched (no /R27 leaked onto parent)
+        let page_parent = reloaded
+            .get_dictionary(p_id)
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let parent_res = reloaded
+            .get_dictionary(page_parent)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap();
+        let (_, Object::Dictionary(parent_res_dict)) = reloaded.dereference(parent_res).unwrap()
+        else {
+            panic!("Expected parent Resources dict");
+        };
+        let (_, Object::Dictionary(parent_fonts)) = reloaded
+            .dereference(parent_res_dict.get(b"Font").unwrap())
+            .unwrap()
+        else {
+            panic!("Expected parent Font dict");
+        };
+        assert!(
+            !parent_fonts.has(b"R27"),
+            "Parent /Pages /Resources should not be mutated"
+        );
+    }
+
+    #[test]
+    fn unclosed_bt_stub_preserves_trailing_q_do_and_path_ops() {
+        let stream = b"q 0 0 0 rg BT 1 0 0 1 10 20 Tm /Im1 Do 0 0 50 50 re f Q\n";
+        let decoded = Content::decode(stream).expect("decode");
+        let stripped = strip_malformed_unclosed_bt_stubs(&decoded.operations);
+        let ops: Vec<&str> = stripped.iter().map(|o| o.operator.as_str()).collect();
+        assert!(ops.contains(&"Do"), "Expected /Im1 Do to survive: {ops:?}");
+        assert!(ops.contains(&"re"), "Expected path re to survive: {ops:?}");
+        assert!(ops.contains(&"f"), "Expected path f to survive: {ops:?}");
+        assert_eq!(
+            ops.iter().filter(|&&o| o == "q").count(),
+            ops.iter().filter(|&&o| o == "Q").count(),
+            "q/Q must stay balanced: {ops:?}"
+        );
+        assert!(
+            !ops.contains(&"BT"),
+            "Expected unclosed BT stub to be stripped: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn inline_image_does_not_swallow_unrelated_bt_or_unbalanced_q() {
+        // Case 1: unrelated BT..ET within 128 bytes between q..cm and BI..EI Q
+        let stream1 = b"q 1 0 0 1 0 0 cm BT /F1 12 Tf (Keep) Tj ET BI /CS /RGB /BPC 8 /W 1 /H 1 ID \x01\x02\x03 EI Q\n";
+        let (clean1, imgs1) = extract_and_blank_inline_images(stream1);
+        assert_eq!(imgs1.len(), 1);
+        assert!(!has_inline_image_bytes(&clean1));
+        assert!(
+            !imgs1[0].raw_block.windows(2).any(|w| w == b"BT"),
+            "Inline image block must not swallow unrelated BT..ET"
+        );
+        let decoded1 = Content::decode(&clean1).expect("decode clean1");
+        assert!(decoded1.operations.iter().any(|o| o.operator == "BT"));
+        assert!(decoded1.operations.iter().any(|o| o.operator == "ET"));
+        assert_eq!(
+            decoded1.operations.iter().filter(|o| o.operator == "q").count(),
+            decoded1.operations.iter().filter(|o| o.operator == "Q").count()
+        );
+
+        // Case 2: q..cm without matching trailing Q after EI
+        let stream2 = b"q 1 0 0 1 10 20 cm BI /CS /RGB /BPC 8 /W 1 /H 1 ID \x01\x02\x03 EI 0 0 5 5 re f Q\n";
+        let (clean2, imgs2) = extract_and_blank_inline_images(stream2);
+        assert_eq!(imgs2.len(), 1);
+        assert!(
+            imgs2[0].raw_block.starts_with(b"BI"),
+            "Must not capture wrapping q..cm without immediate trailing Q"
+        );
+        let decoded2 = Content::decode(&clean2).expect("decode clean2");
+        assert_eq!(
+            decoded2.operations.iter().filter(|o| o.operator == "q").count(),
+            decoded2.operations.iter().filter(|o| o.operator == "Q").count()
+        );
+    }
+
+    #[test]
+    fn type3_graphics_state_scopes_tr_and_preserves_colorspace_ops() {
+        let stream = b"\
+q 3 Tr BT 1 0 0 1 10 700 Tm /F1 12 Tf (OCR) Tj ET Q\n\
+q /CS1 cs 0.5 scn /CS2 CS 0.2 SCN BT 1 0 0 1 20 100 Tm /R27 14 Tf (B) Tj ET Q\n";
+        let decoded = Content::decode(stream).expect("decode");
+        let mut t3_keys = HashSet::new();
+        t3_keys.insert(b"R27".to_vec());
+
+        let blocks = extract_type3_blocks_from_ops(&decoded.operations, &t3_keys);
+        assert_eq!(blocks.len(), 1);
+        assert!(
+            !blocks[0].text_state_ops.iter().any(|op| op.operator == "Tr"),
+            "3 Tr from earlier q..Q must not leak into later Type 3 block: {:?}",
+            blocks[0].text_state_ops
+        );
+        let color_names: Vec<&str> = blocks[0]
+            .color_ops
+            .iter()
+            .map(|op| op.operator.as_str())
+            .collect();
+        assert_eq!(
+            color_names,
+            vec!["cs", "scn", "CS", "SCN"],
+            "Expected cs/CS immediately before scn/SCN"
+        );
     }
 }

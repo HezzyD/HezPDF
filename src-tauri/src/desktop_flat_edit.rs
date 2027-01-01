@@ -514,6 +514,58 @@ async fn apply_preservation_async(
     .map_err(|e| format!("Type 3 / inline-image preservation task failed: {e}"))?
 }
 
+#[inline]
+fn apply_affine6(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (
+        m[4] + m[0] * x + m[2] * y,
+        m[5] + m[1] * x + m[3] * y,
+    )
+}
+
+#[inline]
+fn mul_affine6(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
+    [
+        outer[0] * inner[0] + outer[2] * inner[1],
+        outer[1] * inner[0] + outer[3] * inner[1],
+        outer[0] * inner[2] + outer[2] * inner[3],
+        outer[1] * inner[2] + outer[3] * inner[3],
+        outer[0] * inner[4] + outer[2] * inner[5] + outer[4],
+        outer[1] * inner[4] + outer[3] * inner[5] + outer[5],
+    ]
+}
+
+#[inline]
+fn invert_affine6(m: [f64; 6]) -> Option<[f64; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let m0 = m[3] * inv_det;
+    let m1 = -m[1] * inv_det;
+    let m2 = -m[2] * inv_det;
+    let m3 = m[0] * inv_det;
+    let m4 = -(m0 * m[4] + m2 * m[5]);
+    let m5 = -(m1 * m[4] + m3 * m[5]);
+    Some([m0, m1, m2, m3, m4, m5])
+}
+
+fn resolve_display_transform(worker_info: &WorkerFlatPageInspection) -> [f64; 6] {
+    let m = worker_info.display_transform;
+    if m.iter().all(|v| v.is_finite()) && invert_affine6(m).is_some() {
+        m
+    } else {
+        [
+            1.0,
+            0.0,
+            0.0,
+            -1.0,
+            0.0,
+            (worker_info.height_pt as f64).max(1.0),
+        ]
+    }
+}
+
 fn match_type3_ordinals_for_paths(
     snapshot: &PagePreservationSnapshot,
     worker_info: &WorkerFlatPageInspection,
@@ -522,8 +574,9 @@ fn match_type3_ordinals_for_paths(
     if snapshot.type3_blocks.is_empty() || target_paths.is_empty() {
         return Vec::new();
     }
-    let page_h = worker_info.height_pt as f64;
-    let page_w = worker_info.width_pt as f64;
+    let disp = resolve_display_transform(worker_info);
+    let page_w = (worker_info.width_pt as f64).max(1.0);
+    let page_h = (worker_info.height_pt as f64).max(1.0);
     let target_set: HashSet<&[usize]> = target_paths.iter().map(|p| p.as_slice()).collect();
     let mut matched = Vec::new();
 
@@ -540,12 +593,18 @@ fn match_type3_ordinals_for_paths(
             continue;
         }
         let b = &line.item.bounds_norm;
-        let lx = b.x * page_w;
-        let ly_bottom = (1.0 - (b.y + b.height)) * page_h;
+        let x0 = b.x * page_w;
+        let x1 = (b.x + b.width) * page_w;
+        let y0 = b.y * page_h;
+        let y1 = (b.y + b.height) * page_h;
+        let target_vx = if disp[0] + disp[2] >= 0.0 { x0 } else { x1 };
+        let target_vy = if disp[1] + disp[3] >= 0.0 { y0 } else { y1 };
+
         let mut best_ord: Option<usize> = None;
         let mut best_dist = 24.0f64;
         for blk in &snapshot.type3_blocks {
-            let d = (blk.eff_origin.0 - lx).hypot(blk.eff_origin.1 - ly_bottom);
+            let (bx_vis, by_vis) = apply_affine6(disp, blk.eff_origin.0, blk.eff_origin.1);
+            let d = (bx_vis - target_vx).hypot(by_vis - target_vy);
             if d < best_dist {
                 best_dist = d;
                 best_ord = Some(blk.ordinal);
@@ -558,17 +617,120 @@ fn match_type3_ordinals_for_paths(
     matched
 }
 
-fn display_op_to_pdf_affine(op: &FlatObjectTransformOp, page_w: f64, page_h: f64) -> [f64; 6] {
-    let sx = op.scale_x;
-    let sy = op.scale_y;
-    let dx = op.dx_norm * page_w;
-    let dy = -op.dy_norm * page_h;
-    if let (Some(px), Some(py)) = (op.pivot_x_norm, op.pivot_y_norm) {
-        let p_pdf_x = px * page_w;
-        let p_pdf_y = (1.0 - py) * page_h;
-        [sx, 0.0, 0.0, sy, dx + (1.0 - sx) * p_pdf_x, dy + (1.0 - sy) * p_pdf_y]
+fn display_op_to_pdf_affine(
+    op: &FlatObjectTransformOp,
+    worker_info: &WorkerFlatPageInspection,
+) -> [f64; 6] {
+    let page_w = (worker_info.width_pt as f64).max(1.0);
+    let page_h = (worker_info.height_pt as f64).max(1.0);
+    let display_aff = resolve_display_transform(worker_info);
+    let Some(display_inv) = invert_affine6(display_aff) else {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    };
+
+    let t_vis = if let Some(m) = op.display_matrix {
+        if m.iter().all(|v| v.is_finite()) {
+            m
+        } else {
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        }
     } else {
-        [sx, 0.0, 0.0, sy, dx, dy]
+        let sx = op.scale_x;
+        let sy = op.scale_y;
+        let dx = op.dx_norm * page_w;
+        let dy = op.dy_norm * page_h;
+        let (p_vx, p_vy) = match (op.pivot_x_norm, op.pivot_y_norm) {
+            (Some(px), Some(py)) if px.is_finite() && py.is_finite() => {
+                (px * page_w, py * page_h)
+            }
+            _ => {
+                let target_set: HashSet<&[usize]> =
+                    op.object_paths.iter().map(|p| p.as_slice()).collect();
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut extend = |b: &crate::pdfium_worker::FlatBoundsNorm| {
+                    min_x = min_x.min(b.x * page_w);
+                    min_y = min_y.min(b.y * page_h);
+                    max_x = max_x.max((b.x + b.width) * page_w);
+                    max_y = max_y.max((b.y + b.height) * page_h);
+                };
+                for line in &worker_info.text_lines {
+                    if line
+                        .item
+                        .object_paths
+                        .iter()
+                        .any(|p| target_set.contains(p.as_slice()))
+                    {
+                        extend(&line.item.bounds_norm);
+                    }
+                }
+                for img in &worker_info.images {
+                    if target_set.contains(img.item.object_path.as_slice()) {
+                        extend(&img.item.bounds_norm);
+                    }
+                }
+                for path in &worker_info.paths {
+                    if target_set.contains(path.item.object_path.as_slice()) {
+                        extend(&path.item.bounds_norm);
+                    }
+                }
+                if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()
+                {
+                    (0.5 * (min_x + max_x), 0.5 * (min_y + max_y))
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+        };
+        [
+            sx,
+            0.0,
+            0.0,
+            sy,
+            dx + (1.0 - sx) * p_vx,
+            dy + (1.0 - sy) * p_vy,
+        ]
+    };
+
+    mul_affine6(display_inv, mul_affine6(t_vis, display_aff))
+}
+
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    fn track_doc_source(&mut self, source: &DocSource) {
+        if let DocSource::TempFile(p) = source {
+            self.track(p.clone());
+        }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        if self.path.as_ref() == Some(&path) {
+            return;
+        }
+        if let Some(prev) = self.path.replace(path) {
+            let _ = std::fs::remove_file(prev);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -664,10 +826,8 @@ pub async fn desktop_flat_edit_transform_objects(
     if let Some(ref snap) = preservation_snap {
         if !snap.type3_blocks.is_empty() {
             if let Ok(worker_info) = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await {
-                let page_w = (worker_info.width_pt as f64).max(1.0);
-                let page_h = (worker_info.height_pt as f64).max(1.0);
                 for op in &ops {
-                    let pdf_aff = display_op_to_pdf_affine(op, page_w, page_h);
+                    let pdf_aff = display_op_to_pdf_affine(op, &worker_info);
                     for ord in match_type3_ordinals_for_paths(snap, &worker_info, &op.object_paths) {
                         preservation_edits.transformed_type3.insert(ord, pdf_aff);
                     }
@@ -678,6 +838,7 @@ pub async fn desktop_flat_edit_transform_objects(
 
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let req = WorkerRequest::FlatEditTransformObjects {
         doc_key: doc_key.clone(),
         revision,
@@ -688,36 +849,24 @@ pub async fn desktop_flat_edit_transform_objects(
             .map(|p| p.to_string_lossy().into_owned()),
     };
     let rx = state.enqueue_query(doc_key.clone(), revision, 0, req)?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditTransformObjects channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditTransformObjects channel".to_string())??;
 
-    let new_source = match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-        Ok(s) => s,
-        Err(err) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-    };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key =
-        state.save_flat_edit_undo_snapshot(&doc_key, current_source, coalesce_key.as_deref())?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        coalesce_key.as_deref(),
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -763,6 +912,7 @@ pub async fn desktop_flat_edit_delete_objects(
 
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let req = WorkerRequest::FlatEditDeleteObjects {
         doc_key: doc_key.clone(),
         revision,
@@ -773,35 +923,24 @@ pub async fn desktop_flat_edit_delete_objects(
             .map(|p| p.to_string_lossy().into_owned()),
     };
     let rx = state.enqueue_query(doc_key.clone(), revision, 0, req)?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditDeleteObjects channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditDeleteObjects channel".to_string())??;
 
-    let new_source = match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-        Ok(s) => s,
-        Err(err) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-    };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        None,
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -875,7 +1014,7 @@ fn normalize_align_str(raw: Option<&str>) -> String {
 
 fn parse_hex_rgb(hex: &str) -> Result<[u32; 4], String> {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
+    if clean.len() != 6 || !clean.is_ascii() {
         return Err(format!("Invalid fillColorHex '{hex}'; expected #RRGGBB"));
     }
     let r = u8::from_str_radix(&clean[0..2], 16)
@@ -912,6 +1051,7 @@ async fn run_delete_objects_internal(
 
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let req = WorkerRequest::FlatEditDeleteObjects {
         doc_key: doc_key.to_string(),
         revision,
@@ -922,37 +1062,24 @@ async fn run_delete_objects_internal(
             .map(|p| p.to_string_lossy().into_owned()),
     };
     let rx = state.enqueue_query(doc_key.to_string(), revision, 0, req)?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditDeleteObjects channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditDeleteObjects channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key =
-        state.save_flat_edit_undo_snapshot(doc_key, current_source, coalesce_key)?;
-    let next_revision = state.register_doc_dirty_pages(doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        coalesce_key,
+    )?;
+    temp_guard.disarm();
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
@@ -1030,11 +1157,9 @@ pub async fn desktop_flat_edit_update_text_line(
     let (src_bold, src_italic) = infer_source_bold_italic(&meta);
     let effective_bold = req.bold.filter(|&b| b != src_bold);
     let effective_italic = req.italic.filter(|&i| i != src_italic);
-    let has_style_override = effective_bold.is_some()
-        || effective_italic.is_some()
-        || req.font_size_pt.is_some()
-        || letter_spacing_pt.abs() > 1e-4;
-    let allow_in_place_candidate = !has_font_override && !has_style_override;
+    let allow_original_font =
+        !has_font_override && effective_bold.is_none() && effective_italic.is_none();
+    let has_layout_override = req.font_size_pt.is_some() || letter_spacing_pt.abs() > 1e-4;
 
     let custom_dir = custom_fonts_dir_for_app(&app);
     let source_for_plan = current_source.clone();
@@ -1071,24 +1196,33 @@ pub async fn desktop_flat_edit_update_text_line(
             font_id_for_plan.as_deref(),
             bold_opt,
             italic_opt,
-            allow_in_place_candidate,
+            allow_original_font,
         )
     })
     .await
     .map_err(|e| format!("Text edit font planning task failed: {e}"))??;
 
-    let runs = split_text_runs_by_scope(
-        &req.new_text,
-        &scope,
-        &plan.covered_in_original,
-        req.selection_start,
-        req.selection_end,
-    );
-    let try_in_place_fast_path = allow_in_place_candidate && plan.can_edit_in_place;
+    let runs = if allow_original_font && plan.can_edit_in_place {
+        vec![crate::pdfium_worker::FlatTextRunSpec {
+            text: req.new_text.clone(),
+            use_replacement_font: false,
+        }]
+    } else {
+        split_text_runs_by_scope(
+            &req.new_text,
+            &scope,
+            &plan.covered_in_original,
+            req.selection_start,
+            req.selection_end,
+        )
+    };
+    let try_in_place_fast_path =
+        allow_original_font && !has_layout_override && plan.can_edit_in_place;
 
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let worker_req = WorkerRequest::FlatEditUpdateTextLine {
         doc_key: doc_key.clone(),
         revision,
@@ -1116,41 +1250,25 @@ pub async fn desktop_flat_edit_update_text_line(
         worker_req,
         plan.subset_font_bytes,
     )?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditUpdateTextLine channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditUpdateTextLine channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source =
         apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
         &doc_key,
+        revision,
         current_source,
+        new_source,
+        &[page_index],
         req.coalesce_key.as_deref(),
     )?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -1270,6 +1388,7 @@ pub async fn desktop_flat_edit_join_paragraph(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let worker_req = WorkerRequest::FlatEditJoinParagraph {
         doc_key: doc_key.clone(),
         revision,
@@ -1298,37 +1417,25 @@ pub async fn desktop_flat_edit_join_paragraph(
         worker_req,
         font_payload,
     )?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditJoinParagraph channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditJoinParagraph channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source =
         apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        None,
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -1396,6 +1503,7 @@ pub async fn desktop_flat_edit_update_path_style(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let worker_req = WorkerRequest::FlatEditUpdatePathStyle {
         doc_key: doc_key.clone(),
         revision,
@@ -1412,37 +1520,25 @@ pub async fn desktop_flat_edit_update_path_style(
     };
 
     let rx = state.enqueue_query(doc_key.clone(), revision, 0, worker_req)?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditUpdatePathStyle channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditUpdatePathStyle channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source =
         apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        None,
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -1506,6 +1602,7 @@ pub async fn desktop_flat_edit_replace_image(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let worker_req = WorkerRequest::FlatEditReplaceImage {
         doc_key: doc_key.clone(),
         revision,
@@ -1525,37 +1622,25 @@ pub async fn desktop_flat_edit_replace_image(
         worker_req,
         bgra_bytes,
     )?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditReplaceImage channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditReplaceImage channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source =
         apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        None,
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -1606,6 +1691,7 @@ pub async fn desktop_flat_edit_reorder_objects(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let next_rev_hint = revision.saturating_add(1);
     let output_path = allocate_mutation_output_path(&current_source, next_rev_hint)?;
+    let mut temp_guard = TempFileCleanupGuard::new(output_path.clone());
     let worker_req = WorkerRequest::FlatEditReorderObjects {
         doc_key: doc_key.clone(),
         revision,
@@ -1618,37 +1704,25 @@ pub async fn desktop_flat_edit_reorder_objects(
     };
 
     let rx = state.enqueue_query(doc_key.clone(), revision, 0, worker_req)?;
-    let worker_bytes = match rx.await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        Err(_) => {
-            if let Some(ref p) = output_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err("Worker dropped FlatEditReorderObjects channel".to_string());
-        }
-    };
+    let worker_bytes = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditReorderObjects channel".to_string())??;
 
-    let new_source =
-        match finalize_mutation_doc_source(output_path.clone(), worker_bytes, next_rev_hint).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(ref p) = output_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err);
-            }
-        };
+    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
     let new_source =
         apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    temp_guard.track_doc_source(&new_source);
 
-    let undo_snapshot_key = state.save_flat_edit_undo_snapshot(&doc_key, current_source, None)?;
-    let next_revision = state.register_doc_dirty_pages(&doc_key, new_source, &[page_index])?;
+    let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
+        &doc_key,
+        revision,
+        current_source,
+        new_source,
+        &[page_index],
+        None,
+    )?;
+    temp_guard.disarm();
 
     Ok(FlatEditMutationResult {
         next_revision,
@@ -1750,5 +1824,199 @@ mod tests {
 
         let info_p1 = detect_page_shared_forms_in_doc(&doc, 1);
         assert!(is_form_ordinal_path_shared(&info_p1, &[0], 1));
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_six_byte_strings() {
+        assert!(parse_hex_rgb("€€").is_err());
+        assert!(parse_hex_rgb("ééé").is_err());
+        assert_eq!(parse_hex_rgb("#112233").unwrap(), [0x11, 0x22, 0x33, 255]);
+    }
+
+    #[test]
+    fn type3_matching_and_transform_respect_rotations_and_cropbox_origin() {
+        use crate::desktop_flat_edit_preserve::PreservedType3Block;
+        use crate::pdfium_worker::{FlatBoundsNorm, FlatPageClassification, WorkerFlatTextLine};
+        use lopdf::content::Operation;
+
+        // Non-zero CropBox origin (50, 100), PDF size 600x800 across 90, 180, 270 rotations
+        let cases: &[(f32, f32, [f64; 6], (f64, f64), (f64, f64))] = &[
+            // 90 deg CW: display_x = pdf_y - 100, display_y = 650 - pdf_x (page 800x600)
+            (800.0, 600.0, [0.0, -1.0, 1.0, 0.0, -100.0, 650.0], (150.0, 200.0), (190.0, 220.0)),
+            // 180 deg: display_x = 650 - pdf_x, display_y = pdf_y - 100 (page 600x800)
+            (600.0, 800.0, [-1.0, 0.0, 0.0, 1.0, 650.0, -100.0], (150.0, 200.0), (190.0, 220.0)),
+            // 270 deg CW: display_x = 900 - pdf_y, display_y = pdf_x - 50 (page 800x600)
+            (800.0, 600.0, [0.0, 1.0, -1.0, 0.0, 900.0, -50.0], (150.0, 200.0), (190.0, 220.0)),
+        ];
+
+        for &(page_w, page_h, disp, pdf_min, pdf_max) in cases {
+            let (vx0, vy0) = apply_affine6(disp, pdf_min.0, pdf_min.1);
+            let (vx1, vy1) = apply_affine6(disp, pdf_max.0, pdf_max.1);
+            let min_vx = vx0.min(vx1);
+            let max_vx = vx0.max(vx1);
+            let min_vy = vy0.min(vy1);
+            let max_vy = vy0.max(vy1);
+
+            let worker_info = WorkerFlatPageInspection {
+                page_index: 0,
+                width_pt: page_w,
+                height_pt: page_h,
+                display_transform: disp,
+                text_lines: vec![WorkerFlatTextLine {
+                    item: FlatTextLineObject {
+                        id: "t3_0".to_string(),
+                        object_paths: vec![vec![0]],
+                        text: "B".to_string(),
+                        raw_font_name: String::new(),
+                        font_name: String::new(),
+                        is_embedded: false,
+                        is_bold: false,
+                        is_italic: false,
+                        detected_align: "left".to_string(),
+                        font_size_pt: 12.0,
+                        fill_color_hex: None,
+                        bounds_norm: FlatBoundsNorm {
+                            x: min_vx / page_w as f64,
+                            y: min_vy / page_h as f64,
+                            width: (max_vx - min_vx) / page_w as f64,
+                            height: (max_vy - min_vy) / page_h as f64,
+                        },
+                        baseline_y_norm: 0.5,
+                        rotation_deg: 0.0,
+                        in_form_x_object: false,
+                        is_shared_form: false,
+                    },
+                    form_ordinal_paths: vec![vec![]],
+                }],
+                images: vec![],
+                paths: vec![],
+                paths_truncated: false,
+                total_path_count: 0,
+                page_classification: FlatPageClassification {
+                    has_native_text: true,
+                    is_likely_scan: false,
+                    full_page_image_object_path: None,
+                },
+                top_level_form_count: 0,
+                form_mappings: vec![],
+            };
+
+            let snap = PagePreservationSnapshot {
+                page_index: 0,
+                type3_fonts: HashMap::new(),
+                type3_blocks: vec![
+                    PreservedType3Block {
+                        ordinal: 0,
+                        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        eff_origin: (400.0, 500.0),
+                        font_key: b"R27".to_vec(),
+                        font_size: 12.0,
+                        color_ops: vec![],
+                        text_state_ops: vec![],
+                        show_op: Operation::new("Tj", vec![Object::string_literal("X")]),
+                    },
+                    PreservedType3Block {
+                        ordinal: 1,
+                        ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                        eff_origin: pdf_min,
+                        font_key: b"R27".to_vec(),
+                        font_size: 12.0,
+                        color_ops: vec![],
+                        text_state_ops: vec![],
+                        show_op: Operation::new("Tj", vec![Object::string_literal("B")]),
+                    },
+                ],
+                inline_images: vec![],
+            };
+
+            let matched = match_type3_ordinals_for_paths(&snap, &worker_info, &[vec![0]]);
+            assert_eq!(matched, vec![1], "Expected ordinal 1 for disp={disp:?}");
+
+            // Translate + scale around inferred bounds center (pivot = None)
+            let op = FlatObjectTransformOp {
+                object_paths: vec![vec![0]],
+                dx_norm: 0.05,
+                dy_norm: -0.025,
+                scale_x: 1.5,
+                scale_y: 2.0,
+                pivot_x_norm: None,
+                pivot_y_norm: None,
+                display_matrix: None,
+            };
+            let t_pdf = display_op_to_pdf_affine(&op, &worker_info);
+            let p_pdf = pdf_min;
+            let (p_pdf_after_x, p_pdf_after_y) = apply_affine6(t_pdf, p_pdf.0, p_pdf.1);
+            let (v_after_x, v_after_y) = apply_affine6(disp, p_pdf_after_x, p_pdf_after_y);
+
+            let cx = 0.5 * (min_vx + max_vx);
+            let cy = 0.5 * (min_vy + max_vy);
+            let (v_before_x, v_before_y) = apply_affine6(disp, p_pdf.0, p_pdf.1);
+            let expected_vx = cx + 1.5 * (v_before_x - cx) + 0.05 * page_w as f64;
+            let expected_vy = cy + 2.0 * (v_before_y - cy) - 0.025 * page_h as f64;
+            assert!((v_after_x - expected_vx).abs() < 1e-6);
+            assert!((v_after_y - expected_vy).abs() < 1e-6);
+
+            // Explicit display_matrix
+            let dm = [1.0, 0.2, -0.1, 1.0, 12.0, -7.0];
+            let op_dm = FlatObjectTransformOp {
+                object_paths: vec![vec![0]],
+                dx_norm: 0.0,
+                dy_norm: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                pivot_x_norm: None,
+                pivot_y_norm: None,
+                display_matrix: Some(dm),
+            };
+            let t_pdf_dm = display_op_to_pdf_affine(&op_dm, &worker_info);
+            let (px2, py2) = apply_affine6(t_pdf_dm, p_pdf.0, p_pdf.1);
+            let (vx2, vy2) = apply_affine6(disp, px2, py2);
+            let (exp_vx2, exp_vy2) = apply_affine6(dm, v_before_x, v_before_y);
+            assert!((vx2 - exp_vx2).abs() < 1e-6);
+            assert!((vy2 - exp_vy2).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn temp_file_cleanup_guard_removes_unless_disarmed() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "hezpdf_guard_test_{}_{}",
+            std::process::id(),
+            NEXT_TEMP_DOC_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base_dir).expect("create test temp dir");
+
+        let p_drop = base_dir.join("drop_me.pdf");
+        std::fs::write(&p_drop, b"test").expect("write drop_me.pdf");
+        {
+            let _guard = TempFileCleanupGuard::new(Some(p_drop.clone()));
+        }
+        assert!(!p_drop.exists(), "non-disarmed guard should remove file on drop");
+
+        let p_keep = base_dir.join("keep_me.pdf");
+        std::fs::write(&p_keep, b"test").expect("write keep_me.pdf");
+        {
+            let mut guard = TempFileCleanupGuard::new(Some(p_keep.clone()));
+            guard.track(p_keep.clone());
+            guard.disarm();
+        }
+        assert!(p_keep.exists(), "disarmed guard should keep file on drop");
+
+        let p_old = base_dir.join("old.pdf");
+        let p_new = base_dir.join("new.pdf");
+        std::fs::write(&p_old, b"old").expect("write old.pdf");
+        std::fs::write(&p_new, b"new").expect("write new.pdf");
+        {
+            let mut guard = TempFileCleanupGuard::new(Some(p_old.clone()));
+            guard.track(p_new.clone());
+            assert!(!p_old.exists(), "tracking a new path should remove the previous path");
+            assert!(p_new.exists(), "newly tracked path should still exist");
+        }
+        assert!(!p_new.exists(), "dropping guard should remove newly tracked path");
+
+        let _ = std::fs::remove_file(&p_keep);
+        let _ = std::fs::remove_dir(&base_dir);
     }
 }

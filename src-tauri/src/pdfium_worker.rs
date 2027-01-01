@@ -368,12 +368,18 @@ pub struct WorkerFlatFormMapping {
     pub form_ordinal_path: Vec<usize>,
 }
 
+fn default_display_transform() -> [f64; 6] {
+    [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerFlatPageInspection {
     pub page_index: usize,
     pub width_pt: f32,
     pub height_pt: f32,
+    #[serde(default = "default_display_transform")]
+    pub display_transform: [f64; 6],
     pub text_lines: Vec<WorkerFlatTextLine>,
     pub images: Vec<WorkerFlatImage>,
     pub paths: Vec<WorkerFlatPath>,
@@ -4959,20 +4965,54 @@ struct RawFlatTextFragment {
     advance_pt: f32,
 }
 
-fn name_has_bold_keyword(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("bold")
+pub(crate) fn classify_font_bold_italic(
+    raw_name: &str,
+    flags: i32,
+    weight: i32,
+    italic_angle: i32,
+) -> (bool, bool) {
+    const ITALIC_FLAG: i32 = 1 << 6;
+    const FORCE_BOLD_FLAG: i32 = 1 << 18;
+    let lower = raw_name.trim().to_ascii_lowercase();
+
+    let mut is_italic = (flags >= 0 && (flags & ITALIC_FLAG) != 0)
+        || italic_angle != 0
+        || lower.contains("italic")
+        || lower.contains("oblique")
+        || lower.ends_with("-it")
+        || lower.ends_with("boldit");
+
+    let mut is_bold = weight >= 600
+        || (flags >= 0 && (flags & FORCE_BOLD_FLAG) != 0)
+        || lower.contains("bold")
         || lower.contains("black")
         || lower.contains("heavy")
         || lower.contains("semibold")
         || lower.contains("semi-bold")
         || lower.contains("demibold")
-        || lower.contains("demi")
-}
+        || lower.contains("demi-bold")
+        || lower.contains("demi");
 
-fn name_has_italic_keyword(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("italic") || lower.contains("oblique")
+    if let Some((_, suf)) = lower.rsplit_once(['-', '_', ',']) {
+        if !is_italic
+            && matches!(
+                suf,
+                "it" | "i" | "bi" | "ob" | "bo" | "sl" | "italicmt" | "bolditalicmt"
+            )
+        {
+            is_italic = true;
+        }
+        if !is_bold
+            && matches!(
+                suf,
+                "bd" | "b" | "bi" | "boldmt" | "boldpsmt" | "w700" | "700"
+            )
+        {
+            is_bold = true;
+        }
+    }
+
+    (is_bold, is_italic)
 }
 
 fn infer_text_line_alignments(lines: &mut [WorkerFlatTextLine], page_w_pt: f32, _page_h_pt: f32) {
@@ -5342,12 +5382,8 @@ fn walk_page_object_for_flat_inspect(
             {
                 italic_angle = 0;
             }
-            let is_bold = font_weight >= 600
-                || (font_flags >= 0 && (font_flags & (1 << 18)) != 0)
-                || name_has_bold_keyword(&font_name);
-            let is_italic = italic_angle != 0
-                || (font_flags >= 0 && (font_flags & (1 << 6)) != 0)
-                || name_has_italic_keyword(&font_name);
+            let (is_bold, is_italic) =
+                classify_font_bold_italic(&raw_font_name, font_flags, font_weight, italic_angle);
 
             let obj_mat = read_page_obj_matrix(bindings, obj);
             let eff_mat = mul_matrix(ctm, obj_mat);
@@ -5688,6 +5724,14 @@ fn flat_edit_inspect_page_internal<'a>(
         page_index: page_index as usize,
         width_pt: page_w,
         height_pt: page_h,
+        display_transform: [
+            display.m_xx,
+            display.m_xy,
+            display.m_yx,
+            display.m_yy,
+            display.tx,
+            display.ty,
+        ],
         text_lines,
         images: accum.images,
         paths: accum.paths,
@@ -6652,6 +6696,35 @@ fn char_advance_pt(
     }
 }
 
+struct UnattachedPageObjectsGuard<'a> {
+    bindings: &'a dyn PdfiumLibraryBindings,
+    objs: Vec<FPDF_PAGEOBJECT>,
+}
+
+impl<'a> UnattachedPageObjectsGuard<'a> {
+    fn new(bindings: &'a dyn PdfiumLibraryBindings, objs: Vec<FPDF_PAGEOBJECT>) -> Self {
+        Self { bindings, objs }
+    }
+
+    fn as_slice(&self) -> &[FPDF_PAGEOBJECT] {
+        &self.objs
+    }
+
+    fn take_all(mut self) -> Vec<FPDF_PAGEOBJECT> {
+        std::mem::take(&mut self.objs)
+    }
+}
+
+impl Drop for UnattachedPageObjectsGuard<'_> {
+    fn drop(&mut self) {
+        for obj in self.objs.drain(..) {
+            if !obj.is_null() {
+                self.bindings.FPDFPageObj_Destroy(obj);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_positioned_text_objects_tracked(
     bindings: &dyn PdfiumLibraryBindings,
@@ -6696,6 +6769,14 @@ fn create_positioned_text_objects_tracked(
     } else {
         0.0
     };
+    let aspect_x = {
+        let ax = style.unit_mat.m_xx.hypot(style.unit_mat.m_xy);
+        if ax.is_finite() && ax > 1e-4 {
+            ax
+        } else {
+            1.0
+        }
+    };
 
     if track.abs() <= 1e-4 {
         let obj = bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
@@ -6709,7 +6790,9 @@ fn create_positioned_text_objects_tracked(
         apply_style(obj, origin_x, origin_y);
         let advance = text
             .chars()
-            .map(|ch| char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt))
+            .map(|ch| {
+                char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt) * aspect_x
+            })
             .sum::<f64>();
         Ok((vec![(obj, text.to_string())], advance))
     } else {
@@ -6719,7 +6802,8 @@ fn create_positioned_text_objects_tracked(
             if matches!(ch, '\r' | '\n') {
                 continue;
             }
-            let adv = char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt);
+            let adv =
+                char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt) * aspect_x;
             if !ch.is_whitespace() {
                 let obj =
                     bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
@@ -6798,9 +6882,6 @@ fn remove_paths_on_page(
     Ok(())
 }
 
-// TODO(cross-platform): On Linux/macOS, resolve FPDFPage_InsertObjectAtIndex via
-// dlsym(RTLD_DEFAULT, ...) (or upgrade pdfium-render once it binds it) so edited text
-// preserves z-order on Unix.
 fn insert_page_object_at_index(
     bindings: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,
@@ -6829,7 +6910,42 @@ fn insert_page_object_at_index(
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    {
+        type FpdfInsertObjAtIndexFn =
+            unsafe extern "C" fn(page: FPDF_PAGE, page_obj: FPDF_PAGEOBJECT, index: usize) -> FPDF_BOOL;
+        static RESOLVED_FN: std::sync::OnceLock<Option<FpdfInsertObjAtIndexFn>> =
+            std::sync::OnceLock::new();
+        let fn_opt = *RESOLVED_FN.get_or_init(|| unsafe {
+            let sym = c"FPDFPage_InsertObjectAtIndex".as_ptr();
+            let mut ptr = libc::dlsym(libc::RTLD_DEFAULT, sym);
+            if ptr.is_null() {
+                #[cfg(target_os = "macos")]
+                let lib_name = c"libpdfium.dylib".as_ptr();
+                #[cfg(not(target_os = "macos"))]
+                let lib_name = c"libpdfium.so".as_ptr();
+                let handle = libc::dlopen(lib_name, libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+                if !handle.is_null() {
+                    ptr = libc::dlsym(handle, sym);
+                    libc::dlclose(handle);
+                }
+            }
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<
+                    *mut libc::c_void,
+                    FpdfInsertObjAtIndexFn,
+                >(ptr))
+            }
+        });
+        if let Some(insert_at) = fn_opt {
+            if bindings.is_true(unsafe { insert_at(page, page_obj, index) }) {
+                return;
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
     let _ = index;
     bindings.FPDFPage_InsertObject(page, page_obj);
 }
@@ -6927,7 +7043,14 @@ fn flat_edit_update_text_line_internal<'a>(
                         );
                     }
                     if object_paths.len() > 1 {
-                        remove_paths_on_page(bindings, page_handle, &object_paths[1..])?;
+                        let extra_paths: Vec<Vec<usize>> = object_paths[1..]
+                            .iter()
+                            .filter(|p| p.as_slice() != object_paths[0].as_slice())
+                            .cloned()
+                            .collect();
+                        if !extra_paths.is_empty() {
+                            remove_paths_on_page(bindings, page_handle, &extra_paths)?;
+                        }
                     }
                     if let Some(new_width_pt) = measure_single_obj_span_along_axis(
                         bindings,
@@ -7038,7 +7161,7 @@ fn flat_edit_update_text_line_internal<'a>(
     let needs_repl_font = effective_runs
         .iter()
         .any(|r| r.use_replacement_font && !r.text.is_empty());
-    let repl_font_guard = if needs_repl_font {
+    let mut repl_font_guard = if needs_repl_font {
         Some(load_replacement_font_into_doc(
             bindings,
             doc_guard.handle,
@@ -7051,44 +7174,288 @@ fn flat_edit_update_text_line_internal<'a>(
 
     let mut new_objs: Vec<FPDF_PAGEOBJECT> = Vec::new();
     let mut cursor = 0.0f64;
-    for run in &effective_runs {
-        if run.text.is_empty() {
-            continue;
-        }
-        let (font_handle, widths_map) = if run.use_replacement_font {
-            let fg = repl_font_guard.as_ref().ok_or_else(|| {
-                "MISSING_GLYPHS: Replacement font handle unavailable".to_string()
-            })?;
-            (fg.handle, replacement_char_widths_em)
-        } else {
-            (style.orig_font, original_char_widths_em)
-        };
-        let ox = style.eff_mat.tx + style.u_base.0 * cursor;
-        let oy = style.eff_mat.ty + style.u_base.1 * cursor;
-        match create_positioned_text_objects(
-            bindings,
-            doc_guard.handle,
-            font_handle,
-            &style,
-            ox,
-            oy,
-            &run.text,
-            letter_spacing_pt,
-            widths_map,
-        ) {
-            Ok((objs, adv)) => {
-                new_objs.extend(objs);
-                cursor += adv;
+    if !needs_repl_font {
+        // Rebuilding with borrowed style.orig_font (e.g., font_size_pt or letter_spacing_pt change):
+        // verify round-trip text BEFORE deleting any original objects.
+        let mut candidates: Vec<(FPDF_PAGEOBJECT, String)> = Vec::new();
+        for run in &effective_runs {
+            if run.text.is_empty() {
+                continue;
             }
-            Err(e) => {
-                for obj in new_objs {
-                    bindings.FPDFPageObj_Destroy(obj);
+            let ox = style.eff_mat.tx + style.u_base.0 * cursor;
+            let oy = style.eff_mat.ty + style.u_base.1 * cursor;
+            match create_positioned_text_objects_tracked(
+                bindings,
+                doc_guard.handle,
+                style.orig_font,
+                &style,
+                ox,
+                oy,
+                &run.text,
+                letter_spacing_pt,
+                original_char_widths_em,
+            ) {
+                Ok((pairs, adv)) => {
+                    candidates.extend(pairs);
+                    cursor += adv;
                 }
-                return Err(e);
+                Err(e) => {
+                    for (obj, _) in candidates {
+                        bindings.FPDFPageObj_Destroy(obj);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for (obj, _) in &candidates {
+            bindings.FPDFPage_InsertObject(page_handle, *obj);
+        }
+        let all_verified = {
+            let verify_tp = bindings.FPDFText_LoadPage(page_handle);
+            if verify_tp.is_null() {
+                false
+            } else {
+                let _tp_guard = RawPdfTextPageGuard {
+                    bindings,
+                    handle: verify_tp,
+                };
+                candidates.iter().all(|(obj, expected)| {
+                    flat_edit_roundtrip_text_matches(
+                        &read_text_obj_string(bindings, *obj, verify_tp),
+                        expected,
+                    )
+                })
+            }
+        };
+        for (obj, _) in &candidates {
+            let _ = bindings.FPDFPage_RemoveObject(page_handle, *obj);
+        }
+        if all_verified {
+            new_objs = candidates.into_iter().map(|(o, _)| o).collect();
+        } else {
+            for (obj, _) in candidates {
+                bindings.FPDFPageObj_Destroy(obj);
+            }
+            cursor = 0.0;
+            let fg = load_replacement_font_into_doc(
+                bindings,
+                doc_guard.handle,
+                replacement_font_bytes,
+                standard_font_fallback,
+            )?;
+            for run in &effective_runs {
+                if run.text.is_empty() {
+                    continue;
+                }
+                let ox = style.eff_mat.tx + style.u_base.0 * cursor;
+                let oy = style.eff_mat.ty + style.u_base.1 * cursor;
+                match create_positioned_text_objects(
+                    bindings,
+                    doc_guard.handle,
+                    fg.handle,
+                    &style,
+                    ox,
+                    oy,
+                    &run.text,
+                    letter_spacing_pt,
+                    replacement_char_widths_em,
+                ) {
+                    Ok((objs, adv)) => {
+                        new_objs.extend(objs);
+                        cursor += adv;
+                    }
+                    Err(e) => {
+                        for obj in new_objs {
+                            bindings.FPDFPageObj_Destroy(obj);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            repl_font_guard = Some(fg);
+        }
+    } else {
+        let has_orig_runs = effective_runs
+            .iter()
+            .any(|r| !r.use_replacement_font && !r.text.is_empty());
+        if !has_orig_runs {
+            for run in &effective_runs {
+                if run.text.is_empty() {
+                    continue;
+                }
+                let fg = repl_font_guard.as_ref().ok_or_else(|| {
+                    "MISSING_GLYPHS: Replacement font handle unavailable".to_string()
+                })?;
+                let ox = style.eff_mat.tx + style.u_base.0 * cursor;
+                let oy = style.eff_mat.ty + style.u_base.1 * cursor;
+                match create_positioned_text_objects(
+                    bindings,
+                    doc_guard.handle,
+                    fg.handle,
+                    &style,
+                    ox,
+                    oy,
+                    &run.text,
+                    letter_spacing_pt,
+                    replacement_char_widths_em,
+                ) {
+                    Ok((objs, adv)) => {
+                        new_objs.extend(objs);
+                        cursor += adv;
+                    }
+                    Err(e) => {
+                        for obj in new_objs {
+                            bindings.FPDFPageObj_Destroy(obj);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            // Pass 1: build mixed orig_font + replacement runs and verify every orig_font run
+            // with round-trip read-back before removing original objects.
+            let mut built_runs: Vec<(bool, Vec<(FPDF_PAGEOBJECT, String)>)> =
+                Vec::with_capacity(effective_runs.len());
+            for run in &effective_runs {
+                if run.text.is_empty() {
+                    built_runs.push((run.use_replacement_font, Vec::new()));
+                    continue;
+                }
+                let (font_handle, widths_map) = if run.use_replacement_font {
+                    let fg = repl_font_guard.as_ref().ok_or_else(|| {
+                        "MISSING_GLYPHS: Replacement font handle unavailable".to_string()
+                    })?;
+                    (fg.handle, replacement_char_widths_em)
+                } else {
+                    (style.orig_font, original_char_widths_em)
+                };
+                let ox = style.eff_mat.tx + style.u_base.0 * cursor;
+                let oy = style.eff_mat.ty + style.u_base.1 * cursor;
+                match create_positioned_text_objects_tracked(
+                    bindings,
+                    doc_guard.handle,
+                    font_handle,
+                    &style,
+                    ox,
+                    oy,
+                    &run.text,
+                    letter_spacing_pt,
+                    widths_map,
+                ) {
+                    Ok((pairs, adv)) => {
+                        built_runs.push((run.use_replacement_font, pairs));
+                        cursor += adv;
+                    }
+                    Err(e) => {
+                        for (_, pairs) in built_runs {
+                            for (obj, _) in pairs {
+                                bindings.FPDFPageObj_Destroy(obj);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            for (use_repl, pairs) in &built_runs {
+                if !*use_repl {
+                    for (obj, _) in pairs {
+                        bindings.FPDFPage_InsertObject(page_handle, *obj);
+                    }
+                }
+            }
+            let failed_runs: HashSet<usize> = {
+                let verify_tp = bindings.FPDFText_LoadPage(page_handle);
+                if verify_tp.is_null() {
+                    built_runs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (use_repl, pairs))| !*use_repl && !pairs.is_empty())
+                        .map(|(idx, _)| idx)
+                        .collect()
+                } else {
+                    let _tp_guard = RawPdfTextPageGuard {
+                        bindings,
+                        handle: verify_tp,
+                    };
+                    built_runs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (use_repl, pairs))| {
+                            !*use_repl
+                                && !pairs.iter().all(|(obj, expected)| {
+                                    flat_edit_roundtrip_text_matches(
+                                        &read_text_obj_string(bindings, *obj, verify_tp),
+                                        expected,
+                                    )
+                                })
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect()
+                }
+            };
+            for (use_repl, pairs) in &built_runs {
+                if !*use_repl {
+                    for (obj, _) in pairs {
+                        let _ = bindings.FPDFPage_RemoveObject(page_handle, *obj);
+                    }
+                }
+            }
+
+            if failed_runs.is_empty() {
+                for (_, pairs) in built_runs {
+                    new_objs.extend(pairs.into_iter().map(|(o, _)| o));
+                }
+            } else {
+                for (_, pairs) in built_runs {
+                    for (obj, _) in pairs {
+                        bindings.FPDFPageObj_Destroy(obj);
+                    }
+                }
+                let fg = repl_font_guard.as_ref().ok_or_else(|| {
+                    "MISSING_GLYPHS: Replacement font handle unavailable".to_string()
+                })?;
+                cursor = 0.0;
+                for (run_idx, run) in effective_runs.iter().enumerate() {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let use_repl = run.use_replacement_font || failed_runs.contains(&run_idx);
+                    let (font_handle, widths_map) = if use_repl {
+                        (fg.handle, replacement_char_widths_em)
+                    } else {
+                        (style.orig_font, original_char_widths_em)
+                    };
+                    let ox = style.eff_mat.tx + style.u_base.0 * cursor;
+                    let oy = style.eff_mat.ty + style.u_base.1 * cursor;
+                    match create_positioned_text_objects(
+                        bindings,
+                        doc_guard.handle,
+                        font_handle,
+                        &style,
+                        ox,
+                        oy,
+                        &run.text,
+                        letter_spacing_pt,
+                        widths_map,
+                    ) {
+                        Ok((objs, adv)) => {
+                            new_objs.extend(objs);
+                            cursor += adv;
+                        }
+                        Err(e) => {
+                            for obj in new_objs {
+                                bindings.FPDFPageObj_Destroy(obj);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
             }
         }
     }
 
+    let new_objs_guard = UnattachedPageObjectsGuard::new(bindings, new_objs);
     let insert_z_index = compute_insert_z_index(object_paths);
     remove_paths_on_page(bindings, page_handle, object_paths)?;
 
@@ -7100,14 +7467,14 @@ fn flat_edit_update_text_line_internal<'a>(
         style.u_base.1,
     );
     if sx.hypot(sy) > 1e-4 {
-        for &obj in &new_objs {
+        for &obj in new_objs_guard.as_slice() {
             bindings.FPDFPageObj_Transform(obj, 1.0, 0.0, 0.0, 1.0, sx, sy);
         }
     }
 
     let cur_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
     let base_idx = insert_z_index.min(cur_count);
-    for (idx, obj) in new_objs.into_iter().enumerate() {
+    for (idx, obj) in new_objs_guard.take_all().into_iter().enumerate() {
         insert_page_object_at_index(bindings, page_handle, obj, base_idx + idx);
     }
 
@@ -7223,6 +7590,14 @@ fn flat_edit_join_paragraph_internal<'a>(
         });
 
     let build_paragraph_objects = |font_handle: FPDF_FONT| -> Result<Vec<(FPDF_PAGEOBJECT, String)>, String> {
+        let aspect_x = {
+            let ax = style.unit_mat.m_xx.hypot(style.unit_mat.m_xy);
+            if ax.is_finite() && ax > 1e-4 {
+                ax
+            } else {
+                1.0
+            }
+        };
         let wrapped_lines = if no_wrap {
             split_paragraph_lines_no_wrap(new_text)
         } else {
@@ -7232,8 +7607,8 @@ fn flat_edit_join_paragraph_internal<'a>(
                 style.eff_font_size_pt,
                 letter_spacing_pt,
                 |ch| {
-                    char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
-                        as f32
+                    (char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
+                        * aspect_x) as f32
                         / style.eff_font_size_pt.max(1.0)
                 },
             )
@@ -7259,7 +7634,7 @@ fn flat_edit_join_paragraph_internal<'a>(
                         char_widths_em,
                         ch,
                         style.eff_font_size_pt,
-                    );
+                    ) * aspect_x;
                     n += 1;
                 }
                 if n > 1 {
@@ -7370,12 +7745,13 @@ fn flat_edit_join_paragraph_internal<'a>(
         }
     };
 
+    let new_objs_guard = UnattachedPageObjectsGuard::new(bindings, new_objs);
     let insert_z_index = compute_insert_z_index(&all_paths);
     remove_paths_on_page(bindings, page_handle, &all_paths)?;
 
     let cur_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
     let base_idx = insert_z_index.min(cur_count);
-    for (idx, obj) in new_objs.into_iter().enumerate() {
+    for (idx, obj) in new_objs_guard.take_all().into_iter().enumerate() {
         insert_page_object_at_index(bindings, page_handle, obj, base_idx + idx);
     }
 
@@ -7389,7 +7765,7 @@ fn flat_edit_join_paragraph_internal<'a>(
 
 fn parse_worker_hex_rgb(raw: &str) -> Result<(c_uint, c_uint, c_uint), String> {
     let clean = raw.trim().trim_start_matches('#');
-    if clean.len() != 6 {
+    if clean.len() != 6 || !clean.is_ascii() {
         return Err(format!("Invalid hex color '{raw}'"));
     }
     let r = u8::from_str_radix(&clean[0..2], 16)
@@ -10159,5 +10535,12 @@ mod tests {
         assert_eq!(median_f64_step(&mut even), Some(10.5));
         let mut empty: [f64; 0] = [];
         assert_eq!(median_f64_step(&mut empty), None);
+    }
+
+    #[test]
+    fn parse_worker_hex_rgb_rejects_non_ascii_six_byte_strings() {
+        assert!(parse_worker_hex_rgb("€€").is_err());
+        assert!(parse_worker_hex_rgb("ééé").is_err());
+        assert_eq!(parse_worker_hex_rgb("#AABBCC").unwrap(), (0xAA, 0xBB, 0xCC));
     }
 }

@@ -790,46 +790,16 @@ fn parse_target_font_style(
 ) -> ParsedTargetFontStyle {
     const FIXED_PITCH: i32 = 1 << 0;
     const SERIF: i32 = 1 << 1;
-    const ITALIC: i32 = 1 << 6;
-    const FORCE_BOLD: i32 = 1 << 18;
 
     let clean_raw = strip_subset_prefix(raw_name.trim());
     let clean_family = strip_subset_prefix(family_name.trim());
     let lower_raw = clean_raw.to_ascii_lowercase();
     let lower_fam = clean_family.to_ascii_lowercase();
 
-    let mut is_italic = (flags >= 0 && (flags & ITALIC) != 0)
-        || italic_angle < -1
-        || lower_raw.contains("italic")
-        || lower_raw.contains("oblique")
-        || lower_raw.ends_with("-it")
-        || lower_raw.ends_with("boldit");
+    let (is_bold, is_italic) =
+        crate::pdfium_worker::classify_font_bold_italic(clean_raw, flags, weight, italic_angle);
 
-    let mut is_bold = (weight >= 600)
-        || (flags >= 0 && (flags & FORCE_BOLD) != 0)
-        || lower_raw.contains("bold")
-        || lower_raw.contains("black")
-        || lower_raw.contains("heavy")
-        || lower_raw.contains("semibold")
-        || lower_raw.contains("demibold")
-        || lower_raw.contains("demi");
-
-    if !is_italic {
-        if let Some((_, suf)) = lower_raw.rsplit_once(['-', '_', ',']) {
-            if matches!(suf, "it" | "i" | "bi" | "ob" | "bo" | "sl" | "italicmt" | "bolditalicmt") {
-                is_italic = true;
-            }
-        }
-    }
-    if !is_bold {
-        if let Some((_, suf)) = lower_raw.rsplit_once(['-', '_', ',']) {
-            if matches!(suf, "bd" | "b" | "bi" | "boldmt" | "boldpsmt" | "w700" | "700") {
-                is_bold = true;
-            }
-        }
-    }
-
-    let resolved_weight = if (100..=900).contains(&weight) {
+    let mut resolved_weight = if (100..=900).contains(&weight) {
         weight as u16
     } else if lower_raw.contains("thin") || lower_raw.contains("hairline") {
         100
@@ -839,7 +809,11 @@ fn parse_target_font_style(
         300
     } else if lower_raw.contains("medium") {
         500
-    } else if lower_raw.contains("semibold") || lower_raw.contains("demibold") {
+    } else if lower_raw.contains("semibold")
+        || lower_raw.contains("semi-bold")
+        || lower_raw.contains("demibold")
+        || lower_raw.contains("demi-bold")
+    {
         600
     } else if lower_raw.contains("extrabold") || lower_raw.contains("ultrabold") {
         800
@@ -850,6 +824,18 @@ fn parse_target_font_style(
     } else {
         400
     };
+    if is_bold && resolved_weight < 600 {
+        resolved_weight = if lower_raw.contains("semibold")
+            || lower_raw.contains("semi-bold")
+            || lower_raw.contains("demibold")
+            || lower_raw.contains("demi-bold")
+            || lower_raw.contains("demi")
+        {
+            600
+        } else {
+            700
+        };
+    }
 
     let base_source = if !clean_raw.is_empty() {
         clean_raw
@@ -865,7 +851,7 @@ fn parse_target_font_style(
     let mut base_key = normalize_font_key(base);
     let desired_stretch = detect_stretch_from_names(&lower_raw, &lower_fam);
     // Strip at most one style/foundry suffix so family tokens like "TimesNewRoman"
-    // are not over-stripped after removing "PSMT".
+    // and "NimbusRoman" are not over-stripped.
     for suffix in [
         "bolditalicmt",
         "bolditalicpsmt",
@@ -883,34 +869,19 @@ fn parse_target_font_style(
         "bold",
         "mt",
     ] {
+        if suffix == "roman"
+            && (base_key.ends_with("newroman") || base_key.ends_with("nimbusroman"))
+        {
+            continue;
+        }
         if base_key.len() > suffix.len() && base_key.ends_with(suffix) {
             base_key.truncate(base_key.len() - suffix.len());
             break;
         }
     }
     // Strip stretch suffix(es) (e.g. "ArialNarrow" -> "arial", "ArialNarrowBoldMT" -> "arial").
-    for suffix in [
-        "ultracondensed",
-        "extracondensed",
-        "semicondensed",
-        "ultraexpanded",
-        "ultraextended",
-        "extraexpanded",
-        "extraextended",
-        "semiexpanded",
-        "semiextended",
-        "compressed",
-        "condensed",
-        "expanded",
-        "extended",
-        "narrow",
-        "cond",
-    ] {
-        if base_key.len() > suffix.len() && base_key.ends_with(suffix) {
-            base_key.truncate(base_key.len() - suffix.len());
-            break;
-        }
-    }
+    let stripped_stretch = strip_stretch_suffix_from_key(&base_key);
+    base_key.truncate(stripped_stretch.len());
     if base_key.is_empty() {
         base_key = normalize_font_key(clean_family);
     }
@@ -939,6 +910,56 @@ fn parse_target_font_style(
         is_monospace,
         is_serif,
     }
+}
+
+fn strip_stretch_suffix_from_key(key: &str) -> &str {
+    for suffix in [
+        "ultracondensed",
+        "extracondensed",
+        "semicondensed",
+        "ultraexpanded",
+        "ultraextended",
+        "extraexpanded",
+        "extraextended",
+        "semiexpanded",
+        "semiextended",
+        "compressed",
+        "condensed",
+        "expanded",
+        "extended",
+        "narrow",
+        "cond",
+    ] {
+        if key.len() > suffix.len() && key.ends_with(suffix) {
+            return &key[..key.len() - suffix.len()];
+        }
+    }
+    key
+}
+
+fn effective_stretch(stretch: Stretch, ps_name: &str, family: &str) -> Stretch {
+    if stretch != Stretch::Normal {
+        return stretch;
+    }
+    detect_stretch_from_names(&ps_name.to_ascii_lowercase(), &family.to_ascii_lowercase())
+}
+
+fn family_matches_target(cand_fam: &str, target: &str) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    cand_fam == target || strip_stretch_suffix_from_key(cand_fam) == target
+}
+
+fn family_alias_rank(cand_fam: &str, base_family: &str, aliases: &[&str]) -> Option<usize> {
+    if family_matches_target(cand_fam, base_family) {
+        return Some(0);
+    }
+    let stripped = strip_stretch_suffix_from_key(cand_fam);
+    aliases
+        .iter()
+        .position(|&a| cand_fam == a || stripped == a)
+        .map(|idx| idx + 1)
 }
 
 fn pdf_font_alias_families(base_key: &str) -> &'static [&'static str] {
@@ -1057,6 +1078,7 @@ fn score_fallback_candidate(
     cand_avg_w: Option<f32>,
 ) -> f32 {
     let cand_fam_key = normalize_font_key(&cand.family);
+    let cand_fam_base = strip_stretch_suffix_from_key(&cand_fam_key);
     let cand_ps_key = normalize_font_key(&cand.post_script_name);
 
     let mut score: f32 = 0.0;
@@ -1065,24 +1087,28 @@ fn score_fallback_candidate(
     let aliases = pdf_font_alias_families(&target.base_family);
     if !target.normalized_ps.is_empty() && cand_ps_key == target.normalized_ps {
         score += 120.0;
-    } else if !target.base_family.is_empty() && cand_fam_key == target.base_family {
+    } else if !target.base_family.is_empty()
+        && (cand_fam_key == target.base_family || cand_fam_base == target.base_family)
+    {
         score += 95.0;
     } else if let Some((idx, _)) = aliases
         .iter()
         .enumerate()
-        .find(|(_, &alias)| cand_fam_key == alias)
+        .find(|(_, &alias)| cand_fam_key == alias || cand_fam_base == alias)
     {
         score += 80.0 - (idx as f32 * 2.0).min(12.0);
     } else if let Some((idx, _)) = aliases
         .iter()
         .enumerate()
-        .find(|(_, &alias)| cand_fam_key.starts_with(alias))
+        .find(|(_, &alias)| cand_fam_key.starts_with(alias) || cand_fam_base.starts_with(alias))
     {
         score += 45.0 - (idx as f32 * 2.0).min(10.0);
     } else if !target.base_family.is_empty()
         && target.base_family.len() >= 4
         && (cand_fam_key.starts_with(&target.base_family)
-            || target.base_family.starts_with(&cand_fam_key))
+            || target.base_family.starts_with(&cand_fam_key)
+            || cand_fam_base.starts_with(&target.base_family)
+            || target.base_family.starts_with(cand_fam_base))
     {
         score += 40.0;
     }
@@ -1106,7 +1132,12 @@ fn score_fallback_candidate(
     let weight_diff = (cand.weight as i32 - target.weight as i32).abs() as f32;
     score += (18.0 - (weight_diff / 40.0)).max(-10.0);
 
-    let sd = stretch_distance(parse_stretch_str(&cand.stretch), target.desired_stretch);
+    let cand_stretch = effective_stretch(
+        parse_stretch_str(&cand.stretch),
+        &cand.post_script_name,
+        &cand.family,
+    );
+    let sd = stretch_distance(cand_stretch, target.desired_stretch);
     if sd == 0 {
         score += 24.0;
     } else {
@@ -1140,11 +1171,12 @@ fn find_exact_and_closest_matches(
         .filter(|rec| {
             let cand_ps = normalize_font_key(&rec.entry.post_script_name);
             let cand_fam = normalize_font_key(&rec.entry.family);
+            let cand_stretch =
+                effective_stretch(rec.stretch, &rec.entry.post_script_name, &rec.entry.family);
             let ps_match = !target.normalized_ps.is_empty() && cand_ps == target.normalized_ps;
-            let fam_style_match = !target.base_family.is_empty()
-                && cand_fam == target.base_family
+            let fam_style_match = family_matches_target(&cand_fam, &target.base_family)
                 && rec.entry.italic == target.italic
-                && stretch_distance(rec.stretch, target.desired_stretch) <= 1
+                && stretch_distance(cand_stretch, target.desired_stretch) <= 1
                 && (rec.entry.weight as i32 - target.weight as i32).abs() <= 100;
             ps_match || fam_style_match
         })
@@ -1167,8 +1199,10 @@ fn find_exact_and_closest_matches(
         } else {
             1u8
         };
-        let sd_a = stretch_distance(a.stretch, target.desired_stretch);
-        let sd_b = stretch_distance(b.stretch, target.desired_stretch);
+        let stretch_a = effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+        let stretch_b = effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+        let sd_a = stretch_distance(stretch_a, target.desired_stretch);
+        let sd_b = stretch_distance(stretch_b, target.desired_stretch);
         let wd_a = (a.entry.weight as i32 - target.weight as i32).abs();
         let wd_b = (b.entry.weight as i32 - target.weight as i32).abs();
         src_a
@@ -1196,10 +1230,14 @@ fn find_exact_and_closest_matches(
         .collect();
 
     scored.sort_by(|a, b| {
+        let stretch_a =
+            effective_stretch(a.1.stretch, &a.1.entry.post_script_name, &a.1.entry.family);
+        let stretch_b =
+            effective_stretch(b.1.stretch, &b.1.entry.post_script_name, &b.1.entry.family);
         b.0.total_cmp(&a.0)
             .then_with(|| {
-                stretch_distance(a.1.stretch, target.desired_stretch)
-                    .cmp(&stretch_distance(b.1.stretch, target.desired_stretch))
+                stretch_distance(stretch_a, target.desired_stretch)
+                    .cmp(&stretch_distance(stretch_b, target.desired_stretch))
             })
             .then_with(|| a.1.entry.post_script_name.cmp(&b.1.entry.post_script_name))
             .then_with(|| a.1.entry.id.cmp(&b.1.entry.id))
@@ -1289,7 +1327,7 @@ struct LopdfFontDictInfo {
 
 fn decode_hex_token_to_bytes(hex_str: &str) -> Option<Vec<u8>> {
     let trimmed = hex_str.trim();
-    if trimmed.is_empty() || trimmed.len() % 2 != 0 {
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.len() % 2 != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
@@ -1468,6 +1506,7 @@ fn search_resources_for_font(
     target_stripped: &str,
     visited_forms: &mut HashSet<ObjectId>,
     depth: usize,
+    exact_only: bool,
 ) -> Option<LopdfFontDictInfo> {
     if depth > 6 {
         return None;
@@ -1487,9 +1526,12 @@ fn search_resources_for_font(
                         _ => None,
                     })
                     .unwrap_or_default();
-                let base_stripped = strip_subset_prefix(&base_font);
-                let matched = (!target_raw.is_empty() && base_font == target_raw)
-                    || (!target_stripped.is_empty() && base_stripped == target_stripped);
+                let matched = if exact_only {
+                    !target_raw.is_empty() && base_font == target_raw
+                } else {
+                    let base_stripped = strip_subset_prefix(&base_font);
+                    !target_stripped.is_empty() && base_stripped == target_stripped
+                };
                 if matched {
                     return Some(extract_lopdf_font_info(doc, f_dict));
                 }
@@ -1519,6 +1561,7 @@ fn search_resources_for_font(
                                     target_stripped,
                                     visited_forms,
                                     depth + 1,
+                                    exact_only,
                                 ) {
                                     return Some(found);
                                 }
@@ -1643,6 +1686,18 @@ fn inspect_lopdf_page_font(
     let &page_id = doc.get_pages().get(&page_num)?;
     let resources = resolve_page_resources(&doc, page_id)?;
     let mut visited = HashSet::new();
+    if let Some(found) = search_resources_for_font(
+        &doc,
+        resources,
+        raw_font_name,
+        stripped_font_name,
+        &mut visited,
+        0,
+        true,
+    ) {
+        return Some(found);
+    }
+    visited.clear();
     search_resources_for_font(
         &doc,
         resources,
@@ -1650,6 +1705,7 @@ fn inspect_lopdf_page_font(
         stripped_font_name,
         &mut visited,
         0,
+        false,
     )
 }
 
@@ -1732,16 +1788,33 @@ fn evaluate_embedded_font_coverage(
                         missing.push(ch.to_string());
                     }
                 }
-            } else if !is_subset
-                && !info.has_differences
-                && (matches!(
+            } else if !is_subset && !info.has_differences && {
+                let is_winansi_like = matches!(info.base_encoding.as_deref(), Some("WinAnsiEncoding"))
+                    || (info.base_encoding.is_none()
+                        && (info.subtype == "Type1"
+                            || is_standard_14_winansi(&meta.raw_font_name)));
+                let is_ascii_only_standard_enc = matches!(
                     info.base_encoding.as_deref(),
-                    Some("WinAnsiEncoding") | Some("StandardEncoding") | Some("MacRomanEncoding")
-                ) || (info.base_encoding.is_none()
-                    && (info.subtype == "Type1" || is_standard_14_winansi(&meta.raw_font_name))))
-            {
+                    Some("StandardEncoding") | Some("MacRomanEncoding")
+                );
+                is_winansi_like || is_ascii_only_standard_enc
+            } {
+                let is_winansi_like = matches!(info.base_encoding.as_deref(), Some("WinAnsiEncoding"))
+                    || (info.base_encoding.is_none()
+                        && (info.subtype == "Type1"
+                            || is_standard_14_winansi(&meta.raw_font_name)));
                 for &ch in required_chars {
-                    let enc_ok = match winansi_byte_for_char(ch) {
+                    let encoded_byte = if is_winansi_like {
+                        winansi_byte_for_char(ch)
+                    } else {
+                        let code = ch as u32;
+                        if (0x20..=0x7E).contains(&code) {
+                            Some(code as u8)
+                        } else {
+                            None
+                        }
+                    };
+                    let enc_ok = match encoded_byte {
                         Some(byte) => match (info.first_char, info.last_char) {
                             (Some(lo), Some(hi)) => {
                                 let code = u32::from(byte);
@@ -1949,10 +2022,13 @@ fn sfnt_checksum(data: &[u8]) -> u32 {
     sum
 }
 
-fn build_cmap_format4(bmp_mappings: &[(u16, u16)]) -> Vec<u8> {
+fn build_cmap_format4(bmp_mappings: &[(u16, u16)]) -> Result<Vec<u8>, String> {
     // Group consecutive (codepoint, gid) pairs with identical delta into segments
     let mut segments: Vec<(u16, u16, i16)> = Vec::new();
     for &(cp, gid) in bmp_mappings {
+        if cp == 0xFFFF {
+            continue;
+        }
         let delta = (gid as i32 - cp as i32) as i16;
         if let Some(last) = segments.last_mut() {
             if last.1.checked_add(1) == Some(cp) && last.2 == delta {
@@ -1965,16 +2041,25 @@ fn build_cmap_format4(bmp_mappings: &[(u16, u16)]) -> Vec<u8> {
     // Mandatory sentinel segment
     segments.push((0xFFFF, 0xFFFF, 1));
 
+    let length = 16usize
+        .checked_add(segments.len().saturating_mul(8))
+        .ok_or_else(|| "cmap format 4 subtable length overflow".to_string())?;
+    let length_u16 = u16::try_from(length).map_err(|_| {
+        format!(
+            "cmap format 4 subtable length ({length} bytes) exceeds u16::MAX ({})",
+            u16::MAX
+        )
+    })?;
+
     let seg_count = segments.len() as u16;
     let seg_count_x2 = seg_count * 2;
     let search_range = (1u16 << (15 - seg_count.leading_zeros())) * 2;
     let entry_selector = (15 - seg_count.leading_zeros()) as u16;
     let range_shift = seg_count_x2.saturating_sub(search_range);
 
-    let length = 16 + (segments.len() * 8);
     let mut buf = Vec::with_capacity(length);
     buf.extend_from_slice(&4u16.to_be_bytes()); // format
-    buf.extend_from_slice(&(length as u16).to_be_bytes());
+    buf.extend_from_slice(&length_u16.to_be_bytes());
     buf.extend_from_slice(&0u16.to_be_bytes()); // language
     buf.extend_from_slice(&seg_count_x2.to_be_bytes());
     buf.extend_from_slice(&search_range.to_be_bytes());
@@ -1994,7 +2079,7 @@ fn build_cmap_format4(bmp_mappings: &[(u16, u16)]) -> Vec<u8> {
     for _ in &segments {
         buf.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset = 0 (direct delta)
     }
-    buf
+    Ok(buf)
 }
 
 fn build_cmap_format12(all_mappings: &[(u32, u16)]) -> Vec<u8> {
@@ -2026,7 +2111,7 @@ fn build_cmap_format12(all_mappings: &[(u32, u16)]) -> Vec<u8> {
     buf
 }
 
-fn build_minimal_cmap_table(char_to_gid: &[(char, u16)]) -> Vec<u8> {
+fn build_minimal_cmap_table(char_to_gid: &[(char, u16)]) -> Result<Vec<u8>, String> {
     let mut bmp: Vec<(u16, u16)> = char_to_gid
         .iter()
         .filter_map(|&(ch, gid)| {
@@ -2046,7 +2131,7 @@ fn build_minimal_cmap_table(char_to_gid: &[(char, u16)]) -> Vec<u8> {
     all.dedup_by_key(|entry| entry.0);
 
     let has_non_bmp = all.iter().any(|&(cp, _)| cp > 0xFFFF);
-    let fmt4 = build_cmap_format4(&bmp);
+    let fmt4 = build_cmap_format4(&bmp)?;
     let fmt12 = if has_non_bmp {
         Some(build_cmap_format12(&all))
     } else {
@@ -2082,47 +2167,33 @@ fn build_minimal_cmap_table(char_to_gid: &[(char, u16)]) -> Vec<u8> {
     if let Some(f12) = fmt12 {
         out.extend_from_slice(&f12);
     }
-    out
+    Ok(out)
 }
 
-fn inject_table_into_sfnt(sfnt_bytes: &[u8], tag: [u8; 4], table_data: Vec<u8>) -> Result<Vec<u8>, String> {
-    if sfnt_bytes.len() < 12 {
-        return Err("Subset SFNT too short".to_string());
+fn rebuild_sfnt_from_tables(
+    sfnt_version: &[u8],
+    tables: BTreeMap<[u8; 4], Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if sfnt_version.len() != 4 {
+        return Err("Invalid SFNT version header".to_string());
     }
-    let sfnt_version = &sfnt_bytes[0..4];
-    let num_tables = u16::from_be_bytes([sfnt_bytes[4], sfnt_bytes[5]]) as usize;
-    let dir_end = 12 + num_tables * 16;
-    if dir_end > sfnt_bytes.len() {
-        return Err("Subset SFNT table directory truncated".to_string());
+    if tables.is_empty() {
+        return Err("Cannot build SFNT with zero tables".to_string());
     }
-
-    let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
-    for i in 0..num_tables {
-        let base = 12 + i * 16;
-        let t_tag: [u8; 4] = sfnt_bytes[base..base + 4].try_into().unwrap();
-        let offset = u32::from_be_bytes(sfnt_bytes[base + 8..base + 12].try_into().unwrap()) as usize;
-        let length = u32::from_be_bytes(sfnt_bytes[base + 12..base + 16].try_into().unwrap()) as usize;
-        if offset.saturating_add(length) > sfnt_bytes.len() {
-            return Err("Subset SFNT table out of bounds".to_string());
-        }
-        tables.insert(t_tag, sfnt_bytes[offset..offset + length].to_vec());
-    }
-    tables.insert(tag, table_data);
-
     let new_num = tables.len() as u16;
     let pow2 = 1u16 << (15 - new_num.leading_zeros());
     let search_range = pow2 * 16;
     let entry_selector = (15 - new_num.leading_zeros()) as u16;
     let range_shift = (new_num * 16).saturating_sub(search_range);
 
-    let mut out = Vec::with_capacity(sfnt_bytes.len() + 256);
+    let approx_body: usize = tables.values().map(|b| (b.len() + 3) & !3).sum();
+    let dir_size = 12 + tables.len() * 16;
+    let mut out = Vec::with_capacity(dir_size + approx_body);
     out.extend_from_slice(sfnt_version);
     out.extend_from_slice(&new_num.to_be_bytes());
     out.extend_from_slice(&search_range.to_be_bytes());
     out.extend_from_slice(&entry_selector.to_be_bytes());
     out.extend_from_slice(&range_shift.to_be_bytes());
-
-    let dir_size = 12 + tables.len() * 16;
     out.resize(dir_size, 0);
 
     let mut head_table_offset: Option<usize> = None;
@@ -2155,6 +2226,126 @@ fn inject_table_into_sfnt(sfnt_bytes: &[u8], tag: [u8; 4], table_data: Vec<u8>) 
     }
 
     Ok(out)
+}
+
+fn inject_tables_into_sfnt(
+    sfnt_bytes: &[u8],
+    updates: Vec<([u8; 4], Vec<u8>)>,
+) -> Result<Vec<u8>, String> {
+    if sfnt_bytes.len() < 12 {
+        return Err("Subset SFNT too short".to_string());
+    }
+    let sfnt_version = &sfnt_bytes[0..4];
+    let num_tables = u16::from_be_bytes([sfnt_bytes[4], sfnt_bytes[5]]) as usize;
+    let dir_end = 12 + num_tables * 16;
+    if dir_end > sfnt_bytes.len() {
+        return Err("Subset SFNT table directory truncated".to_string());
+    }
+
+    let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+    for i in 0..num_tables {
+        let base = 12 + i * 16;
+        let t_tag: [u8; 4] = sfnt_bytes[base..base + 4].try_into().unwrap();
+        let offset = u32::from_be_bytes(sfnt_bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+        let length = u32::from_be_bytes(sfnt_bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+        if offset.saturating_add(length) > sfnt_bytes.len() {
+            return Err("Subset SFNT table out of bounds".to_string());
+        }
+        tables.insert(t_tag, sfnt_bytes[offset..offset + length].to_vec());
+    }
+    for (tag, table_data) in updates {
+        tables.insert(tag, table_data);
+    }
+
+    rebuild_sfnt_from_tables(sfnt_version, tables)
+}
+
+fn inject_table_into_sfnt(sfnt_bytes: &[u8], tag: [u8; 4], table_data: Vec<u8>) -> Result<Vec<u8>, String> {
+    inject_tables_into_sfnt(sfnt_bytes, vec![(tag, table_data)])
+}
+
+fn extract_single_face_sfnt(font_bytes: &[u8], face_index: u32) -> Result<Vec<u8>, String> {
+    if font_bytes.len() < 12 || &font_bytes[0..4] != b"ttcf" {
+        return Ok(font_bytes.to_vec());
+    }
+    let num_fonts = u32::from_be_bytes(font_bytes[8..12].try_into().unwrap());
+    if face_index >= num_fonts {
+        return Err(format!(
+            "TTC face index {face_index} out of bounds (collection has {num_fonts} face(s))"
+        ));
+    }
+    let entry_pos = 12usize
+        .checked_add((face_index as usize) * 4)
+        .ok_or_else(|| "TTC offset overflow".to_string())?;
+    if entry_pos + 4 > font_bytes.len() {
+        return Err("TTC offset table truncated".to_string());
+    }
+    let face_off = u32::from_be_bytes(font_bytes[entry_pos..entry_pos + 4].try_into().unwrap()) as usize;
+    if face_off.saturating_add(12) > font_bytes.len() {
+        return Err("TTC face offset table header out of bounds".to_string());
+    }
+    let sfnt_version = &font_bytes[face_off..face_off + 4];
+    let num_tables = u16::from_be_bytes([font_bytes[face_off + 4], font_bytes[face_off + 5]]) as usize;
+    let dir_end = face_off
+        .checked_add(12)
+        .and_then(|v| v.checked_add(num_tables.saturating_mul(16)))
+        .ok_or_else(|| "TTC face directory overflow".to_string())?;
+    if dir_end > font_bytes.len() {
+        return Err("TTC face table directory truncated".to_string());
+    }
+
+    let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+    for i in 0..num_tables {
+        let base = face_off + 12 + i * 16;
+        let t_tag: [u8; 4] = font_bytes[base..base + 4].try_into().unwrap();
+        let offset = u32::from_be_bytes(font_bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+        let length = u32::from_be_bytes(font_bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+        if offset.saturating_add(length) > font_bytes.len() {
+            return Err("TTC face table data out of bounds".to_string());
+        }
+        tables.insert(t_tag, font_bytes[offset..offset + length].to_vec());
+    }
+
+    rebuild_sfnt_from_tables(sfnt_version, tables)
+}
+
+fn ensure_fontkit_required_tables(
+    subset_bytes: &[u8],
+    orig_bytes: &[u8],
+    face_index: u32,
+) -> Result<Vec<u8>, String> {
+    let subset_rf = RawFace::parse(subset_bytes, 0)
+        .map_err(|e| format!("Failed to parse subset SFNT tables: {e}"))?;
+    let orig_rf = RawFace::parse(orig_bytes, face_index).ok();
+
+    let mut missing_updates: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    for tag_bytes in [*b"OS/2", *b"name"] {
+        let tag = Tag::from_bytes(&tag_bytes);
+        if subset_rf.table(tag).is_none() {
+            if let Some(bytes) = orig_rf.as_ref().and_then(|rf| rf.table(tag)) {
+                missing_updates.push((tag_bytes, bytes.to_vec()));
+            }
+        }
+    }
+
+    let post_tag = Tag::from_bytes(b"post");
+    if subset_rf.table(post_tag).is_none() {
+        let mut post_v3 = [0u8; 32];
+        post_v3[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        if let Some(orig_post) = orig_rf.as_ref().and_then(|rf| rf.table(post_tag)) {
+            let copy_len = orig_post.len().min(32);
+            if copy_len > 4 {
+                post_v3[4..copy_len].copy_from_slice(&orig_post[4..copy_len]);
+            }
+        }
+        missing_updates.push((*b"post", post_v3.to_vec()));
+    }
+
+    if missing_updates.is_empty() {
+        Ok(subset_bytes.to_vec())
+    } else {
+        inject_tables_into_sfnt(subset_bytes, missing_updates)
+    }
 }
 
 pub(crate) fn compute_char_widths_em_from_bytes(
@@ -2206,22 +2397,12 @@ fn resolve_styled_variant_font_id(
     let want_italic = desired_italic.unwrap_or(target.italic);
     let aliases = pdf_font_alias_families(&target.base_family);
 
-    let alias_rank = |cand_fam: &str| -> Option<usize> {
-        if !target.base_family.is_empty() && cand_fam == target.base_family {
-            return Some(0);
-        }
-        aliases
-            .iter()
-            .position(|&a| cand_fam == a)
-            .map(|idx| idx + 1)
-    };
-
     let mut candidates: Vec<(usize, &CachedFontRecord)> = registry
         .faces_by_id
         .values()
         .filter_map(|rec| {
             let cand_fam = normalize_font_key(&rec.entry.family);
-            let rank = alias_rank(&cand_fam)?;
+            let rank = family_alias_rank(&cand_fam, &target.base_family, aliases)?;
             let cand_bold = rec.entry.weight >= 600;
             if cand_bold == want_bold && rec.entry.italic == want_italic {
                 Some((rank, rec))
@@ -2235,8 +2416,10 @@ fn resolve_styled_variant_font_id(
     candidates.sort_by(|(rank_a, a), (rank_b, b)| {
         let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
         let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
-        let sd_a = stretch_distance(a.stretch, target.desired_stretch);
-        let sd_b = stretch_distance(b.stretch, target.desired_stretch);
+        let stretch_a = effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+        let stretch_b = effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+        let sd_a = stretch_distance(stretch_a, target.desired_stretch);
+        let sd_b = stretch_distance(stretch_b, target.desired_stretch);
         let wd_a = (a.entry.weight as i32 - desired_weight_val).abs();
         let wd_b = (b.entry.weight as i32 - desired_weight_val).abs();
         src_a
@@ -2304,7 +2487,19 @@ pub(crate) fn plan_text_edit_fonts(
         HashMap::new()
     };
 
-    let replacement_required = collect_unique_non_ws_chars(replacement_chars_text);
+    let mut effective_replacement_text = if replacement_chars_text.is_empty() {
+        new_text.to_string()
+    } else {
+        replacement_chars_text.to_string()
+    };
+    for ch_str in &missing_chars {
+        if let Some(ch) = ch_str.chars().next() {
+            if !effective_replacement_text.contains(ch) {
+                effective_replacement_text.push(ch);
+            }
+        }
+    }
+    let replacement_required = collect_unique_non_ws_chars(&effective_replacement_text);
     let target_style = parse_target_font_style(
         &meta.raw_font_name,
         &meta.family_name,
@@ -2412,13 +2607,8 @@ pub(crate) fn plan_text_edit_fonts(
 
     let (subset_font_bytes, replacement_char_widths_em) = if let Some(ref fid) = resolved_font_id {
         let (font_bytes, face_index) = load_font_bytes_by_id(fid)?;
-        let subset_text = if !replacement_chars_text.is_empty() {
-            replacement_chars_text
-        } else {
-            new_text
-        };
         let widths = compute_char_widths_em_from_bytes(&font_bytes, face_index, new_text);
-        let subset = subset_font_for_text(&font_bytes, face_index, subset_text)?;
+        let subset = subset_font_for_text(&font_bytes, face_index, &effective_replacement_text)?;
         (subset, widths)
     } else {
         (Vec::new(), HashMap::new())
@@ -2432,6 +2622,327 @@ pub(crate) fn plan_text_edit_fonts(
         replacement_char_widths_em,
         original_char_widths_em,
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationFontSubsetRequest {
+    pub family: String,
+    pub font_id: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub text: String,
+    pub allow_partial: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationFontSubsetResult {
+    pub font_bytes: Vec<u8>,
+    pub resolved_font_id: String,
+    pub resolved_family: String,
+    pub post_script_name: String,
+    pub missing_chars: Vec<String>,
+    pub is_subset: bool,
+}
+
+fn is_generic_css_family(token_lower: &str) -> bool {
+    matches!(
+        token_lower,
+        "sans-serif"
+            | "serif"
+            | "monospace"
+            | "system-ui"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+            | "cursive"
+            | "fantasy"
+    )
+}
+
+fn parse_css_family_candidates(raw_family: &str) -> (Vec<String>, Option<&'static str>) {
+    let mut concrete: Vec<String> = Vec::new();
+    let mut generic_fallback: Option<&'static str> = None;
+    for part in raw_family.split(',') {
+        let trimmed = part.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if is_generic_css_family(&lower) {
+            if generic_fallback.is_none() {
+                generic_fallback = Some(match lower.as_str() {
+                    "monospace" | "ui-monospace" => "Courier New",
+                    "serif" | "ui-serif" => "Times New Roman",
+                    _ => "Arial",
+                });
+            }
+            continue;
+        }
+        concrete.push(trimmed.to_string());
+    }
+    if concrete.is_empty() {
+        concrete.push(generic_fallback.unwrap_or("Arial").to_string());
+    }
+    (concrete, generic_fallback)
+}
+
+fn resolve_annotation_font_record<'a>(
+    registry: &'a FlatFontRegistry,
+    family: &str,
+    font_id: Option<&str>,
+    bold: bool,
+    italic: bool,
+) -> Option<&'a CachedFontRecord> {
+    let desired_weight: i32 = if bold { 700 } else { 400 };
+
+    if let Some(raw_id) = font_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(base_rec) = registry.faces_by_id.get(raw_id) {
+            let base_bold = base_rec.entry.weight >= 600;
+            if base_bold == bold && base_rec.entry.italic == italic {
+                return Some(base_rec);
+            }
+            let base_fam = normalize_font_key(&base_rec.entry.family);
+            let base_fam_root = strip_stretch_suffix_from_key(&base_fam);
+            let base_stretch = effective_stretch(
+                base_rec.stretch,
+                &base_rec.entry.post_script_name,
+                &base_rec.entry.family,
+            );
+            let mut siblings: Vec<&CachedFontRecord> = registry
+                .faces_by_id
+                .values()
+                .filter(|rec| {
+                    let cand_fam = normalize_font_key(&rec.entry.family);
+                    family_matches_target(&cand_fam, base_fam_root)
+                        && (rec.entry.weight >= 600) == bold
+                        && rec.entry.italic == italic
+                })
+                .collect();
+            siblings.sort_by(|a, b| {
+                let stretch_a =
+                    effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+                let stretch_b =
+                    effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+                let sd_a = stretch_distance(stretch_a, base_stretch);
+                let sd_b = stretch_distance(stretch_b, base_stretch);
+                let same_src_a = if a.entry.source == base_rec.entry.source {
+                    0u8
+                } else if a.entry.source == "custom" {
+                    1u8
+                } else {
+                    2u8
+                };
+                let same_src_b = if b.entry.source == base_rec.entry.source {
+                    0u8
+                } else if b.entry.source == "custom" {
+                    1u8
+                } else {
+                    2u8
+                };
+                let wd_a = (a.entry.weight as i32 - desired_weight).abs();
+                let wd_b = (b.entry.weight as i32 - desired_weight).abs();
+                sd_a.cmp(&sd_b)
+                    .then_with(|| same_src_a.cmp(&same_src_b))
+                    .then_with(|| wd_a.cmp(&wd_b))
+                    .then_with(|| a.entry.post_script_name.cmp(&b.entry.post_script_name))
+                    .then_with(|| a.entry.id.cmp(&b.entry.id))
+            });
+            return Some(siblings.into_iter().next().unwrap_or(base_rec));
+        }
+    }
+
+    let (tokens, generic_fallback) = parse_css_family_candidates(family);
+    let italic_angle = if italic { -12 } else { 0 };
+
+    // 1. Exact family/alias match with requested bold & italic
+    for tok in &tokens {
+        let target = parse_target_font_style(tok, tok, 0, desired_weight, italic_angle);
+        if let Some(id) =
+            resolve_styled_variant_font_id(registry, &target, Some(bold), Some(italic), &[])
+        {
+            if let Some(rec) = registry.faces_by_id.get(&id) {
+                return Some(rec);
+            }
+        }
+    }
+
+    // 2. Exact family/alias match relaxing bold/italic (e.g. single-weight custom font)
+    for tok in &tokens {
+        let target = parse_target_font_style(tok, tok, 0, desired_weight, italic_angle);
+        let aliases = pdf_font_alias_families(&target.base_family);
+        let mut family_candidates: Vec<(usize, &CachedFontRecord)> = registry
+            .faces_by_id
+            .values()
+            .filter_map(|rec| {
+                let cand_fam = normalize_font_key(&rec.entry.family);
+                let rank = family_alias_rank(&cand_fam, &target.base_family, aliases)?;
+                Some((rank, rec))
+            })
+            .collect();
+        if !family_candidates.is_empty() {
+            family_candidates.sort_by(|(rank_a, a), (rank_b, b)| {
+                let src_a = if a.entry.source == "custom" { 0u8 } else { 1u8 };
+                let src_b = if b.entry.source == "custom" { 0u8 } else { 1u8 };
+                let stretch_a =
+                    effective_stretch(a.stretch, &a.entry.post_script_name, &a.entry.family);
+                let stretch_b =
+                    effective_stretch(b.stretch, &b.entry.post_script_name, &b.entry.family);
+                let sd_a = stretch_distance(stretch_a, target.desired_stretch);
+                let sd_b = stretch_distance(stretch_b, target.desired_stretch);
+                let style_mismatch_a = u8::from((a.entry.weight >= 600) != bold)
+                    + u8::from(a.entry.italic != italic);
+                let style_mismatch_b = u8::from((b.entry.weight >= 600) != bold)
+                    + u8::from(b.entry.italic != italic);
+                let wd_a = (a.entry.weight as i32 - desired_weight).abs();
+                let wd_b = (b.entry.weight as i32 - desired_weight).abs();
+                src_a
+                    .cmp(&src_b)
+                    .then_with(|| rank_a.cmp(rank_b))
+                    .then_with(|| sd_a.cmp(&sd_b))
+                    .then_with(|| style_mismatch_a.cmp(&style_mismatch_b))
+                    .then_with(|| wd_a.cmp(&wd_b))
+                    .then_with(|| a.entry.post_script_name.cmp(&b.entry.post_script_name))
+                    .then_with(|| a.entry.id.cmp(&b.entry.id))
+            });
+            return Some(family_candidates[0].1);
+        }
+    }
+
+    // 3. Generic fallback family if CSS stack specified one
+    if let Some(gen_fam) = generic_fallback {
+        let target = parse_target_font_style(gen_fam, gen_fam, 0, desired_weight, italic_angle);
+        if let Some(id) =
+            resolve_styled_variant_font_id(registry, &target, Some(bold), Some(italic), &[])
+        {
+            if let Some(rec) = registry.faces_by_id.get(&id) {
+                return Some(rec);
+            }
+        }
+    }
+
+    // 4. Scored closest fallback across entire registry
+    let primary_tok = tokens.first().map(String::as_str).unwrap_or("Arial");
+    let primary_target =
+        parse_target_font_style(primary_tok, primary_tok, 0, desired_weight, italic_angle);
+    let (exact_opt, closest) =
+        find_exact_and_closest_matches(registry, &primary_target, None, &[]);
+    if let Some(entry) = exact_opt.or_else(|| closest.into_iter().next()) {
+        return registry.faces_by_id.get(&entry.id);
+    }
+
+    None
+}
+
+fn load_font_bytes_from_record(
+    registry: &FlatFontRegistry,
+    rec: &CachedFontRecord,
+) -> Result<(Vec<u8>, u32), String> {
+    if let Some(res) = registry
+        .db
+        .with_face_data(rec.fontdb_id, |bytes, idx| (bytes.to_vec(), idx))
+    {
+        return Ok(res);
+    }
+    if let Some(ref path) = rec.file_path {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read font file '{}': {e}", path.display()))?;
+        return Ok((bytes, rec.entry.face_index));
+    }
+    Err(format!(
+        "Failed to load binary data for font '{}'",
+        rec.entry.id
+    ))
+}
+
+fn resolve_annotation_font_subset_in_registry(
+    registry: &FlatFontRegistry,
+    req: &AnnotationFontSubsetRequest,
+) -> Result<AnnotationFontSubsetResult, String> {
+    let rec = resolve_annotation_font_record(
+        registry,
+        &req.family,
+        req.font_id.as_deref(),
+        req.bold,
+        req.italic,
+    )
+    .ok_or_else(|| {
+        format!(
+            "No matching font found in registry for family='{}' fontId={:?}",
+            req.family, req.font_id
+        )
+    })?;
+
+    let (font_bytes, face_index) = load_font_bytes_from_record(registry, rec)?;
+    let face = Face::parse(&font_bytes, face_index)
+        .map_err(|e| format!("Failed to parse font '{}': {e}", rec.entry.id))?;
+
+    let mut supported_text = String::new();
+    let mut missing_chars: Vec<String> = Vec::new();
+    let mut seen: HashSet<char> = HashSet::new();
+    for ch in req.text.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || (ch as u32) < 0x20 {
+            continue;
+        }
+        if !seen.insert(ch) {
+            continue;
+        }
+        if face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
+            supported_text.push(ch);
+        } else {
+            missing_chars.push(ch.to_string());
+        }
+    }
+
+    let allow_partial = req.allow_partial.unwrap_or(true);
+    if !allow_partial && !missing_chars.is_empty() {
+        return Err(format!(
+            "Font '{}' is missing {} character(s): {}",
+            rec.entry.display_name,
+            missing_chars.len(),
+            missing_chars.join("")
+        ));
+    }
+
+    let subset_attempt = subset_font_for_text(&font_bytes, face_index, &supported_text)
+        .and_then(|raw| ensure_fontkit_required_tables(&raw, &font_bytes, face_index))
+        .and_then(|final_bytes| {
+            Face::parse(&final_bytes, 0)
+                .map_err(|e| format!("Subset validation parse failed: {e}"))?;
+            Ok(final_bytes)
+        });
+
+    let (out_bytes, is_subset) = match subset_attempt {
+        Ok(bytes) => (bytes, true),
+        Err(_) => (extract_single_face_sfnt(&font_bytes, face_index)?, false),
+    };
+
+    Ok(AnnotationFontSubsetResult {
+        font_bytes: out_bytes,
+        resolved_font_id: rec.entry.id.clone(),
+        resolved_family: rec.entry.family.clone(),
+        post_script_name: rec.entry.post_script_name.clone(),
+        missing_chars,
+        is_subset,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_resolve_annotation_font_subset(
+    app: tauri::AppHandle,
+    req: AnnotationFontSubsetRequest,
+) -> Result<AnnotationFontSubsetResult, String> {
+    let custom_dir = custom_fonts_dir(&app).ok();
+    tauri::async_runtime::spawn_blocking(move || -> Result<AnnotationFontSubsetResult, String> {
+        let mut guard = get_registry_mutex()
+            .lock()
+            .map_err(|_| "Font registry lock poisoned".to_string())?;
+        guard.ensure_initialized(custom_dir.as_deref());
+        resolve_annotation_font_subset_in_registry(&guard, &req)
+    })
+    .await
+    .map_err(|e| format!("Annotation font subset task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2502,7 +3013,7 @@ pub(crate) fn subset_font_for_text(
         }
     }
 
-    let cmap_table = build_minimal_cmap_table(&char_to_new_gid);
+    let cmap_table = build_minimal_cmap_table(&char_to_new_gid)?;
     inject_table_into_sfnt(&raw_subset, *b"cmap", cmap_table)
 }
 
@@ -2926,5 +3437,485 @@ endcmap
             &collect_unique_non_ws_chars("Morgan’s 漢"),
         );
         assert_eq!(missing_cjk, vec!["漢".to_string()]);
+    }
+
+    #[test]
+    fn annotation_font_resolution_is_deterministic_and_handles_font_id_variants() {
+        let arial_reg = mk_entry("Arial", "ArialMT", 400, false, false, false);
+        let arial_bold = mk_entry("Arial", "Arial-BoldMT", 700, false, false, false);
+        let arial_italic = mk_entry("Arial", "Arial-ItalicMT", 400, true, false, false);
+        let arial_bi = mk_entry("Arial", "Arial-BoldItalicMT", 700, true, false, false);
+        let mut arial_narrow = mk_entry("Arial", "ArialNarrow", 400, false, false, false);
+        arial_narrow.stretch = "Condensed".to_string();
+        arial_narrow.display_name = "Arial Narrow".to_string();
+        let mut arial_narrow_bold = mk_entry("Arial", "ArialNarrow-Bold", 700, false, false, false);
+        arial_narrow_bold.stretch = "Condensed".to_string();
+        arial_narrow_bold.display_name = "Arial Narrow".to_string();
+
+        let entries = [
+            arial_narrow.clone(),
+            arial_narrow_bold.clone(),
+            arial_reg.clone(),
+            arial_bold.clone(),
+            arial_italic.clone(),
+            arial_bi.clone(),
+        ];
+        let mut faces_by_id = HashMap::new();
+        for e in &entries {
+            let stretch = parse_stretch_str(&e.stretch);
+            faces_by_id.insert(
+                e.id.clone(),
+                CachedFontRecord {
+                    fontdb_id: fontdb::ID::dummy(),
+                    entry: e.clone(),
+                    stretch,
+                    file_path: None,
+                    avg_char_width: None,
+                },
+            );
+        }
+        let synth = FlatFontRegistry {
+            db: Database::new(),
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id,
+            sorted_entries: entries.to_vec(),
+        };
+
+        // Prefers Normal stretch for generic/unqualified Arial requests
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Arial", None, false, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(arial_reg.id.as_str())
+        );
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Helvetica, Arial, sans-serif", None, true, true)
+                .map(|r| r.entry.id.as_str()),
+            Some(arial_bi.id.as_str())
+        );
+        // Honors Narrow/Condensed when explicitly requested
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Arial Narrow", None, true, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(arial_narrow_bold.id.as_str())
+        );
+        // Uses font_id base stretch when toggling bold/italic
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Arial", Some(&arial_reg.id), false, true)
+                .map(|r| r.entry.id.as_str()),
+            Some(arial_italic.id.as_str())
+        );
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Arial", Some(&arial_narrow.id), true, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(arial_narrow_bold.id.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_annotation_font_subset_reports_missing_chars_and_keeps_fontkit_tables() {
+        let arial_path = Path::new(r"C:\Windows\Fonts\arial.ttf");
+        if !arial_path.is_file() {
+            return;
+        }
+        let mut db = Database::new();
+        db.load_font_file(arial_path).expect("load arial.ttf");
+        let mut reg = FlatFontRegistry {
+            db,
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id: HashMap::new(),
+            sorted_entries: Vec::new(),
+        };
+        reg.rebuild_index();
+
+        let partial_req = AnnotationFontSubsetRequest {
+            family: "Arial".to_string(),
+            font_id: None,
+            bold: false,
+            italic: false,
+            text: "Hello 漢 World 😀!".to_string(),
+            allow_partial: Some(true),
+        };
+        let res = resolve_annotation_font_subset_in_registry(&reg, &partial_req)
+            .expect("allow_partial=true should succeed");
+        assert!(res.is_subset, "Expected Arial TrueType subset");
+        assert!(
+            res.missing_chars.contains(&"漢".to_string()),
+            "Expected CJK char in missing_chars: {:?}",
+            res.missing_chars
+        );
+        assert!(
+            res.missing_chars.contains(&"😀".to_string()),
+            "Expected emoji in missing_chars: {:?}",
+            res.missing_chars
+        );
+        assert_eq!(res.resolved_family, "Arial");
+        assert!(!res.resolved_font_id.is_empty());
+        assert!(!res.post_script_name.is_empty());
+
+        let rf = RawFace::parse(&res.font_bytes, 0).expect("parse subset RawFace");
+        for required_tag in [
+            b"head", b"hhea", b"OS/2", b"name", b"post", b"cmap", b"hmtx",
+        ] {
+            assert!(
+                rf.table(Tag::from_bytes(required_tag)).is_some(),
+                "Expected table {:?} in subset SFNT for fontkit/pdf-lib",
+                std::str::from_utf8(required_tag).unwrap()
+            );
+        }
+
+        let face = Face::parse(&res.font_bytes, 0).expect("parse subset Face");
+        for ch in ['H', 'e', 'l', 'o', 'W', 'r', 'd', '!'] {
+            assert!(
+                face.glyph_index(ch).is_some_and(|g| g.0 != 0),
+                "Expected supported char '{ch}' in subset cmap"
+            );
+        }
+
+        // allow_partial=false must return Err when unsupported chars are present
+        let strict_req = AnnotationFontSubsetRequest {
+            allow_partial: Some(false),
+            ..partial_req
+        };
+        assert!(
+            resolve_annotation_font_subset_in_registry(&reg, &strict_req).is_err(),
+            "Expected Err when allow_partial=false and glyphs are missing"
+        );
+    }
+
+    #[test]
+    fn times_new_roman_and_nimbus_roman_not_over_stripped() {
+        for raw in [
+            "Times New Roman",
+            "TimesNewRoman",
+            "TimesNewRoman-Bold",
+            "TimesNewRoman,Bold",
+        ] {
+            let parsed = parse_target_font_style(raw, "", 2, 400, 0);
+            assert_eq!(
+                parsed.base_family, "timesnewroman",
+                "Expected '{raw}' to keep base_family 'timesnewroman', got '{}'",
+                parsed.base_family
+            );
+        }
+
+        let nimbus = parse_target_font_style("NimbusRoman", "", 2, 400, 0);
+        assert_eq!(nimbus.base_family, "nimbusroman");
+
+        let times_reg = mk_entry("Times New Roman", "TimesNewRomanPSMT", 400, false, false, true);
+        let georgia_reg = mk_entry("Georgia", "Georgia", 400, false, false, true);
+        let mut faces_by_id = HashMap::new();
+        for e in [&times_reg, &georgia_reg] {
+            faces_by_id.insert(
+                e.id.clone(),
+                CachedFontRecord {
+                    fontdb_id: fontdb::ID::dummy(),
+                    entry: e.clone(),
+                    stretch: Stretch::Normal,
+                    file_path: None,
+                    avg_char_width: None,
+                },
+            );
+        }
+        let synth = FlatFontRegistry {
+            db: Database::new(),
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id,
+            sorted_entries: vec![georgia_reg.clone(), times_reg.clone()],
+        };
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Times New Roman, Georgia, serif", None, false, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(times_reg.id.as_str())
+        );
+    }
+
+    #[test]
+    fn weight_400_with_bold_name_preserves_original_font() {
+        assert_eq!(
+            crate::pdfium_worker::classify_font_bold_italic("Arial-BoldMT", 0, 400, 0),
+            (true, false)
+        );
+        let semi_style = parse_target_font_style("Custom-Semi-Bold", "Custom", 0, 400, 0);
+        assert_eq!(semi_style.weight, 600);
+        assert!(!semi_style.italic);
+
+        let bold_400_meta = WorkerFlatFontInspection {
+            raw_font_name: "Helvetica-Bold".to_string(),
+            font_name: "Helvetica-Bold".to_string(),
+            family_name: "Helvetica".to_string(),
+            is_embedded: false,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+        };
+        assert_eq!(infer_source_bold_italic(&bold_400_meta), (true, false));
+
+        let empty_src = DocSource::InlineBytes(std::sync::Arc::new(Vec::new()));
+        let plan = plan_text_edit_fonts(
+            &empty_src,
+            0,
+            &bold_400_meta,
+            &[],
+            None,
+            "Bold Heading",
+            "Bold Heading",
+            None,
+            Some(true),
+            Some(false),
+            true,
+        )
+        .expect("plan should preserve Helvetica-Bold when weight=400");
+        assert!(plan.can_edit_in_place);
+        assert_eq!(plan.standard_font_fallback.as_deref(), Some("Helvetica-Bold"));
+    }
+
+    #[test]
+    fn stretch_bearing_family_name_matches_condensed_over_regular() {
+        let roboto_reg = mk_entry("Roboto", "Roboto-Regular", 400, false, false, false);
+        let mut roboto_cond = mk_entry("Roboto Condensed", "RobotoCondensed-Regular", 400, false, false, false);
+        roboto_cond.stretch = "Condensed".to_string();
+        let mut roboto_cond_bold = mk_entry("Roboto Condensed", "RobotoCondensed-Bold", 700, false, false, false);
+        roboto_cond_bold.stretch = "Condensed".to_string();
+
+        let entries = [roboto_reg.clone(), roboto_cond.clone(), roboto_cond_bold.clone()];
+        let mut faces_by_id = HashMap::new();
+        for e in &entries {
+            faces_by_id.insert(
+                e.id.clone(),
+                CachedFontRecord {
+                    fontdb_id: fontdb::ID::dummy(),
+                    entry: e.clone(),
+                    stretch: parse_stretch_str(&e.stretch),
+                    file_path: None,
+                    avg_char_width: None,
+                },
+            );
+        }
+        let synth = FlatFontRegistry {
+            db: Database::new(),
+            initialized_system: true,
+            loaded_custom_dir: None,
+            faces_by_id,
+            sorted_entries: entries.to_vec(),
+        };
+
+        let target_cond = parse_target_font_style("RobotoCondensed", "Roboto Condensed", 0, 400, 0);
+        let (exact_cond, _) = find_exact_and_closest_matches(&synth, &target_cond, None, &[]);
+        assert_eq!(exact_cond.map(|e| e.id), Some(roboto_cond.id.clone()));
+
+        let target_reg = parse_target_font_style("Roboto-Regular", "Roboto", 0, 400, 0);
+        let (exact_reg, _) = find_exact_and_closest_matches(&synth, &target_reg, None, &[]);
+        assert_eq!(exact_reg.map(|e| e.id), Some(roboto_reg.id.clone()));
+
+        assert_eq!(
+            resolve_styled_variant_font_id(&synth, &target_cond, Some(true), Some(false), &[]),
+            Some(roboto_cond_bold.id.clone())
+        );
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Roboto Condensed", None, false, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(roboto_cond.id.as_str())
+        );
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Roboto Condensed", None, true, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(roboto_cond_bold.id.as_str())
+        );
+        assert_eq!(
+            resolve_annotation_font_record(&synth, "Roboto", None, false, false)
+                .map(|r| r.entry.id.as_str()),
+            Some(roboto_reg.id.as_str())
+        );
+    }
+
+    #[test]
+    fn non_ascii_cmap_hex_token_returns_none_without_panicking() {
+        assert_eq!(decode_hex_token_to_bytes("€€"), None);
+        assert_eq!(decode_hex_token_to_bytes("ééé"), None);
+        let parsed = parse_to_unicode_cmap_chars(b"beginbfchar <0001> <\xFF\xFF> endbfchar");
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn selection_scope_subsetting_includes_out_of_selection_missing_chars() {
+        use lopdf::{dictionary, Stream};
+
+        let arial_path = Path::new(r"C:\Windows\Fonts\arial.ttf");
+        if !arial_path.is_file() {
+            return;
+        }
+        let arial_id = {
+            let mut guard = get_registry_mutex().lock().expect("registry lock");
+            guard.ensure_initialized(None);
+            guard
+                .sorted_entries
+                .iter()
+                .find(|e| e.family.eq_ignore_ascii_case("Arial") && e.weight == 400 && !e.italic)
+                .map(|e| e.id.clone())
+        };
+        let Some(arial_id) = arial_id else {
+            return;
+        };
+
+        // Build a synthetic PDF with an embedded Type1 Helvetica font limited to ASCII 32..=127
+        // so '€' (0x80 in WinAnsi) is missing from the original font.
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f1_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 32,
+            "LastChar" => 127,
+        });
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT 1 0 0 1 10 700 Tm /F1 12 Tf (Hello) Tj ET\n".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! {
+                    "F1" => f1_id,
+                }
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save synthetic pdf");
+
+        let meta = WorkerFlatFontInspection {
+            raw_font_name: "Helvetica".to_string(),
+            font_name: "Helvetica".to_string(),
+            family_name: "Helvetica".to_string(),
+            is_embedded: true,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+        };
+        let src = DocSource::InlineBytes(std::sync::Arc::new(pdf_bytes));
+
+        // replacement_chars_text covers only the selection ("Hello"), omitting out-of-selection '€'
+        let plan = plan_text_edit_fonts(
+            &src,
+            0,
+            &meta,
+            &[],
+            None,
+            "Hello € World",
+            "Hello",
+            Some(&arial_id),
+            None,
+            None,
+            false,
+        )
+        .expect("plan should succeed and include out-of-selection missing char");
+
+        assert!(plan.covered_in_original.contains(&'H'));
+        assert!(!plan.covered_in_original.contains(&'€'));
+
+        let face = Face::parse(&plan.subset_font_bytes, 0).expect("parse subset font");
+        for ch in ['H', 'e', 'l', 'o', '€'] {
+            assert!(
+                face.glyph_index(ch).is_some_and(|g| g.0 != 0),
+                "Expected '{ch}' (U+{:04X}) in selection-scope subset cmap",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_embedded_font_coverage_distinguishes_macroman_standard_and_winansi() {
+        let meta = WorkerFlatFontInspection {
+            raw_font_name: "CustomType1".to_string(),
+            font_name: "CustomType1".to_string(),
+            family_name: "CustomType1".to_string(),
+            is_embedded: true,
+            flags: 0,
+            weight: 400,
+            italic_angle: 0,
+            ascent: 0.75,
+            descent: -0.25,
+            font_size_pt: 12.0,
+            pdfium_avg_char_width: Some(0.5),
+        };
+        let required = collect_unique_non_ws_chars("A€");
+
+        let make_info = |enc: &str| LopdfFontDictInfo {
+            subtype: "Type1".to_string(),
+            base_encoding: Some(enc.to_string()),
+            has_differences: false,
+            difference_names: HashSet::new(),
+            first_char: Some(32),
+            last_char: Some(255),
+            has_to_unicode: false,
+            to_unicode_chars: HashSet::new(),
+            cap_height: None,
+        };
+
+        let winansi_missing =
+            evaluate_embedded_font_coverage(&meta, Some(&make_info("WinAnsiEncoding")), &[], &required);
+        assert!(
+            winansi_missing.is_empty(),
+            "WinAnsiEncoding should accept 'A' and '€', got {winansi_missing:?}"
+        );
+
+        let macroman_missing =
+            evaluate_embedded_font_coverage(&meta, Some(&make_info("MacRomanEncoding")), &[], &required);
+        assert_eq!(
+            macroman_missing,
+            vec!["€".to_string()],
+            "MacRomanEncoding should accept ASCII 'A' and reject '€'"
+        );
+
+        let standard_missing =
+            evaluate_embedded_font_coverage(&meta, Some(&make_info("StandardEncoding")), &[], &required);
+        assert_eq!(
+            standard_missing,
+            vec!["€".to_string()],
+            "StandardEncoding should accept ASCII 'A' and reject '€'"
+        );
+    }
+
+    #[test]
+    fn build_cmap_format4_skips_ffff_and_errors_on_u16_overflow() {
+        let buf = build_cmap_format4(&[(0x0041, 1), (0xFFFF, 2)])
+            .expect("small format 4 table should succeed");
+        let seg_count_x2 = u16::from_be_bytes([buf[6], buf[7]]);
+        assert_eq!(seg_count_x2, 4, "Expected exactly 2 segments (0x0041 and single 0xFFFF sentinel)");
+        let end_0 = u16::from_be_bytes([buf[14], buf[15]]);
+        let end_1 = u16::from_be_bytes([buf[16], buf[17]]);
+        assert_eq!([end_0, end_1], [0x0041, 0xFFFF]);
+
+        let many: Vec<(u16, u16)> = (0..8200u16).map(|i| (i * 2, i + 1)).collect();
+        let err = build_cmap_format4(&many).expect_err("expected u16::MAX overflow error");
+        assert!(err.contains("u16::MAX"), "unexpected error: {err}");
     }
 }

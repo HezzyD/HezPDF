@@ -1771,58 +1771,71 @@ impl RenderEngineState {
         Ok(())
     }
 
+    fn save_flat_edit_undo_snapshot_locked(
+        guard: &mut HashMap<String, UndoSnapshotEntry>,
+        next_undo_seq: &AtomicU64,
+        doc_key: &str,
+        source: DocSource,
+        coalesce_key: Option<&str>,
+    ) -> (String, Vec<PathBuf>) {
+        let normalized_ck = coalesce_key.map(str::trim).filter(|s| !s.is_empty());
+        let mut candidate_temps = Vec::new();
+
+        if let Some(ck) = normalized_ck {
+            let latest_match = guard
+                .iter()
+                .filter(|(_, entry)| entry.doc_key == doc_key)
+                .max_by_key(|(_, entry)| entry.created_seq)
+                .and_then(|(k, entry)| {
+                    if entry.coalesce_key.as_deref() == Some(ck) {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(existing_key) = latest_match {
+                return (existing_key, candidate_temps);
+            }
+        }
+
+        let seq = next_undo_seq.fetch_add(1, Ordering::Relaxed);
+        let key = format!("flat_undo_{doc_key}_{seq}");
+        if let Some(old_entry) = guard.insert(
+            key.clone(),
+            UndoSnapshotEntry {
+                doc_key: doc_key.to_string(),
+                source,
+                created_seq: seq,
+                coalesce_key: normalized_ck.map(|s| s.to_string()),
+            },
+        ) {
+            if let DocSource::TempFile(p) = old_entry.source {
+                candidate_temps.push(p);
+            }
+        }
+        candidate_temps.extend(Self::prune_old_temp_undo_snapshots_locked(guard, doc_key));
+        (key, candidate_temps)
+    }
+
+    #[cfg(test)]
     pub(crate) fn save_flat_edit_undo_snapshot(
         &self,
         doc_key: &str,
         source: DocSource,
         coalesce_key: Option<&str>,
     ) -> Result<String, String> {
-        let normalized_ck = coalesce_key.map(str::trim).filter(|s| !s.is_empty());
-        let mut candidate_temps = Vec::new();
-
-        let snapshot_key = {
+        let (snapshot_key, candidate_temps) = {
             let mut guard = self
                 .undo_snapshots
                 .lock()
                 .map_err(|_| "Undo snapshots lock poisoned".to_string())?;
-
-            if let Some(ck) = normalized_ck {
-                let latest_match = guard
-                    .iter()
-                    .filter(|(_, entry)| entry.doc_key == doc_key)
-                    .max_by_key(|(_, entry)| entry.created_seq)
-                    .and_then(|(k, entry)| {
-                        if entry.coalesce_key.as_deref() == Some(ck) {
-                            Some(k.clone())
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(existing_key) = latest_match {
-                    return Ok(existing_key);
-                }
-            }
-
-            let seq = self.next_undo_seq.fetch_add(1, Ordering::Relaxed);
-            let key = format!("flat_undo_{doc_key}_{seq}");
-            if let Some(old_entry) = guard.insert(
-                key.clone(),
-                UndoSnapshotEntry {
-                    doc_key: doc_key.to_string(),
-                    source,
-                    created_seq: seq,
-                    coalesce_key: normalized_ck.map(|s| s.to_string()),
-                },
-            ) {
-                if let DocSource::TempFile(p) = old_entry.source {
-                    candidate_temps.push(p);
-                }
-            }
-            candidate_temps.extend(Self::prune_old_temp_undo_snapshots_locked(
+            Self::save_flat_edit_undo_snapshot_locked(
                 &mut guard,
+                &self.next_undo_seq,
                 doc_key,
-            ));
-            key
+                source,
+                coalesce_key,
+            )
         };
 
         for old_path in candidate_temps {
@@ -1925,38 +1938,14 @@ impl RenderEngineState {
         }
     }
 
-    pub(crate) fn register_doc_dirty_pages(
+    fn finish_dirty_page_registration(
         &self,
         doc_key: &str,
-        new_source: DocSource,
+        old_rev: u32,
+        next_rev: u32,
+        old_doc: Option<RegisteredDoc>,
         dirty_pages: &[usize],
-    ) -> Result<u64, String> {
-        let (old_rev, next_rev, old_doc) = {
-            let mut guard = self
-                .docs
-                .write()
-                .map_err(|_| "Document registry lock poisoned".to_string())?;
-            let existing = guard
-                .get(doc_key)
-                .ok_or_else(|| format!("Document '{doc_key}' is not registered"))?;
-            let old_rev = existing.revision;
-            let next_rev = old_rev
-                .checked_add(1)
-                .ok_or_else(|| "Document revision overflow".to_string())?;
-            let page_count = existing.page_count;
-            let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
-            let prev = guard.insert(
-                doc_key.to_string(),
-                RegisteredDoc {
-                    revision: next_rev,
-                    generation,
-                    source: new_source,
-                    page_count,
-                },
-            );
-            (old_rev, next_rev, prev)
-        };
-
+    ) {
         if let Some(prev) = old_doc {
             if let DocSource::TempFile(old_path) = prev.source {
                 if !self.is_temp_path_referenced(&old_path) {
@@ -2006,8 +1995,160 @@ impl RenderEngineState {
                 scan_cache.retain(|(k, rev), _| !(k == doc_key && *rev != next_rev as u64));
             }
         }
+    }
 
+    #[cfg(test)]
+    pub(crate) fn register_doc_dirty_pages(
+        &self,
+        doc_key: &str,
+        expected_revision: u32,
+        new_source: DocSource,
+        dirty_pages: &[usize],
+    ) -> Result<u64, String> {
+        let result = {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| "Document registry lock poisoned".to_string())?;
+            let Some(existing) = guard.get(doc_key) else {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err(format!("Document '{doc_key}' is not registered"));
+            };
+            let old_rev = existing.revision;
+            if old_rev != expected_revision {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err(format!(
+                    "STALE_REVISION: Document '{doc_key}' changed concurrently (expected revision {expected_revision}, current revision {old_rev})"
+                ));
+            }
+            let Some(next_rev) = old_rev.checked_add(1) else {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err("Document revision overflow".to_string());
+            };
+            let page_count = existing.page_count;
+            let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
+            let prev = guard.insert(
+                doc_key.to_string(),
+                RegisteredDoc {
+                    revision: next_rev,
+                    generation,
+                    source: new_source,
+                    page_count,
+                },
+            );
+            (old_rev, next_rev, prev)
+        };
+
+        let (old_rev, next_rev, old_doc) = result;
+        self.finish_dirty_page_registration(doc_key, old_rev, next_rev, old_doc, dirty_pages);
         Ok(next_rev as u64)
+    }
+
+    pub(crate) fn commit_flat_edit_mutation(
+        &self,
+        doc_key: &str,
+        expected_revision: u32,
+        current_source: DocSource,
+        new_source: DocSource,
+        dirty_pages: &[usize],
+        coalesce_key: Option<&str>,
+    ) -> Result<(u64, String), String> {
+        let (old_rev, next_rev, old_doc, snapshot_key, candidate_temps) = {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| "Document registry lock poisoned".to_string())?;
+            let Some(existing) = guard.get(doc_key) else {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err(format!("Document '{doc_key}' is not registered"));
+            };
+            let old_rev = existing.revision;
+            if old_rev != expected_revision {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err(format!(
+                    "STALE_REVISION: Document '{doc_key}' changed concurrently (expected revision {expected_revision}, current revision {old_rev})"
+                ));
+            }
+            let Some(next_rev) = old_rev.checked_add(1) else {
+                drop(guard);
+                if let DocSource::TempFile(p) = new_source {
+                    if !self.is_temp_path_referenced(&p) {
+                        remove_temp_file_best_effort(p);
+                    }
+                }
+                return Err("Document revision overflow".to_string());
+            };
+            let page_count = existing.page_count;
+
+            let (snapshot_key, candidate_temps) = {
+                let mut undo_guard = match self.undo_snapshots.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        drop(guard);
+                        if let DocSource::TempFile(p) = new_source {
+                            if !self.is_temp_path_referenced(&p) {
+                                remove_temp_file_best_effort(p);
+                            }
+                        }
+                        return Err("Undo snapshots lock poisoned".to_string());
+                    }
+                };
+                Self::save_flat_edit_undo_snapshot_locked(
+                    &mut undo_guard,
+                    &self.next_undo_seq,
+                    doc_key,
+                    current_source,
+                    coalesce_key,
+                )
+            };
+
+            let generation = self.next_doc_generation.fetch_add(1, Ordering::Relaxed);
+            let prev = guard.insert(
+                doc_key.to_string(),
+                RegisteredDoc {
+                    revision: next_rev,
+                    generation,
+                    source: new_source,
+                    page_count,
+                },
+            );
+            (old_rev, next_rev, prev, snapshot_key, candidate_temps)
+        };
+
+        self.finish_dirty_page_registration(doc_key, old_rev, next_rev, old_doc, dirty_pages);
+
+        for old_path in candidate_temps {
+            if !self.is_temp_path_referenced(&old_path) {
+                remove_temp_file_best_effort(old_path);
+            }
+        }
+
+        Ok((next_rev as u64, snapshot_key))
     }
 
     pub(crate) fn register_doc(
@@ -6159,6 +6300,7 @@ mod tests {
             let bumped = state
                 .register_doc_dirty_pages(
                     "doc-undo-desync",
+                    (n - 1) as u32,
                     DocSource::InlineBytes(Arc::new(format!("%PDF-rev{n}").into_bytes())),
                     &[0],
                 )
@@ -6216,6 +6358,56 @@ mod tests {
             let cache = state.cache.lock().unwrap();
             assert!(!cache.contains(&mk_key("doc-undo-desync", 3, 0)));
             assert!(!cache.contains(&mk_key("doc-undo-desync", 5, 0)));
+        }
+    }
+
+    #[test]
+    fn commit_and_register_reject_stale_revision_without_orphaning_undo() {
+        let state = make_headless_state();
+        let rev1 = DocSource::InlineBytes(Arc::new(b"%PDF-rev1".to_vec()));
+        let rev2 = DocSource::InlineBytes(Arc::new(b"%PDF-rev2".to_vec()));
+        let stale_edit = DocSource::InlineBytes(Arc::new(b"%PDF-stale".to_vec()));
+        state
+            .register_doc("doc-cas".to_string(), 1, rev1.clone())
+            .unwrap();
+
+        let (next_rev, snap_key) = state
+            .commit_flat_edit_mutation("doc-cas", 1, rev1.clone(), rev2, &[0], None)
+            .expect("commit at matching revision should succeed");
+        assert_eq!(next_rev, 2);
+        assert!(state.take_or_get_undo_snapshot(&snap_key).unwrap().is_some());
+
+        let undo_count_before = state.undo_snapshots.lock().unwrap().len();
+        let err = state
+            .commit_flat_edit_mutation(
+                "doc-cas",
+                1,
+                rev1,
+                stale_edit.clone(),
+                &[0],
+                None,
+            )
+            .expect_err("stale expected_revision must be rejected");
+        assert!(err.contains("STALE_REVISION"), "unexpected error: {err}");
+        assert_eq!(
+            state.undo_snapshots.lock().unwrap().len(),
+            undo_count_before,
+            "No orphaned undo snapshot should be stored on stale commit"
+        );
+
+        let reg_err = state
+            .register_doc_dirty_pages("doc-cas", 1, stale_edit, &[0])
+            .expect_err("stale register_doc_dirty_pages must be rejected");
+        assert!(
+            reg_err.contains("STALE_REVISION"),
+            "unexpected error: {reg_err}"
+        );
+
+        let (current_source, current_rev) = state.get_doc_source_and_revision("doc-cas").unwrap();
+        assert_eq!(current_rev, 2);
+        match current_source {
+            DocSource::InlineBytes(bytes) => assert_eq!(bytes.as_slice(), b"%PDF-rev2"),
+            _ => panic!("Expected rev2 bytes to remain untouched"),
         }
     }
 }

@@ -1716,6 +1716,127 @@ pub async fn desktop_structural_get_doc_bytes(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+static NEXT_ATOMIC_SAVE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> Result<usize, String> {
+    if target.as_os_str().is_empty() {
+        return Err("Target path is empty".to_string());
+    }
+
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent directory '{}': {e}", parent.display()))?;
+    }
+
+    let seq = NEXT_ATOMIC_SAVE_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".hezpdf_save_{}_{}.tmp", std::process::id(), seq));
+
+    let write_res: Result<(), String> = (|| {
+        let mut file = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Failed to create temporary save file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(bytes).map_err(|e| {
+            format!(
+                "Failed to write temporary save file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            format!(
+                "Failed to sync temporary save file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        drop(file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let replaced = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
+
+            let src_wide: Vec<u16> = tmp_path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let dst_wide: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(src_wide.as_ptr()),
+                    PCWSTR(dst_wide.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::fs::rename(&tmp_path, target).map_err(|e| e.to_string())
+        }
+    };
+
+    if let Err(_rename_err) = replaced {
+        let fallback_res = std::fs::write(target, bytes);
+        let _ = std::fs::remove_file(&tmp_path);
+        fallback_res.map_err(|e| {
+            format!(
+                "Failed to save PDF to '{}': {e} (atomic replace error: {_rename_err})",
+                target.display()
+            )
+        })?;
+    }
+
+    Ok(bytes.len())
+}
+
+#[tauri::command]
+pub async fn desktop_save_doc_source_to_path(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    target_path: String,
+) -> Result<usize, String> {
+    let trimmed_target = target_path.trim().to_string();
+    if trimmed_target.is_empty() {
+        return Err("Target path is empty".to_string());
+    }
+
+    let source = state.get_doc_source(&doc_key)?;
+    state.detach_path_snapshots_before_overwrite(Path::new(&trimmed_target));
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let bytes = match source {
+            DocSource::Path(path) | DocSource::TempFile(path) => std::fs::read(&path)
+                .map_err(|e| format!("Failed to read PDF bytes from '{}': {e}", path.display()))?,
+            DocSource::InlineBytes(bytes) => bytes.as_ref().clone(),
+        };
+        write_bytes_atomically(Path::new(&trimmed_target), &bytes)
+    })
+    .await
+    .map_err(|e| format!("Failed to join save_doc_source_to_path task: {e}"))?
+}
+
 #[tauri::command]
 pub async fn desktop_structural_delete_snapshots(
     state: State<'_, RenderEngineState>,
@@ -2423,4 +2544,41 @@ pub async fn desktop_structural_batch_export_to_dir(
     );
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_bytes_atomically_creates_and_overwrites_without_temp_leftovers() {
+        let unique = format!(
+            "hezpdf_atomic_save_test_{}_{}",
+            std::process::id(),
+            NEXT_ATOMIC_SAVE_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let target = dir.join("nested").join("output.pdf");
+
+        let payload_v1 = b"%PDF-1.7\n%v1-initial-content\n%%EOF\n";
+        let written_v1 = write_bytes_atomically(&target, payload_v1).expect("initial atomic write");
+        assert_eq!(written_v1, payload_v1.len());
+        assert_eq!(std::fs::read(&target).expect("read v1"), payload_v1);
+
+        let payload_v2 = b"%PDF-1.7\n%v2-updated-content-longer-bytes\n%%EOF\n";
+        let written_v2 = write_bytes_atomically(&target, payload_v2).expect("overwrite atomic write");
+        assert_eq!(written_v2, payload_v2.len());
+        assert_eq!(std::fs::read(&target).expect("read v2"), payload_v2);
+
+        let parent = target.parent().expect("parent dir");
+        let leftovers: Vec<String> = std::fs::read_dir(parent)
+            .expect("read parent dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(".hezpdf_save_"))
+            .collect();
+        assert!(leftovers.is_empty(), "Expected no temp leftovers, found: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
