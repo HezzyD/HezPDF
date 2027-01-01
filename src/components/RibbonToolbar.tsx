@@ -166,6 +166,11 @@ import {
   sortFlatTextLinesTopToBottom,
 } from '../utils/flatEditConversion';
 import {
+  formatFlatFontFamilyDisplayName,
+  groupFlatSystemFonts,
+  resolveFlatFontFaceForStyle,
+} from '../utils/flatEditFonts';
+import {
   DEFAULT_MEASURE_SETTINGS,
   getCapLinkSettingsForTool,
   getDefaultCapAlign,
@@ -517,6 +522,10 @@ interface RibbonToolbarProps {
   }) => Promise<void>;
   onOpenFlatJoinParagraphModal?: () => void;
   flatEditInlineEditing?: boolean;
+  flatEditInlineAlign?: 'left' | 'center' | 'right' | null;
+  flatEditPersistedBoxAlign?: 'left' | 'center' | 'right' | null;
+  flatEditCanUngroupParagraph?: boolean;
+  onUngroupFlatParagraph?: () => void;
   flatEditParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateFlatParagraphLineHeight?: (lineHeightPt: number) => void;
   onCommitFlatParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
@@ -1581,15 +1590,6 @@ function getContextRelevance(
   };
 }
 
-function formatFlatFontWeightLabel(font: SystemFontEntry): string {
-  const parts: string[] = [];
-  if (font.weight >= 700) parts.push('Bold');
-  else if (font.weight >= 600) parts.push('SemiBold');
-  else if (font.weight <= 300) parts.push('Light');
-  if (font.italic) parts.push('Italic');
-  return parts.length > 0 ? parts.join(' ') : 'Regular';
-}
-
 interface FlatEditToolFormatBarProps {
   isBusy: boolean;
   scope: FlatEditScope;
@@ -1621,6 +1621,10 @@ interface FlatEditToolFormatBarProps {
   }) => Promise<void>;
   onOpenJoinParagraph?: () => void;
   isInlineTextEditing?: boolean;
+  inlineEditAlign?: 'left' | 'center' | 'right' | null;
+  persistedBoxAlign?: 'left' | 'center' | 'right' | null;
+  canUngroupParagraph?: boolean;
+  onUngroupParagraph?: () => void;
   paragraphSession?: FlatInlineParagraphSession | null;
   onUpdateParagraphLineHeight?: (lineHeightPt: number) => void;
   onCommitParagraph?: (options?: { exitToHand?: boolean }) => Promise<void>;
@@ -1714,6 +1718,10 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   onApplyTextStyle,
   onOpenJoinParagraph,
   isInlineTextEditing = false,
+  inlineEditAlign = null,
+  persistedBoxAlign = null,
+  canUngroupParagraph = false,
+  onUngroupParagraph,
   paragraphSession = null,
   onUpdateParagraphLineHeight,
   onCommitParagraph,
@@ -1847,11 +1855,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   // Honest multi-select text style derivation (when not editing a single unified paragraph)
   const uniqueFontNames = useMemo(() => {
     if (paragraphSession) {
-      return [paragraphSession.fontName || 'PDF Font'];
+      return [formatFlatFontFamilyDisplayName(paragraphSession.fontName)];
     }
     const seen = new Map<string, string>();
     for (const line of selectedTextLines) {
-      const label = (line.fontName || line.rawFontName || 'PDF Font').trim() || 'PDF Font';
+      const label = formatFlatFontFamilyDisplayName(line.fontName || line.rawFontName);
       const normKey = label.toLowerCase();
       if (!seen.has(normKey)) {
         seen.set(normKey, label);
@@ -1916,6 +1924,12 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     if (paragraphSession) {
       return [paragraphSession.align];
     }
+    if (inlineEditAlign) {
+      return [inlineEditAlign];
+    }
+    if (persistedBoxAlign) {
+      return [persistedBoxAlign];
+    }
     const present = new Set<'left' | 'center' | 'right'>();
     for (const line of selectedTextLines) {
       if (line.detectedAlign === 'left' || line.detectedAlign === 'center' || line.detectedAlign === 'right') {
@@ -1923,11 +1937,15 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       }
     }
     return (['left', 'center', 'right'] as const).filter((a) => present.has(a));
-  }, [paragraphSession, selectedTextLines]);
-  const isAlignMixed = !paragraphSession && representedAligns.length > 1;
+  }, [paragraphSession, inlineEditAlign, persistedBoxAlign, selectedTextLines]);
+  const isAlignMixed = !paragraphSession && !inlineEditAlign && !persistedBoxAlign && representedAligns.length > 1;
   const activeAlign =
     paragraphSession
       ? paragraphSession.align
+      : inlineEditAlign
+      ? inlineEditAlign
+      : persistedBoxAlign
+      ? persistedBoxAlign
       : !isAlignMixed && representedAligns.length === 1
       ? representedAligns[0]
       : undefined;
@@ -2224,26 +2242,22 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     strokeWidthOpen,
   ]);
 
-  const filteredFonts = useMemo(() => {
+  const groupedFonts = useMemo(() => groupFlatSystemFonts(systemFonts), [systemFonts]);
+
+  const groupedFilteredFonts = useMemo(() => {
     const q = fontSearch.trim().toLowerCase();
     const qCompact = q.replace(/\s+/g, '');
-    const sorted = [...systemFonts].sort((a, b) => {
-      if (a.source !== b.source) return a.source === 'custom' ? -1 : 1;
-      const aLabel = a.displayName || a.family;
-      const bLabel = b.displayName || b.family;
-      const fam = aLabel.localeCompare(bLabel);
-      if (fam !== 0) return fam;
-      if (a.weight !== b.weight) return a.weight - b.weight;
-      return Number(a.italic) - Number(b.italic);
-    });
-    if (!q) return sorted;
-    return sorted.filter((f) => {
+    if (!q) return groupedFonts;
+    return groupedFonts.filter((group) => {
       const candidates = [
-        f.displayName || '',
-        f.family,
-        f.stretch || '',
-        f.postScriptName,
-        formatFlatFontWeightLabel(f),
+        group.label,
+        group.stretchBadge || '',
+        ...group.faces.flatMap((f) => [
+          f.displayName || '',
+          f.family,
+          f.stretch || '',
+          f.postScriptName,
+        ]),
       ];
       return candidates.some((val) => {
         if (!val) return false;
@@ -2251,11 +2265,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         return lower.includes(q) || lower.replace(/\s+/g, '').includes(qCompact);
       });
     });
-  }, [systemFonts, fontSearch]);
+  }, [groupedFonts, fontSearch]);
 
   const textControlsDisabled = isBusy || !hasActiveTextTarget;
   const displayFontName = paragraphSession
-    ? paragraphSession.fontName || 'PDF Font'
+    ? formatFlatFontFamilyDisplayName(paragraphSession.fontName)
     : isFontMixed
     ? 'Mixed'
     : uniqueFontNames[0] || 'Select text...';
@@ -2599,40 +2613,40 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                           <span>Loading fonts...</span>
                         </div>
-                      ) : filteredFonts.length === 0 ? (
+                      ) : groupedFilteredFonts.length === 0 ? (
                         <div className="px-3 py-4 text-center text-xs text-slate-500">
                           No matching fonts
                         </div>
                       ) : (
-                        filteredFonts.map((font) => {
-                          const primaryLabel = font.displayName || font.family;
-                          const stretchBadge =
-                            font.stretch &&
-                            font.stretch.toLowerCase() !== 'normal' &&
-                            !primaryLabel.toLowerCase().includes(font.stretch.toLowerCase())
-                              ? font.stretch
-                              : null;
+                        groupedFilteredFonts.map((group) => {
+                          const isSelectedFamily =
+                            !isFontMixed &&
+                            displayFontName.toLowerCase() === group.label.toLowerCase();
                           return (
                             <button
-                              key={font.id}
+                              key={group.key}
                               type="button"
                               onClick={() => {
+                                const targetFace =
+                                  resolveFlatFontFaceForStyle(group.faces, allBold, allItalic) ??
+                                  group.canonicalFont;
                                 setFontOpen(false);
-                                void onApplyTextStyle?.({ fontId: font.id });
+                                void onApplyTextStyle?.({ fontId: targetFace.id });
                               }}
-                              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                isSelectedFamily
+                                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                                  : 'text-slate-700 hover:bg-blue-50 hover:text-blue-700'
+                              }`}
                             >
-                              <span className="truncate font-medium">{primaryLabel}</span>
+                              <span className="truncate font-medium">{group.label}</span>
                               <div className="flex items-center gap-1 shrink-0">
-                                {stretchBadge && (
+                                {group.stretchBadge && (
                                   <span className="text-[9.5px] px-1 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
-                                    {stretchBadge}
+                                    {group.stretchBadge}
                                   </span>
                                 )}
-                                <span className="text-[10px] text-slate-400">
-                                  {formatFlatFontWeightLabel(font)}
-                                </span>
-                                {font.source === 'custom' && (
+                                {group.source === 'custom' && (
                                   <span className="text-[9px] px-1 py-0.5 rounded bg-indigo-100 text-indigo-700 font-semibold">
                                     Custom
                                   </span>
@@ -3109,7 +3123,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             </div>
           </div>
 
-          {/* Bottom Row: Join into Paragraph (or Commit Paragraph when editing inline) */}
+          {/* Bottom Row: Commit Paragraph, Ungroup joined paragraph, or Join into Paragraph */}
           {isParagraphEditing ? (
             <button
               type="button"
@@ -3120,6 +3134,21 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
             >
               <Check className="w-3 h-3 shrink-0" />
               <span>Commit Paragraph</span>
+            </button>
+          ) : canUngroupParagraph && onUngroupParagraph ? (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => onUngroupParagraph()}
+              title="Ungroup this joined paragraph so individual lines can be selected and edited separately"
+              className={`inline-flex items-center justify-center gap-1 h-[24px] px-2.5 rounded border text-[10.5px] font-semibold leading-none transition-colors whitespace-nowrap ${
+                isBusy
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-amber-50 hover:border-amber-300 hover:text-amber-800 cursor-pointer'
+              }`}
+            >
+              <Unlink className="w-3 h-3 shrink-0" />
+              <span>Ungroup</span>
             </button>
           ) : (
             <button
@@ -4027,6 +4056,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
   onApplyFlatTextStyle,
   onOpenFlatJoinParagraphModal,
   flatEditInlineEditing = false,
+  flatEditInlineAlign = null,
+  flatEditPersistedBoxAlign = null,
+  flatEditCanUngroupParagraph = false,
+  onUngroupFlatParagraph,
   flatEditParagraphSession = null,
   onUpdateFlatParagraphLineHeight,
   onCommitFlatParagraph,
@@ -9637,6 +9670,10 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
             onApplyTextStyle={onApplyFlatTextStyle}
             onOpenJoinParagraph={onOpenFlatJoinParagraphModal}
             isInlineTextEditing={flatEditInlineEditing}
+            inlineEditAlign={flatEditInlineAlign}
+            persistedBoxAlign={flatEditPersistedBoxAlign}
+            canUngroupParagraph={flatEditCanUngroupParagraph}
+            onUngroupParagraph={onUngroupFlatParagraph}
             paragraphSession={flatEditParagraphSession}
             onUpdateParagraphLineHeight={onUpdateFlatParagraphLineHeight}
             onCommitParagraph={onCommitFlatParagraph}
