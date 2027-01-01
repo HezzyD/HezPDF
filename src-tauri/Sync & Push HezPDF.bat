@@ -14,6 +14,7 @@ if errorlevel 1 (
 
 echo.
 echo [1/3] Pulling AI Studio updates from main...
+for /f %%h in ('git rev-parse HEAD') do set "BEFORE_MERGE=%%h"
 git fetch origin main
 git merge origin/main --no-edit
 if errorlevel 1 (
@@ -22,6 +23,24 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+for /f %%h in ('git rev-parse HEAD') do set "AFTER_MERGE=%%h"
+
+set "PKG_CHANGED="
+if not "!BEFORE_MERGE!"=="!AFTER_MERGE!" (
+    git diff --name-only !BEFORE_MERGE! !AFTER_MERGE! | findstr /r /c:"^package\.json$" >nul && set "PKG_CHANGED=1"
+)
+for /f %%f in ('git status --porcelain package.json') do set "PKG_CHANGED=1"
+if defined PKG_CHANGED (
+    echo.
+    echo package.json changed - syncing package-lock.json...
+    call npm install
+    if errorlevel 1 (
+        echo ERROR: npm install failed.
+        pause
+        exit /b 1
+    )
+)
+
 
 echo.
 echo [2/3] Checking for local changes to back up...
