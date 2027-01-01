@@ -103,7 +103,12 @@ import {
   flushDirtyFlatInlineEdits,
   getActiveFlatParagraphEffectiveWidthPt,
   runFlatEditSerialized,
+  updateActiveFlatInlineAlign,
 } from './utils/flatEditMutex';
+import {
+  formatFlatFontFamilyDisplayName,
+  resolveFlatFontVariantInRegistry,
+} from './utils/flatEditFonts';
 import { getOcrGeometryEngine } from './utils/ocrEngine';
 import {
   getOrderedFocusableFormFields,
@@ -1175,6 +1180,12 @@ export default function App() {
   } | null>(null);
   const [flatEditModal, setFlatEditModal] = useState<FlatPdfEditModalPayload | null>(null);
   const [flatEditInlineEditing, setFlatEditInlineEditing] = useState<boolean>(false);
+  const [flatEditInlineAlign, setFlatEditInlineAlign] = useState<'left' | 'center' | 'right' | null>(null);
+  useEffect(() => {
+    if (!flatEditInlineEditing) {
+      setFlatEditInlineAlign(null);
+    }
+  }, [flatEditInlineEditing, activeDocTabId]);
   const [flatEditSystemFonts, setFlatEditSystemFonts] = useState<SystemFontEntry[]>([]);
   const flatEditSystemFontsRef = useRef<SystemFontEntry[]>(flatEditSystemFonts);
   flatEditSystemFontsRef.current = flatEditSystemFonts;
@@ -1237,6 +1248,37 @@ export default function App() {
     const tab = docTabs.find((t) => t.id === activeDocTabId);
     return tab?.flatJoinedParagraphs ?? [];
   }, [activeDocTabId, docTabs]);
+  const matchedSelectedFlatPersistedBox = useMemo<PersistedFlatJoinedParagraph | null>(() => {
+    if (!flatEditSelection || flatEditSelection.objects.length === 0) return null;
+    if (!flatEditSelection.objects.every((o) => o.kind === 'text')) return null;
+    const pageParas = activeTabFlatJoinedParagraphs.filter(
+      (p) => p.pageNumber === flatEditSelection.pageNumber
+    );
+    if (pageParas.length === 0) return null;
+    const textObjs = flatEditSelection.objects;
+    let best: { para: PersistedFlatJoinedParagraph; area: number } | null = null;
+    for (const para of pageParas) {
+      const ub = para.unionBoundsNorm;
+      const allInside = textObjs.every((obj) => {
+        const cx = obj.boundsNorm.x + obj.boundsNorm.width * 0.5;
+        const cy = obj.boundsNorm.y + obj.boundsNorm.height * 0.5;
+        return cx >= ub.x && cx <= ub.x + ub.width && cy >= ub.y && cy <= ub.y + ub.height;
+      });
+      if (!allInside) continue;
+      const area = ub.width * ub.height;
+      if (!best || area < best.area) {
+        best = { para, area };
+      }
+    }
+    return best?.para ?? null;
+  }, [flatEditSelection, activeTabFlatJoinedParagraphs]);
+  const flatEditPersistedBoxAlign = matchedSelectedFlatPersistedBox?.align ?? null;
+  const flatEditCanUngroupParagraph = Boolean(
+    matchedSelectedFlatPersistedBox &&
+      flatEditSelection &&
+      flatEditSelection.objects.length >= 2 &&
+      flatEditSelection.objects.every((o) => o.kind === 'text')
+  );
   const [flatEditPageMetaByKey, setFlatEditPageMetaByKey] = useState<
     Record<
       string,
@@ -15556,224 +15598,6 @@ export default function App() {
     [activeDocTabIdRef, currentPageRef]
   );
 
-  const handleApplyFlatTextStyle = useCallback(
-    async (patch: {
-      fontId?: string | null;
-      fontSizePt?: number | null;
-      bold?: boolean | null;
-      italic?: boolean | null;
-      fillColorHex?: string | null;
-      letterSpacingPt?: number | null;
-      align?: 'left' | 'center' | 'right';
-    }): Promise<void> => {
-      // Live-update active inline Join-into-Paragraph session directly on canvas before commit
-      if (flatEditParagraphSessionRef.current) {
-        const activeSession = flatEditParagraphSessionRef.current;
-        if (patch.fontId) {
-          const foundFont = flatEditSystemFontsRef.current.find((f) => f.id === patch.fontId);
-          if (foundFont && foundFont.source === 'custom') {
-            void registerCustomFlatEditFontFace(foundFont, activeSession.draftText).then((css) => {
-              if (css) setFlatEditCustomFontVersion((v) => v + 1);
-            });
-          }
-        }
-        setFlatEditParagraphSession((prev) => {
-          if (!prev) return null;
-          let nextFontId = prev.fontId;
-          let nextFontName = prev.fontName;
-          if (patch.fontId !== undefined) {
-            nextFontId = patch.fontId ?? null;
-            if (patch.fontId) {
-              const foundFont = flatEditSystemFontsRef.current.find((f) => f.id === patch.fontId);
-              if (foundFont) {
-                nextFontName = foundFont.displayName || foundFont.family;
-              }
-            }
-          }
-          const hasBoldPatch = patch.bold !== undefined && patch.bold !== null;
-          const hasItalicPatch = patch.italic !== undefined && patch.italic !== null;
-          const hasLetterSpacingPatch =
-            patch.letterSpacingPt !== undefined && patch.letterSpacingPt !== null;
-          return {
-            ...prev,
-            fontId: nextFontId,
-            fontName: nextFontName,
-            fontSizePt:
-              patch.fontSizePt !== undefined && patch.fontSizePt !== null
-                ? patch.fontSizePt
-                : prev.fontSizePt,
-            fillColorHex:
-              patch.fillColorHex !== undefined && patch.fillColorHex !== null
-                ? patch.fillColorHex
-                : prev.fillColorHex,
-            isBold: hasBoldPatch ? patch.bold! : prev.isBold,
-            isItalic: hasItalicPatch ? patch.italic! : prev.isItalic,
-            boldEdited: Boolean(prev.boldEdited) || hasBoldPatch,
-            italicEdited: Boolean(prev.italicEdited) || hasItalicPatch,
-            letterSpacingPt: hasLetterSpacingPatch ? patch.letterSpacingPt! : prev.letterSpacingPt,
-            letterSpacingEdited: Boolean(prev.letterSpacingEdited) || hasLetterSpacingPatch,
-            align: patch.align ?? prev.align,
-          };
-        });
-        return;
-      }
-
-      const docKey = activeDocTabIdRef.current;
-      if (!docKey || !flatEditSelection) return;
-      const textItems = flatEditSelection.objects.filter(
-        (o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text'
-      );
-      if (textItems.length === 0) return;
-
-      const shared = textItems.find((o) => o.isSharedForm);
-      if (shared) {
-        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
-        return;
-      }
-
-      const desktop = getDesktopBridge();
-      if (!desktop?.flatEditUpdateTextLine) return;
-
-      const pageNumber = flatEditSelection.pageNumber;
-      const coalesceKey =
-        textItems.length > 1
-          ? `flat-style-${pageNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-          : null;
-
-      const computeIoU = (a: FlatBoundsNorm, b: FlatBoundsNorm): number => {
-        const iw = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
-        const ih = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
-        const inter = iw * ih;
-        const union = a.width * a.height + b.width * b.height - inter;
-        return union > 0 ? inter / union : 0;
-      };
-
-      const remapLineFromInspection = (
-        orig: FlatTextLineObject,
-        freshLines: FlatTextLineObject[]
-      ): FlatTextLineObject | null => {
-        if (freshLines.length === 0) return null;
-        const ocx = orig.boundsNorm.x + orig.boundsNorm.width * 0.5;
-        const ocy = orig.boundsNorm.y + orig.boundsNorm.height * 0.5;
-        const origText = orig.text.trim();
-        let best: FlatTextLineObject | null = null;
-        let bestScore = -Infinity;
-        for (const cand of freshLines) {
-          if (cand.isSharedForm) continue;
-          const iou = computeIoU(orig.boundsNorm, cand.boundsNorm);
-          const ccx = cand.boundsNorm.x + cand.boundsNorm.width * 0.5;
-          const ccy = cand.boundsNorm.y + cand.boundsNorm.height * 0.5;
-          const dist = Math.hypot(ccx - ocx, ccy - ocy);
-          if (iou < 0.05 && dist > 0.08) continue;
-          const textMatches = cand.text.trim() === origText;
-          const score = (textMatches ? 2.0 : 0.0) + iou * 3.0 - dist * 5.0;
-          if (score > bestScore) {
-            bestScore = score;
-            best = cand;
-          }
-        }
-        return best;
-      };
-
-      await runFlatEditSerialized(docKey, async () => {
-        let lastResult: FlatEditMutationResult | null = null;
-        let latestInspection: FlatPageInspectionResult | null = null;
-
-        for (let idx = 0; idx < textItems.length; idx++) {
-          const origLine = textItems[idx].line;
-          const currentLine =
-            idx === 0 || !latestInspection
-              ? origLine
-              : remapLineFromInspection(origLine, latestInspection.textLines);
-          if (!currentLine) continue;
-
-          const req: FlatUpdateTextLineRequest = {
-            objectPaths: currentLine.objectPaths,
-            newText: currentLine.text,
-            align: patch.align ?? currentLine.detectedAlign,
-            fontId: patch.fontId ?? null,
-            replacementScope: patch.fontId ? 'whole-block' : undefined,
-            fontSizePt: patch.fontSizePt ?? null,
-            fillColorHex: patch.fillColorHex ?? null,
-            bold: patch.bold ?? null,
-            italic: patch.italic ?? null,
-            letterSpacingPt: patch.letterSpacingPt ?? null,
-            coalesceKey,
-          };
-          try {
-            lastResult = await desktop.flatEditUpdateTextLine!(docKey, pageNumber - 1, req);
-            // Re-inspect after mutating so subsequent lines in a multi-line batch use fresh objectPaths
-            if (idx < textItems.length - 1 && desktop.flatEditInspectPage) {
-              try {
-                latestInspection = await desktop.flatEditInspectPage(docKey, pageNumber - 1);
-              } catch (inspectErr) {
-                console.warn('[HezPDF] flatEditInspectPage during batch style failed:', inspectErr);
-                latestInspection = null;
-              }
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err ?? '');
-            if (msg.includes('SHARED_FORM_XOBJECT')) {
-              setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
-              break;
-            }
-            if (msg.includes('MISSING_FONT_VARIANT')) {
-              const desiredBold =
-                patch.bold !== undefined && patch.bold !== null ? patch.bold : currentLine.isBold;
-              const desiredItalic =
-                patch.italic !== undefined && patch.italic !== null
-                  ? patch.italic
-                  : currentLine.isItalic;
-              const requestedVariant =
-                desiredBold && desiredItalic
-                  ? 'Bold Italic'
-                  : desiredBold
-                  ? 'Bold'
-                  : desiredItalic
-                  ? 'Italic'
-                  : 'Regular';
-              setFlatEditModal({
-                kind: 'missing-font-variant',
-                docKey,
-                fontName: currentLine.fontName || currentLine.rawFontName || 'PDF Font',
-                requestedVariant,
-                line: currentLine,
-                pageNumber,
-                desiredBold,
-                desiredItalic,
-              });
-              break;
-            }
-            if (msg.includes('MISSING_GLYPHS')) {
-              setFlatEditMissingGlyphRequest({
-                docKey,
-                pageNumber,
-                line: currentLine,
-                newText: currentLine.text,
-                errorMessage: msg,
-                pendingStylePatch: patch,
-                mode: 'missing-glyphs',
-              });
-              break;
-            }
-            console.error('[HezPDF] flatEditUpdateTextLine (style) failed:', err);
-            setFlatEditModal({
-              kind: 'error',
-              title: 'Could Not Format PDF Text',
-              message: msg || 'An unexpected error occurred while updating this PDF text line.',
-            });
-            break;
-          }
-        }
-
-        if (lastResult) {
-          await commitFlatEditMutation(pageNumber, lastResult, 'Format flat PDF text', docKey);
-        }
-      });
-    },
-    [activeDocTabIdRef, flatEditSelection, commitFlatEditMutation]
-  );
-
   const upsertTabFlatJoinedParagraph = useCallback(
     (tabId: string, entry: PersistedFlatJoinedParagraph) => {
       const margin = 0.004;
@@ -15840,6 +15664,407 @@ export default function App() {
       });
     },
     []
+  );
+
+  const removeTabFlatJoinedParagraph = useCallback((tabId: string, paragraphId: string) => {
+    const applyRemove = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
+      prevTabs.map((t) => {
+        if (t.id !== tabId) return t;
+        const existing = t.flatJoinedParagraphs ?? [];
+        const next = existing.filter((p) => p.id !== paragraphId);
+        return {
+          ...t,
+          flatJoinedParagraphs: next.length > 0 ? next : undefined,
+        };
+      });
+    docTabsRef.current = applyRemove(docTabsRef.current);
+    setDocTabs((prevTabs) => {
+      const nextTabs = applyRemove(prevTabs);
+      docTabsRef.current = nextTabs;
+      return nextTabs;
+    });
+  }, []);
+
+  const handleUngroupFlatParagraph = useCallback(() => {
+    const docKey = activeDocTabIdRef.current;
+    if (!docKey || !matchedSelectedFlatPersistedBox) return;
+    removeTabFlatJoinedParagraph(docKey, matchedSelectedFlatPersistedBox.id);
+  }, [activeDocTabIdRef, matchedSelectedFlatPersistedBox, removeTabFlatJoinedParagraph]);
+
+  const handleApplyFlatTextStyle = useCallback(
+    async (patch: {
+      fontId?: string | null;
+      fontSizePt?: number | null;
+      bold?: boolean | null;
+      italic?: boolean | null;
+      fillColorHex?: string | null;
+      letterSpacingPt?: number | null;
+      align?: 'left' | 'center' | 'right';
+    }): Promise<void> => {
+      // Live-update active inline Join-into-Paragraph session directly on canvas before commit
+      if (flatEditParagraphSessionRef.current) {
+        const activeSession = flatEditParagraphSessionRef.current;
+        const nextBoldPreview =
+          patch.bold !== undefined && patch.bold !== null ? patch.bold : activeSession.isBold;
+        const nextItalicPreview =
+          patch.italic !== undefined && patch.italic !== null
+            ? patch.italic
+            : activeSession.isItalic;
+        const candidateFontId =
+          patch.fontId !== undefined ? patch.fontId : activeSession.fontId;
+        if (candidateFontId) {
+          const resolvedFont =
+            resolveFlatFontVariantInRegistry(
+              flatEditSystemFontsRef.current,
+              candidateFontId,
+              nextBoldPreview,
+              nextItalicPreview
+            ) ?? flatEditSystemFontsRef.current.find((f) => f.id === candidateFontId);
+          if (resolvedFont && resolvedFont.source === 'custom') {
+            void registerCustomFlatEditFontFace(resolvedFont, activeSession.draftText).then((css) => {
+              if (css) setFlatEditCustomFontVersion((v) => v + 1);
+            });
+          }
+        }
+        setFlatEditParagraphSession((prev) => {
+          if (!prev) return null;
+          const hasBoldPatch = patch.bold !== undefined && patch.bold !== null;
+          const hasItalicPatch = patch.italic !== undefined && patch.italic !== null;
+          const nextBold = hasBoldPatch ? patch.bold! : prev.isBold;
+          const nextItalic = hasItalicPatch ? patch.italic! : prev.isItalic;
+          let nextFontId = prev.fontId;
+          let nextFontName = prev.fontName;
+          if (patch.fontId !== undefined) {
+            if (patch.fontId) {
+              const resolvedFont =
+                resolveFlatFontVariantInRegistry(
+                  flatEditSystemFontsRef.current,
+                  patch.fontId,
+                  nextBold,
+                  nextItalic
+                ) ?? flatEditSystemFontsRef.current.find((f) => f.id === patch.fontId);
+              nextFontId = resolvedFont?.id ?? patch.fontId;
+              if (resolvedFont) {
+                nextFontName = formatFlatFontFamilyDisplayName(
+                  resolvedFont.family || resolvedFont.displayName || resolvedFont.postScriptName
+                );
+              }
+            } else {
+              nextFontId = null;
+            }
+          } else if ((hasBoldPatch || hasItalicPatch) && prev.fontId) {
+            const resolvedFont = resolveFlatFontVariantInRegistry(
+              flatEditSystemFontsRef.current,
+              prev.fontId,
+              nextBold,
+              nextItalic
+            );
+            if (resolvedFont) {
+              nextFontId = resolvedFont.id;
+            }
+          }
+          const hasLetterSpacingPatch =
+            patch.letterSpacingPt !== undefined && patch.letterSpacingPt !== null;
+          return {
+            ...prev,
+            fontId: nextFontId,
+            fontName: nextFontName,
+            fontSizePt:
+              patch.fontSizePt !== undefined && patch.fontSizePt !== null
+                ? patch.fontSizePt
+                : prev.fontSizePt,
+            fillColorHex:
+              patch.fillColorHex !== undefined && patch.fillColorHex !== null
+                ? patch.fillColorHex
+                : prev.fillColorHex,
+            isBold: nextBold,
+            isItalic: nextItalic,
+            boldEdited: Boolean(prev.boldEdited) || hasBoldPatch,
+            italicEdited: Boolean(prev.italicEdited) || hasItalicPatch,
+            letterSpacingPt: hasLetterSpacingPatch ? patch.letterSpacingPt! : prev.letterSpacingPt,
+            letterSpacingEdited: Boolean(prev.letterSpacingEdited) || hasLetterSpacingPatch,
+            align: patch.align ?? prev.align,
+          };
+        });
+        return;
+      }
+
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey) return;
+
+      const isAlignOnlyPatch =
+        patch.align !== undefined &&
+        patch.fontId === undefined &&
+        patch.fontSizePt === undefined &&
+        patch.bold === undefined &&
+        patch.italic === undefined &&
+        patch.fillColorHex === undefined &&
+        patch.letterSpacingPt === undefined;
+
+      // Live-update single-line inline editor alignment without closing the editor or invoking Rust
+      if (isAlignOnlyPatch && patch.align && updateActiveFlatInlineAlign(docKey, patch.align)) {
+        setFlatEditInlineAlign(patch.align);
+        return;
+      }
+
+      if (!flatEditSelection) return;
+      const textItems = flatEditSelection.objects.filter(
+        (o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text'
+      );
+      if (textItems.length === 0) return;
+
+      const shared = textItems.find((o) => o.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+        return;
+      }
+
+      const desktop = getDesktopBridge();
+      const pageNumber = flatEditSelection.pageNumber;
+
+      // Outside inline edit: align persisted joined/wrapped paragraphs or widened single-line boxes via flatEditJoinParagraph,
+      // and store lightweight alignment state for tight single lines without pointless PDF rewrites.
+      if (isAlignOnlyPatch && patch.align) {
+        const metaKey = `${docKey}::${pageNumber}`;
+        const pageWidthPt =
+          flatEditPageMetaByKey[metaKey]?.widthPt ||
+          pageDimensionsRef.current[pageNumber]?.width ||
+          612;
+        const pageHeightPt =
+          flatEditPageMetaByKey[metaKey]?.heightPt ||
+          pageDimensionsRef.current[pageNumber]?.height ||
+          792;
+        const matchedPara = matchedSelectedFlatPersistedBox;
+        const naturalWidthPt =
+          textItems.length === 1 ? textItems[0].boundsNorm.width * pageWidthPt : 0;
+        const shouldReflowViaJoin = Boolean(
+          matchedPara && (textItems.length >= 2 || matchedPara.maxWidthPt > naturalWidthPt + 2)
+        );
+
+        if (shouldReflowViaJoin && matchedPara && desktop?.flatEditJoinParagraph) {
+          const sortedLines = sortFlatTextLinesTopToBottom(textItems.map((o) => o.line));
+          const newText =
+            sortedLines.length === 1
+              ? sortedLines[0].text
+              : buildSmartJoinedTextFromFlatLines(sortedLines, pageNumber, pageWidthPt, pageHeightPt);
+          const req: FlatJoinParagraphRequest = {
+            lineObjectPaths: sortedLines.map((l) => l.objectPaths),
+            newText,
+            maxWidthPt: matchedPara.maxWidthPt,
+            lineHeightPt: matchedPara.lineHeightPt,
+            align: patch.align,
+            fontId: null,
+            fontSizePt: null,
+            fillColorHex: null,
+            bold: null,
+            italic: null,
+            letterSpacingPt: null,
+            noWrap: false,
+          };
+          try {
+            await runFlatEditSerialized(docKey, async () => {
+              const result = await desktop.flatEditJoinParagraph!(docKey, pageNumber - 1, req);
+              await commitFlatEditMutation(pageNumber, result, 'Align flat PDF text', docKey);
+              upsertTabFlatJoinedParagraph(docKey, {
+                ...matchedPara,
+                align: patch.align!,
+              });
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            if (msg.includes('SHARED_FORM_XOBJECT')) {
+              setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+            } else {
+              console.error('[HezPDF] flatEditJoinParagraph (align) failed:', err);
+              setFlatEditModal({
+                kind: 'error',
+                title: 'Could Not Align PDF Text',
+                message: msg || 'An unexpected error occurred while aligning this PDF text.',
+              });
+            }
+          }
+          return;
+        }
+
+        if (textItems.length === 1) {
+          const line = textItems[0].line;
+          const baseFontPt = Math.max(6, Math.min(144, line.fontSizePt || 12));
+          const boxWidthPt = Math.max(
+            24,
+            Math.round((matchedPara?.maxWidthPt ?? line.boundsNorm.width * pageWidthPt) * 10) / 10
+          );
+          upsertTabFlatJoinedParagraph(docKey, {
+            id: matchedPara?.id ?? `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            pageNumber,
+            unionBoundsNorm: matchedPara?.unionBoundsNorm ?? { ...line.boundsNorm },
+            lineHeightPt:
+              matchedPara?.lineHeightPt ?? Math.round(Math.max(8, baseFontPt * 1.25) * 10) / 10,
+            align: patch.align,
+            maxWidthPt: boxWidthPt,
+            ...(matchedPara?.customHeightPt ? { customHeightPt: matchedPara.customHeightPt } : {}),
+          });
+          return;
+        }
+      }
+
+      if (!desktop?.flatEditUpdateTextLine) return;
+
+      const coalesceKey =
+        textItems.length > 1
+          ? `flat-style-${pageNumber}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          : null;
+
+      const computeIoU = (a: FlatBoundsNorm, b: FlatBoundsNorm): number => {
+        const iw = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+        const ih = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+        const inter = iw * ih;
+        const union = a.width * a.height + b.width * b.height - inter;
+        return union > 0 ? inter / union : 0;
+      };
+
+      const remapLineFromInspection = (
+        orig: FlatTextLineObject,
+        freshLines: FlatTextLineObject[]
+      ): FlatTextLineObject | null => {
+        if (freshLines.length === 0) return null;
+        const ocx = orig.boundsNorm.x + orig.boundsNorm.width * 0.5;
+        const ocy = orig.boundsNorm.y + orig.boundsNorm.height * 0.5;
+        const origText = orig.text.trim();
+        let best: FlatTextLineObject | null = null;
+        let bestScore = -Infinity;
+        for (const cand of freshLines) {
+          if (cand.isSharedForm) continue;
+          const iou = computeIoU(orig.boundsNorm, cand.boundsNorm);
+          const ccx = cand.boundsNorm.x + cand.boundsNorm.width * 0.5;
+          const ccy = cand.boundsNorm.y + cand.boundsNorm.height * 0.5;
+          const dist = Math.hypot(ccx - ocx, ccy - ocy);
+          if (iou < 0.05 && dist > 0.08) continue;
+          const textMatches = cand.text.trim() === origText;
+          const score = (textMatches ? 2.0 : 0.0) + iou * 3.0 - dist * 5.0;
+          if (score > bestScore) {
+            bestScore = score;
+            best = cand;
+          }
+        }
+        return best;
+      };
+
+      await runFlatEditSerialized(docKey, async () => {
+        let lastResult: FlatEditMutationResult | null = null;
+        let latestInspection: FlatPageInspectionResult | null = null;
+
+        for (let idx = 0; idx < textItems.length; idx++) {
+          const origLine = textItems[idx].line;
+          const currentLine =
+            idx === 0 || !latestInspection
+              ? origLine
+              : remapLineFromInspection(origLine, latestInspection.textLines);
+          if (!currentLine) continue;
+
+          const desiredBold =
+            patch.bold !== undefined && patch.bold !== null ? patch.bold : currentLine.isBold;
+          const desiredItalic =
+            patch.italic !== undefined && patch.italic !== null
+              ? patch.italic
+              : currentLine.isItalic;
+          const resolvedLineFontId = patch.fontId
+            ? resolveFlatFontVariantInRegistry(
+                flatEditSystemFontsRef.current,
+                patch.fontId,
+                desiredBold,
+                desiredItalic
+              )?.id ?? patch.fontId
+            : null;
+
+          const req: FlatUpdateTextLineRequest = {
+            objectPaths: currentLine.objectPaths,
+            newText: currentLine.text,
+            align: patch.align ?? currentLine.detectedAlign,
+            fontId: resolvedLineFontId,
+            replacementScope: resolvedLineFontId ? 'whole-block' : undefined,
+            fontSizePt: patch.fontSizePt ?? null,
+            fillColorHex: patch.fillColorHex ?? null,
+            bold: patch.bold ?? null,
+            italic: patch.italic ?? null,
+            letterSpacingPt: patch.letterSpacingPt ?? null,
+            coalesceKey,
+          };
+          try {
+            lastResult = await desktop.flatEditUpdateTextLine!(docKey, pageNumber - 1, req);
+            // Re-inspect after mutating so subsequent lines in a multi-line batch use fresh objectPaths
+            if (idx < textItems.length - 1 && desktop.flatEditInspectPage) {
+              try {
+                latestInspection = await desktop.flatEditInspectPage(docKey, pageNumber - 1);
+              } catch (inspectErr) {
+                console.warn('[HezPDF] flatEditInspectPage during batch style failed:', inspectErr);
+                latestInspection = null;
+              }
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            if (msg.includes('SHARED_FORM_XOBJECT')) {
+              setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+              break;
+            }
+            if (msg.includes('MISSING_FONT_VARIANT')) {
+              const requestedVariant =
+                desiredBold && desiredItalic
+                  ? 'Bold Italic'
+                  : desiredBold
+                  ? 'Bold'
+                  : desiredItalic
+                  ? 'Italic'
+                  : 'Regular';
+              setFlatEditModal({
+                kind: 'missing-font-variant',
+                docKey,
+                fontName: formatFlatFontFamilyDisplayName(
+                  currentLine.fontName || currentLine.rawFontName
+                ),
+                requestedVariant,
+                line: currentLine,
+                pageNumber,
+                desiredBold,
+                desiredItalic,
+              });
+              break;
+            }
+            if (msg.includes('MISSING_GLYPHS')) {
+              setFlatEditMissingGlyphRequest({
+                docKey,
+                pageNumber,
+                line: currentLine,
+                newText: currentLine.text,
+                errorMessage: msg,
+                pendingStylePatch: patch,
+                mode: 'missing-glyphs',
+              });
+              break;
+            }
+            console.error('[HezPDF] flatEditUpdateTextLine (style) failed:', err);
+            setFlatEditModal({
+              kind: 'error',
+              title: 'Could Not Format PDF Text',
+              message: msg || 'An unexpected error occurred while updating this PDF text line.',
+            });
+            break;
+          }
+        }
+
+        if (lastResult) {
+          await commitFlatEditMutation(pageNumber, lastResult, 'Format flat PDF text', docKey);
+        }
+      });
+    },
+    [
+      activeDocTabIdRef,
+      flatEditSelection,
+      flatEditPageMetaByKey,
+      pageDimensionsRef,
+      matchedSelectedFlatPersistedBox,
+      upsertTabFlatJoinedParagraph,
+      commitFlatEditMutation,
+    ]
   );
 
   const startFlatInlineParagraphSession = useCallback(
@@ -15972,7 +16197,7 @@ export default function App() {
         lineHeightPt,
         align: persisted?.align ?? primary.detectedAlign,
         fontId: null,
-        fontName: primary.fontName || primary.rawFontName || 'PDF Font',
+        fontName: formatFlatFontFamilyDisplayName(primary.fontName || primary.rawFontName),
         fontSizePt: baseFontSizePt,
         fillColorHex: (primary.fillColorHex || '#0F172A').toUpperCase(),
         isBold: Boolean(primary.isBold),
@@ -23271,6 +23496,10 @@ export default function App() {
         onApplyFlatTextStyle={handleApplyFlatTextStyle}
         onOpenFlatJoinParagraphModal={handleTriggerJoinParagraph}
         flatEditInlineEditing={flatEditInlineEditing}
+        flatEditInlineAlign={flatEditInlineAlign}
+        flatEditPersistedBoxAlign={flatEditPersistedBoxAlign}
+        flatEditCanUngroupParagraph={flatEditCanUngroupParagraph}
+        onUngroupFlatParagraph={handleUngroupFlatParagraph}
         flatEditParagraphSession={flatEditParagraphSession}
         onUpdateFlatParagraphLineHeight={handleUpdateFlatParagraphLineHeight}
         onCommitFlatParagraph={handleCommitFlatEditParagraph}
@@ -24073,6 +24302,7 @@ export default function App() {
                                 onFlatEditMissingGlyphsError={handleFlatEditMissingGlyphsError}
                                 onExitFlatEditToHand={handleExitFlatEditToHand}
                                 onFlatEditInlineEditingChange={setFlatEditInlineEditing}
+                                onFlatEditInlineAlignChange={setFlatEditInlineAlign}
                               />
                             </PdfPageErrorBoundary>
                           ) : (

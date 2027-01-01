@@ -633,6 +633,7 @@ export interface PdfPageCanvasProps {
   ) => void;
   onExitFlatEditToHand?: () => void;
   onFlatEditInlineEditingChange?: (editing: boolean) => void;
+  onFlatEditInlineAlignChange?: (align: 'left' | 'center' | 'right' | null) => void;
   flatEditParagraphSession?: FlatInlineParagraphSession | null;
   onUpdateFlatEditParagraphText?: (nextText: string) => void;
   onCommitFlatEditParagraph?: (opts: {
@@ -6430,6 +6431,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onFlatEditMissingGlyphsError,
   onExitFlatEditToHand,
   onFlatEditInlineEditingChange,
+  onFlatEditInlineAlignChange,
   flatEditParagraphSession,
   onUpdateFlatEditParagraphText,
   onCommitFlatEditParagraph,
@@ -25323,6 +25325,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onMissingGlyphsError={onFlatEditMissingGlyphsError}
             onExitToHand={onExitFlatEditToHand}
             onInlineEditingChange={onFlatEditInlineEditingChange}
+            onInlineEditAlignChange={onFlatEditInlineAlignChange}
             inlineParagraphSession={flatEditParagraphSession}
             onUpdateInlineParagraphText={onUpdateFlatEditParagraphText}
             onCommitInlineParagraph={onCommitFlatEditParagraph}

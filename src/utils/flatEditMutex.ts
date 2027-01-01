@@ -103,3 +103,52 @@ export function getActiveFlatParagraphEffectiveWidthPt(
 ): number | null {
   return activeParagraphEffectiveWidthPt.get(`${docKey}::${pageNumber}`) ?? null;
 }
+
+type InlineAlignUpdater = (align: 'left' | 'center' | 'right') => boolean;
+
+const activeInlineAlignUpdaters = new Map<
+  string,
+  { docKey: string; update: InlineAlignUpdater }
+>();
+
+/**
+ * Registers an active single-line inline editor's alignment updater so clicking
+ * Left / Center / Right on the Ribbon updates `inlineEdit.align` live in place
+ * without firing a no-op Rust rewrite or closing the inline editor.
+ */
+export function registerFlatInlineAlignUpdater(
+  updaterId: string,
+  docKey: string,
+  update: InlineAlignUpdater
+): () => void {
+  activeInlineAlignUpdaters.set(updaterId, { docKey, update });
+  return () => {
+    const cur = activeInlineAlignUpdaters.get(updaterId);
+    if (cur && cur.update === update) {
+      activeInlineAlignUpdaters.delete(updaterId);
+    }
+  };
+}
+
+/**
+ * Updates alignment on any active single-line inline editor for `targetDocKey`.
+ * Returns `true` if an active single-line inline editor handled the alignment update.
+ */
+export function updateActiveFlatInlineAlign(
+  targetDocKey: string,
+  align: 'left' | 'center' | 'right'
+): boolean {
+  let handled = false;
+  for (const entry of Array.from(activeInlineAlignUpdaters.values())) {
+    if (entry.docKey !== targetDocKey) continue;
+    try {
+      if (entry.update(align)) {
+        handled = true;
+      }
+    } catch {
+      // Ignore updater errors
+    }
+  }
+  return handled;
+}
+

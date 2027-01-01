@@ -14,6 +14,7 @@ export interface FlatCssFontMetrics {
 
 export interface FlatTextLineMeasurement {
   maxGlyphWidthPx: number;
+  maxInkWidthPx: number;
   maxLineCharCount: number;
 }
 
@@ -227,8 +228,9 @@ export function measureMaxTextLineWidthPx(
 }
 
 /**
- * Measures the widest line's untracked glyph width and character count so glyph scaling
- * (`previewScaleX`) can be solved independently from PDF `Tc` tracking (`letterSpacingPx`).
+ * Measures the widest line's untracked advance & tight ink widths and character count so glyph
+ * scaling (`previewScaleX`) can be solved independently from PDF `Tc` tracking (`letterSpacingPx`)
+ * without canvas side-bearings falsely triggering horizontal squeezing.
  */
 export function measureWidestUntrackedLine(
   text: string,
@@ -236,23 +238,34 @@ export function measureWidestUntrackedLine(
   letterSpacingPx = 0
 ): FlatTextLineMeasurement {
   const ctx = getMeasureCtx();
-  if (!ctx) return { maxGlyphWidthPx: 0, maxLineCharCount: 0 };
+  if (!ctx) return { maxGlyphWidthPx: 0, maxInkWidthPx: 0, maxLineCharCount: 0 };
   ctx.font = cssFont;
   const lines = text.split('\n');
   let bestScore = -Infinity;
   let maxGlyphWidthPx = 0;
+  let maxInkWidthPx = 0;
   let maxLineCharCount = 0;
   for (const line of lines) {
-    const glyphW = ctx.measureText(line || ' ').width;
+    const m = ctx.measureText(line || ' ');
+    const glyphW = m.width;
+    const rawInkW =
+      typeof m.actualBoundingBoxLeft === 'number' &&
+      typeof m.actualBoundingBoxRight === 'number' &&
+      Number.isFinite(m.actualBoundingBoxLeft) &&
+      Number.isFinite(m.actualBoundingBoxRight)
+        ? m.actualBoundingBoxLeft + m.actualBoundingBoxRight
+        : 0;
+    const inkW = rawInkW > 0 ? rawInkW : glyphW;
     const charCount = countGraphemeUnits(line);
     const score = glyphW + (charCount > 1 ? (charCount - 1) * letterSpacingPx : 0);
     if (score > bestScore) {
       bestScore = score;
       maxGlyphWidthPx = glyphW;
+      maxInkWidthPx = inkW;
       maxLineCharCount = charCount;
     }
   }
-  return { maxGlyphWidthPx, maxLineCharCount };
+  return { maxGlyphWidthPx, maxInkWidthPx, maxLineCharCount };
 }
 
 /**
@@ -284,15 +297,17 @@ export function measureTrackedTextVisualWidthPx(
 }
 
 /**
- * Computes exact fallback CSS `scaleX` by separating untracked glyph width from PDF `Tc` tracking.
- * Prevents `AV=2` tracking from being misread as a stretched font AND prevents snapping `0.97..1.03`
- * to `1.0` when doing so would cause the unscaled text + trailing CSS letter-spacing to wrap.
+ * Computes exact fallback CSS `scaleX` by separating untracked tight ink width from PDF `Tc` tracking.
+ * - Capped strictly at `1.0` maximum (`[0.65, 1.0]`) so merged column rows never stretch glyphs wider.
+ * - Uses tight ink width (`actualBoundingBoxLeft + actualBoundingBoxRight`) and a `>= 0.92` snap-to-1.0
+ *   deadzone so normal fonts (`Helvetica`/`Arial`) render at exact `1.0` with zero visual shrinking,
+ *   while genuinely condensed embedded fonts (`0.65..0.91`) still squeeze cleanly.
  */
 export function computeFlatPreviewScaleX(params: FlatPreviewScaleParams): number {
   if (params.resetScaleX) return 1;
   if (!params.originalText.trim() || params.origWidthPx <= 4) return 1;
 
-  const { maxGlyphWidthPx: origGlyphCanvasW, maxLineCharCount } = measureWidestUntrackedLine(
+  const { maxInkWidthPx: origGlyphCanvasW, maxLineCharCount } = measureWidestUntrackedLine(
     params.originalText,
     params.cssFontSpec,
     params.letterSpacingPx
@@ -302,18 +317,12 @@ export function computeFlatPreviewScaleX(params: FlatPreviewScaleParams): number
   const interCharTrackingW = Math.max(0, maxLineCharCount - 1) * params.letterSpacingPx;
   const origPdfGlyphW = Math.max(4, params.origWidthPx - interCharTrackingW);
   const rawRatio = origPdfGlyphW / origGlyphCanvasW;
-  const clamped = Math.max(0.65, Math.min(1.15, rawRatio));
 
-  if (rawRatio >= 0.97 && rawRatio <= 1.03) {
-    const trailingCssTrackingPx = Math.max(0, params.letterSpacingPx);
-    const unscaledCssTotalW = origGlyphCanvasW + interCharTrackingW + trailingCssTrackingPx;
-    const availW = params.availableVisualWidthPx ?? params.origWidthPx;
-    if (unscaledCssTotalW <= availW) {
-      return 1;
-    }
+  if (rawRatio >= 0.92) {
+    return 1;
   }
 
-  return clamped;
+  return Math.max(0.65, Math.min(1.0, rawRatio));
 }
 
 /**
