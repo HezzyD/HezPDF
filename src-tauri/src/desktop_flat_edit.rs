@@ -1883,6 +1883,7 @@ mod tests {
                         },
                         baseline_y_norm: 0.5,
                         rotation_deg: 0.0,
+                        letter_spacing_pt: None,
                         in_form_x_object: false,
                         is_shared_form: false,
                     },

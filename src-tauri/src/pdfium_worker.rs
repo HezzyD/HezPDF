@@ -275,6 +275,8 @@ pub struct FlatTextLineObject {
     pub bounds_norm: FlatBoundsNorm,
     pub baseline_y_norm: f32,
     pub rotation_deg: f32,
+    #[serde(rename = "letterSpacingPt")]
+    pub letter_spacing_pt: Option<f32>,
     #[serde(rename = "inFormXObject")]
     pub in_form_x_object: bool,
     pub is_shared_form: bool,
@@ -4944,6 +4946,184 @@ fn is_ignorable_background_path(
     area_ratio >= 0.98 && !has_visible_stroke && is_white_or_transparent_fill
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FlatTextGlyphStep {
+    Glyph {
+        ox: f64,
+        oy: f64,
+        natural_advance_pt: f64,
+    },
+    Break,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TextPageCharEntry {
+    ch: char,
+    ox: f64,
+    oy: f64,
+    is_break: bool,
+}
+
+fn collect_text_page_chars_by_object(
+    bindings: &dyn PdfiumLibraryBindings,
+    text_page: FPDF_TEXTPAGE,
+) -> HashMap<usize, Vec<TextPageCharEntry>> {
+    let mut by_obj: HashMap<usize, Vec<TextPageCharEntry>> = HashMap::new();
+    if text_page.is_null() {
+        return by_obj;
+    }
+    let char_count = bindings.FPDFText_CountChars(text_page);
+    if char_count <= 0 {
+        return by_obj;
+    }
+
+    let mut last_obj_key: Option<usize> = None;
+    let mut pending_gen_break = false;
+    let mut idx: c_int = 0;
+    while idx < char_count {
+        let code = bindings.FPDFText_GetUnicode(text_page, idx);
+        let cur_idx = idx;
+        idx += 1;
+
+        if code == 0 || code == 0xFFFE || code == 0xFFFF {
+            continue;
+        }
+
+        let ch = if (0xD800..=0xDBFF).contains(&code) {
+            if idx < char_count {
+                let low = bindings.FPDFText_GetUnicode(text_page, idx);
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    idx += 1;
+                    let scalar = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                    match char::from_u32(scalar) {
+                        Some(c) => c,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&code) {
+            continue;
+        } else {
+            match char::from_u32(code) {
+                Some(c) => c,
+                None => continue,
+            }
+        };
+
+        let is_gen = bindings.FPDFText_IsGenerated(text_page, cur_idx) != 0;
+        let text_obj = bindings.FPDFText_GetTextObject(text_page, cur_idx);
+        if is_gen || text_obj.is_null() {
+            if ch.is_whitespace() {
+                pending_gen_break = true;
+            }
+            continue;
+        }
+
+        let obj_key = text_obj as usize;
+        let list = by_obj.entry(obj_key).or_default();
+        if pending_gen_break && last_obj_key == Some(obj_key) {
+            list.push(TextPageCharEntry {
+                ch: ' ',
+                ox: 0.0,
+                oy: 0.0,
+                is_break: true,
+            });
+        }
+        pending_gen_break = false;
+        last_obj_key = Some(obj_key);
+
+        if ch.is_whitespace() || ((ch as u32) < 0x20 && ch != '\t') {
+            list.push(TextPageCharEntry {
+                ch,
+                ox: 0.0,
+                oy: 0.0,
+                is_break: true,
+            });
+            continue;
+        }
+
+        let mut ox: c_double = 0.0;
+        let mut oy: c_double = 0.0;
+        if bindings.is_true(bindings.FPDFText_GetCharOrigin(
+            text_page,
+            cur_idx,
+            &mut ox,
+            &mut oy,
+        )) && ox.is_finite()
+            && oy.is_finite()
+        {
+            list.push(TextPageCharEntry {
+                ch,
+                ox,
+                oy,
+                is_break: false,
+            });
+        } else {
+            list.push(TextPageCharEntry {
+                ch,
+                ox: 0.0,
+                oy: 0.0,
+                is_break: true,
+            });
+        }
+    }
+
+    by_obj
+}
+
+fn compute_consistent_letter_spacing_pt(
+    glyphs: &[FlatTextGlyphStep],
+    u_base: (f64, f64),
+) -> Option<f32> {
+    if glyphs.len() < 2 {
+        return None;
+    }
+    let mut extras: Vec<f64> = Vec::with_capacity(glyphs.len() - 1);
+    for pair in glyphs.windows(2) {
+        if let (
+            FlatTextGlyphStep::Glyph {
+                ox: ox0,
+                oy: oy0,
+                natural_advance_pt,
+            },
+            FlatTextGlyphStep::Glyph { ox: ox1, oy: oy1, .. },
+        ) = (pair[0], pair[1])
+        {
+            let actual_step_pt = (ox1 - ox0) * u_base.0 + (oy1 - oy0) * u_base.1;
+            let extra_pt = actual_step_pt - natural_advance_pt;
+            if extra_pt.is_finite() {
+                extras.push(extra_pt);
+            }
+        }
+    }
+    if extras.is_empty() {
+        return None;
+    }
+
+    extras.sort_by(|a, b| a.total_cmp(b));
+    let mid = extras.len() / 2;
+    let median = if extras.len() % 2 == 1 {
+        extras[mid]
+    } else {
+        (extras[mid - 1] + extras[mid]) * 0.5
+    };
+
+    let consistent_count = extras.iter().filter(|&&e| (e - median).abs() <= 0.25).count();
+    if consistent_count * 4 < extras.len() * 3 {
+        return None;
+    }
+
+    let mut rounded = (median * 100.0).round() / 100.0;
+    if rounded.abs() < 0.05 {
+        rounded = 0.0;
+    }
+    Some(rounded as f32)
+}
+
 #[derive(Clone, Debug)]
 struct RawFlatTextFragment {
     object_path: Vec<usize>,
@@ -4963,6 +5143,8 @@ struct RawFlatTextFragment {
     origin_vx: f64,
     origin_vy: f64,
     advance_pt: f32,
+    u_base: (f64, f64),
+    glyph_steps: Vec<FlatTextGlyphStep>,
 }
 
 pub(crate) fn classify_font_bold_italic(
@@ -5147,6 +5329,8 @@ fn merge_flat_text_fragments(
         origin_vx: f64,
         origin_vy: f64,
         advance_pt: f32,
+        u_base: (f64, f64),
+        glyph_steps: Vec<FlatTextGlyphStep>,
     }
 
     let mut merged: Vec<MergedState> = Vec::with_capacity(frags.len());
@@ -5192,8 +5376,10 @@ fn merge_flat_text_fragments(
                         && !cur.text.starts_with(' ');
                     if insert_space {
                         prev.text.push(' ');
+                        prev.glyph_steps.push(FlatTextGlyphStep::Break);
                     }
                     prev.text.push_str(&cur.text);
+                    prev.glyph_steps.extend(cur.glyph_steps);
                     prev.advance_pt = prev.advance_pt.max(proj + cur.advance_pt);
                     prev.bounds_norm = union_bounds_norm(prev.bounds_norm, cur.bounds_norm);
                     if cur.font_size_pt > prev.font_size_pt {
@@ -5224,6 +5410,8 @@ fn merge_flat_text_fragments(
             origin_vx: cur.origin_vx,
             origin_vy: cur.origin_vy,
             advance_pt: cur.advance_pt,
+            u_base: cur.u_base,
+            glyph_steps: cur.glyph_steps,
         });
     }
 
@@ -5246,6 +5434,7 @@ fn merge_flat_text_fragments(
                 bounds_norm: m.bounds_norm,
                 baseline_y_norm: m.baseline_y_norm,
                 rotation_deg: m.rotation_deg,
+                letter_spacing_pt: compute_consistent_letter_spacing_pt(&m.glyph_steps, m.u_base),
                 in_form_x_object: m.in_form_x_object,
                 is_shared_form: false,
             },
@@ -5265,6 +5454,9 @@ struct FlatInspectAccum {
     full_page_image_object_path: Option<Vec<usize>>,
     top_level_form_count: usize,
     form_mappings: Vec<WorkerFlatFormMapping>,
+    text_page_chars: HashMap<usize, Vec<TextPageCharEntry>>,
+    glyph_width_cache: HashMap<(usize, u32, u32), f64>,
+    empty_widths_em: HashMap<char, f32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5432,6 +5624,58 @@ fn walk_page_object_for_flat_inspect(
             let advance_pt = ((max_x - min_x) * axis_x.abs() + (max_y - min_y) * axis_y.abs())
                 .max(0.0) as f32;
 
+            let sx = eff_mat.m_xx.hypot(eff_mat.m_xy).max(1e-4);
+            let sy = eff_mat.m_yx.hypot(eff_mat.m_yy).max(1e-4);
+            let aspect_x = (sx / sy).clamp(0.25, 4.0);
+            let u_base = (eff_mat.m_xx / sx, eff_mat.m_xy / sx);
+            let font_key = font as usize;
+            let fs_bits = font_size_pt.to_bits();
+            let empty_widths_em = &accum.empty_widths_em;
+            let glyph_width_cache = &mut accum.glyph_width_cache;
+            let mut lookup_natural_advance = |ch: char| -> f64 {
+                let cache_key = (font_key, ch as u32, fs_bits);
+                let base_adv = if let Some(&cached) = glyph_width_cache.get(&cache_key) {
+                    cached
+                } else {
+                    let computed =
+                        char_advance_pt(bindings, font, empty_widths_em, ch, font_size_pt);
+                    glyph_width_cache.insert(cache_key, computed);
+                    computed
+                };
+                base_adv * aspect_x
+            };
+            let mut glyph_steps: Vec<FlatTextGlyphStep> = Vec::new();
+            if let Some(entries) = accum.text_page_chars.get(&(obj as usize)) {
+                glyph_steps.reserve(entries.len());
+                for entry in entries {
+                    if entry.is_break {
+                        glyph_steps.push(FlatTextGlyphStep::Break);
+                    } else {
+                        glyph_steps.push(FlatTextGlyphStep::Glyph {
+                            ox: entry.ox,
+                            oy: entry.oy,
+                            natural_advance_pt: lookup_natural_advance(entry.ch),
+                        });
+                    }
+                }
+            } else {
+                let trimmed = text.trim();
+                let mut trimmed_chars = trimmed.chars();
+                if let (Some(ch), None) = (trimmed_chars.next(), trimmed_chars.next()) {
+                    if text.starts_with(char::is_whitespace) {
+                        glyph_steps.push(FlatTextGlyphStep::Break);
+                    }
+                    glyph_steps.push(FlatTextGlyphStep::Glyph {
+                        ox: eff_mat.tx,
+                        oy: eff_mat.ty,
+                        natural_advance_pt: lookup_natural_advance(ch),
+                    });
+                    if text.ends_with(char::is_whitespace) {
+                        glyph_steps.push(FlatTextGlyphStep::Break);
+                    }
+                }
+            }
+
             accum.text_frags.push(RawFlatTextFragment {
                 object_path: object_path.to_vec(),
                 form_ordinal_path: form_ordinal_path.to_vec(),
@@ -5450,6 +5694,8 @@ fn walk_page_object_for_flat_inspect(
                 origin_vx,
                 origin_vy,
                 advance_pt,
+                u_base,
+                glyph_steps,
             });
         }
         FPDF_PAGEOBJ_IMAGE_TYPE => {
@@ -5665,6 +5911,9 @@ fn flat_edit_inspect_page_internal<'a>(
         full_page_image_object_path: None,
         top_level_form_count: 0,
         form_mappings: Vec::new(),
+        text_page_chars: collect_text_page_chars_by_object(bindings, text_page),
+        glyph_width_cache: HashMap::new(),
+        empty_widths_em: HashMap::new(),
     };
 
     let obj_count = bindings.FPDFPage_CountObjects(page_handle);
@@ -10147,6 +10396,8 @@ mod tests {
             origin_vx: vx,
             origin_vy: vy,
             advance_pt: adv,
+            u_base: (1.0, 0.0),
+            glyph_steps: Vec::new(),
         };
 
         let frags = vec![
@@ -10257,6 +10508,7 @@ mod tests {
                 },
                 baseline_y_norm: ((y_pt + 10.0) / 800.0) as f32,
                 rotation_deg: 0.0,
+                letter_spacing_pt: None,
                 in_form_x_object: false,
                 is_shared_form: false,
             },
@@ -10542,5 +10794,259 @@ mod tests {
         assert!(parse_worker_hex_rgb("€€").is_err());
         assert!(parse_worker_hex_rgb("ééé").is_err());
         assert_eq!(parse_worker_hex_rgb("#AABBCC").unwrap(), (0xAA, 0xBB, 0xCC));
+    }
+
+    #[test]
+    fn flat_edit_compute_consistent_letter_spacing_cases() {
+        let mk_g = |ox: f64, oy: f64, adv: f64| FlatTextGlyphStep::Glyph {
+            ox,
+            oy,
+            natural_advance_pt: adv,
+        };
+
+        // Empty / single-character line -> None
+        assert_eq!(compute_consistent_letter_spacing_pt(&[], (1.0, 0.0)), None);
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(&[mk_g(10.0, 20.0, 6.0)], (1.0, 0.0)),
+            None
+        );
+
+        // All characters separated by whitespace breaks -> None
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(
+                &[
+                    mk_g(10.0, 20.0, 6.0),
+                    FlatTextGlyphStep::Break,
+                    mk_g(25.0, 20.0, 6.0),
+                ],
+                (1.0, 0.0)
+            ),
+            None
+        );
+
+        // Normal untracked text (0.0 extra and +/-0.04 snap to 0.0)
+        let untracked = [
+            mk_g(0.0, 0.0, 6.0),
+            mk_g(6.04, 0.0, 5.0),
+            mk_g(11.00, 0.0, 7.0),
+            mk_g(18.02, 0.0, 6.0),
+        ];
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(&untracked, (1.0, 0.0)),
+            Some(0.0)
+        );
+
+        // Consistent +2.0pt tracking along 90-deg rotated baseline with a word Break
+        let rotated_tracked = [
+            mk_g(100.0, 10.0, 6.0),
+            mk_g(100.0, 18.0, 5.0),
+            mk_g(100.0, 25.0, 7.0),
+            FlatTextGlyphStep::Break,
+            mk_g(100.0, 40.0, 6.0),
+            mk_g(100.0, 48.0, 5.0),
+        ];
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(&rotated_tracked, (0.0, 1.0)),
+            Some(2.0)
+        );
+
+        // Tolerates 1 kerning outlier (-0.4pt) out of 4 pairs (75% within +/-0.25pt)
+        let kerned = [
+            mk_g(0.0, 0.0, 6.0),
+            mk_g(5.6, 0.0, 6.0), // -0.4 outlier
+            mk_g(11.6, 0.0, 6.0), // 0.0
+            mk_g(17.6, 0.0, 6.0), // 0.0
+            mk_g(23.6, 0.0, 6.0), // 0.0
+        ];
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(&kerned, (1.0, 0.0)),
+            Some(0.0)
+        );
+
+        // Wildly uneven spacing -> None
+        let uneven = [
+            mk_g(0.0, 0.0, 6.0),
+            mk_g(6.0, 0.0, 6.0),   // 0.0
+            mk_g(15.0, 0.0, 6.0),  // +3.0
+            mk_g(21.5, 0.0, 6.0),  // +0.5
+            mk_g(32.0, 0.0, 6.0),  // +4.5
+        ];
+        assert_eq!(
+            compute_consistent_letter_spacing_pt(&uneven, (1.0, 0.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn flat_edit_inspect_letter_spacing_roundtrip_and_edge_cases() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_bytes = concat!(
+            "BT /F1 12 Tf 72 700 Td (Tracking) Tj ET\n",
+            "BT /F1 12 Tf 2 Tc 72 660 Td (Hello World) Tj ET\n",
+            "BT /F1 12 Tf 72 620 Td (X) Tj ET\n",
+            "BT /F1 12 Tf 72 580 Td [(A) 0 (B) -65 (C) 50 (D) -75 (E)] TJ ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! {
+                "F1" => font_id,
+            },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save test PDF");
+
+        let pdfium = bind_worker_pdfium().expect("bind pdfium for test");
+        let bindings = pdfium.bindings();
+        let raw_bytes: Box<[u8]> = pdf_bytes.clone().into_boxed_slice();
+        let pdf_doc = pdfium
+            .load_pdf_from_byte_slice(&pdf_bytes, None)
+            .expect("load test PDF");
+        let mut entry = CachedDoc {
+            revision: 1,
+            _doc: pdf_doc,
+            raw_doc: None,
+            raw_source: RawDocSource::Bytes(raw_bytes),
+            page_text_cache: Vec::new(),
+            last_used: 1,
+        };
+
+        let inspected =
+            flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect page");
+
+        fn find_line<'a>(res: &'a WorkerFlatPageInspection, needle: &str) -> &'a WorkerFlatTextLine {
+            res.text_lines
+                .iter()
+                .find(|l| l.item.text.trim() == needle)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Expected line '{needle}', found: {:?}",
+                        res.text_lines
+                            .iter()
+                            .map(|l| (&l.item.text, l.item.letter_spacing_pt))
+                            .collect::<Vec<_>>()
+                    )
+                })
+        }
+
+        let untracked = find_line(&inspected, "Tracking");
+        assert_eq!(untracked.item.letter_spacing_pt, Some(0.0));
+        let untracked_json = serde_json::to_value(&untracked.item).expect("serialize item");
+        assert_eq!(untracked_json["letterSpacingPt"], serde_json::json!(0.0));
+
+        let tc_tracked = find_line(&inspected, "Hello World");
+        let tc_val = tc_tracked
+            .item
+            .letter_spacing_pt
+            .expect("expected Some letterSpacingPt for 2 Tc line");
+        assert!(
+            (tc_val - 2.0).abs() <= 0.15,
+            "Expected ~2.0 for 2 Tc line, got {tc_val}"
+        );
+
+        let single_char = find_line(&inspected, "X");
+        assert_eq!(single_char.item.letter_spacing_pt, None);
+
+        let uneven = find_line(&inspected, "ABCDE");
+        assert_eq!(uneven.item.letter_spacing_pt, None);
+
+        let updated_bytes = flat_edit_update_text_line_internal(
+            bindings,
+            &entry,
+            0,
+            &untracked.item.object_paths,
+            "Tracking",
+            "left",
+            false,
+            &[FlatTextRunSpec {
+                text: "Tracking".to_string(),
+                use_replacement_font: false,
+            }],
+            None,
+            None,
+            2.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+            Some("Helvetica"),
+            None,
+        )
+        .expect("update text line with letter_spacing_pt=2.0");
+
+        let updated_raw: Box<[u8]> = updated_bytes.clone().into_boxed_slice();
+        let updated_doc = pdfium
+            .load_pdf_from_byte_slice(&updated_bytes, None)
+            .expect("reload updated PDF");
+        let mut updated_entry = CachedDoc {
+            revision: 2,
+            _doc: updated_doc,
+            raw_doc: None,
+            raw_source: RawDocSource::Bytes(updated_raw),
+            page_text_cache: Vec::new(),
+            last_used: 2,
+        };
+
+        let reinspected = flat_edit_inspect_page_internal(bindings, &mut updated_entry, 0)
+            .expect("reinspect updated page");
+        // Note: PDFium synthesizes spaces between 2pt-tracked single-char objects,
+        // so match ignoring inserted whitespace.
+        let updated_line = reinspected
+            .text_lines
+            .iter()
+            .find(|l| {
+                l.item
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .eq("Tracking".chars())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected reinspected 'Tracking' line, found: {:?}",
+                    reinspected
+                        .text_lines
+                        .iter()
+                        .map(|l| (&l.item.text, l.item.letter_spacing_pt))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let updated_val = updated_line
+            .item
+            .letter_spacing_pt
+            .expect("expected Some letterSpacingPt after update");
+        assert!(
+            (updated_val - 2.0).abs() <= 0.15,
+            "Expected ~2.0 after flat_edit_update_text_line, got {updated_val}"
+        );
     }
 }
