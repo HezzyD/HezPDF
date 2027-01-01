@@ -1566,6 +1566,32 @@ html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper=
   color: #BFDBFE;
 }
 
+/* Diagonal half-active (top-left) / half-inactive (bottom-right) foreground color split */
+.ribbon-mixed-fg-inactive {
+  color: #334155;
+  -webkit-mask-image: linear-gradient(135deg, transparent 49.8%, #000 50%);
+  mask-image: linear-gradient(135deg, transparent 49.8%, #000 50%);
+}
+
+.ribbon-mixed-fg-active {
+  color: #1D4ED8;
+  -webkit-mask-image: linear-gradient(135deg, #000 50%, transparent 50.2%);
+  mask-image: linear-gradient(135deg, #000 50%, transparent 50.2%);
+}
+
+html.dark .ribbon-mixed-fg-inactive:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  color: #D4D4D4;
+}
+
+html.dark .ribbon-mixed-fg-active:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *) {
+  color: #93C5FD;
+}
+
+html.dark .ribbon-mixed-toggle:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover .ribbon-mixed-fg-active,
+html.dark .ribbon-toggle-mixed:not([data-pdf-paper="true"]):not([data-pdf-paper="true"] *):hover .ribbon-mixed-fg-active {
+  color: #BFDBFE;
+}
+
 /* Higher-contrast muted placeholder for dual mixed font-size readout (e.g. "10/12") */
 .ribbon-dual-size-placeholder::placeholder {
   color: #64748B;
