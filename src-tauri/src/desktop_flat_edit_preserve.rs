@@ -1,4 +1,5 @@
 use crate::desktop_render::DocSource;
+use crate::pdfium_worker::InjectedTextTrackingSpec;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +19,16 @@ pub(crate) struct PreservedType3Block {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PreservedTrackedTextBlock {
+    pub ordinal: usize,
+    pub eff_origin: (f64, f64),
+    pub tc_pt: f64,
+    pub tw_pt: f64,
+    pub font_key: Vec<u8>,
+    pub text_fingerprint: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PreservedInlineImage {
     pub raw_block: Vec<u8>,
 }
@@ -34,12 +45,29 @@ pub(crate) struct PagePreservationSnapshot {
     pub type3_fonts: HashMap<Vec<u8>, PreservedType3Font>,
     pub type3_blocks: Vec<PreservedType3Block>,
     pub inline_images: Vec<PreservedInlineImage>,
+    pub tracked_text_blocks: Vec<PreservedTrackedTextBlock>,
+}
+
+impl PagePreservationSnapshot {
+    pub(crate) fn empty(page_index: usize) -> Self {
+        Self {
+            page_index,
+            type3_fonts: HashMap::new(),
+            type3_blocks: Vec::new(),
+            inline_images: Vec::new(),
+            tracked_text_blocks: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PreservationEdits {
     pub deleted_type3_indices: HashSet<usize>,
     pub transformed_type3: HashMap<usize, [f64; 6]>,
+    pub injected_tracking: Vec<InjectedTextTrackingSpec>,
+    pub excluded_tracked_origins: Vec<(f64, f64)>,
+    pub deleted_tracked_indices: HashSet<usize>,
+    pub transformed_tracked: HashMap<usize, [f64; 6]>,
 }
 
 const IDENTITY_MAT: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -470,6 +498,9 @@ struct GraphicsState {
     gs_op: Option<Operation>,
     cur_font: Option<(Vec<u8>, f32)>,
     tl: f64,
+    tc: f64,
+    tw: f64,
+    tz: f64,
     text_state_map: HashMap<String, Operation>,
 }
 
@@ -484,9 +515,226 @@ impl Default for GraphicsState {
             gs_op: None,
             cur_font: None,
             tl: 0.0,
+            tc: 0.0,
+            tw: 0.0,
+            tz: 100.0,
             text_state_map: HashMap::new(),
         }
     }
+}
+
+fn has_tc_or_tw_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if is_token_at(bytes, i, b"Tc") || is_token_at(bytes, i, b"Tw") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extract_show_op_bytes(op: &Operation) -> Vec<u8> {
+    let mut out = Vec::new();
+    match op.operator.as_str() {
+        "Tj" | "'" => {
+            if let Some(Object::String(bytes, _)) = op.operands.first() {
+                out.extend_from_slice(bytes);
+            }
+        }
+        "\"" => {
+            if let Some(Object::String(bytes, _)) = op.operands.get(2) {
+                out.extend_from_slice(bytes);
+            }
+        }
+        "TJ" => {
+            if let Some(Object::Array(items)) = op.operands.first() {
+                for item in items {
+                    if let Object::String(bytes, _) = item {
+                        out.extend_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn show_op_has_tj_kerning(op: &Operation) -> bool {
+    if op.operator != "TJ" {
+        return false;
+    }
+    if let Some(Object::Array(items)) = op.operands.first() {
+        return items
+            .iter()
+            .any(|item| obj_to_f64(item).is_some_and(|v| v.abs() > 1e-4));
+    }
+    false
+}
+
+pub(crate) fn extract_tracked_text_blocks_from_ops(
+    ops: &[Operation],
+    type3_font_keys: &HashSet<Vec<u8>>,
+) -> Vec<PreservedTrackedTextBlock> {
+    let mut stack: Vec<GraphicsState> = Vec::new();
+    let mut gs = GraphicsState::default();
+    let mut in_bt = false;
+    let mut tm = IDENTITY_MAT;
+    let mut tlm = IDENTITY_MAT;
+    let mut blocks = Vec::new();
+
+    for op in ops {
+        match op.operator.as_str() {
+            "q" => stack.push(gs.clone()),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    gs = prev;
+                }
+            }
+            "cm" => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    gs.ctm = mul_affine(gs.ctm, m);
+                }
+            }
+            "Tf" => {
+                if op.operands.len() >= 2 {
+                    if let (Object::Name(fname), Some(fs)) =
+                        (&op.operands[0], obj_to_f64(&op.operands[1]))
+                    {
+                        gs.cur_font = Some((fname.clone(), fs as f32));
+                    }
+                }
+            }
+            "Tc" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tc = v;
+                }
+            }
+            "Tw" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tw = v;
+                }
+            }
+            "Tz" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tz = v;
+                }
+            }
+            "TL" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tl = v;
+                }
+            }
+            "BT" => {
+                in_bt = true;
+                tm = IDENTITY_MAT;
+                tlm = IDENTITY_MAT;
+            }
+            "ET" => {
+                in_bt = false;
+            }
+            "Tm" if in_bt => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    tm = m;
+                    tlm = m;
+                }
+            }
+            "Td" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "TD" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        gs.tl = -ty;
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "T*" if in_bt => {
+                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                tm = tlm;
+            }
+            "Tj" | "TJ" | "'" | "\"" if in_bt => {
+                if op.operator == "'" {
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                    tm = tlm;
+                } else if op.operator == "\"" {
+                    if op.operands.len() >= 3 {
+                        if let Some(aw) = obj_to_f64(&op.operands[0]) {
+                            gs.tw = aw;
+                        }
+                        if let Some(ac) = obj_to_f64(&op.operands[1]) {
+                            gs.tc = ac;
+                        }
+                    }
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                    tm = tlm;
+                }
+                let is_type3 = gs
+                    .cur_font
+                    .as_ref()
+                    .is_some_and(|(fk, _)| type3_font_keys.contains(fk));
+                if is_type3 {
+                    continue;
+                }
+                let eff = mul_affine(gs.ctm, tm);
+                let pre_sx = eff[0].hypot(eff[1]) * (gs.tz / 100.0);
+                let tc_pt = gs.tc * pre_sx;
+                let tw_pt = gs.tw * pre_sx;
+                if tc_pt.abs() > 1e-4 || tw_pt.abs() > 1e-4 {
+                    blocks.push(PreservedTrackedTextBlock {
+                        ordinal: blocks.len(),
+                        eff_origin: (eff[4], eff[5]),
+                        tc_pt,
+                        tw_pt,
+                        font_key: gs
+                            .cur_font
+                            .as_ref()
+                            .map(|(fk, _)| fk.clone())
+                            .unwrap_or_default(),
+                        text_fingerprint: extract_show_op_bytes(op),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    blocks
 }
 
 pub(crate) fn extract_type3_blocks_from_ops(
@@ -777,8 +1025,8 @@ fn load_lopdf_doc(source: &DocSource) -> Result<Document, String> {
     }
 }
 
-/// Fast-exit pre-pass: returns `Ok(None)` immediately when the page has neither
-/// any `/Subtype /Type3` font nor any inline `BI ... ID ... EI` image.
+/// Fast-exit pre-pass: returns `Ok(None)` immediately when the page has no
+/// `/Subtype /Type3` font, no inline `BI ... ID ... EI` image, and no `Tc`/`Tw` tracking ops.
 pub(crate) fn capture_page_preservation_snapshot(
     source: &DocSource,
     page_index: usize,
@@ -796,8 +1044,9 @@ pub(crate) fn capture_page_preservation_snapshot(
     let type3_fonts = collect_type3_fonts(&doc, resources);
     let content_bytes = doc.get_page_content(page_id);
     let has_inline = has_inline_image_bytes(&content_bytes);
+    let has_tc_tw = has_tc_or_tw_bytes(&content_bytes);
 
-    if type3_fonts.is_empty() && !has_inline {
+    if type3_fonts.is_empty() && !has_inline && !has_tc_tw {
         return Ok(None);
     }
 
@@ -807,17 +1056,29 @@ pub(crate) fn capture_page_preservation_snapshot(
         (content_bytes, Vec::new())
     };
 
-    let type3_blocks = if !type3_fonts.is_empty() {
+    let (type3_blocks, tracked_text_blocks) = if !type3_fonts.is_empty() || has_tc_tw {
         let type3_keys: HashSet<Vec<u8>> = type3_fonts.keys().cloned().collect();
         match Content::decode(&clean_bytes) {
-            Ok(content) => extract_type3_blocks_from_ops(&content.operations, &type3_keys),
-            Err(_) => Vec::new(),
+            Ok(content) => {
+                let t3 = if !type3_keys.is_empty() {
+                    extract_type3_blocks_from_ops(&content.operations, &type3_keys)
+                } else {
+                    Vec::new()
+                };
+                let tr = if has_tc_tw {
+                    extract_tracked_text_blocks_from_ops(&content.operations, &type3_keys)
+                } else {
+                    Vec::new()
+                };
+                (t3, tr)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
-    if type3_blocks.is_empty() && inline_images.is_empty() {
+    if type3_blocks.is_empty() && inline_images.is_empty() && tracked_text_blocks.is_empty() {
         return Ok(None);
     }
 
@@ -826,6 +1087,7 @@ pub(crate) fn capture_page_preservation_snapshot(
         type3_fonts,
         type3_blocks,
         inline_images,
+        tracked_text_blocks,
     }))
 }
 
@@ -918,13 +1180,329 @@ fn mat_to_operands(mat: [f64; 6]) -> Vec<Object> {
     mat.into_iter().map(Object::Real).collect()
 }
 
-/// Re-injects preserved Type 3 `BT...ET` blocks (stripping broken PDFium stubs first)
-/// and any dropped inline `BI...ID...EI` images back into the page content stream.
+fn inject_tracking_into_ops(
+    ops: Vec<Operation>,
+    snapshot: &PagePreservationSnapshot,
+    edits: &PreservationEdits,
+) -> (Vec<Operation>, bool) {
+    const ORIGIN_TOL_PT: f64 = 2.0;
+
+    if snapshot.tracked_text_blocks.is_empty() && edits.injected_tracking.is_empty() {
+        return (ops, false);
+    }
+
+    struct ActiveTrackedCandidate<'a> {
+        eff_origin: (f64, f64),
+        tc_pt: f64,
+        tw_pt: f64,
+        font_key: &'a [u8],
+        text_fingerprint: &'a [u8],
+        used: bool,
+    }
+
+    let mut preserved_candidates: Vec<ActiveTrackedCandidate<'_>> = snapshot
+        .tracked_text_blocks
+        .iter()
+        .filter(|blk| {
+            if edits.deleted_tracked_indices.contains(&blk.ordinal) {
+                return false;
+            }
+            !edits.excluded_tracked_origins.iter().any(|&(ex, ey)| {
+                (blk.eff_origin.0 - ex).hypot(blk.eff_origin.1 - ey) <= ORIGIN_TOL_PT
+            })
+        })
+        .map(|blk| {
+            let (eff_origin, tc_pt, tw_pt) =
+                if let Some(t) = edits.transformed_tracked.get(&blk.ordinal) {
+                    let nx = t[4] + t[0] * blk.eff_origin.0 + t[2] * blk.eff_origin.1;
+                    let ny = t[5] + t[1] * blk.eff_origin.0 + t[3] * blk.eff_origin.1;
+                    let sx = t[0].hypot(t[1]);
+                    ((nx, ny), blk.tc_pt * sx, blk.tw_pt * sx)
+                } else {
+                    (blk.eff_origin, blk.tc_pt, blk.tw_pt)
+                };
+            ActiveTrackedCandidate {
+                eff_origin,
+                tc_pt,
+                tw_pt,
+                font_key: &blk.font_key,
+                text_fingerprint: &blk.text_fingerprint,
+                used: false,
+            }
+        })
+        .collect();
+
+    let mut injected_used: Vec<bool> = vec![false; edits.injected_tracking.len()];
+
+    let mut out: Vec<Operation> = Vec::with_capacity(ops.len() + 8);
+    let mut stack: Vec<GraphicsState> = Vec::new();
+    let mut gs = GraphicsState::default();
+    let mut in_bt = false;
+    let mut tm = IDENTITY_MAT;
+    let mut tlm = IDENTITY_MAT;
+    let mut need_reset_tc = false;
+    let mut need_reset_tw = false;
+    let mut any_tracking_injected = false;
+
+    for op in ops {
+        match op.operator.as_str() {
+            "q" => {
+                stack.push(gs.clone());
+                out.push(op);
+            }
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    gs = prev;
+                }
+                out.push(op);
+            }
+            "cm" => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    gs.ctm = mul_affine(gs.ctm, m);
+                }
+                out.push(op);
+            }
+            "Tf" => {
+                if op.operands.len() >= 2 {
+                    if let (Object::Name(fname), Some(fs)) =
+                        (&op.operands[0], obj_to_f64(&op.operands[1]))
+                    {
+                        gs.cur_font = Some((fname.clone(), fs as f32));
+                    }
+                }
+                out.push(op);
+            }
+            "Tc" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tc = v;
+                    need_reset_tc = false;
+                }
+                out.push(op);
+            }
+            "Tw" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tw = v;
+                    need_reset_tw = false;
+                }
+                out.push(op);
+            }
+            "Tz" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tz = v;
+                }
+                out.push(op);
+            }
+            "TL" => {
+                if let Some(v) = op.operands.first().and_then(obj_to_f64) {
+                    gs.tl = v;
+                }
+                out.push(op);
+            }
+            "BT" => {
+                in_bt = true;
+                tm = IDENTITY_MAT;
+                tlm = IDENTITY_MAT;
+                need_reset_tc = false;
+                need_reset_tw = false;
+                out.push(op);
+            }
+            "ET" => {
+                if need_reset_tc {
+                    out.push(Operation::new("Tc", vec![Object::Real(0.0)]));
+                    need_reset_tc = false;
+                }
+                if need_reset_tw {
+                    out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
+                    need_reset_tw = false;
+                }
+                in_bt = false;
+                out.push(op);
+            }
+            "Tm" if in_bt => {
+                if let Some(m) = matrix_from_operands(&op.operands) {
+                    tm = m;
+                    tlm = m;
+                }
+                out.push(op);
+            }
+            "Td" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+                out.push(op);
+            }
+            "TD" if in_bt => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f64(&op.operands[0]), obj_to_f64(&op.operands[1]))
+                    {
+                        gs.tl = -ty;
+                        tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+                out.push(op);
+            }
+            "T*" if in_bt => {
+                tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                tm = tlm;
+                out.push(op);
+            }
+            "Tj" | "TJ" | "'" | "\"" if in_bt => {
+                if op.operator == "'" {
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                    tm = tlm;
+                } else if op.operator == "\"" {
+                    if op.operands.len() >= 3 {
+                        if let Some(aw) = obj_to_f64(&op.operands[0]) {
+                            gs.tw = aw;
+                            need_reset_tw = false;
+                        }
+                        if let Some(ac) = obj_to_f64(&op.operands[1]) {
+                            gs.tc = ac;
+                            need_reset_tc = false;
+                        }
+                    }
+                    tlm = mul_affine(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -gs.tl]);
+                    tm = tlm;
+                }
+
+                let eff = mul_affine(gs.ctm, tm);
+                let post_origin = (eff[4], eff[5]);
+                let post_sx = eff[0].hypot(eff[1]) * (gs.tz / 100.0);
+
+                // 1. Check newly injected tracking specs first (exact origin match).
+                let mut matched_tracking: Option<(f64, f64)> = None;
+                let mut best_inj: Option<(usize, f64)> = None;
+                for (idx, spec) in edits.injected_tracking.iter().enumerate() {
+                    if injected_used[idx] {
+                        continue;
+                    }
+                    let d = (spec.origin_x - post_origin.0).hypot(spec.origin_y - post_origin.1);
+                    if d <= ORIGIN_TOL_PT && best_inj.is_none_or(|(_, bd)| d < bd) {
+                        best_inj = Some((idx, d));
+                    }
+                }
+                if let Some((idx, _)) = best_inj {
+                    injected_used[idx] = true;
+                    matched_tracking = Some((edits.injected_tracking[idx].letter_spacing_pt as f64, 0.0));
+                } else if gs.tc.abs() <= 1e-4
+                    && gs.tw.abs() <= 1e-4
+                    && !show_op_has_tj_kerning(&op)
+                {
+                    // 2. Otherwise restore untouched pre-edit Tc/Tw blocks when post-edit
+                    // stream has no explicit Tc/Tw and no baked TJ kerning offsets.
+                    let post_bytes = extract_show_op_bytes(&op);
+                    let post_font_key = gs
+                        .cur_font
+                        .as_ref()
+                        .map(|(fk, _)| fk.as_slice())
+                        .unwrap_or(&[]);
+                    let mut best_cand: Option<(usize, bool, bool, f64)> = None;
+                    for (idx, cand) in preserved_candidates.iter().enumerate() {
+                        if cand.used {
+                            continue;
+                        }
+                        let d = (cand.eff_origin.0 - post_origin.0)
+                            .hypot(cand.eff_origin.1 - post_origin.1);
+                        if d > ORIGIN_TOL_PT {
+                            continue;
+                        }
+                        let text_eq = !post_bytes.is_empty() && cand.text_fingerprint == post_bytes.as_slice();
+                        let font_eq = !post_font_key.is_empty() && cand.font_key == post_font_key;
+                        let better = match best_cand {
+                            None => true,
+                            Some((_, b_text, b_font, b_dist)) => {
+                                (text_eq, font_eq, -d) > (b_text, b_font, -b_dist)
+                            }
+                        };
+                        if better {
+                            best_cand = Some((idx, text_eq, font_eq, d));
+                        }
+                    }
+                    if let Some((idx, _, _, _)) = best_cand {
+                        preserved_candidates[idx].used = true;
+                        matched_tracking = Some((
+                            preserved_candidates[idx].tc_pt,
+                            preserved_candidates[idx].tw_pt,
+                        ));
+                    }
+                }
+
+                if let Some((desired_tc_pt, desired_tw_pt)) = matched_tracking {
+                    if post_sx > 1e-6 {
+                        if desired_tc_pt.abs() > 1e-4 {
+                            out.push(Operation::new(
+                                "Tc",
+                                vec![Object::Real(desired_tc_pt / post_sx)],
+                            ));
+                            need_reset_tc = true;
+                            any_tracking_injected = true;
+                        } else if need_reset_tc {
+                            out.push(Operation::new("Tc", vec![Object::Real(0.0)]));
+                            need_reset_tc = false;
+                        }
+                        if desired_tw_pt.abs() > 1e-4 {
+                            out.push(Operation::new(
+                                "Tw",
+                                vec![Object::Real(desired_tw_pt / post_sx)],
+                            ));
+                            need_reset_tw = true;
+                            any_tracking_injected = true;
+                        } else if need_reset_tw {
+                            out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
+                            need_reset_tw = false;
+                        }
+                    }
+                } else {
+                    if need_reset_tc {
+                        out.push(Operation::new("Tc", vec![Object::Real(0.0)]));
+                        need_reset_tc = false;
+                    }
+                    if need_reset_tw {
+                        out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
+                        need_reset_tw = false;
+                    }
+                }
+
+                out.push(op);
+            }
+            _ => out.push(op),
+        }
+    }
+
+    // Safety net if a malformed stream omitted ET.
+    if need_reset_tc {
+        out.push(Operation::new("Tc", vec![Object::Real(0.0)]));
+    }
+    if need_reset_tw {
+        out.push(Operation::new("Tw", vec![Object::Real(0.0)]));
+    }
+
+    (out, any_tracking_injected)
+}
+
+/// Re-injects preserved Type 3 `BT...ET` blocks (stripping broken PDFium stubs first),
+/// any dropped inline `BI...ID...EI` images, and untouched or newly requested `Tc`/`Tw`
+/// text tracking operators back into the page content stream.
 pub(crate) fn apply_page_preservation_to_bytes(
     pdf_bytes: &[u8],
     snapshot: &PagePreservationSnapshot,
     edits: &PreservationEdits,
 ) -> Result<Vec<u8>, String> {
+    if snapshot.type3_blocks.is_empty()
+        && snapshot.inline_images.is_empty()
+        && snapshot.tracked_text_blocks.is_empty()
+        && edits.injected_tracking.is_empty()
+    {
+        return Ok(pdf_bytes.to_vec());
+    }
+
     let mut doc = Document::load_mem(pdf_bytes)
         .map_err(|e| format!("lopdf load_mem failed during Type 3 preservation: {e}"))?;
     let page_num = u32::try_from(snapshot.page_index)
@@ -937,7 +1515,11 @@ pub(crate) fn apply_page_preservation_to_bytes(
 
     let post_content_bytes = doc.get_page_content(page_id);
     let post_has_inline = has_inline_image_bytes(&post_content_bytes);
-    if snapshot.type3_blocks.is_empty() && post_has_inline {
+    if snapshot.type3_blocks.is_empty()
+        && post_has_inline
+        && snapshot.tracked_text_blocks.is_empty()
+        && edits.injected_tracking.is_empty()
+    {
         return Ok(pdf_bytes.to_vec());
     }
 
@@ -951,7 +1533,16 @@ pub(crate) fn apply_page_preservation_to_bytes(
 
     let decoded = Content::decode(&clean_post)
         .map_err(|e| format!("Failed to decode post-edit content stream: {e}"))?;
-    let mut final_ops = strip_malformed_unclosed_bt_stubs(&decoded.operations);
+    let stripped_ops = strip_malformed_unclosed_bt_stubs(&decoded.operations);
+    let (mut final_ops, any_tracking_injected) =
+        inject_tracking_into_ops(stripped_ops, snapshot, edits);
+
+    if snapshot.type3_blocks.is_empty()
+        && snapshot.inline_images.is_empty()
+        && !any_tracking_injected
+    {
+        return Ok(pdf_bytes.to_vec());
+    }
 
     for block in &snapshot.type3_blocks {
         if edits.deleted_type3_indices.contains(&block.ordinal) {
@@ -1135,6 +1726,7 @@ q 0 0 0 rg BT 1 0 0 1 20 680 Tm /F1 12 Tf (After) Tj ET Q\n";
             type3_fonts: t3_fonts,
             type3_blocks: blocks,
             inline_images: vec![],
+            tracked_text_blocks: vec![],
         };
 
         // Delete ordinal 0, translate ordinal 1 by (+10, +5)
@@ -1501,5 +2093,221 @@ q /CS1 cs 0.5 scn /CS2 CS 0.2 SCN BT 1 0 0 1 20 100 Tm /R27 14 Tf (B) Tj ET Q\n"
             vec!["cs", "scn", "CS", "SCN"],
             "Expected cs/CS immediately before scn/SCN"
         );
+    }
+
+    #[test]
+    fn preserves_tc_tw_with_non_unit_scale_and_resets_before_et() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let pre_stream = concat!(
+            "q BT /F1 24 Tf 0.5 0 0 0.5 72 700 Tm 4 Tc 2 Tw (Scaled Track) Tj ET Q\n",
+            "BT /F1 12 Tf 1 0 0 1 72 640 Tm (Plain Next) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, pre_stream));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pre_bytes = Vec::new();
+        doc.save_to(&mut pre_bytes).expect("save pre pdf");
+
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pre_bytes)),
+            0,
+        )
+        .expect("capture snap")
+        .expect("should capture tracked block");
+        assert_eq!(snap.tracked_text_blocks.len(), 1);
+        assert!((snap.tracked_text_blocks[0].tc_pt - 2.0).abs() < 1e-4);
+        assert!((snap.tracked_text_blocks[0].tw_pt - 1.0).abs() < 1e-4);
+
+        // Simulate PDFium regenerating the stream without Tc/Tw and with a different Tm scale (0.25)
+        let post_stream = concat!(
+            "BT /F1 48 Tf 0.25 0 0 0.25 72 700 Tm (Scaled Track) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 640 Tm (Plain Next) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let post_content_id = doc.add_object(Stream::new(dictionary! {}, post_stream));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(post_content_id));
+        let mut post_bytes = Vec::new();
+        doc.save_to(&mut post_bytes).expect("save post pdf");
+
+        let preserved =
+            apply_page_preservation_to_bytes(&post_bytes, &snap, &PreservationEdits::default())
+                .expect("apply preservation");
+        let reloaded = Document::load_mem(&preserved).expect("reload preserved pdf");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let ops = Content::decode(&reloaded.get_page_content(p_id))
+            .expect("decode preserved")
+            .operations;
+
+        let tc_vals: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Tc")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        let tw_vals: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Tw")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        assert_eq!(tc_vals.len(), 2, "Expected inject + reset Tc ops: {:?}", ops);
+        assert!((tc_vals[0] - 8.0).abs() < 1e-4, "2.0 / 0.25 = 8.0 Tc");
+        assert!((tc_vals[1] - 0.0).abs() < 1e-4, "Expected 0 Tc reset before ET");
+        assert_eq!(tw_vals.len(), 2, "Expected inject + reset Tw ops: {:?}", ops);
+        assert!((tw_vals[0] - 4.0).abs() < 1e-4, "1.0 / 0.25 = 4.0 Tw");
+        assert!((tw_vals[1] - 0.0).abs() < 1e-4, "Expected 0 Tw reset before ET");
+
+        // Verify 0 Tc and 0 Tw occur before the first ET
+        let first_et = ops.iter().position(|op| op.operator == "ET").unwrap();
+        assert!(ops[..first_et]
+            .iter()
+            .any(|op| op.operator == "Tc" && op.operands.first().and_then(obj_to_f64) == Some(0.0)));
+        assert!(ops[..first_et]
+            .iter()
+            .any(|op| op.operator == "Tw" && op.operands.first().and_then(obj_to_f64) == Some(0.0)));
+    }
+
+    #[test]
+    fn skips_untouched_tc_restore_when_post_tj_has_kerning_offsets() {
+        let mut snap = PagePreservationSnapshot::empty(0);
+        snap.tracked_text_blocks.push(PreservedTrackedTextBlock {
+            ordinal: 0,
+            eff_origin: (72.0, 700.0),
+            tc_pt: 2.0,
+            tw_pt: 0.0,
+            font_key: b"F1".to_vec(),
+            text_fingerprint: b"He".to_vec(),
+        });
+        snap.tracked_text_blocks.push(PreservedTrackedTextBlock {
+            ordinal: 1,
+            eff_origin: (72.0, 660.0),
+            tc_pt: 3.0,
+            tw_pt: 0.0,
+            font_key: b"F1".to_vec(),
+            text_fingerprint: b"Hello".to_vec(),
+        });
+
+        let post_stream = concat!(
+            "BT /F1 12 Tf 1 0 0 1 72 700 Tm [(H) -167 (e)] TJ ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 660 Tm [(Hello)] TJ ET\n",
+        )
+        .as_bytes();
+        let ops = Content::decode(post_stream).expect("decode").operations;
+        let (out_ops, injected) = inject_tracking_into_ops(ops, &snap, &PreservationEdits::default());
+        assert!(injected);
+
+        let tc_vals: Vec<f64> = out_ops
+            .iter()
+            .filter(|op| op.operator == "Tc")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        // Only the second block (no numeric TJ kerning offsets) should receive 3 Tc + 0 Tc reset.
+        assert_eq!(tc_vals, vec![3.0, 0.0]);
+    }
+
+    #[test]
+    fn preserves_user_space_tc_on_rotated_nonzero_cropbox_page() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let pre_stream = b"BT /F1 12 Tf 2 Tc 100 200 Td (Rotated) Tj ET\n".to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, pre_stream));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "CropBox" => vec![50.into(), 100.into(), 550.into(), 700.into()],
+            "Rotate" => 90,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pre_bytes = Vec::new();
+        doc.save_to(&mut pre_bytes).expect("save rotated pre pdf");
+        let snap = capture_page_preservation_snapshot(
+            &DocSource::InlineBytes(Arc::new(pre_bytes)),
+            0,
+        )
+        .expect("capture snap")
+        .expect("should capture tracked block");
+        assert_eq!(snap.tracked_text_blocks.len(), 1);
+        assert_eq!(snap.tracked_text_blocks[0].eff_origin, (100.0, 200.0));
+
+        // Regenerated stream omits Tc
+        let post_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 1 0 0 1 100 200 Tm (Rotated) Tj ET\n".to_vec(),
+        ));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(post_content_id));
+        let mut post_bytes = Vec::new();
+        doc.save_to(&mut post_bytes).expect("save rotated post pdf");
+
+        let preserved =
+            apply_page_preservation_to_bytes(&post_bytes, &snap, &PreservationEdits::default())
+                .expect("apply preservation");
+        let reloaded = Document::load_mem(&preserved).expect("reload");
+        let p_id = *reloaded.get_pages().get(&1).expect("page 1");
+        let ops = Content::decode(&reloaded.get_page_content(p_id))
+            .expect("decode")
+            .operations;
+        let tc_vals: Vec<f64> = ops
+            .iter()
+            .filter(|op| op.operator == "Tc")
+            .filter_map(|op| op.operands.first().and_then(obj_to_f64))
+            .collect();
+        assert_eq!(tc_vals, vec![2.0, 0.0]);
     }
 }

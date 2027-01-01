@@ -501,17 +501,20 @@ async fn capture_preservation_async(
 
 async fn apply_preservation_async(
     new_source: DocSource,
+    page_index: usize,
     snapshot: Option<PagePreservationSnapshot>,
     edits: PreservationEdits,
 ) -> Result<DocSource, String> {
-    let Some(snap) = snapshot else {
-        return Ok(new_source);
+    let snap = match snapshot {
+        Some(s) => s,
+        None if !edits.injected_tracking.is_empty() => PagePreservationSnapshot::empty(page_index),
+        None => return Ok(new_source),
     };
     tauri::async_runtime::spawn_blocking(move || {
         apply_page_preservation_to_doc_source(new_source, &snap, &edits)
     })
     .await
-    .map_err(|e| format!("Type 3 / inline-image preservation task failed: {e}"))?
+    .map_err(|e| format!("Type 3 / inline-image / text-tracking preservation task failed: {e}"))?
 }
 
 #[inline]
@@ -615,6 +618,52 @@ fn match_type3_ordinals_for_paths(
         }
     }
     matched
+}
+
+fn match_tracked_ordinals_for_paths(
+    snapshot: &PagePreservationSnapshot,
+    worker_info: &WorkerFlatPageInspection,
+    target_paths: &[Vec<usize>],
+) -> Vec<usize> {
+    if snapshot.tracked_text_blocks.is_empty() || target_paths.is_empty() {
+        return Vec::new();
+    }
+    let disp = resolve_display_transform(worker_info);
+    let page_w = (worker_info.width_pt as f64).max(1.0);
+    let page_h = (worker_info.height_pt as f64).max(1.0);
+    let target_set: HashSet<&[usize]> = target_paths.iter().map(|p| p.as_slice()).collect();
+    let mut matched = HashSet::new();
+
+    for line in &worker_info.text_lines {
+        let targeted = line
+            .item
+            .object_paths
+            .iter()
+            .any(|p| target_set.contains(p.as_slice()));
+        if !targeted {
+            continue;
+        }
+        let b = &line.item.bounds_norm;
+        let x0 = b.x * page_w;
+        let x1 = (b.x + b.width) * page_w;
+        let y0 = b.y * page_h;
+        let y1 = (b.y + b.height) * page_h;
+        let target_vx = if disp[0] + disp[2] >= 0.0 { x0 } else { x1 };
+        let target_vy = if disp[1] + disp[3] >= 0.0 { y0 } else { y1 };
+
+        for blk in &snapshot.tracked_text_blocks {
+            let (bx_vis, by_vis) = apply_affine6(disp, blk.eff_origin.0, blk.eff_origin.1);
+            let inside_expanded = bx_vis >= x0 - 8.0
+                && bx_vis <= x1 + 8.0
+                && by_vis >= y0 - 8.0
+                && by_vis <= y1 + 8.0;
+            let near_origin = (bx_vis - target_vx).hypot(by_vis - target_vy) <= 16.0;
+            if inside_expanded || near_origin {
+                matched.insert(blk.ordinal);
+            }
+        }
+    }
+    matched.into_iter().collect()
 }
 
 fn display_op_to_pdf_affine(
@@ -824,12 +873,15 @@ pub async fn desktop_flat_edit_transform_objects(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let mut preservation_edits = PreservationEdits::default();
     if let Some(ref snap) = preservation_snap {
-        if !snap.type3_blocks.is_empty() {
+        if !snap.type3_blocks.is_empty() || !snap.tracked_text_blocks.is_empty() {
             if let Ok(worker_info) = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await {
                 for op in &ops {
                     let pdf_aff = display_op_to_pdf_affine(op, &worker_info);
                     for ord in match_type3_ordinals_for_paths(snap, &worker_info, &op.object_paths) {
                         preservation_edits.transformed_type3.insert(ord, pdf_aff);
+                    }
+                    for ord in match_tracked_ordinals_for_paths(snap, &worker_info, &op.object_paths) {
+                        preservation_edits.transformed_tracked.insert(ord, pdf_aff);
                     }
                 }
             }
@@ -855,7 +907,9 @@ pub async fn desktop_flat_edit_transform_objects(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    let new_source =
+        apply_preservation_async(new_source, page_index, preservation_snap, preservation_edits)
+            .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -901,10 +955,13 @@ pub async fn desktop_flat_edit_delete_objects(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let mut preservation_edits = PreservationEdits::default();
     if let Some(ref snap) = preservation_snap {
-        if !snap.type3_blocks.is_empty() {
+        if !snap.type3_blocks.is_empty() || !snap.tracked_text_blocks.is_empty() {
             if let Ok(worker_info) = run_worker_inspect(&state, &doc_key, revision, page_idx_u32).await {
                 for ord in match_type3_ordinals_for_paths(snap, &worker_info, &object_paths) {
                     preservation_edits.deleted_type3_indices.insert(ord);
+                }
+                for ord in match_tracked_ordinals_for_paths(snap, &worker_info, &object_paths) {
+                    preservation_edits.deleted_tracked_indices.insert(ord);
                 }
             }
         }
@@ -929,7 +986,9 @@ pub async fn desktop_flat_edit_delete_objects(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    let new_source =
+        apply_preservation_async(new_source, page_index, preservation_snap, preservation_edits)
+            .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1040,10 +1099,13 @@ async fn run_delete_objects_internal(
     let preservation_snap = capture_preservation_async(&current_source, page_index).await;
     let mut preservation_edits = PreservationEdits::default();
     if let Some(ref snap) = preservation_snap {
-        if !snap.type3_blocks.is_empty() {
+        if !snap.type3_blocks.is_empty() || !snap.tracked_text_blocks.is_empty() {
             if let Ok(worker_info) = run_worker_inspect(&state, doc_key, revision, page_idx_u32).await {
                 for ord in match_type3_ordinals_for_paths(snap, &worker_info, &object_paths) {
                     preservation_edits.deleted_type3_indices.insert(ord);
+                }
+                for ord in match_tracked_ordinals_for_paths(snap, &worker_info, &object_paths) {
+                    preservation_edits.deleted_tracked_indices.insert(ord);
                 }
             }
         }
@@ -1068,7 +1130,9 @@ async fn run_delete_objects_internal(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source = apply_preservation_async(new_source, preservation_snap, preservation_edits).await?;
+    let new_source =
+        apply_preservation_async(new_source, page_index, preservation_snap, preservation_edits)
+            .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1128,7 +1192,7 @@ pub async fn desktop_flat_edit_update_text_line(
         Some(hex) if !hex.trim().is_empty() => Some(parse_hex_rgb(hex)?),
         _ => None,
     };
-    let letter_spacing_pt = req.letter_spacing_pt.unwrap_or(0.0);
+    let letter_spacing_pt = req.letter_spacing_pt;
     let align = normalize_align_str(req.align.as_deref());
     let scope = req
         .replacement_scope
@@ -1159,7 +1223,7 @@ pub async fn desktop_flat_edit_update_text_line(
     let effective_italic = req.italic.filter(|&i| i != src_italic);
     let allow_original_font =
         !has_font_override && effective_bold.is_none() && effective_italic.is_none();
-    let has_layout_override = req.font_size_pt.is_some() || letter_spacing_pt.abs() > 1e-4;
+    let has_layout_override = req.font_size_pt.is_some();
 
     let custom_dir = custom_fonts_dir_for_app(&app);
     let source_for_plan = current_source.clone();
@@ -1253,11 +1317,20 @@ pub async fn desktop_flat_edit_update_text_line(
     let worker_bytes = rx
         .await
         .map_err(|_| "Worker dropped FlatEditUpdateTextLine channel".to_string())??;
+    let (edit_meta, worker_pdf_bytes) =
+        crate::pdfium_worker::unpack_text_edit_mutation_payload(&worker_bytes)?;
 
-    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
-    temp_guard.track_doc_source(&new_source);
     let new_source =
-        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+        finalize_mutation_doc_source(output_path, worker_pdf_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
+    let preservation_edits = PreservationEdits {
+        injected_tracking: edit_meta.injected_tracking,
+        excluded_tracked_origins: edit_meta.excluded_pre_origins,
+        ..Default::default()
+    };
+    let new_source =
+        apply_preservation_async(new_source, page_index, preservation_snap, preservation_edits)
+            .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1326,7 +1399,7 @@ pub async fn desktop_flat_edit_join_paragraph(
         Some(hex) if !hex.trim().is_empty() => Some(parse_hex_rgb(hex)?),
         _ => None,
     };
-    let letter_spacing_pt = req.letter_spacing_pt.unwrap_or(0.0);
+    let letter_spacing_pt = req.letter_spacing_pt;
     let align = normalize_align_str(req.align.as_deref());
 
     let inspect_req = WorkerRequest::FlatEditInspectFont {
@@ -1420,11 +1493,20 @@ pub async fn desktop_flat_edit_join_paragraph(
     let worker_bytes = rx
         .await
         .map_err(|_| "Worker dropped FlatEditJoinParagraph channel".to_string())??;
+    let (edit_meta, worker_pdf_bytes) =
+        crate::pdfium_worker::unpack_text_edit_mutation_payload(&worker_bytes)?;
 
-    let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
-    temp_guard.track_doc_source(&new_source);
     let new_source =
-        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+        finalize_mutation_doc_source(output_path, worker_pdf_bytes, next_rev_hint).await?;
+    temp_guard.track_doc_source(&new_source);
+    let preservation_edits = PreservationEdits {
+        injected_tracking: edit_meta.injected_tracking,
+        excluded_tracked_origins: edit_meta.excluded_pre_origins,
+        ..Default::default()
+    };
+    let new_source =
+        apply_preservation_async(new_source, page_index, preservation_snap, preservation_edits)
+            .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1526,8 +1608,13 @@ pub async fn desktop_flat_edit_update_path_style(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source =
-        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    let new_source = apply_preservation_async(
+        new_source,
+        page_index,
+        preservation_snap,
+        PreservationEdits::default(),
+    )
+    .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1628,8 +1715,13 @@ pub async fn desktop_flat_edit_replace_image(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source =
-        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    let new_source = apply_preservation_async(
+        new_source,
+        page_index,
+        preservation_snap,
+        PreservationEdits::default(),
+    )
+    .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1710,8 +1802,13 @@ pub async fn desktop_flat_edit_reorder_objects(
 
     let new_source = finalize_mutation_doc_source(output_path, worker_bytes, next_rev_hint).await?;
     temp_guard.track_doc_source(&new_source);
-    let new_source =
-        apply_preservation_async(new_source, preservation_snap, PreservationEdits::default()).await?;
+    let new_source = apply_preservation_async(
+        new_source,
+        page_index,
+        preservation_snap,
+        PreservationEdits::default(),
+    )
+    .await?;
     temp_guard.track_doc_source(&new_source);
 
     let (next_revision, undo_snapshot_key) = state.commit_flat_edit_mutation(
@@ -1905,6 +2002,7 @@ mod tests {
             let snap = PagePreservationSnapshot {
                 page_index: 0,
                 type3_fonts: HashMap::new(),
+                tracked_text_blocks: vec![],
                 type3_blocks: vec![
                     PreservedType3Block {
                         ordinal: 0,

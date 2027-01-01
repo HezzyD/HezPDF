@@ -142,7 +142,7 @@ pub enum WorkerRequest {
         #[serde(default)]
         fill_color_rgba: Option<[u32; 4]>,
         #[serde(default)]
-        letter_spacing_pt: f32,
+        letter_spacing_pt: Option<f32>,
         #[serde(default)]
         replacement_char_widths_em: HashMap<char, f32>,
         #[serde(default)]
@@ -172,7 +172,7 @@ pub enum WorkerRequest {
         #[serde(default)]
         fill_color_rgba: Option<[u32; 4]>,
         #[serde(default)]
-        letter_spacing_pt: f32,
+        letter_spacing_pt: Option<f32>,
         #[serde(default)]
         char_widths_em: HashMap<char, f32>,
         #[serde(default)]
@@ -227,6 +227,50 @@ pub enum WorkerRequest {
 pub struct FlatTextRunSpec {
     pub text: String,
     pub use_replacement_font: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct InjectedTextTrackingSpec {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub letter_spacing_pt: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct FlatTextEditMutationMeta {
+    pub injected_tracking: Vec<InjectedTextTrackingSpec>,
+    pub excluded_pre_origins: Vec<(f64, f64)>,
+}
+
+fn pack_text_edit_mutation_payload(
+    meta: &FlatTextEditMutationMeta,
+    pdf_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let json_bytes = serde_json::to_vec(meta)
+        .map_err(|e| format!("Failed to serialize FlatTextEditMutationMeta: {e}"))?;
+    let mut payload = Vec::with_capacity(4 + json_bytes.len() + pdf_bytes.len());
+    payload.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&json_bytes);
+    payload.extend_from_slice(pdf_bytes);
+    Ok(payload)
+}
+
+pub(crate) fn unpack_text_edit_mutation_payload(
+    payload: &[u8],
+) -> Result<(FlatTextEditMutationMeta, Vec<u8>), String> {
+    if payload.len() < 4 {
+        return Err("Worker text-edit mutation payload truncated before header length".to_string());
+    }
+    let json_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let header_end = 4usize
+        .checked_add(json_len)
+        .ok_or_else(|| "Worker text-edit mutation header length overflow".to_string())?;
+    if header_end > payload.len() {
+        return Err("Worker text-edit mutation payload truncated inside header".to_string());
+    }
+    let meta: FlatTextEditMutationMeta = serde_json::from_slice(&payload[4..header_end])
+        .map_err(|e| format!("Failed to deserialize FlatTextEditMutationMeta: {e}"))?;
+    Ok((meta, payload[header_end..].to_vec()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7009,7 +7053,11 @@ fn create_positioned_text_objects_tracked(
         }
     };
 
-    if text.is_empty() {
+    let clean_text: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    if clean_text.is_empty() {
         return Ok((Vec::new(), 0.0));
     }
 
@@ -7027,61 +7075,26 @@ fn create_positioned_text_objects_tracked(
         }
     };
 
-    if track.abs() <= 1e-4 {
-        let obj = bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
-        if obj.is_null() {
-            return Err("FPDFPageObj_CreateTextObj returned null".to_string());
-        }
-        if !bindings.is_true(bindings.FPDFText_SetText_str(obj, text)) {
-            bindings.FPDFPageObj_Destroy(obj);
-            return Err("FPDFText_SetText failed on newly created text object".to_string());
-        }
-        apply_style(obj, origin_x, origin_y);
-        let advance = text
-            .chars()
-            .map(|ch| {
-                char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt) * aspect_x
-            })
-            .sum::<f64>();
-        Ok((vec![(obj, text.to_string())], advance))
-    } else {
-        let mut objs: Vec<(FPDF_PAGEOBJECT, String)> = Vec::new();
-        let mut cursor = 0.0f64;
-        for ch in text.chars() {
-            if matches!(ch, '\r' | '\n') {
-                continue;
-            }
-            let adv =
-                char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt) * aspect_x;
-            if !ch.is_whitespace() {
-                let obj =
-                    bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
-                if obj.is_null() {
-                    for (prev, _) in objs {
-                        bindings.FPDFPageObj_Destroy(prev);
-                    }
-                    return Err("FPDFPageObj_CreateTextObj returned null".to_string());
-                }
-                let mut s_buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut s_buf);
-                if !bindings.is_true(bindings.FPDFText_SetText_str(obj, s)) {
-                    bindings.FPDFPageObj_Destroy(obj);
-                    for (prev, _) in objs {
-                        bindings.FPDFPageObj_Destroy(prev);
-                    }
-                    return Err("FPDFText_SetText failed on tracked char object".to_string());
-                }
-                apply_style(
-                    obj,
-                    origin_x + style.u_base.0 * cursor,
-                    origin_y + style.u_base.1 * cursor,
-                );
-                objs.push((obj, s.to_string()));
-            }
-            cursor += adv + track;
-        }
-        Ok((objs, cursor.max(0.0)))
+    // Always emit a single whole-run text object; non-zero tracking is injected
+    // as genuine PDF `<tc> Tc` by `desktop_flat_edit_preserve.rs`.
+    let obj = bindings.FPDFPageObj_CreateTextObj(doc_handle, font, style.eff_font_size_pt);
+    if obj.is_null() {
+        return Err("FPDFPageObj_CreateTextObj returned null".to_string());
     }
+    if !bindings.is_true(bindings.FPDFText_SetText_str(obj, &clean_text)) {
+        bindings.FPDFPageObj_Destroy(obj);
+        return Err("FPDFText_SetText failed on newly created text object".to_string());
+    }
+    apply_style(obj, origin_x, origin_y);
+    let mut nat_advance = 0.0f64;
+    let mut char_count = 0usize;
+    for ch in clean_text.chars() {
+        nat_advance +=
+            char_advance_pt(bindings, font, widths_em, ch, style.eff_font_size_pt) * aspect_x;
+        char_count += 1;
+    }
+    let advance = (nat_advance + (char_count as f64) * track).max(0.0);
+    Ok((vec![(obj, clean_text)], advance))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7209,6 +7222,153 @@ fn compute_insert_z_index(object_paths: &[Vec<usize>]) -> usize {
         .unwrap_or(0)
 }
 
+fn collect_object_origins(
+    bindings: &dyn PdfiumLibraryBindings,
+    page_handle: FPDF_PAGE,
+    object_paths: &[Vec<usize>],
+) -> Vec<(f64, f64)> {
+    let mut origins = Vec::with_capacity(object_paths.len());
+    for path in object_paths {
+        if let Ok((obj, _, ctm)) = resolve_object_path(bindings, page_handle, path) {
+            let eff = mul_matrix(ctm, read_page_obj_matrix(bindings, obj));
+            origins.push((eff.tx, eff.ty));
+        }
+    }
+    origins
+}
+
+fn measure_objects_letter_spacing_pt(
+    bindings: &dyn PdfiumLibraryBindings,
+    page_handle: FPDF_PAGE,
+    object_paths: &[Vec<usize>],
+    u_base: (f64, f64),
+) -> Option<f32> {
+    if object_paths.is_empty() {
+        return None;
+    }
+    let text_page = bindings.FPDFText_LoadPage(page_handle);
+    if text_page.is_null() {
+        return None;
+    }
+    let _tp_guard = RawPdfTextPageGuard {
+        bindings,
+        handle: text_page,
+    };
+    let text_page_chars = collect_text_page_chars_by_object(bindings, text_page);
+    let empty_widths: HashMap<char, f32> = HashMap::new();
+    let mut glyph_width_cache: HashMap<(usize, u32, u32), f64> = HashMap::new();
+
+    struct ObjStepGroup {
+        base_proj: f64,
+        leading_ws: bool,
+        trailing_ws: bool,
+        steps: Vec<FlatTextGlyphStep>,
+    }
+
+    let mut groups: Vec<ObjStepGroup> = Vec::with_capacity(object_paths.len());
+    for path in object_paths {
+        let Ok((obj, _, ctm)) = resolve_object_path(bindings, page_handle, path) else {
+            continue;
+        };
+        if bindings.FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_TEXT_TYPE {
+            continue;
+        }
+        let font = bindings.FPDFTextObj_GetFont(obj);
+        let obj_mat = read_page_obj_matrix(bindings, obj);
+        let eff_mat = mul_matrix(ctm, obj_mat);
+
+        let mut raw_fs: c_float = 0.0;
+        let base_fs = if bindings.is_true(bindings.FPDFTextObj_GetFontSize(obj, &mut raw_fs))
+            && raw_fs.is_finite()
+            && raw_fs > 0.0
+        {
+            raw_fs as f64
+        } else {
+            12.0
+        };
+        let sx = eff_mat.m_xx.hypot(eff_mat.m_xy).max(1e-4);
+        let sy = eff_mat.m_yx.hypot(eff_mat.m_yy).max(1e-4);
+        let font_size_pt = if sy.is_finite() && sy > 1e-4 {
+            (base_fs * sy) as f32
+        } else {
+            base_fs as f32
+        };
+        let aspect_x = (sx / sy).clamp(0.25, 4.0);
+        let font_key = font as usize;
+        let fs_bits = font_size_pt.to_bits();
+        let mut lookup_natural_advance = |ch: char| -> f64 {
+            let cache_key = (font_key, ch as u32, fs_bits);
+            let base_adv = if let Some(&cached) = glyph_width_cache.get(&cache_key) {
+                cached
+            } else {
+                let computed = char_advance_pt(bindings, font, &empty_widths, ch, font_size_pt);
+                glyph_width_cache.insert(cache_key, computed);
+                computed
+            };
+            base_adv * aspect_x
+        };
+
+        let obj_text = read_text_obj_string(bindings, obj, text_page);
+        let leading_ws = obj_text.starts_with(char::is_whitespace);
+        let trailing_ws = obj_text.ends_with(char::is_whitespace);
+        let mut steps: Vec<FlatTextGlyphStep> = Vec::new();
+        if let Some(entries) = text_page_chars.get(&(obj as usize)) {
+            steps.reserve(entries.len());
+            for entry in entries {
+                if entry.is_break {
+                    steps.push(FlatTextGlyphStep::Break);
+                } else {
+                    steps.push(FlatTextGlyphStep::Glyph {
+                        ox: entry.ox,
+                        oy: entry.oy,
+                        natural_advance_pt: lookup_natural_advance(entry.ch),
+                    });
+                }
+            }
+        } else {
+            let trimmed = obj_text.trim();
+            let mut trimmed_chars = trimmed.chars();
+            if let (Some(ch), None) = (trimmed_chars.next(), trimmed_chars.next()) {
+                if leading_ws {
+                    steps.push(FlatTextGlyphStep::Break);
+                }
+                steps.push(FlatTextGlyphStep::Glyph {
+                    ox: eff_mat.tx,
+                    oy: eff_mat.ty,
+                    natural_advance_pt: lookup_natural_advance(ch),
+                });
+                if trailing_ws {
+                    steps.push(FlatTextGlyphStep::Break);
+                }
+            }
+        }
+
+        groups.push(ObjStepGroup {
+            base_proj: eff_mat.tx * u_base.0 + eff_mat.ty * u_base.1,
+            leading_ws,
+            trailing_ws,
+            steps,
+        });
+    }
+
+    if groups.is_empty() {
+        return None;
+    }
+    groups.sort_by(|a, b| a.base_proj.total_cmp(&b.base_proj));
+
+    let mut combined: Vec<FlatTextGlyphStep> = Vec::new();
+    let mut prev_trailing_ws = false;
+    for (idx, g) in groups.into_iter().enumerate() {
+        if idx > 0 && (prev_trailing_ws || g.leading_ws) {
+            combined.push(FlatTextGlyphStep::Break);
+        }
+        prev_trailing_ws = g.trailing_ws;
+        combined.extend(g.steps);
+    }
+
+    compute_consistent_letter_spacing_pt(&combined, u_base)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flat_edit_update_text_line_internal<'a>(
     bindings: &'a dyn PdfiumLibraryBindings,
@@ -7221,13 +7381,13 @@ fn flat_edit_update_text_line_internal<'a>(
     runs: &[FlatTextRunSpec],
     font_size_pt_override: Option<f32>,
     fill_color_rgba: Option<[u32; 4]>,
-    letter_spacing_pt: f32,
+    letter_spacing_pt: Option<f32>,
     replacement_char_widths_em: &HashMap<char, f32>,
     original_char_widths_em: &HashMap<char, f32>,
     replacement_font_bytes: &[u8],
     standard_font_fallback: Option<&str>,
     output_path: Option<&str>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, FlatTextEditMutationMeta), String> {
     if object_paths.is_empty() {
         return Err("No object paths provided for text line update".to_string());
     }
@@ -7260,91 +7420,141 @@ fn flat_edit_update_text_line_internal<'a>(
                 font_size_pt_override,
                 fill_color_rgba,
             );
-            let orig_width_pt = measure_objects_span_along_axis(
-                bindings,
-                page_handle,
-                object_paths,
-                style.u_base.0,
-                style.u_base.1,
-            )
-            .unwrap_or(0.0);
+            let excluded_pre_origins =
+                collect_object_origins(bindings, page_handle, object_paths);
+            let effective_letter_spacing_pt = match letter_spacing_pt {
+                Some(v) => {
+                    if v.is_finite() {
+                        v
+                    } else {
+                        0.0
+                    }
+                }
+                None => measure_objects_letter_spacing_pt(
+                    bindings,
+                    page_handle,
+                    object_paths,
+                    style.u_base,
+                )
+                .unwrap_or(0.0),
+            };
+            let can_inject_tc_in_place =
+                effective_letter_spacing_pt.abs() <= 1e-4 || object_paths[0].len() == 1;
 
-            if bindings.is_true(bindings.FPDFText_SetText_str(primary_obj, new_text)) {
-                let verify_tp = bindings.FPDFText_LoadPage(page_handle);
-                let readback = if !verify_tp.is_null() {
-                    let _tp_guard = RawPdfTextPageGuard {
-                        bindings,
-                        handle: verify_tp,
+            if can_inject_tc_in_place {
+                let orig_width_pt = measure_objects_span_along_axis(
+                    bindings,
+                    page_handle,
+                    object_paths,
+                    style.u_base.0,
+                    style.u_base.1,
+                )
+                .unwrap_or(0.0);
+
+                if bindings.is_true(bindings.FPDFText_SetText_str(primary_obj, new_text)) {
+                    let verify_tp = bindings.FPDFText_LoadPage(page_handle);
+                    let readback = if !verify_tp.is_null() {
+                        let _tp_guard = RawPdfTextPageGuard {
+                            bindings,
+                            handle: verify_tp,
+                        };
+                        read_text_obj_string(bindings, primary_obj, verify_tp)
+                    } else {
+                        String::new()
                     };
-                    read_text_obj_string(bindings, primary_obj, verify_tp)
-                } else {
-                    String::new()
-                };
 
-                if flat_edit_roundtrip_text_matches(&readback, new_text) {
-                    if let Some([r, g, b, a]) = fill_color_rgba {
-                        let _ = bindings.FPDFPageObj_SetFillColor(
-                            primary_obj,
-                            r as c_uint,
-                            g as c_uint,
-                            b as c_uint,
-                            a as c_uint,
-                        );
-                    }
-                    if object_paths.len() > 1 {
-                        let extra_paths: Vec<Vec<usize>> = object_paths[1..]
-                            .iter()
-                            .filter(|p| p.as_slice() != object_paths[0].as_slice())
-                            .cloned()
-                            .collect();
-                        if !extra_paths.is_empty() {
-                            remove_paths_on_page(bindings, page_handle, &extra_paths)?;
-                        }
-                    }
-                    if let Some(new_width_pt) = measure_single_obj_span_along_axis(
-                        bindings,
-                        primary_obj,
-                        primary_ctm,
-                        style.u_base.0,
-                        style.u_base.1,
-                    ) {
-                        let (sx, sy) = compute_alignment_anchor_shift(
-                            align,
-                            orig_width_pt,
-                            new_width_pt,
-                            style.u_base.0,
-                            style.u_base.1,
-                        );
-                        if sx.hypot(sy) > 1e-4 {
-                            let (lsx, lsy) = if object_paths[0].len() > 1 {
-                                if let Some(inv) = primary_ctm.invert() {
-                                    (
-                                        inv.m_xx * sx + inv.m_yx * sy,
-                                        inv.m_xy * sx + inv.m_yy * sy,
-                                    )
-                                } else {
-                                    (sx, sy)
-                                }
-                            } else {
-                                (sx, sy)
-                            };
-                            bindings.FPDFPageObj_Transform(
-                                primary_obj, 1.0, 0.0, 0.0, 1.0, lsx, lsy,
+                    if flat_edit_roundtrip_text_matches(&readback, new_text) {
+                        if let Some([r, g, b, a]) = fill_color_rgba {
+                            let _ = bindings.FPDFPageObj_SetFillColor(
+                                primary_obj,
+                                r as c_uint,
+                                g as c_uint,
+                                b as c_uint,
+                                a as c_uint,
                             );
-                            if !bindings.FPDFPageObj_GetClipPath(primary_obj).is_null() {
-                                bindings.FPDFPageObj_TransformClipPath(
-                                    primary_obj, 1.0, 0.0, 0.0, 1.0, lsx, lsy,
-                                );
+                        }
+                        if object_paths.len() > 1 {
+                            let extra_paths: Vec<Vec<usize>> = object_paths[1..]
+                                .iter()
+                                .filter(|p| p.as_slice() != object_paths[0].as_slice())
+                                .cloned()
+                                .collect();
+                            if !extra_paths.is_empty() {
+                                remove_paths_on_page(bindings, page_handle, &extra_paths)?;
                             }
                         }
+                        if let Some(base_new_width_pt) = measure_single_obj_span_along_axis(
+                            bindings,
+                            primary_obj,
+                            primary_ctm,
+                            style.u_base.0,
+                            style.u_base.1,
+                        ) {
+                            let non_nl_chars = new_text
+                                .chars()
+                                .filter(|c| !matches!(c, '\r' | '\n'))
+                                .count();
+                            let new_width_pt = (base_new_width_pt
+                                + non_nl_chars.saturating_sub(1) as f64
+                                    * effective_letter_spacing_pt as f64)
+                                .max(0.0);
+                            let (sx, sy) = compute_alignment_anchor_shift(
+                                align,
+                                orig_width_pt,
+                                new_width_pt,
+                                style.u_base.0,
+                                style.u_base.1,
+                            );
+                            if sx.hypot(sy) > 1e-4 {
+                                let (lsx, lsy) = if object_paths[0].len() > 1 {
+                                    if let Some(inv) = primary_ctm.invert() {
+                                        (
+                                            inv.m_xx * sx + inv.m_yx * sy,
+                                            inv.m_xy * sx + inv.m_yy * sy,
+                                        )
+                                    } else {
+                                        (sx, sy)
+                                    }
+                                } else {
+                                    (sx, sy)
+                                };
+                                bindings.FPDFPageObj_Transform(
+                                    primary_obj, 1.0, 0.0, 0.0, 1.0, lsx, lsy,
+                                );
+                                if !bindings.FPDFPageObj_GetClipPath(primary_obj).is_null() {
+                                    bindings.FPDFPageObj_TransformClipPath(
+                                        primary_obj, 1.0, 0.0, 0.0, 1.0, lsx, lsy,
+                                    );
+                                }
+                            }
+                        }
+                        let mut injected_tracking = Vec::new();
+                        if effective_letter_spacing_pt.abs() > 1e-4 {
+                            let post_mat =
+                                mul_matrix(primary_ctm, read_page_obj_matrix(bindings, primary_obj));
+                            injected_tracking.push(InjectedTextTrackingSpec {
+                                origin_x: post_mat.tx,
+                                origin_y: post_mat.ty,
+                                letter_spacing_pt: effective_letter_spacing_pt,
+                            });
+                        }
+                        if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
+                            return Err(
+                                "FPDFPage_GenerateContent failed after in-place text edit"
+                                    .to_string(),
+                            );
+                        }
+                        drop(page_guard);
+                        let out_bytes =
+                            save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)?;
+                        return Ok((
+                            out_bytes,
+                            FlatTextEditMutationMeta {
+                                injected_tracking,
+                                excluded_pre_origins,
+                            },
+                        ));
                     }
-                    if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
-                        return Err(
-                            "FPDFPage_GenerateContent failed after in-place text edit".to_string(),
-                        );
-                    }
-                    drop(page_guard);
-                    return save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path);
                 }
             }
         }
@@ -7389,6 +7599,23 @@ fn flat_edit_update_text_line_internal<'a>(
         font_size_pt_override,
         fill_color_rgba,
     );
+    let excluded_pre_origins = collect_object_origins(bindings, page_handle, object_paths);
+    let effective_letter_spacing_pt = match letter_spacing_pt {
+        Some(v) => {
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        }
+        None => measure_objects_letter_spacing_pt(
+            bindings,
+            page_handle,
+            object_paths,
+            style.u_base,
+        )
+        .unwrap_or(0.0),
+    };
     let orig_width_pt = measure_objects_span_along_axis(
         bindings,
         page_handle,
@@ -7441,7 +7668,7 @@ fn flat_edit_update_text_line_internal<'a>(
                 ox,
                 oy,
                 &run.text,
-                letter_spacing_pt,
+                effective_letter_spacing_pt,
                 original_char_widths_em,
             ) {
                 Ok((pairs, adv)) => {
@@ -7506,7 +7733,7 @@ fn flat_edit_update_text_line_internal<'a>(
                     ox,
                     oy,
                     &run.text,
-                    letter_spacing_pt,
+                    effective_letter_spacing_pt,
                     replacement_char_widths_em,
                 ) {
                     Ok((objs, adv)) => {
@@ -7545,7 +7772,7 @@ fn flat_edit_update_text_line_internal<'a>(
                     ox,
                     oy,
                     &run.text,
-                    letter_spacing_pt,
+                    effective_letter_spacing_pt,
                     replacement_char_widths_em,
                 ) {
                     Ok((objs, adv)) => {
@@ -7588,7 +7815,7 @@ fn flat_edit_update_text_line_internal<'a>(
                     ox,
                     oy,
                     &run.text,
-                    letter_spacing_pt,
+                    effective_letter_spacing_pt,
                     widths_map,
                 ) {
                     Ok((pairs, adv)) => {
@@ -7685,7 +7912,7 @@ fn flat_edit_update_text_line_internal<'a>(
                         ox,
                         oy,
                         &run.text,
-                        letter_spacing_pt,
+                        effective_letter_spacing_pt,
                         widths_map,
                     ) {
                         Ok((objs, adv)) => {
@@ -7708,16 +7935,34 @@ fn flat_edit_update_text_line_internal<'a>(
     let insert_z_index = compute_insert_z_index(object_paths);
     remove_paths_on_page(bindings, page_handle, object_paths)?;
 
+    let line_visual_width =
+        if !new_objs_guard.as_slice().is_empty() && effective_letter_spacing_pt.abs() > 1e-4 {
+            (cursor - effective_letter_spacing_pt as f64).max(0.0)
+        } else {
+            cursor
+        };
     let (sx, sy) = compute_alignment_anchor_shift(
         align,
         orig_width_pt,
-        cursor,
+        line_visual_width,
         style.u_base.0,
         style.u_base.1,
     );
     if sx.hypot(sy) > 1e-4 {
         for &obj in new_objs_guard.as_slice() {
             bindings.FPDFPageObj_Transform(obj, 1.0, 0.0, 0.0, 1.0, sx, sy);
+        }
+    }
+
+    let mut injected_tracking = Vec::new();
+    if effective_letter_spacing_pt.abs() > 1e-4 {
+        for &obj in new_objs_guard.as_slice() {
+            let m = read_page_obj_matrix(bindings, obj);
+            injected_tracking.push(InjectedTextTrackingSpec {
+                origin_x: m.tx,
+                origin_y: m.ty,
+                letter_spacing_pt: effective_letter_spacing_pt,
+            });
         }
     }
 
@@ -7732,7 +7977,14 @@ fn flat_edit_update_text_line_internal<'a>(
     }
     drop(page_guard);
     drop(repl_font_guard);
-    save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
+    let out_bytes = save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)?;
+    Ok((
+        out_bytes,
+        FlatTextEditMutationMeta {
+            injected_tracking,
+            excluded_pre_origins,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7749,12 +8001,12 @@ fn flat_edit_join_paragraph_internal<'a>(
     use_replacement_font: bool,
     font_size_pt_override: Option<f32>,
     fill_color_rgba: Option<[u32; 4]>,
-    letter_spacing_pt: f32,
+    letter_spacing_pt: Option<f32>,
     char_widths_em: &HashMap<char, f32>,
     replacement_font_bytes: &[u8],
     standard_font_fallback: Option<&str>,
     output_path: Option<&str>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, FlatTextEditMutationMeta), String> {
     if line_object_paths.is_empty() {
         return Err("Join into Paragraph requires at least 1 selected line".to_string());
     }
@@ -7792,6 +8044,23 @@ fn flat_edit_join_paragraph_internal<'a>(
         font_size_pt_override,
         fill_color_rgba,
     );
+    let excluded_pre_origins = collect_object_origins(bindings, page_handle, &all_paths);
+    let effective_letter_spacing_pt = match letter_spacing_pt {
+        Some(v) => {
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        }
+        None => measure_objects_letter_spacing_pt(
+            bindings,
+            page_handle,
+            &line_object_paths[0],
+            style.u_base,
+        )
+        .unwrap_or(0.0),
+    };
 
     let line0_base_proj = style.eff_mat.tx * style.u_base.0 + style.eff_mat.ty * style.u_base.1;
     let (block_left_base, measured_block_w) = measure_objects_interval_along_axis(
@@ -7854,7 +8123,7 @@ fn flat_edit_join_paragraph_internal<'a>(
                 new_text,
                 max_width_pt,
                 style.eff_font_size_pt,
-                letter_spacing_pt,
+                effective_letter_spacing_pt,
                 |ch| {
                     (char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
                         * aspect_x) as f32
@@ -7871,11 +8140,7 @@ fn flat_edit_join_paragraph_internal<'a>(
             let line_w_pt = {
                 let mut w = 0.0f64;
                 let mut n = 0usize;
-                let track = if letter_spacing_pt.is_finite() {
-                    letter_spacing_pt as f64
-                } else {
-                    0.0
-                };
+                let track = effective_letter_spacing_pt as f64;
                 for ch in line_str.chars() {
                     w += char_advance_pt(
                         bindings,
@@ -7911,7 +8176,7 @@ fn flat_edit_join_paragraph_internal<'a>(
                 ox,
                 oy,
                 line_str,
-                letter_spacing_pt,
+                effective_letter_spacing_pt,
                 char_widths_em,
             ) {
                 Ok((objs, _)) => built.extend(objs),
@@ -7998,6 +8263,18 @@ fn flat_edit_join_paragraph_internal<'a>(
     let insert_z_index = compute_insert_z_index(&all_paths);
     remove_paths_on_page(bindings, page_handle, &all_paths)?;
 
+    let mut injected_tracking = Vec::new();
+    if effective_letter_spacing_pt.abs() > 1e-4 {
+        for &obj in new_objs_guard.as_slice() {
+            let m = read_page_obj_matrix(bindings, obj);
+            injected_tracking.push(InjectedTextTrackingSpec {
+                origin_x: m.tx,
+                origin_y: m.ty,
+                letter_spacing_pt: effective_letter_spacing_pt,
+            });
+        }
+    }
+
     let cur_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
     let base_idx = insert_z_index.min(cur_count);
     for (idx, obj) in new_objs_guard.take_all().into_iter().enumerate() {
@@ -8009,7 +8286,14 @@ fn flat_edit_join_paragraph_internal<'a>(
     }
     drop(page_guard);
     drop(repl_font_guard);
-    save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)
+    let out_bytes = save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)?;
+    Ok((
+        out_bytes,
+        FlatTextEditMutationMeta {
+            injected_tracking,
+            excluded_pre_origins,
+        },
+    ))
 }
 
 fn parse_worker_hex_rgb(raw: &str) -> Result<(c_uint, c_uint, c_uint), String> {
@@ -9139,7 +9423,12 @@ pub fn run_pdfium_worker() -> i32 {
                         standard_font_fallback.as_deref(),
                         output_path.as_deref(),
                     ) {
-                        Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
+                        Ok((out_bytes, meta)) => {
+                            match pack_text_edit_mutation_payload(&meta, &out_bytes) {
+                                Ok(packed) => (WorkerResponse::ok(), packed),
+                                Err(e) => (WorkerResponse::err(e), Vec::new()),
+                            }
+                        }
                         Err(e) => (WorkerResponse::err(e), Vec::new()),
                     }
                 }
@@ -9191,7 +9480,12 @@ pub fn run_pdfium_worker() -> i32 {
                         standard_font_fallback.as_deref(),
                         output_path.as_deref(),
                     ) {
-                        Ok(out_bytes) => (WorkerResponse::ok(), out_bytes),
+                        Ok((out_bytes, meta)) => {
+                            match pack_text_edit_mutation_payload(&meta, &out_bytes) {
+                                Ok(packed) => (WorkerResponse::ok(), packed),
+                                Err(e) => (WorkerResponse::err(e), Vec::new()),
+                            }
+                        }
                         Err(e) => (WorkerResponse::err(e), Vec::new()),
                     }
                 }
@@ -10879,7 +11173,13 @@ mod tests {
 
     #[test]
     fn flat_edit_inspect_letter_spacing_roundtrip_and_edge_cases() {
+        use crate::desktop_flat_edit_preserve::{
+            apply_page_preservation_to_bytes, capture_page_preservation_snapshot,
+            PagePreservationSnapshot, PreservationEdits,
+        };
+        use crate::desktop_render::DocSource;
         use lopdf::{dictionary, Document, Object, Stream};
+        use std::sync::Arc;
 
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
@@ -10890,9 +11190,10 @@ mod tests {
         });
         let content_bytes = concat!(
             "BT /F1 12 Tf 72 700 Td (Tracking) Tj ET\n",
-            "BT /F1 12 Tf 2 Tc 72 660 Td (Hello World) Tj ET\n",
+            "BT /F1 12 Tf 2 Tc 72 660 Td (Hello World) Tj 0 Tc ET\n",
             "BT /F1 12 Tf 72 620 Td (X) Tj ET\n",
             "BT /F1 12 Tf 72 580 Td [(A) 0 (B) -65 (C) 50 (D) -75 (E)] TJ ET\n",
+            "BT /F1 12 Tf 72 540 Td (Untracked After) Tj ET\n",
         )
         .as_bytes()
         .to_vec();
@@ -10928,21 +11229,27 @@ mod tests {
 
         let pdfium = bind_worker_pdfium().expect("bind pdfium for test");
         let bindings = pdfium.bindings();
-        let raw_bytes: Box<[u8]> = pdf_bytes.clone().into_boxed_slice();
-        let pdf_doc = pdfium
-            .load_pdf_from_byte_slice(&pdf_bytes, None)
-            .expect("load test PDF");
-        let mut entry = CachedDoc {
-            revision: 1,
-            _doc: pdf_doc,
-            raw_doc: None,
-            raw_source: RawDocSource::Bytes(raw_bytes),
-            page_text_cache: Vec::new(),
-            last_used: 1,
-        };
 
-        let inspected =
-            flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect page");
+        fn inspect_bytes<'a>(
+            pdfium: &'a Pdfium,
+            bindings: &'a dyn PdfiumLibraryBindings,
+            pdf_bytes: &[u8],
+            rev: u32,
+        ) -> WorkerFlatPageInspection {
+            let raw_bytes: Box<[u8]> = pdf_bytes.to_vec().into_boxed_slice();
+            let pdf_doc = pdfium
+                .load_pdf_from_byte_slice(pdf_bytes, None)
+                .expect("load PDF bytes");
+            let mut entry = CachedDoc {
+                revision: rev,
+                _doc: pdf_doc,
+                raw_doc: None,
+                raw_source: RawDocSource::Bytes(raw_bytes),
+                page_text_cache: Vec::new(),
+                last_used: rev as u64,
+            };
+            flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect page")
+        }
 
         fn find_line<'a>(res: &'a WorkerFlatPageInspection, needle: &str) -> &'a WorkerFlatTextLine {
             res.text_lines
@@ -10950,7 +11257,7 @@ mod tests {
                 .find(|l| l.item.text.trim() == needle)
                 .unwrap_or_else(|| {
                     panic!(
-                        "Expected line '{needle}', found: {:?}",
+                        "Expected exact line '{needle}', found: {:?}",
                         res.text_lines
                             .iter()
                             .map(|l| (&l.item.text, l.item.letter_spacing_pt))
@@ -10958,6 +11265,70 @@ mod tests {
                     )
                 })
         }
+
+        fn run_update_with_preservation<'a>(
+            pdfium: &'a Pdfium,
+            bindings: &'a dyn PdfiumLibraryBindings,
+            pdf_bytes: &[u8],
+            rev: u32,
+            object_paths: &[Vec<usize>],
+            new_text: &str,
+            try_in_place: bool,
+            letter_spacing_pt: Option<f32>,
+        ) -> Vec<u8> {
+            let snap = capture_page_preservation_snapshot(
+                &DocSource::InlineBytes(Arc::new(pdf_bytes.to_vec())),
+                0,
+            )
+            .expect("capture preservation snapshot")
+            .unwrap_or_else(|| PagePreservationSnapshot::empty(0));
+
+            let raw_bytes: Box<[u8]> = pdf_bytes.to_vec().into_boxed_slice();
+            let pdf_doc = pdfium
+                .load_pdf_from_byte_slice(pdf_bytes, None)
+                .expect("load PDF bytes for update");
+            let entry = CachedDoc {
+                revision: rev,
+                _doc: pdf_doc,
+                raw_doc: None,
+                raw_source: RawDocSource::Bytes(raw_bytes),
+                page_text_cache: Vec::new(),
+                last_used: rev as u64,
+            };
+
+            let (raw_updated, edit_meta) = flat_edit_update_text_line_internal(
+                bindings,
+                &entry,
+                0,
+                object_paths,
+                new_text,
+                "left",
+                try_in_place,
+                &[FlatTextRunSpec {
+                    text: new_text.to_string(),
+                    use_replacement_font: false,
+                }],
+                None,
+                None,
+                letter_spacing_pt,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                Some("Helvetica"),
+                None,
+            )
+            .expect("update text line");
+
+            let edits = PreservationEdits {
+                injected_tracking: edit_meta.injected_tracking,
+                excluded_tracked_origins: edit_meta.excluded_pre_origins,
+                ..Default::default()
+            };
+            apply_page_preservation_to_bytes(&raw_updated, &snap, &edits)
+                .expect("apply page preservation")
+        }
+
+        let inspected = inspect_bytes(&pdfium, bindings, &pdf_bytes, 1);
 
         let untracked = find_line(&inspected, "Tracking");
         assert_eq!(untracked.item.letter_spacing_pt, Some(0.0));
@@ -10980,73 +11351,106 @@ mod tests {
         let uneven = find_line(&inspected, "ABCDE");
         assert_eq!(uneven.item.letter_spacing_pt, None);
 
-        let updated_bytes = flat_edit_update_text_line_internal(
+        let after_initial = find_line(&inspected, "Untracked After");
+        assert_eq!(after_initial.item.letter_spacing_pt, Some(0.0));
+
+        // 1. Update "Tracking" with letter_spacing_pt: Some(2.0) -> EXACT "Tracking" + ~2.0 pt
+        let step1_bytes = run_update_with_preservation(
+            &pdfium,
             bindings,
-            &entry,
-            0,
+            &pdf_bytes,
+            1,
             &untracked.item.object_paths,
             "Tracking",
-            "left",
             false,
-            &[FlatTextRunSpec {
-                text: "Tracking".to_string(),
-                use_replacement_font: false,
-            }],
-            None,
-            None,
-            2.0,
-            &HashMap::new(),
-            &HashMap::new(),
-            &[],
-            Some("Helvetica"),
-            None,
-        )
-        .expect("update text line with letter_spacing_pt=2.0");
+            Some(2.0),
+        );
+        let step1_insp = inspect_bytes(&pdfium, bindings, &step1_bytes, 2);
 
-        let updated_raw: Box<[u8]> = updated_bytes.clone().into_boxed_slice();
-        let updated_doc = pdfium
-            .load_pdf_from_byte_slice(&updated_bytes, None)
-            .expect("reload updated PDF");
-        let mut updated_entry = CachedDoc {
-            revision: 2,
-            _doc: updated_doc,
-            raw_doc: None,
-            raw_source: RawDocSource::Bytes(updated_raw),
-            page_text_cache: Vec::new(),
-            last_used: 2,
-        };
-
-        let reinspected = flat_edit_inspect_page_internal(bindings, &mut updated_entry, 0)
-            .expect("reinspect updated page");
-        // Note: PDFium synthesizes spaces between 2pt-tracked single-char objects,
-        // so match ignoring inserted whitespace.
-        let updated_line = reinspected
-            .text_lines
-            .iter()
-            .find(|l| {
-                l.item
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .eq("Tracking".chars())
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "Expected reinspected 'Tracking' line, found: {:?}",
-                    reinspected
-                        .text_lines
-                        .iter()
-                        .map(|l| (&l.item.text, l.item.letter_spacing_pt))
-                        .collect::<Vec<_>>()
-                )
-            });
-        let updated_val = updated_line
+        let updated_tracking = find_line(&step1_insp, "Tracking");
+        let updated_val = updated_tracking
             .item
             .letter_spacing_pt
             .expect("expected Some letterSpacingPt after update");
         assert!(
             (updated_val - 2.0).abs() <= 0.15,
             "Expected ~2.0 after flat_edit_update_text_line, got {updated_val}"
+        );
+
+        // 2. Untouched 2 Tc "Hello World" survives with EXACT text and ~2.0 pt tracking
+        let survived_hello = find_line(&step1_insp, "Hello World");
+        let survived_val = survived_hello
+            .item
+            .letter_spacing_pt
+            .expect("expected untouched 2 Tc line to keep letterSpacingPt");
+        assert!(
+            (survived_val - 2.0).abs() <= 0.15,
+            "Expected ~2.0 for untouched 'Hello World', got {survived_val}"
+        );
+
+        // 3. Subsequent untracked block remains Some(0.0) (no Tc leakage)
+        let after_step1 = find_line(&step1_insp, "Untracked After");
+        assert_eq!(
+            after_step1.item.letter_spacing_pt,
+            Some(0.0),
+            "Untracked line must not inherit Tc"
+        );
+
+        // 4a. Typo fix on 2 Tc "Hello World" -> "Hello Worlds" with letter_spacing_pt: None preserves ~2.0 pt
+        let step2_bytes = run_update_with_preservation(
+            &pdfium,
+            bindings,
+            &step1_bytes,
+            2,
+            &survived_hello.item.object_paths,
+            "Hello Worlds",
+            true,
+            None,
+        );
+        let step2_insp = inspect_bytes(&pdfium, bindings, &step2_bytes, 3);
+        let fixed_hello = find_line(&step2_insp, "Hello Worlds");
+        let fixed_val = fixed_hello
+            .item
+            .letter_spacing_pt
+            .expect("expected typo fix with None to preserve letterSpacingPt");
+        assert!(
+            (fixed_val - 2.0).abs() <= 0.15,
+            "Expected ~2.0 preserved on typo fix with None, got {fixed_val}"
+        );
+        assert_eq!(
+            find_line(&step2_insp, "Untracked After").item.letter_spacing_pt,
+            Some(0.0)
+        );
+
+        // 4b. Explicitly updating "Hello Worlds" with letter_spacing_pt: Some(0.0) clears it to 0.0
+        //     while keeping "Tracking" at ~2.0 pt.
+        let step3_bytes = run_update_with_preservation(
+            &pdfium,
+            bindings,
+            &step2_bytes,
+            3,
+            &fixed_hello.item.object_paths,
+            "Hello Worlds",
+            true,
+            Some(0.0),
+        );
+        let step3_insp = inspect_bytes(&pdfium, bindings, &step3_bytes, 4);
+        assert_eq!(
+            find_line(&step3_insp, "Hello Worlds").item.letter_spacing_pt,
+            Some(0.0),
+            "Expected Some(0.0) to explicitly clear Tc"
+        );
+        let tracking_after_clear = find_line(&step3_insp, "Tracking")
+            .item
+            .letter_spacing_pt
+            .expect("Tracking should remain ~2.0 pt");
+        assert!(
+            (tracking_after_clear - 2.0).abs() <= 0.15,
+            "Expected Tracking to stay ~2.0 pt, got {tracking_after_clear}"
+        );
+        assert_eq!(
+            find_line(&step3_insp, "Untracked After").item.letter_spacing_pt,
+            Some(0.0)
         );
     }
 }
