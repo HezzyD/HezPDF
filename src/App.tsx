@@ -15898,6 +15898,35 @@ export default function App() {
         persisted && Number.isFinite(persisted.maxWidthPt) && persisted.maxWidthPt >= 24
           ? Math.max(computedMaxWidthPt, persisted.maxWidthPt)
           : computedMaxWidthPt;
+      const effectiveAlign = persisted?.align ?? primary.detectedAlign;
+      const persistedWidthNorm =
+        persisted && Number.isFinite(persisted.maxWidthPt) && persisted.maxWidthPt >= 24
+          ? persisted.maxWidthPt / Math.max(1, pageWidthPt)
+          : 0;
+      const persistedHeightNorm =
+        persisted &&
+        typeof persisted.customHeightPt === 'number' &&
+        Number.isFinite(persisted.customHeightPt) &&
+        persisted.customHeightPt >= 8
+          ? persisted.customHeightPt / Math.max(1, pageHeightPt)
+          : 0;
+      if (persistedWidthNorm > unionBoundsNorm.width) {
+        const targetW = Math.min(1, persistedWidthNorm);
+        let nextX = unionBoundsNorm.x;
+        if (effectiveAlign === 'right') {
+          nextX = Math.max(0, unionBoundsNorm.x + unionBoundsNorm.width - targetW);
+        } else if (effectiveAlign === 'center') {
+          nextX = Math.max(
+            0,
+            Math.min(1 - targetW, unionBoundsNorm.x + unionBoundsNorm.width * 0.5 - targetW * 0.5)
+          );
+        }
+        unionBoundsNorm.x = nextX;
+        unionBoundsNorm.width = Math.min(1 - nextX, targetW);
+      }
+      if (persistedHeightNorm > unionBoundsNorm.height) {
+        unionBoundsNorm.height = Math.min(1 - unionBoundsNorm.y, persistedHeightNorm);
+      }
       const medianStepPt = computeMedianFlatLineStepPt(sorted, pageHeightPt);
       const baseFontSizePt = Math.max(
         6,
@@ -16303,6 +16332,8 @@ export default function App() {
           1 - session.unionBoundsNorm.x,
           Math.max(session.unionBoundsNorm.width, effectiveMaxWidthPt / Math.max(1, pageWidthPt))
         );
+        const finalHeightNorm = Math.max(session.unionBoundsNorm.height, estimatedHeightNorm);
+        const finalHeightPt = Math.round(finalHeightNorm * pageHeightPt * 10) / 10;
         return {
           id:
             flatEditActivePersistedParagraphIdRef.current ??
@@ -16312,11 +16343,14 @@ export default function App() {
             x: session.unionBoundsNorm.x,
             y: session.unionBoundsNorm.y,
             width: widthNorm,
-            height: Math.max(session.unionBoundsNorm.height, estimatedHeightNorm),
+            height: finalHeightNorm,
           },
           lineHeightPt: session.lineHeightPt,
           align: session.align,
           maxWidthPt: effectiveMaxWidthPt,
+          ...(session.unionBoundsNorm.height > estimatedHeightNorm + 0.002
+            ? { customHeightPt: finalHeightPt }
+            : {}),
         };
       };
 
@@ -24030,6 +24064,7 @@ export default function App() {
                                 onSpotlightFlatEditAutoGrowHeight={triggerFlatEditAutoGrowSpotlight}
                                 flatEditJoinedParagraphs={activeTabFlatJoinedParagraphs}
                                 onOpenPersistedFlatParagraph={handleOpenPersistedFlatParagraph}
+                                onPersistFlatJoinedParagraph={upsertTabFlatJoinedParagraph}
                                 flatEditCustomFontVersion={flatEditCustomFontVersion}
                                 onSelectFlatEditItems={handleSelectFlatEditItems}
                                 onCommitFlatEditMutation={commitFlatEditMutation}

@@ -30,6 +30,7 @@ import {
 import { getFormFieldDisplayLabel } from '../utils/savedText';
 import { isFormFieldType } from '../utils/styleCapabilities';
 import { summarizeValues } from '../utils/mixedSelectionState';
+import { MixedDiagonalToggleContent } from './MixedDiagonalToggleContent';
 
 export interface FormFormatCalcControlsProps {
   /** Qualified /T name of the field currently being edited */
@@ -1062,7 +1063,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                           numPrependSummary.isMixed ? 'mixed' : formatRule.currencyPrepend
                         }
                         onClick={() => commitFormatRulePatch({ currencyPrepend: true })}
-                        className={`h-[24px] text-[11px] font-medium transition-colors ${
+                        className={`relative overflow-hidden h-[24px] text-[11px] font-medium transition-colors ${
                           numPrependSummary.isMixed
                             ? 'ribbon-mixed-toggle'
                             : formatRule.currencyPrepend
@@ -1070,7 +1071,12 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                             : 'text-slate-600 hover:bg-slate-50'
                         }`}
                       >
-                        Before
+                        <MixedDiagonalToggleContent
+                          mixed={numPrependSummary.isMixed}
+                          className="flex items-center justify-center"
+                        >
+                          Before
+                        </MixedDiagonalToggleContent>
                       </button>
                       <button
                         type="button"
@@ -1078,7 +1084,7 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                           numPrependSummary.isMixed ? 'mixed' : !formatRule.currencyPrepend
                         }
                         onClick={() => commitFormatRulePatch({ currencyPrepend: false })}
-                        className={`h-[24px] text-[11px] font-medium transition-colors border-l border-slate-300 ${
+                        className={`relative overflow-hidden h-[24px] text-[11px] font-medium transition-colors border-l border-slate-300 ${
                           numPrependSummary.isMixed
                             ? 'ribbon-mixed-toggle'
                             : !formatRule.currencyPrepend
@@ -1086,7 +1092,12 @@ export const FormFormatCalcControls: React.FC<FormFormatCalcControlsProps> = ({
                             : 'text-slate-600 hover:bg-slate-50'
                         }`}
                       >
-                        After
+                        <MixedDiagonalToggleContent
+                          mixed={numPrependSummary.isMixed}
+                          className="flex items-center justify-center"
+                        >
+                          After
+                        </MixedDiagonalToggleContent>
                       </button>
                     </div>
                   </div>

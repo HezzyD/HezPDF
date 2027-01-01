@@ -262,6 +262,7 @@ import {
   hasTextboxBoxBackgroundOrBorder,
 } from '../utils/textboxLayout';
 import { formatTrimmedNumber } from './InlineEditableNumber';
+import { MixedDiagonalToggleContent } from './MixedDiagonalToggleContent';
 import { ModeToolStack } from './ModeToolStack';
 import {
   MainRibbonItemId,
@@ -1081,7 +1082,7 @@ const IconToggleBtn: React.FC<{
       aria-pressed={isMixed ? 'mixed' : active}
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
-      className={`w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
+      className={`relative overflow-hidden w-[24px] h-[24px] rounded flex items-center justify-center transition-colors shrink-0 ${
         disabled
           ? 'opacity-40 cursor-not-allowed text-slate-400'
           : active
@@ -1091,7 +1092,9 @@ const IconToggleBtn: React.FC<{
           : 'text-slate-700 hover:bg-slate-100 hover:text-slate-950'
       }`}
     >
-      {icon}
+      <MixedDiagonalToggleContent mixed={isMixed} className="flex items-center justify-center">
+        {icon}
+      </MixedDiagonalToggleContent>
     </button>
   );
 };
@@ -1647,6 +1650,12 @@ interface FlatEditToolFormatBarProps {
 }
 
 const FLAT_SHAPE_STROKE_WIDTH_PRESETS = [0.5, 1, 1.5, 2, 3, 4, 6, 8];
+const FLAT_LETTER_SPACING_PRESETS = [-1, -0.5, -0.25, 0, 0.25, 0.5, 1, 1.5, 2, 3, 4] as const;
+
+function roundFlatLetterSpacingPt(value: number): number {
+  const rounded = Math.round(value * 1000) / 1000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
 const FLAT_SHAPE_QUICK_COLORS = [
   '#000000',
   '#334155',
@@ -1800,6 +1809,10 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
   const shapeOpacityDirtyRef = useRef(false);
   const shapeOpacityCancelBlurRef = useRef(false);
 
+  const [letterSpacingOpen, setLetterSpacingOpen] = useState(false);
+  const [letterSpacingPos, setLetterSpacingPos] = useState({ top: 0, left: 0 });
+  const letterSpacingTriggerRef = useRef<HTMLDivElement | null>(null);
+  const letterSpacingMenuRef = useRef<HTMLDivElement | null>(null);
   const [letterSpacingDraft, setLetterSpacingDraft] = useState('');
   const letterSpacingDirtyRef = useRef(false);
   const letterSpacingCancelBlurRef = useRef(false);
@@ -1927,11 +1940,11 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         selectedTextLines,
         (line) =>
           typeof line.letterSpacingPt === 'number' && Number.isFinite(line.letterSpacingPt)
-            ? Math.round(line.letterSpacingPt * 10) / 10
+            ? roundFlatLetterSpacingPt(line.letterSpacingPt)
             : null,
         {
-          normalizeKey: (v) => (v === null ? '__null__' : String(v)),
-          formatLabel: (v) => (v === null ? 'Varies' : `${v} pt`),
+          normalizeKey: (v) => (v === null ? '__null__' : formatTrimmedNumber(v, 3)),
+          formatLabel: (v) => (v === null ? 'Varies' : `${formatTrimmedNumber(v, 3)} pt`),
           sort: (a, b) => {
             if (a === null && b === null) return 0;
             if (a === null) return 1;
@@ -1949,7 +1962,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     !flatLetterSpacingSummary.isMixed &&
     flatLetterSpacingSummary.value === null;
   const uniformFlatLetterSpacingPt = paragraphSession
-    ? Math.round((paragraphSession.letterSpacingPt || 0) * 10) / 10
+    ? roundFlatLetterSpacingPt(paragraphSession.letterSpacingPt || 0)
     : !flatLetterSpacingSummary.isMixed && typeof flatLetterSpacingSummary.value === 'number'
     ? flatLetterSpacingSummary.value
     : null;
@@ -2054,7 +2067,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     if (paragraphSession) {
       const roundedSize = Math.round((paragraphSession.fontSizePt || 12) * 10) / 10;
       setSizeDraft(String(roundedSize));
-      setLetterSpacingDraft(String(Math.round((paragraphSession.letterSpacingPt || 0) * 10) / 10));
+      setLetterSpacingDraft(
+        formatTrimmedNumber(roundFlatLetterSpacingPt(paragraphSession.letterSpacingPt || 0), 3)
+      );
       setLineHeightDraft(String(Math.round((paragraphSession.lineHeightPt || 14) * 10) / 10));
       return;
     }
@@ -2080,7 +2095,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         setLineHeightDraft('');
       }
       setLetterSpacingDraft(
-        uniformFlatLetterSpacingPt !== null ? String(uniformFlatLetterSpacingPt) : ''
+        uniformFlatLetterSpacingPt !== null
+          ? formatTrimmedNumber(uniformFlatLetterSpacingPt, 3)
+          : ''
       );
     } else {
       setSizeDraft('');
@@ -2135,6 +2152,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       !fontOpen &&
       !sizeOpen &&
       !colorOpen &&
+      !letterSpacingOpen &&
       !strokeColorOpen &&
       !fillColorOpen &&
       !strokeWidthOpen
@@ -2166,6 +2184,13 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
         setColorOpen(false);
       }
       if (
+        letterSpacingOpen &&
+        !letterSpacingTriggerRef.current?.contains(target) &&
+        !letterSpacingMenuRef.current?.contains(target)
+      ) {
+        setLetterSpacingOpen(false);
+      }
+      if (
         strokeColorOpen &&
         !strokeColorTriggerRef.current?.contains(target) &&
         !strokeColorMenuRef.current?.contains(target)
@@ -2189,7 +2214,15 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     };
     window.addEventListener('mousedown', onPointerDown, true);
     return () => window.removeEventListener('mousedown', onPointerDown, true);
-  }, [fontOpen, sizeOpen, colorOpen, strokeColorOpen, fillColorOpen, strokeWidthOpen]);
+  }, [
+    fontOpen,
+    sizeOpen,
+    colorOpen,
+    letterSpacingOpen,
+    strokeColorOpen,
+    fillColorOpen,
+    strokeWidthOpen,
+  ]);
 
   const filteredFonts = useMemo(() => {
     const q = fontSearch.trim().toLowerCase();
@@ -2258,7 +2291,9 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
     if (!hasActiveTextTarget || !onApplyTextStyle) return;
     const resetDraft = () =>
       setLetterSpacingDraft(
-        uniformFlatLetterSpacingPt !== null ? String(uniformFlatLetterSpacingPt) : ''
+        uniformFlatLetterSpacingPt !== null
+          ? formatTrimmedNumber(uniformFlatLetterSpacingPt, 3)
+          : ''
       );
     if (letterSpacingDraft.trim() === '') {
       resetDraft();
@@ -2269,8 +2304,8 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
       resetDraft();
       return;
     }
-    const clamped = Math.max(-10, Math.min(40, Math.round(parsed * 10) / 10));
-    setLetterSpacingDraft(String(clamped));
+    const clamped = Math.max(-10, Math.min(40, roundFlatLetterSpacingPt(parsed)));
+    setLetterSpacingDraft(formatTrimmedNumber(clamped, 3));
     void onApplyTextStyle({ letterSpacingPt: clamped });
   };
 
@@ -2837,63 +2872,144 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
               </OverlayPortal>
             </div>
 
-            {/* Letter Spacing compact numeric control (pt, step 0.2) */}
-            <div
-              title={
-                isFlatLetterSpacingMixed
-                  ? `Mixed letter spacing: ${flatLetterSpacingSummary.tooltipList}`
-                  : isFlatLetterSpacingUnavailable
-                  ? 'Letter spacing varies or unavailable for this line — enter a value to apply'
-                  : 'Letter Spacing (pt)'
-              }
-              className={`flex items-center h-[24px] rounded border px-1 gap-1 ml-0.5 ${
-                textControlsDisabled
-                  ? 'bg-slate-50 border-slate-200 text-slate-400'
-                  : 'bg-white border-slate-300 text-slate-700'
-              }`}
-            >
-              <span className="text-[9.5px] font-semibold uppercase tracking-tight text-slate-500 select-none">
-                AV
-              </span>
-              <input
-                type="number"
-                disabled={textControlsDisabled}
-                step={0.2}
-                min={-10}
-                max={40}
-                value={letterSpacingDraft}
-                placeholder="—"
-                onFocus={() => {
-                  letterSpacingDirtyRef.current = false;
-                  letterSpacingCancelBlurRef.current = false;
-                }}
-                onChange={(e) => {
-                  letterSpacingDirtyRef.current = true;
-                  setLetterSpacingDraft(e.target.value);
-                }}
-                onBlur={commitLetterSpacingDraft}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitLetterSpacingDraft();
-                    letterSpacingCancelBlurRef.current = true;
-                    e.currentTarget.blur();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    letterSpacingCancelBlurRef.current = true;
-                    letterSpacingDirtyRef.current = false;
-                    setLetterSpacingDraft(
-                      uniformFlatLetterSpacingPt !== null
-                        ? String(uniformFlatLetterSpacingPt)
-                        : ''
-                    );
-                    e.currentTarget.blur();
-                  }
-                }}
-                className="ribbon-seamless-input w-11 h-full text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
-              />
-              <span className="text-[9.5px] text-slate-400 select-none">pt</span>
-            </div>
+            {/* Letter Spacing Combobox (-10..40 pt, up to 3 decimal places) */}
+            {(() => {
+              const letterSpacingTitle = isFlatLetterSpacingMixed
+                ? `Mixed letter spacing: ${flatLetterSpacingSummary.tooltipList}`
+                : isFlatLetterSpacingUnavailable
+                ? 'Letter spacing varies or unavailable for this line — enter a value to apply (pt)'
+                : 'Letter Spacing (pt, −10 to 40, up to 3 decimals)';
+              return (
+                <div
+                  ref={letterSpacingTriggerRef}
+                  className="relative flex items-center gap-1 ml-0.5"
+                  title={letterSpacingTitle}
+                >
+                  <span
+                    className={`text-[9.5px] font-semibold uppercase tracking-tight select-none ${
+                      textControlsDisabled ? 'text-slate-400' : 'text-slate-500'
+                    }`}
+                  >
+                    AV
+                  </span>
+                  <div
+                    title={letterSpacingTitle}
+                    className={`flex items-center h-[24px] w-[62px] rounded border overflow-hidden ${
+                      textControlsDisabled
+                        ? 'bg-slate-50 border-slate-200 text-slate-400'
+                        : letterSpacingOpen
+                        ? 'bg-white border-blue-400 text-slate-800'
+                        : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
+                    }`}
+                  >
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Letter Spacing (pt)"
+                      disabled={textControlsDisabled}
+                      value={letterSpacingDraft}
+                      placeholder="—"
+                      onFocus={() => {
+                        letterSpacingDirtyRef.current = false;
+                        letterSpacingCancelBlurRef.current = false;
+                      }}
+                      onChange={(e) => {
+                        letterSpacingDirtyRef.current = true;
+                        setLetterSpacingDraft(e.target.value);
+                      }}
+                      onBlur={commitLetterSpacingDraft}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitLetterSpacingDraft();
+                          setLetterSpacingOpen(false);
+                          letterSpacingCancelBlurRef.current = true;
+                          e.currentTarget.blur();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          letterSpacingCancelBlurRef.current = true;
+                          letterSpacingDirtyRef.current = false;
+                          setLetterSpacingDraft(
+                            uniformFlatLetterSpacingPt !== null
+                              ? formatTrimmedNumber(uniformFlatLetterSpacingPt, 3)
+                              : ''
+                          );
+                          setLetterSpacingOpen(false);
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      title={letterSpacingTitle}
+                      className="ribbon-seamless-input w-full h-full px-1.5 text-[11px] font-mono tabular-nums bg-transparent placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed"
+                    />
+                    <button
+                      type="button"
+                      disabled={textControlsDisabled}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        setLetterSpacingPos(
+                          computeFixedPos(e.currentTarget.parentElement ?? e.currentTarget, 88)
+                        );
+                        setLetterSpacingOpen((v) => !v);
+                      }}
+                      aria-label="Letter spacing presets"
+                      className="h-full px-1 border-l border-slate-200 text-slate-400 hover:text-slate-700 hover:bg-slate-50 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  <OverlayPortal
+                    id="ribbon-flat-edit-letter-spacing-menu"
+                    open={letterSpacingOpen}
+                  >
+                    {({ zIndex, bringToFront }) => (
+                      <div
+                        ref={letterSpacingMenuRef}
+                        data-ribbon-popover="true"
+                        onMouseDownCapture={onToolbarMouseDownCapture}
+                        onPointerDownCapture={bringToFront}
+                        style={{
+                          top: letterSpacingPos.top,
+                          left: letterSpacingPos.left,
+                          zIndex,
+                        }}
+                        className="fixed w-24 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1"
+                      >
+                        {FLAT_LETTER_SPACING_PRESETS.map((preset) => {
+                          const isSelected =
+                            !isFlatLetterSpacingMixed &&
+                            !isFlatLetterSpacingUnavailable &&
+                            hasActiveTextTarget &&
+                            uniformFlatLetterSpacingPt !== null &&
+                            Math.abs(uniformFlatLetterSpacingPt - preset) < 0.0005;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                letterSpacingDirtyRef.current = false;
+                                letterSpacingCancelBlurRef.current = false;
+                                setLetterSpacingDraft(formatTrimmedNumber(preset, 3));
+                                setLetterSpacingOpen(false);
+                                void onApplyTextStyle?.({ letterSpacingPt: preset });
+                              }}
+                              className={`w-full px-2.5 py-1 text-left text-xs font-mono tabular-nums hover:bg-blue-50 hover:text-blue-700 cursor-pointer ${
+                                isSelected
+                                  ? 'bg-blue-50 text-blue-700 font-semibold'
+                                  : 'text-slate-700'
+                              }`}
+                            >
+                              {formatTrimmedNumber(preset, 3)} pt
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </OverlayPortal>
+                </div>
+              );
+            })()}
           </div>
         </div>
       </RibbonGroup>
@@ -3513,7 +3629,7 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           : `Line Style: ${st.label}`
                       }
                       onClick={() => void onApplyPathStyle?.({ lineStyle: st.id })}
-                      className={`px-1.5 h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors ${
+                      className={`relative overflow-hidden h-full rounded-[3px] text-[10px] font-semibold leading-none transition-colors ${
                         isStrokePropsNotApplicable || isBusy
                           ? 'text-slate-400 cursor-not-allowed'
                           : isStyleActive
@@ -3523,7 +3639,16 @@ const FlatEditToolFormatBar: React.FC<FlatEditToolFormatBarProps> = ({
                           : 'text-slate-600 hover:text-slate-900 cursor-pointer'
                       }`}
                     >
-                      {st.label}
+                      <MixedDiagonalToggleContent
+                        mixed={Boolean(
+                          !(isStrokePropsNotApplicable || isBusy) &&
+                            !isStyleActive &&
+                            isStyleMixedBtn
+                        )}
+                        className="flex items-center justify-center px-1.5"
+                      >
+                        {st.label}
+                      </MixedDiagonalToggleContent>
                     </button>
                   );
                 })}
@@ -11270,7 +11395,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                           : opt.label
                                       }
                                       onClick={() => applyFormBorderStyle(opt.value)}
-                                      className={`h-[24px] px-1.5 rounded border text-[10.5px] font-medium transition-colors ${
+                                      className={`relative overflow-hidden h-[24px] rounded border text-[10.5px] font-medium transition-colors ${
                                         active
                                           ? 'bg-blue-600 border-blue-600 text-white'
                                           : isRepresentedMixed
@@ -11278,7 +11403,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                           : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
                                       }`}
                                     >
-                                      {opt.label}
+                                      <MixedDiagonalToggleContent
+                                        mixed={Boolean(!active && isRepresentedMixed)}
+                                        className="flex items-center justify-center px-1.5"
+                                      >
+                                        {opt.label}
+                                      </MixedDiagonalToggleContent>
                                     </button>
                                   );
                                 })}
@@ -12010,7 +12140,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                                 prefAlign === 'center' ? 'Center' : 'Edge'
                                               } (click to toggle)`
                                         }
-                                        className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                                        className={`relative overflow-hidden rounded border text-[10px] font-medium transition-colors shrink-0 ${
                                           isStartAlignMixed
                                             ? 'ribbon-mixed-toggle italic'
                                             : prefAlign === 'edge'
@@ -12018,14 +12148,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                             : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
                                         }`}
                                       >
-                                        {!isStartAlignMixed && <CapAlignIcon align={prefAlign} />}
-                                        <span>
-                                          {isStartAlignMixed
-                                            ? 'Mixed'
-                                            : prefAlign === 'center'
-                                            ? 'Center'
-                                            : 'Edge'}
-                                        </span>
+                                        <MixedDiagonalToggleContent
+                                          mixed={isStartAlignMixed}
+                                          className="flex items-center gap-1 px-1.5 py-0.5"
+                                        >
+                                          {!isStartAlignMixed && <CapAlignIcon align={prefAlign} />}
+                                          <span>
+                                            {isStartAlignMixed
+                                              ? 'Mixed'
+                                              : prefAlign === 'center'
+                                              ? 'Center'
+                                              : 'Edge'}
+                                          </span>
+                                        </MixedDiagonalToggleContent>
                                       </button>
                                     )}
                                   </div>
@@ -12182,7 +12317,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                                 prefAlign === 'center' ? 'Center' : 'Edge'
                                               } (click to toggle)`
                                         }
-                                        className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition-colors shrink-0 ${
+                                        className={`relative overflow-hidden rounded border text-[10px] font-medium transition-colors shrink-0 ${
                                           isEndAlignMixed
                                             ? 'ribbon-mixed-toggle italic'
                                             : prefAlign === 'edge'
@@ -12190,14 +12325,19 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                             : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
                                         }`}
                                       >
-                                        {!isEndAlignMixed && <CapAlignIcon align={prefAlign} />}
-                                        <span>
-                                          {isEndAlignMixed
-                                            ? 'Mixed'
-                                            : prefAlign === 'center'
-                                            ? 'Center'
-                                            : 'Edge'}
-                                        </span>
+                                        <MixedDiagonalToggleContent
+                                          mixed={isEndAlignMixed}
+                                          className="flex items-center gap-1 px-1.5 py-0.5"
+                                        >
+                                          {!isEndAlignMixed && <CapAlignIcon align={prefAlign} />}
+                                          <span>
+                                            {isEndAlignMixed
+                                              ? 'Mixed'
+                                              : prefAlign === 'center'
+                                              ? 'Center'
+                                              : 'Edge'}
+                                          </span>
+                                        </MixedDiagonalToggleContent>
                                       </button>
                                     )}
                                   </div>
@@ -12910,7 +13050,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             }
                             onRestoreRichTextFocus?.();
                           }}
-                          className={`h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors shrink-0 ${
+                          className={`relative overflow-hidden h-[24px] rounded border text-[10.5px] font-semibold transition-colors shrink-0 ${
                             isAutoFontSize
                               ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
                               : isFormAutoFontMixed
@@ -12918,7 +13058,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
                           }`}
                         >
-                          Auto
+                          <MixedDiagonalToggleContent
+                            mixed={Boolean(!isAutoFontSize && isFormAutoFontMixed)}
+                            className="flex items-center justify-center px-1.5"
+                          >
+                            Auto
+                          </MixedDiagonalToggleContent>
                         </button>
                       )}
 
@@ -12957,7 +13102,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             applyRibbonStylePatch({ autoShrink: !isTypewriterAutoShrinkOn });
                             onRestoreRichTextFocus?.();
                           }}
-                          className={`h-[24px] px-1.5 rounded border text-[10.5px] font-semibold transition-colors shrink-0 whitespace-nowrap ${
+                          className={`relative overflow-hidden h-[24px] rounded border text-[10.5px] font-semibold transition-colors shrink-0 whitespace-nowrap ${
                             isTypewriterAutoShrinkOn
                               ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
                               : isTypewriterAutoShrinkMixed
@@ -12965,7 +13110,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                               : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
                           }`}
                         >
-                          Auto Shrink
+                          <MixedDiagonalToggleContent
+                            mixed={Boolean(!isTypewriterAutoShrinkOn && isTypewriterAutoShrinkMixed)}
+                            className="flex items-center justify-center px-1.5"
+                          >
+                            Auto Shrink
+                          </MixedDiagonalToggleContent>
                         </button>
                       )}
 
@@ -14173,7 +14323,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'Auto Grow Sides — Expands width based on horizontal text alignment (Left: right, Right: left, Center: both sides equally)'
                             }
                             onClick={() => onUpdateStyle({ autoGrowRight: !autoGrowRightOn })}
-                            className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
+                            className={`relative overflow-hidden h-[24px] rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowRightOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowRightMixed
@@ -14181,22 +14331,27 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
-                            <span
-                              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
-                                autoGrowRightOn
-                                  ? 'bg-blue-600 border-blue-600 text-white'
-                                  : autoGrowRightMixed
-                                  ? 'bg-blue-500 border-blue-500 text-white'
-                                  : 'bg-white border-slate-400'
-                              }`}
+                            <MixedDiagonalToggleContent
+                              mixed={Boolean(!autoGrowRightOn && autoGrowRightMixed)}
+                              className="flex items-center gap-1.5 px-2"
                             >
-                              {autoGrowRightOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                              {!autoGrowRightOn && autoGrowRightMixed && (
-                                <span className="w-1.5 h-0.5 bg-white rounded-full" />
-                              )}
-                            </span>
-                            <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
-                            <span>Auto Grow Sides</span>
+                              <span
+                                className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                                  autoGrowRightOn
+                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    : autoGrowRightMixed
+                                    ? 'bg-blue-500 border-blue-500 text-white'
+                                    : 'bg-white border-slate-400'
+                                }`}
+                              >
+                                {autoGrowRightOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                                {!autoGrowRightOn && autoGrowRightMixed && (
+                                  <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                                )}
+                              </span>
+                              <MoveHorizontal className="w-3.5 h-3.5 shrink-0" />
+                              <span>Auto Grow Sides</span>
+                            </MixedDiagonalToggleContent>
                           </button>
                           <button
                             type="button"
@@ -14205,7 +14360,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             aria-expanded={autoGrowMarginOpen}
                             title="Print Margin Settings for Auto Grow"
                             onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
-                            className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
+                            className={`relative overflow-hidden h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
                               autoGrowMarginOpen
                                 ? 'bg-blue-100 border-blue-400 text-blue-800'
                                 : autoGrowRightOn
@@ -14215,7 +14370,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
                             }`}
                           >
-                            <ChevronDown className="w-3 h-3" />
+                            <MixedDiagonalToggleContent
+                              mixed={Boolean(
+                                !autoGrowMarginOpen && !autoGrowRightOn && autoGrowRightMixed
+                              )}
+                              className="flex items-center justify-center"
+                            >
+                              <ChevronDown className="w-3 h-3" />
+                            </MixedDiagonalToggleContent>
                           </button>
                         </div>
 
@@ -14231,7 +14393,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'Auto Grow Height — Expands height based on vertical text alignment (Top: down, Bottom: up, Middle: up and down equally)'
                             }
                             onClick={() => onUpdateStyle({ autoGrowDown: !autoGrowDownOn })}
-                            className={`flex items-center gap-1.5 h-[24px] px-2 rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
+                            className={`relative overflow-hidden h-[24px] rounded-l border text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 flex-1 ${
                               autoGrowDownOn
                                 ? 'bg-blue-50 border-blue-500 text-blue-700 font-semibold shadow-2xs'
                                 : autoGrowDownMixed
@@ -14239,22 +14401,27 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400'
                             }`}
                           >
-                            <span
-                              className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
-                                autoGrowDownOn
-                                  ? 'bg-blue-600 border-blue-600 text-white'
-                                  : autoGrowDownMixed
-                                  ? 'bg-blue-500 border-blue-500 text-white'
-                                  : 'bg-white border-slate-400'
-                              }`}
+                            <MixedDiagonalToggleContent
+                              mixed={Boolean(!autoGrowDownOn && autoGrowDownMixed)}
+                              className="flex items-center gap-1.5 px-2"
                             >
-                              {autoGrowDownOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                              {!autoGrowDownOn && autoGrowDownMixed && (
-                                <span className="w-1.5 h-0.5 bg-white rounded-full" />
-                              )}
-                            </span>
-                            <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
-                            <span>Auto Grow Height</span>
+                              <span
+                                className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                                  autoGrowDownOn
+                                    ? 'bg-blue-600 border-blue-600 text-white'
+                                    : autoGrowDownMixed
+                                    ? 'bg-blue-500 border-blue-500 text-white'
+                                    : 'bg-white border-slate-400'
+                                }`}
+                              >
+                                {autoGrowDownOn && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                                {!autoGrowDownOn && autoGrowDownMixed && (
+                                  <span className="w-1.5 h-0.5 bg-white rounded-full" />
+                                )}
+                              </span>
+                              <ArrowUpDown className="w-3.5 h-3.5 shrink-0" />
+                              <span>Auto Grow Height</span>
+                            </MixedDiagonalToggleContent>
                           </button>
                           <button
                             type="button"
@@ -14263,7 +14430,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                             aria-expanded={autoGrowMarginOpen}
                             title="Print Margin Settings for Auto Grow"
                             onClick={(e) => toggleAutoGrowMarginPopover(e.currentTarget)}
-                            className={`flex items-center justify-center h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
+                            className={`relative overflow-hidden h-[24px] w-[19px] rounded-r border border-l-0 transition-colors shrink-0 ${
                               autoGrowMarginOpen
                                 ? 'bg-blue-100 border-blue-400 text-blue-800'
                                 : autoGrowDownOn
@@ -14273,7 +14440,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'bg-white border-slate-300 text-slate-500 hover:bg-slate-100 hover:text-slate-700'
                             }`}
                           >
-                            <ChevronDown className="w-3 h-3" />
+                            <MixedDiagonalToggleContent
+                              mixed={Boolean(
+                                !autoGrowMarginOpen && !autoGrowDownOn && autoGrowDownMixed
+                              )}
+                              className="flex items-center justify-center"
+                            >
+                              <ChevronDown className="w-3 h-3" />
+                            </MixedDiagonalToggleContent>
                           </button>
                         </div>
                       </div>
@@ -14528,7 +14702,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   ? 'Fixed to PDF (Typical for printing) — Scales with PDF zoom (click for Fixed size on screen)'
                                   : 'Fixed size on screen (Not for printing) — Constant screen size regardless of zoom (click for Fixed to PDF)'
                               }
-                              className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                              className={`relative overflow-hidden h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
                                 zoomOn
                                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                                   : zoomMixed
@@ -14536,11 +14710,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   : 'bg-slate-100 border-slate-300 text-slate-700'
                               }`}
                             >
-                              {zoomMixed
-                                ? 'Fixed to PDF'
-                                : zoomOn
-                                ? 'Fixed to PDF'
-                                : 'Fixed size on screen'}
+                              <MixedDiagonalToggleContent
+                                mixed={Boolean(!zoomOn && zoomMixed)}
+                                className="flex items-center justify-center px-2"
+                              >
+                                {zoomMixed
+                                  ? 'Fixed to PDF'
+                                  : zoomOn
+                                  ? 'Fixed to PDF'
+                                  : 'Fixed size on screen'}
+                              </MixedDiagonalToggleContent>
                             </button>
 
                             <button
@@ -14558,7 +14737,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   ? 'Text rotates cleanly along line (click to keep always upright)'
                                   : 'Text stays upright (click to rotate along line)'
                               }
-                              className={`px-2 h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
+                              className={`relative overflow-hidden h-[22px] rounded border text-[10px] font-medium transition-colors whitespace-nowrap ${
                                 rotOn
                                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                                   : rotMixed
@@ -14566,11 +14745,16 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   : 'bg-slate-100 border-slate-300 text-slate-700'
                               }`}
                             >
-                              {rotMixed
-                                ? 'Rotate w/ Line'
-                                : rotOn
-                                ? 'Rotate w/ Line'
-                                : 'Always Upright'}
+                              <MixedDiagonalToggleContent
+                                mixed={Boolean(!rotOn && rotMixed)}
+                                className="flex items-center justify-center px-2"
+                              >
+                                {rotMixed
+                                  ? 'Rotate w/ Line'
+                                  : rotOn
+                                  ? 'Rotate w/ Line'
+                                  : 'Always Upright'}
+                              </MixedDiagonalToggleContent>
                             </button>
                           </>
                         );
@@ -15220,7 +15404,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     ? 'Configure default display format, range validation & text behavior for new text fields'
                                     : 'Configure display format, range validation & text behavior (/AA /F, /K, /V, /MaxLen, /Ff)'
                                 }
-                                className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                                className={`relative overflow-hidden h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                   formFormatOpen
                                     ? 'bg-blue-600 border-blue-600 text-white'
                                     : isFormatBadgeMixed
@@ -15230,30 +15414,35 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                     : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
                                 }`}
                               >
-                                <div className="flex items-center gap-1">
-                                  <TextCursorInput className="w-3.5 h-3.5 shrink-0" />
-                                  {hasActiveTextOptions && (
+                                <MixedDiagonalToggleContent
+                                  mixed={Boolean(!formFormatOpen && isFormatBadgeMixed)}
+                                  className="flex flex-col items-center justify-center gap-1 px-2.5"
+                                >
+                                  <div className="flex items-center gap-1">
+                                    <TextCursorInput className="w-3.5 h-3.5 shrink-0" />
+                                    {hasActiveTextOptions && (
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          formFormatOpen ? 'bg-white' : 'bg-blue-600'
+                                        }`}
+                                      />
+                                    )}
+                                  </div>
+                                  <span className="flex items-center gap-0.5 max-w-[116px]">
                                     <span
-                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                        formFormatOpen ? 'bg-white' : 'bg-blue-600'
+                                      className={`truncate ${
+                                        isFormatBadgeMixed && !formFormatOpen ? 'italic' : ''
                                       }`}
-                                    />
-                                  )}
-                                </div>
-                                <span className="flex items-center gap-0.5 max-w-[116px]">
-                                  <span
-                                    className={`truncate ${
-                                      isFormatBadgeMixed && !formFormatOpen ? 'italic' : ''
-                                    }`}
-                                  >
-                                    {formatBadge
-                                      ? `Text · ${formatBadge}`
-                                      : textBehaviorCount > 0
-                                      ? `Text Options (${textBehaviorCount})`
-                                      : 'Text Options'}
+                                    >
+                                      {formatBadge
+                                        ? `Text · ${formatBadge}`
+                                        : textBehaviorCount > 0
+                                        ? `Text Options (${textBehaviorCount})`
+                                        : 'Text Options'}
+                                    </span>
+                                    <ChevronDown className="w-2.5 h-2.5 shrink-0" />
                                   </span>
-                                  <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                                </span>
+                                </MixedDiagonalToggleContent>
                               </button>
 
                               <OverlayPortal id="ribbon-form-format-popover" open={formFormatOpen}>
@@ -15730,7 +15919,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   ? 'Configure default list items & choice options for new fields'
                                   : 'Add, edit, reorder items and configure choice options (/Opt, /Ff)'
                               }
-                              className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                              className={`relative overflow-hidden h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                 formChoicesOpen
                                   ? 'bg-blue-600 border-blue-600 text-white'
                                   : isChoiceOptionsMixed
@@ -15740,26 +15929,31 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
                               }`}
                             >
-                              <div className="flex items-center gap-1">
-                                <List className="w-3.5 h-3.5 shrink-0" />
-                                {(isChoiceOptionsMixed || choiceOptions.length > 0) && (
-                                  <span
-                                    className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
-                                      formChoicesOpen
-                                        ? 'bg-white/20 text-white'
-                                        : isChoiceOptionsMixed
-                                        ? 'bg-amber-500 text-white'
-                                        : 'bg-blue-600 text-white'
-                                    }`}
-                                  >
-                                    {isChoiceOptionsMixed ? 'Mixed' : choiceOptions.length}
-                                  </span>
-                                )}
-                              </div>
-                              <span className="flex items-center gap-0.5">
-                                <span>Items</span>
-                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                              </span>
+                              <MixedDiagonalToggleContent
+                                mixed={Boolean(!formChoicesOpen && isChoiceOptionsMixed)}
+                                className="flex flex-col items-center justify-center gap-1 px-2.5"
+                              >
+                                <div className="flex items-center gap-1">
+                                  <List className="w-3.5 h-3.5 shrink-0" />
+                                  {(isChoiceOptionsMixed || choiceOptions.length > 0) && (
+                                    <span
+                                      className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
+                                        formChoicesOpen
+                                          ? 'bg-white/20 text-white'
+                                          : isChoiceOptionsMixed
+                                          ? 'bg-amber-500 text-white'
+                                          : 'bg-blue-600 text-white'
+                                      }`}
+                                    >
+                                      {isChoiceOptionsMixed ? 'Mixed' : choiceOptions.length}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="flex items-center gap-0.5">
+                                  <span>Items</span>
+                                  <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                                </span>
+                              </MixedDiagonalToggleContent>
                             </button>
 
                             <OverlayPortal id="ribbon-form-choices-popover" open={formChoicesOpen}>
@@ -16262,7 +16456,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   ? 'Configure default caption & click action for new buttons'
                                   : 'Configure button caption & click action (/MK /CA, /A)'
                               }
-                              className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                              className={`relative overflow-hidden h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                                 formButtonOpen
                                   ? 'bg-blue-600 border-blue-600 text-white'
                                   : btnActionSummary.isMixed
@@ -16272,28 +16466,33 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                   : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
                               }`}
                             >
-                              <div className="flex items-center gap-1">
-                                <MousePointerClick className="w-3.5 h-3.5 shrink-0" />
-                                {btnHasConfig && (
+                              <MixedDiagonalToggleContent
+                                mixed={Boolean(!formButtonOpen && btnActionSummary.isMixed)}
+                                className="flex flex-col items-center justify-center gap-1 px-2.5"
+                              >
+                                <div className="flex items-center gap-1">
+                                  <MousePointerClick className="w-3.5 h-3.5 shrink-0" />
+                                  {btnHasConfig && (
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                        formButtonOpen ? 'bg-white' : 'bg-blue-600'
+                                      }`}
+                                    />
+                                  )}
+                                </div>
+                                <span className="flex items-center gap-0.5 max-w-[110px]">
                                   <span
-                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                      formButtonOpen ? 'bg-white' : 'bg-blue-600'
+                                    className={`truncate ${
+                                      btnActionSummary.isMixed && !formButtonOpen ? 'italic' : ''
                                     }`}
-                                  />
-                                )}
-                              </div>
-                              <span className="flex items-center gap-0.5 max-w-[110px]">
-                                <span
-                                  className={`truncate ${
-                                    btnActionSummary.isMixed && !formButtonOpen ? 'italic' : ''
-                                  }`}
-                                >
-                                  {btnActionShortLabel
-                                    ? `Button · ${btnActionShortLabel}`
-                                    : 'Button'}
+                                  >
+                                    {btnActionShortLabel
+                                      ? `Button · ${btnActionShortLabel}`
+                                      : 'Button'}
+                                  </span>
+                                  <ChevronDown className="w-2.5 h-2.5 shrink-0" />
                                 </span>
-                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                              </span>
+                              </MixedDiagonalToggleContent>
                             </button>
 
                             <OverlayPortal id="ribbon-form-button-popover" open={formButtonOpen}>
@@ -16609,7 +16808,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 ? 'Configure PDF AcroForm flags (/Ff) for this field'
                                 : `Configure shared PDF AcroForm flags (/Ff) across ${selectedFormFields.length} selected fields`;
                             })()}
-                            className={`flex flex-col items-center justify-center gap-1 px-2.5 h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
+                            className={`relative overflow-hidden h-[54px] rounded border text-[10px] font-semibold leading-tight transition-colors shrink-0 ${
                               formFlagsOpen
                                 ? 'bg-blue-600 border-blue-600 text-white'
                                 : mixedFlagCount > 0 && activeFlagCount === 0
@@ -16619,30 +16818,37 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                                 : 'border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-slate-700'
                             }`}
                           >
-                            <div className="flex items-center gap-1">
-                              <Flag className="w-3.5 h-3.5 shrink-0" />
-                              {(activeFlagCount > 0 || mixedFlagCount > 0) && (
-                                <span
-                                  className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
-                                    formFlagsOpen
-                                      ? 'bg-white/20 text-white'
-                                      : mixedFlagCount > 0
-                                      ? 'bg-amber-500 text-white'
-                                      : 'bg-blue-600 text-white'
-                                  }`}
-                                >
-                                  {mixedFlagCount > 0
-                                    ? activeFlagCount > 0
-                                      ? `${activeFlagCount}+`
-                                      : 'Mixed'
-                                    : activeFlagCount}
-                                </span>
+                            <MixedDiagonalToggleContent
+                              mixed={Boolean(
+                                !formFlagsOpen && mixedFlagCount > 0 && activeFlagCount === 0
                               )}
-                            </div>
-                            <span className="flex items-center gap-0.5">
-                              <span>Flags</span>
-                              <ChevronDown className="w-2.5 h-2.5 shrink-0" />
-                            </span>
+                              className="flex flex-col items-center justify-center gap-1 px-2.5"
+                            >
+                              <div className="flex items-center gap-1">
+                                <Flag className="w-3.5 h-3.5 shrink-0" />
+                                {(activeFlagCount > 0 || mixedFlagCount > 0) && (
+                                  <span
+                                    className={`px-1 py-0.2 rounded text-[9px] font-bold leading-none ${
+                                      formFlagsOpen
+                                        ? 'bg-white/20 text-white'
+                                        : mixedFlagCount > 0
+                                        ? 'bg-amber-500 text-white'
+                                        : 'bg-blue-600 text-white'
+                                    }`}
+                                  >
+                                    {mixedFlagCount > 0
+                                      ? activeFlagCount > 0
+                                        ? `${activeFlagCount}+`
+                                        : 'Mixed'
+                                      : activeFlagCount}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="flex items-center gap-0.5">
+                                <span>Flags</span>
+                                <ChevronDown className="w-2.5 h-2.5 shrink-0" />
+                              </span>
+                            </MixedDiagonalToggleContent>
                           </button>
 
                           <OverlayPortal id="ribbon-form-flags-popover" open={formFlagsOpen}>
@@ -17933,7 +18139,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : undefined
                 }
                 onClick={() => onMeasureSettingsChange({ displayMode: 'decimal' })}
-                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                className={`relative overflow-hidden rounded border text-[11px] font-medium transition-colors ${
                   measureDisplayModeSummary.isMixed
                     ? 'ribbon-mixed-toggle'
                     : effectiveMeasureSettings.displayMode === 'decimal'
@@ -17941,7 +18147,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Decimal ({measureRealUnitSummary.isMixed ? 'mixed' : effectiveDistanceScale.realUnit})
+                <MixedDiagonalToggleContent
+                  mixed={measureDisplayModeSummary.isMixed}
+                  className="flex items-center justify-center py-1.5 px-2"
+                >
+                  Decimal ({measureRealUnitSummary.isMixed ? 'mixed' : effectiveDistanceScale.realUnit})
+                </MixedDiagonalToggleContent>
               </button>
               <button
                 type="button"
@@ -17956,7 +18167,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : undefined
                 }
                 onClick={() => onMeasureSettingsChange({ displayMode: 'fraction' })}
-                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                className={`relative overflow-hidden rounded border text-[11px] font-medium transition-colors ${
                   measureDisplayModeSummary.isMixed
                     ? 'ribbon-mixed-toggle'
                     : effectiveMeasureSettings.displayMode === 'fraction'
@@ -17964,9 +18175,14 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
-                  ? "Fractions (ft' in\")"
-                  : 'Fractions'}
+                <MixedDiagonalToggleContent
+                  mixed={measureDisplayModeSummary.isMixed}
+                  className="flex items-center justify-center py-1.5 px-2"
+                >
+                  {!measureRealUnitSummary.isMixed && effectiveDistanceScale.realUnit === 'ft'
+                    ? "Fractions (ft' in\")"
+                    : 'Fractions'}
+                </MixedDiagonalToggleContent>
               </button>
             </div>
 
@@ -18168,7 +18384,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'Fixed to PDF — Typical for printing: text remains locked to PDF geometry and scales with zoom.'
                 }
                 onClick={() => onMeasureSettingsChange({ scaleWithZoom: true })}
-                className={`py-1.5 px-2 rounded border text-left transition-colors ${
+                className={`relative overflow-hidden rounded border text-left transition-colors ${
                   measureScaleWithZoomToggle.isMixed
                     ? 'ribbon-mixed-toggle'
                     : (selectedMeasureAnnots.length > 0
@@ -18178,10 +18394,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
-                  Fixed to PDF
-                </div>
-                <div className="text-[9px] text-slate-500 mt-0.5">Typical for printing</div>
+                <MixedDiagonalToggleContent
+                  mixed={measureScaleWithZoomToggle.isMixed}
+                  className="block py-1.5 px-2 text-left"
+                >
+                  <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                    Fixed to PDF
+                  </div>
+                  <div
+                    className={`text-[9px] mt-0.5 ${
+                      measureScaleWithZoomToggle.isMixed ? 'opacity-75' : 'text-slate-500'
+                    }`}
+                  >
+                    Typical for printing
+                  </div>
+                </MixedDiagonalToggleContent>
               </button>
               <button
                 type="button"
@@ -18198,7 +18425,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'Fixed size on screen — Not for printing: text stays a fixed pixel size regardless of zoom.'
                 }
                 onClick={() => onMeasureSettingsChange({ scaleWithZoom: false })}
-                className={`py-1.5 px-2 rounded border text-left transition-colors ${
+                className={`relative overflow-hidden rounded border text-left transition-colors ${
                   measureScaleWithZoomToggle.isMixed
                     ? 'ribbon-mixed-toggle'
                     : (selectedMeasureAnnots.length > 0
@@ -18208,10 +18435,21 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && !effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
-                  Fixed size on screen
-                </div>
-                <div className="text-[9px] text-slate-500 mt-0.5">Not for printing</div>
+                <MixedDiagonalToggleContent
+                  mixed={measureScaleWithZoomToggle.isMixed}
+                  className="block py-1.5 px-2 text-left"
+                >
+                  <div className={`text-[11px] leading-tight ${!measureScaleWithZoomToggle.isMixed && !effectiveMeasureSettings.scaleWithZoom ? 'font-semibold' : 'font-medium'}`}>
+                    Fixed size on screen
+                  </div>
+                  <div
+                    className={`text-[9px] mt-0.5 ${
+                      measureScaleWithZoomToggle.isMixed ? 'opacity-75' : 'text-slate-500'
+                    }`}
+                  >
+                    Not for printing
+                  </div>
+                </MixedDiagonalToggleContent>
               </button>
             </div>
           </div>
@@ -18237,7 +18475,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : undefined
                 }
                 onClick={() => onMeasureSettingsChange({ textRotationMode: 'line' })}
-                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                className={`relative overflow-hidden rounded border text-[11px] font-medium transition-colors ${
                   measureRotateWithLineToggle.isMixed
                     ? 'ribbon-mixed-toggle'
                     : (selectedMeasureAnnots.length > 0
@@ -18247,7 +18485,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Rotate Along Line
+                <MixedDiagonalToggleContent
+                  mixed={measureRotateWithLineToggle.isMixed}
+                  className="flex items-center justify-center py-1.5 px-2"
+                >
+                  Rotate Along Line
+                </MixedDiagonalToggleContent>
               </button>
               <button
                 type="button"
@@ -18264,7 +18507,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : undefined
                 }
                 onClick={() => onMeasureSettingsChange({ textRotationMode: 'upright' })}
-                className={`py-1.5 px-2 rounded border text-[11px] font-medium transition-colors ${
+                className={`relative overflow-hidden rounded border text-[11px] font-medium transition-colors ${
                   measureRotateWithLineToggle.isMixed
                     ? 'ribbon-mixed-toggle'
                     : (selectedMeasureAnnots.length > 0
@@ -18274,7 +18517,12 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Always Upright
+                <MixedDiagonalToggleContent
+                  mixed={measureRotateWithLineToggle.isMixed}
+                  className="flex items-center justify-center py-1.5 px-2"
+                >
+                  Always Upright
+                </MixedDiagonalToggleContent>
               </button>
             </div>
 
@@ -18672,7 +18920,7 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                     onClick={() =>
                       onUpdateToolCapLinkSettings(capScopeTools, { ribbonButtonAction: mode.value })
                     }
-                    className={`w-full text-left px-2.5 py-1.5 rounded border transition-colors ${
+                    className={`relative overflow-hidden w-full text-left rounded border transition-colors ${
                       active
                         ? 'bg-blue-50 border-blue-500 text-blue-800'
                         : isMixedMode
@@ -18680,16 +18928,25 @@ export const RibbonToolbar: React.FC<RibbonToolbarProps> = ({
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold">{mode.label}</span>
-                      {active && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
-                      {isMixedMode && (
-                        <span className="text-[9.5px] italic text-slate-600 shrink-0">Mixed</span>
-                      )}
-                    </div>
-                    <div className="text-[10px] text-slate-500 leading-snug mt-0.5">
-                      {mode.desc}
-                    </div>
+                    <MixedDiagonalToggleContent
+                      mixed={Boolean(!active && isMixedMode)}
+                      className="block px-2.5 py-1.5 text-left"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold">{mode.label}</span>
+                        {active && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                        {isMixedMode && (
+                          <span className="text-[9.5px] italic opacity-80 shrink-0">Mixed</span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-[10px] leading-snug mt-0.5 ${
+                          !active && isMixedMode ? 'opacity-75' : 'text-slate-500'
+                        }`}
+                      >
+                        {mode.desc}
+                      </div>
+                    </MixedDiagonalToggleContent>
                   </button>
                 );
               })}

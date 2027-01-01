@@ -647,6 +647,10 @@ export interface PdfPageCanvasProps {
     paragraph: PersistedFlatJoinedParagraph,
     matchingLines: FlatTextLineObject[]
   ) => void;
+  onPersistFlatJoinedParagraph?: (
+    docKey: string,
+    entry: PersistedFlatJoinedParagraph
+  ) => void;
   flatEditCustomFontVersion?: number;
 }
 
@@ -6434,6 +6438,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onSpotlightFlatEditAutoGrowHeight,
   flatEditJoinedParagraphs,
   onOpenPersistedFlatParagraph,
+  onPersistFlatJoinedParagraph,
   flatEditCustomFontVersion = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -25327,6 +25332,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             pageCanvasRef={canvasRef}
             persistedJoinedParagraphs={flatEditJoinedParagraphs}
             onOpenPersistedParagraph={onOpenPersistedFlatParagraph}
+            onPersistJoinedParagraph={onPersistFlatJoinedParagraph}
             customFontVersion={flatEditCustomFontVersion}
           />
         )}
