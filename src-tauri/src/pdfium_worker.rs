@@ -13096,21 +13096,6 @@ mod tests {
         let bindings = pdfium.bindings();
         let empty_widths = HashMap::new();
 
-        let inspect = |bytes: &[u8], rev: u64| {
-            let raw: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-            let loaded = pdfium.load_pdf_from_byte_slice(bytes, None).expect("load");
-            let mut entry = CachedDoc {
-                revision: rev,
-                _doc: loaded,
-                raw_doc: None,
-                raw_source: RawDocSource::Bytes(raw),
-                page_text_cache: Vec::new(),
-                last_used: rev,
-            };
-            let insp = flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
-            (entry, insp)
-        };
-
         // Part A: Join Paragraph 3 consecutive cycles for left, center (wide box), right (wide box)
         let cases: &[(&str, &str, &str, Option<f32>)] = &[
             ("Left Anchor One", "Left Anchor Two", "left", Some(260.0)),
@@ -13120,40 +13105,66 @@ mod tests {
 
         for &(t1, t2, align, max_w) in cases {
             let mut cycle_bounds: Vec<FlatBoundsNorm> = Vec::new();
-            let (_, init_insp) = inspect(&cur_bytes, 0);
-            let i1 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
-            let i2 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
-            let pre_union = union_bounds_norm(i1.item.bounds_norm, i2.item.bounds_norm);
+            let pre_union = {
+                let raw: Box<[u8]> = cur_bytes.clone().into_boxed_slice();
+                let loaded = pdfium.load_pdf_from_byte_slice(&cur_bytes, None).expect("load");
+                let mut entry = CachedDoc {
+                    revision: 0,
+                    _doc: loaded,
+                    raw_doc: None,
+                    raw_source: RawDocSource::Bytes(raw),
+                    page_text_cache: Vec::new(),
+                    last_used: 0,
+                };
+                let init_insp =
+                    flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+                let i1 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
+                let i2 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
+                union_bounds_norm(i1.item.bounds_norm, i2.item.bounds_norm)
+            };
 
-            for cycle in 1..=3u64 {
-                let (entry, insp) = inspect(&cur_bytes, cycle);
-                let l1 = insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
-                let l2 = insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
-                let text = format!("{t1}\n{t2}");
-                let (next_bytes, meta) = flat_edit_join_paragraph_internal(
-                    bindings,
-                    &entry,
-                    0,
-                    &[l1.item.object_paths.clone(), l2.item.object_paths.clone()],
-                    &text,
-                    max_w,
-                    false,
-                    Some(16.0),
-                    align,
-                    true,
-                    None,
-                    None,
-                    None,
-                    &empty_widths,
-                    &[],
-                    Some("Helvetica"),
-                    None,
-                    None,
-                )
-                .expect("join cycle");
-                cur_bytes = next_bytes;
-                let cb = meta.created_bounds_norm.expect("created bounds");
-                cycle_bounds.push(cb);
+            for cycle in 1..=3u32 {
+                let next_bytes_and_cb = {
+                    let raw: Box<[u8]> = cur_bytes.clone().into_boxed_slice();
+                    let loaded = pdfium.load_pdf_from_byte_slice(&cur_bytes, None).expect("load");
+                    let mut entry = CachedDoc {
+                        revision: cycle,
+                        _doc: loaded,
+                        raw_doc: None,
+                        raw_source: RawDocSource::Bytes(raw),
+                        page_text_cache: Vec::new(),
+                        last_used: cycle as u64,
+                    };
+                    let insp =
+                        flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+                    let l1 = insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
+                    let l2 = insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
+                    let text = format!("{t1}\n{t2}");
+                    let (next_bytes, meta) = flat_edit_join_paragraph_internal(
+                        bindings,
+                        &entry,
+                        0,
+                        &[l1.item.object_paths.clone(), l2.item.object_paths.clone()],
+                        &text,
+                        max_w,
+                        false,
+                        Some(16.0),
+                        align,
+                        true,
+                        None,
+                        None,
+                        None,
+                        &empty_widths,
+                        &[],
+                        Some("Helvetica"),
+                        None,
+                        None,
+                    )
+                    .expect("join cycle");
+                    (next_bytes, meta.created_bounds_norm.expect("created bounds"))
+                };
+                cur_bytes = next_bytes_and_cb.0;
+                cycle_bounds.push(next_bytes_and_cb.1);
             }
 
             let c1 = cycle_bounds[0];
@@ -13171,47 +13182,87 @@ mod tests {
         // Part B: flat_edit_update_text_line_internal replacement path 3 cycles for center & right
         for &(text, align) in &[("Single Center Line", "center"), ("Single Right Line", "right")] {
             let mut cycle_bounds: Vec<FlatBoundsNorm> = Vec::new();
-            let (_, init_insp) = inspect(&cur_bytes, 10);
-            let pre_b = init_insp
-                .text_lines
-                .iter()
-                .find(|l| l.item.text.trim() == text)
-                .unwrap()
-                .item
-                .bounds_norm;
-
-            for cycle in 1..=3u64 {
-                let (entry, insp) = inspect(&cur_bytes, 10 + cycle);
-                let l = insp.text_lines.iter().find(|l| l.item.text.trim() == text).unwrap();
-                let (next_bytes, _) = flat_edit_update_text_line_internal(
-                    bindings,
-                    &entry,
-                    0,
-                    &l.item.object_paths,
-                    text,
-                    align,
-                    false, // force replacement path
-                    &[],
-                    None,
-                    None,
-                    None,
-                    &empty_widths,
-                    &empty_widths,
-                    &[],
-                    Some("Helvetica"),
-                    None,
-                    None,
-                )
-                .expect("update line replacement cycle");
-                cur_bytes = next_bytes;
-                let (_, post_insp) = inspect(&cur_bytes, 20 + cycle);
-                let post_b = post_insp
+            let pre_b = {
+                let raw: Box<[u8]> = cur_bytes.clone().into_boxed_slice();
+                let loaded = pdfium.load_pdf_from_byte_slice(&cur_bytes, None).expect("load");
+                let mut entry = CachedDoc {
+                    revision: 10,
+                    _doc: loaded,
+                    raw_doc: None,
+                    raw_source: RawDocSource::Bytes(raw),
+                    page_text_cache: Vec::new(),
+                    last_used: 10,
+                };
+                let init_insp =
+                    flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+                init_insp
                     .text_lines
                     .iter()
                     .find(|l| l.item.text.trim() == text)
                     .unwrap()
                     .item
-                    .bounds_norm;
+                    .bounds_norm
+            };
+
+            for cycle in 1..=3u32 {
+                let next_bytes = {
+                    let raw: Box<[u8]> = cur_bytes.clone().into_boxed_slice();
+                    let loaded = pdfium.load_pdf_from_byte_slice(&cur_bytes, None).expect("load");
+                    let mut entry = CachedDoc {
+                        revision: 10 + cycle,
+                        _doc: loaded,
+                        raw_doc: None,
+                        raw_source: RawDocSource::Bytes(raw),
+                        page_text_cache: Vec::new(),
+                        last_used: (10 + cycle) as u64,
+                    };
+                    let insp =
+                        flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+                    let l = insp.text_lines.iter().find(|l| l.item.text.trim() == text).unwrap();
+                    let (nb, _) = flat_edit_update_text_line_internal(
+                        bindings,
+                        &entry,
+                        0,
+                        &l.item.object_paths,
+                        text,
+                        align,
+                        false, // force replacement path
+                        &[],
+                        None,
+                        None,
+                        None,
+                        &empty_widths,
+                        &empty_widths,
+                        &[],
+                        Some("Helvetica"),
+                        None,
+                        None,
+                    )
+                    .expect("update line replacement cycle");
+                    nb
+                };
+                cur_bytes = next_bytes;
+                let post_b = {
+                    let raw: Box<[u8]> = cur_bytes.clone().into_boxed_slice();
+                    let loaded = pdfium.load_pdf_from_byte_slice(&cur_bytes, None).expect("load");
+                    let mut entry = CachedDoc {
+                        revision: 20 + cycle,
+                        _doc: loaded,
+                        raw_doc: None,
+                        raw_source: RawDocSource::Bytes(raw),
+                        page_text_cache: Vec::new(),
+                        last_used: (20 + cycle) as u64,
+                    };
+                    let post_insp =
+                        flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+                    post_insp
+                        .text_lines
+                        .iter()
+                        .find(|l| l.item.text.trim() == text)
+                        .unwrap()
+                        .item
+                        .bounds_norm
+                };
                 cycle_bounds.push(post_b);
             }
 
