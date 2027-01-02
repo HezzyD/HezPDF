@@ -160,6 +160,7 @@ export interface PersistedFlatJoinedParagraph {
   align: 'left' | 'center' | 'right';
   maxWidthPt: number;
   customHeightPt?: number;
+  expectedLineCount?: number;
 }
 
 export type ToolType = ToolId;

@@ -741,22 +741,24 @@ export function useViewportZoomAndPan({
 
       if (next !== null) {
         const changed = Math.abs(scaleRef.current - next) >= 0.005;
-        if (changed || forceAnchor) {
+        if (changed) {
           captureViewportCenterZoomAnchor(next, forceAnchor, {
             pinToTop: isAtDocumentTop,
             anchorViewportHeight: options?.fromResize ? anchorViewportHeight : undefined,
           });
-        }
-        if (changed) {
           isWheelZoomRef.current = false;
           scaleRef.current = next;
           setScale(next);
           setRenderScale(next);
-        } else if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
-          if (isAtDocumentTop && vpEl.scrollTop !== 0) {
-            vpEl.scrollTop = 0;
+        } else {
+          // Never leave a stale zoom anchor armed when scale did not actually change
+          pendingZoomAnchorRef.current = null;
+          if ((mode === 'fit-width' || mode === 'fit-page') && !isRestoringViewRef.current) {
+            if (isAtDocumentTop && vpEl.scrollTop !== 0) {
+              vpEl.scrollTop = 0;
+            }
+            centerPageHorizontally(targetPage);
           }
-          centerPageHorizontally(targetPage);
         }
       }
     },
@@ -925,8 +927,40 @@ export function useViewportZoomAndPan({
     return () => ro.disconnect();
   }, [fitMode, numPages, activeDocTabId, recalculateFitScale]);
 
+  const prevFitAutoRecalcRef = useRef<{
+    fitMode: FitMode;
+    pdfDoc: PDFDocumentProxy | null;
+    numPages: number;
+    activeDocTabId: string | null;
+    currentPage: number;
+    pageDimensions: Record<number, PageDimension>;
+  } | null>(null);
+
   // Auto-recalculate Fit Width / Fit Page on PDF upload, page navigation, or page rotation/dimension updates
   useEffect(() => {
+    const prev = prevFitAutoRecalcRef.current;
+    prevFitAutoRecalcRef.current = {
+      fitMode,
+      pdfDoc,
+      numPages,
+      activeDocTabId,
+      currentPage,
+      pageDimensions,
+    };
+    // Do NOT reset pan or re-run fit recalculation when pdfDoc merely drops to null (or lazily reloads)
+    // during an in-place desktop revision refresh while the same active document remains open.
+    const isInPlaceDesktopDocSwap =
+      prev !== null &&
+      numPages > 0 &&
+      prev.activeDocTabId === activeDocTabId &&
+      prev.numPages === numPages &&
+      prev.fitMode === fitMode &&
+      prev.currentPage === currentPage &&
+      prev.pageDimensions === pageDimensions &&
+      prev.pdfDoc !== pdfDoc;
+    if (isInPlaceDesktopDocSwap) {
+      return;
+    }
     if (fitMode === 'fit-width' || fitMode === 'fit-page') {
       globalPanXRef.current = 0;
       setGlobalPanX(0);
@@ -1423,6 +1457,8 @@ export function useViewportZoomAndPan({
         return;
       }
     }
+    // Any user-initiated viewport scroll supersedes stale pending zoom anchors
+    pendingZoomAnchorRef.current = null;
     if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) {
       clearJumpExpandTimers();
     }

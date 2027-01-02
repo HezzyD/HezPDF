@@ -736,6 +736,8 @@ export interface FlatObjectTransformOp {
 export interface FlatEditMutationResult {
   nextRevision: number;
   undoSnapshotKey: string;
+  createdBoundsNorm?: FlatBoundsNorm | null;
+  createdLineCount?: number | null;
 }
 
 export interface SystemFontEntry {
