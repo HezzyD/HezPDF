@@ -2067,6 +2067,7 @@ mod tests {
                         letter_spacing_pt: None,
                         in_form_x_object: false,
                         is_shared_form: false,
+                        font_key: None,
                     },
                     form_ordinal_paths: vec![vec![]],
                 }],

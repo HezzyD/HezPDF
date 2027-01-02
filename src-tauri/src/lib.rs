@@ -2408,6 +2408,23 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   }
 
+  async function flatEditExtractEmbeddedFont(docKey, pageIndex, objectPath) {
+    const buf = await tauriInvoke('desktop_flat_edit_extract_embedded_font', {
+      docKey: String(docKey || ''),
+      pageIndex: Number(pageIndex) || 0,
+      objectPath: Array.isArray(objectPath) ? objectPath.map((n) => Number(n) || 0) : [],
+    });
+    const u8 =
+      buf instanceof Uint8Array
+        ? buf
+        : buf instanceof ArrayBuffer
+        ? new Uint8Array(buf)
+        : Array.isArray(buf)
+        ? new Uint8Array(buf)
+        : new Uint8Array(0);
+    return u8.byteLength > 0 ? u8 : null;
+  }
+
   async function inspectPrintScanPages(params) {
     const p = params || {};
     return await tauriInvoke('desktop_inspect_print_scan_pages', {
@@ -3362,6 +3379,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     printPdfNative,
     cancelPrintPdfNative,
     flattenNativeAnnotsForPrint,
+    flatEditExtractEmbeddedFont,
     inspectPrintScanPages,
     onPrintProgress,
     setHasUnsavedChanges,
@@ -3719,6 +3737,7 @@ pub fn run() {
             desktop_flat_edit_fonts::desktop_flat_edit_load_font_file,
             desktop_flat_edit_fonts::desktop_flat_edit_check_glyphs,
             desktop_flat_edit_fonts::desktop_flat_edit_get_subset_font_bytes,
+            desktop_flat_edit_fonts::desktop_flat_edit_extract_embedded_font,
             desktop_flat_edit_fonts::desktop_resolve_annotation_font_subset,
             desktop_fs::desktop_save_file_as_dialog,
             desktop_fs::desktop_pick_save_path_dialog,

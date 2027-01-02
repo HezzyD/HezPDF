@@ -1,5 +1,7 @@
 use crate::desktop_render::{DocSource, RenderEngineState};
-use crate::pdfium_worker::{WorkerFlatFontInspection, WorkerRequest};
+use crate::pdfium_worker::{
+    WorkerFlatEmbeddedFontMeta, WorkerFlatFontInspection, WorkerRequest,
+};
 use fontdb::{Database, Source, Stretch, Style};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -1337,16 +1339,25 @@ fn is_winansi_char(ch: char) -> bool {
     winansi_byte_for_char(ch).is_some()
 }
 
+#[derive(Debug, Clone)]
+enum CidToGidMap {
+    Identity,
+    Stream(Vec<u8>),
+}
+
 #[derive(Debug, Default)]
 struct LopdfFontDictInfo {
     subtype: String,
     base_encoding: Option<String>,
     has_differences: bool,
     difference_names: HashSet<String>,
+    differences_map: BTreeMap<u32, String>,
     first_char: Option<u32>,
     last_char: Option<u32>,
     has_to_unicode: bool,
     to_unicode_chars: HashSet<char>,
+    to_unicode_map: BTreeMap<u32, char>,
+    cid_to_gid_map: Option<CidToGidMap>,
     cap_height: Option<f32>,
 }
 
@@ -1411,9 +1422,9 @@ fn next_angle_hex_token(text: &str, cursor: &mut usize) -> Option<String> {
     Some(text[start..end].to_string())
 }
 
-fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
+fn parse_to_unicode_cmap_map(cmap_bytes: &[u8]) -> BTreeMap<u32, char> {
     let text = String::from_utf8_lossy(cmap_bytes);
-    let mut out = HashSet::new();
+    let mut out = BTreeMap::new();
 
     // Parse beginbfchar ... endbfchar
     let mut pos = 0usize;
@@ -1424,13 +1435,19 @@ fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
         };
         let block = &text[block_start..block_start + end_rel];
         let mut c = 0usize;
-        while let Some(_src_hex) = next_angle_hex_token(block, &mut c) {
+        while let Some(src_hex) = next_angle_hex_token(block, &mut c) {
             let Some(dst_hex) = next_angle_hex_token(block, &mut c) else {
                 break;
             };
-            if let Some(dst_bytes) = decode_hex_token_to_bytes(&dst_hex) {
-                if let Some(ch) = decode_utf16be_to_single_char(&dst_bytes) {
-                    out.insert(ch);
+            if let (Some(src_bytes), Some(dst_bytes)) = (
+                decode_hex_token_to_bytes(&src_hex),
+                decode_hex_token_to_bytes(&dst_hex),
+            ) {
+                if let (Some(src_code), Some(ch)) = (
+                    bytes_to_u32_be(&src_bytes),
+                    decode_utf16be_to_single_char(&dst_bytes),
+                ) {
+                    out.insert(src_code, ch);
                 }
             }
         }
@@ -1472,12 +1489,18 @@ fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
                 if let Some(arr_end_rel) = block[c..].find(']') {
                     let arr_slice = &block[c + 1..c + arr_end_rel];
                     let mut ac = 0usize;
+                    let mut offset = 0u32;
                     while let Some(dst_hex) = next_angle_hex_token(arr_slice, &mut ac) {
-                        if let Some(dst_bytes) = decode_hex_token_to_bytes(&dst_hex) {
-                            if let Some(ch) = decode_utf16be_to_single_char(&dst_bytes) {
-                                out.insert(ch);
+                        if let Some(src_code) = lo_val.checked_add(offset) {
+                            if src_code <= hi_val {
+                                if let Some(dst_bytes) = decode_hex_token_to_bytes(&dst_hex) {
+                                    if let Some(ch) = decode_utf16be_to_single_char(&dst_bytes) {
+                                        out.insert(src_code, ch);
+                                    }
+                                }
                             }
                         }
+                        offset = offset.saturating_add(1);
                     }
                     c += arr_end_rel + 1;
                 }
@@ -1487,8 +1510,11 @@ fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
                         let count = hi_val - lo_val;
                         let base_cp = base_ch as u32;
                         for offset in 0..=count {
-                            if let Some(ch) = char::from_u32(base_cp.saturating_add(offset)) {
-                                out.insert(ch);
+                            if let (Some(src_code), Some(ch)) = (
+                                lo_val.checked_add(offset),
+                                char::from_u32(base_cp.saturating_add(offset)),
+                            ) {
+                                out.insert(src_code, ch);
                             }
                         }
                     }
@@ -1499,6 +1525,11 @@ fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
     }
 
     out
+}
+
+#[cfg(test)]
+fn parse_to_unicode_cmap_chars(cmap_bytes: &[u8]) -> HashSet<char> {
+    parse_to_unicode_cmap_map(cmap_bytes).into_values().collect()
 }
 
 fn resolve_page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a Dictionary> {
@@ -1614,6 +1645,7 @@ fn extract_lopdf_font_info(doc: &Document, f_dict: &Dictionary) -> LopdfFontDict
     let mut base_encoding = None;
     let mut has_differences = false;
     let mut difference_names = HashSet::new();
+    let mut differences_map = BTreeMap::new();
     if let Ok(enc_obj) = f_dict.get(b"Encoding") {
         match doc.dereference(enc_obj) {
             Ok((_, Object::Name(n))) => {
@@ -1628,9 +1660,21 @@ fn extract_lopdf_font_info(doc: &Document, f_dict: &Dictionary) -> LopdfFontDict
                 if let Ok(diffs) = enc_dict.get(b"Differences") {
                     if let Ok((_, Object::Array(arr))) = doc.dereference(diffs) {
                         has_differences = !arr.is_empty();
+                        let mut cur_code: Option<u32> = None;
                         for item in arr {
-                            if let Object::Name(n) = item {
-                                difference_names.insert(String::from_utf8_lossy(n).into_owned());
+                            match item {
+                                Object::Integer(v) if *v >= 0 => {
+                                    cur_code = u32::try_from(*v).ok();
+                                }
+                                Object::Name(n) => {
+                                    let name = String::from_utf8_lossy(n).into_owned();
+                                    if let Some(code) = cur_code {
+                                        differences_map.insert(code, name.clone());
+                                        cur_code = code.checked_add(1);
+                                    }
+                                    difference_names.insert(name);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1659,40 +1703,74 @@ fn extract_lopdf_font_info(doc: &Document, f_dict: &Dictionary) -> LopdfFontDict
 
     let mut has_to_unicode = false;
     let mut to_unicode_chars = HashSet::new();
+    let mut to_unicode_map = BTreeMap::new();
     if let Ok(tu_obj) = f_dict.get(b"ToUnicode") {
         if let Ok((_, Object::Stream(stream))) = doc.dereference(tu_obj) {
             has_to_unicode = true;
             let decoded = stream
                 .decompressed_content()
                 .unwrap_or_else(|_| stream.content.clone());
-            to_unicode_chars = parse_to_unicode_cmap_chars(&decoded);
+            to_unicode_map = parse_to_unicode_cmap_map(&decoded);
+            to_unicode_chars = to_unicode_map.values().copied().collect();
         }
     }
 
-    let cap_height = f_dict
-        .get(b"FontDescriptor")
-        .ok()
-        .and_then(|o| doc.dereference(o).ok())
-        .and_then(|(_, o)| match o {
-            Object::Dictionary(desc) => desc.get(b"CapHeight").ok(),
-            _ => None,
-        })
-        .and_then(|o| doc.dereference(o).ok())
-        .and_then(|(_, o)| match o {
-            Object::Integer(v) => Some(*v as f32 / 1000.0),
-            Object::Real(v) => Some(*v as f32 / 1000.0),
-            _ => None,
-        });
+    let read_cap_height = |dict: &Dictionary| -> Option<f32> {
+        dict.get(b"FontDescriptor")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| match o {
+                Object::Dictionary(desc) => desc.get(b"CapHeight").ok(),
+                _ => None,
+            })
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| match o {
+                Object::Integer(v) => Some(*v as f32 / 1000.0),
+                Object::Real(v) => Some(*v as f32 / 1000.0),
+                _ => None,
+            })
+    };
+
+    let mut cap_height = read_cap_height(f_dict);
+    let mut cid_to_gid_map = None;
+    if let Ok(df_obj) = f_dict.get(b"DescendantFonts") {
+        if let Ok((_, Object::Array(arr))) = doc.dereference(df_obj) {
+            if let Some(first) = arr.first() {
+                if let Ok((_, Object::Dictionary(cid_dict))) = doc.dereference(first) {
+                    if let Ok(map_obj) = cid_dict.get(b"CIDToGIDMap") {
+                        match doc.dereference(map_obj) {
+                            Ok((_, Object::Name(n))) if n == b"Identity" => {
+                                cid_to_gid_map = Some(CidToGidMap::Identity);
+                            }
+                            Ok((_, Object::Stream(stream))) => {
+                                let decoded = stream
+                                    .decompressed_content()
+                                    .unwrap_or_else(|_| stream.content.clone());
+                                cid_to_gid_map = Some(CidToGidMap::Stream(decoded));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if cap_height.is_none() {
+                        cap_height = read_cap_height(cid_dict);
+                    }
+                }
+            }
+        }
+    }
 
     LopdfFontDictInfo {
         subtype,
         base_encoding,
         has_differences,
         difference_names,
+        differences_map,
         first_char,
         last_char,
         has_to_unicode,
         to_unicode_chars,
+        to_unicode_map,
+        cid_to_gid_map,
         cap_height,
     }
 }
@@ -1906,6 +1984,27 @@ pub(crate) fn unpack_worker_font_payload(bytes: &[u8]) -> Result<(WorkerFlatFont
     let meta: WorkerFlatFontInspection = serde_json::from_slice(&bytes[4..json_end])
         .map_err(|e| format!("Invalid FlatEditInspectFont JSON: {e}"))?;
     Ok((meta, &bytes[json_end..]))
+}
+
+pub(crate) fn unpack_worker_embedded_font_payload(
+    bytes: &[u8],
+) -> Result<Option<(WorkerFlatEmbeddedFontMeta, &[u8])>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() < 4 {
+        return Err("Worker FlatEditExtractEmbeddedFont payload truncated".to_string());
+    }
+    let json_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let json_end = 4usize
+        .checked_add(json_len)
+        .ok_or_else(|| "Worker FlatEditExtractEmbeddedFont json_len overflow".to_string())?;
+    if json_end > bytes.len() {
+        return Err("Worker FlatEditExtractEmbeddedFont JSON exceeds payload bounds".to_string());
+    }
+    let meta: WorkerFlatEmbeddedFontMeta = serde_json::from_slice(&bytes[4..json_end])
+        .map_err(|e| format!("Invalid FlatEditExtractEmbeddedFont JSON: {e}"))?;
+    Ok(Some((meta, &bytes[json_end..])))
 }
 
 #[tauri::command]
@@ -3521,6 +3620,781 @@ pub(crate) fn subset_font_for_text(
     inject_table_into_sfnt(&raw_subset, *b"cmap", cmap_table)
 }
 
+// =========================================================================
+// Embedded PDF Font Extraction & OTS-Compliant SFNT Repair for WebView2
+// =========================================================================
+
+fn winansi_byte_to_char(byte: u8) -> Option<char> {
+    match byte {
+        0x20..=0x7E | 0xA0..=0xFF => Some(byte as char),
+        0x80 => Some('\u{20AC}'),
+        0x82 => Some('\u{201A}'),
+        0x83 => Some('\u{0192}'),
+        0x84 => Some('\u{201E}'),
+        0x85 => Some('\u{2026}'),
+        0x86 => Some('\u{2020}'),
+        0x87 => Some('\u{2021}'),
+        0x88 => Some('\u{02C6}'),
+        0x89 => Some('\u{2030}'),
+        0x8A => Some('\u{0160}'),
+        0x8B => Some('\u{2039}'),
+        0x8C => Some('\u{0152}'),
+        0x8E => Some('\u{017D}'),
+        0x91 => Some('\u{2018}'),
+        0x92 => Some('\u{2019}'),
+        0x93 => Some('\u{201C}'),
+        0x94 => Some('\u{201D}'),
+        0x95 => Some('\u{2022}'),
+        0x96 => Some('\u{2013}'),
+        0x97 => Some('\u{2014}'),
+        0x98 => Some('\u{02DC}'),
+        0x99 => Some('\u{2122}'),
+        0x9A => Some('\u{0161}'),
+        0x9B => Some('\u{203A}'),
+        0x9C => Some('\u{0153}'),
+        0x9E => Some('\u{017E}'),
+        0x9F => Some('\u{0178}'),
+        _ => None,
+    }
+}
+
+fn char_for_adobe_glyph_name(name: &str) -> Option<char> {
+    if name.len() == 1 {
+        let b = name.as_bytes()[0];
+        if b.is_ascii_alphabetic() {
+            return Some(b as char);
+        }
+    }
+    if let Some(hex) = name.strip_prefix("uni") {
+        if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+        }
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+        }
+    }
+    let ch = match name {
+        "space" | "nbspace" => ' ',
+        "exclam" => '!',
+        "quotedbl" => '"',
+        "numbersign" => '#',
+        "dollar" => '$',
+        "percent" => '%',
+        "ampersand" => '&',
+        "quotesingle" => '\'',
+        "parenleft" => '(',
+        "parenright" => ')',
+        "asterisk" => '*',
+        "plus" => '+',
+        "comma" => ',',
+        "hyphen" | "minus" => '-',
+        "period" => '.',
+        "slash" => '/',
+        "zero" => '0',
+        "one" => '1',
+        "two" => '2',
+        "three" => '3',
+        "four" => '4',
+        "five" => '5',
+        "six" => '6',
+        "seven" => '7',
+        "eight" => '8',
+        "nine" => '9',
+        "colon" => ':',
+        "semicolon" => ';',
+        "less" => '<',
+        "equal" => '=',
+        "greater" => '>',
+        "question" => '?',
+        "at" => '@',
+        "bracketleft" => '[',
+        "backslash" => '\\',
+        "bracketright" => ']',
+        "asciicircum" => '^',
+        "underscore" => '_',
+        "grave" => '`',
+        "braceleft" => '{',
+        "bar" => '|',
+        "braceright" => '}',
+        "asciitilde" => '~',
+        "Euro" => '\u{20AC}',
+        "quotesinglbase" => '\u{201A}',
+        "florin" => '\u{0192}',
+        "quotedblbase" => '\u{201E}',
+        "ellipsis" => '\u{2026}',
+        "dagger" => '\u{2020}',
+        "daggerdbl" => '\u{2021}',
+        "circumflex" => '\u{02C6}',
+        "perthousand" => '\u{2030}',
+        "Scaron" => '\u{0160}',
+        "guilsinglleft" => '\u{2039}',
+        "OE" => '\u{0152}',
+        "Zcaron" => '\u{017D}',
+        "quoteleft" => '\u{2018}',
+        "quoteright" => '\u{2019}',
+        "quotedblleft" => '\u{201C}',
+        "quotedblright" => '\u{201D}',
+        "bullet" => '\u{2022}',
+        "endash" => '\u{2013}',
+        "emdash" => '\u{2014}',
+        "tilde" => '\u{02DC}',
+        "trademark" => '\u{2122}',
+        "scaron" => '\u{0161}',
+        "guilsinglright" => '\u{203A}',
+        "oe" => '\u{0153}',
+        "zcaron" => '\u{017E}',
+        "Ydieresis" => '\u{0178}',
+        "degree" => '\u{00B0}',
+        "plusminus" => '\u{00B1}',
+        "multiply" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        "section" => '\u{00A7}',
+        "copyright" => '\u{00A9}',
+        "registered" => '\u{00AE}',
+        "periodcentered" => '\u{00B7}',
+        "fi" => '\u{FB01}',
+        "fl" => '\u{FB02}',
+        _ => return None,
+    };
+    Some(ch)
+}
+
+fn adobe_glyph_name_candidates_for_char(ch: char) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    if ch.is_ascii_alphabetic() {
+        out.push(ch.to_string());
+    } else {
+        let named = match ch {
+            ' ' => Some("space"),
+            '!' => Some("exclam"),
+            '"' => Some("quotedbl"),
+            '#' => Some("numbersign"),
+            '$' => Some("dollar"),
+            '%' => Some("percent"),
+            '&' => Some("ampersand"),
+            '\'' => Some("quotesingle"),
+            '(' => Some("parenleft"),
+            ')' => Some("parenright"),
+            '*' => Some("asterisk"),
+            '+' => Some("plus"),
+            ',' => Some("comma"),
+            '-' => Some("hyphen"),
+            '.' => Some("period"),
+            '/' => Some("slash"),
+            '0' => Some("zero"),
+            '1' => Some("one"),
+            '2' => Some("two"),
+            '3' => Some("three"),
+            '4' => Some("four"),
+            '5' => Some("five"),
+            '6' => Some("six"),
+            '7' => Some("seven"),
+            '8' => Some("eight"),
+            '9' => Some("nine"),
+            ':' => Some("colon"),
+            ';' => Some("semicolon"),
+            '<' => Some("less"),
+            '=' => Some("equal"),
+            '>' => Some("greater"),
+            '?' => Some("question"),
+            '@' => Some("at"),
+            '[' => Some("bracketleft"),
+            '\\' => Some("backslash"),
+            ']' => Some("bracketright"),
+            '^' => Some("asciicircum"),
+            '_' => Some("underscore"),
+            '`' => Some("grave"),
+            '{' => Some("braceleft"),
+            '|' => Some("bar"),
+            '}' => Some("braceright"),
+            '~' => Some("asciitilde"),
+            '\u{20AC}' => Some("Euro"),
+            '\u{2018}' => Some("quoteleft"),
+            '\u{2019}' => Some("quoteright"),
+            '\u{201C}' => Some("quotedblleft"),
+            '\u{201D}' => Some("quotedblright"),
+            '\u{2013}' => Some("endash"),
+            '\u{2014}' => Some("emdash"),
+            '\u{2022}' => Some("bullet"),
+            '\u{2026}' => Some("ellipsis"),
+            '\u{2122}' => Some("trademark"),
+            '\u{00A9}' => Some("copyright"),
+            '\u{00AE}' => Some("registered"),
+            '\u{00B0}' => Some("degree"),
+            '\u{00B1}' => Some("plusminus"),
+            '\u{00D7}' => Some("multiply"),
+            '\u{00F7}' => Some("divide"),
+            '\u{00A7}' => Some("section"),
+            '\u{00B7}' => Some("periodcentered"),
+            _ => None,
+        };
+        if let Some(n) = named {
+            out.push(n.to_string());
+        }
+        let cp = ch as u32;
+        if cp <= 0xFFFF {
+            out.push(format!("uni{cp:04X}"));
+        } else {
+            out.push(format!("u{cp:X}"));
+        }
+    }
+    out
+}
+
+fn has_valid_unicode_cmap_for_sample(face: &Face<'_>, sample_chars: &[char]) -> bool {
+    let Some(cmap) = face.tables().cmap else {
+        return false;
+    };
+    let num_glyphs = face.number_of_glyphs();
+    let unicode_subtables: Vec<_> = cmap.subtables.into_iter().filter(|st| st.is_unicode()).collect();
+    if unicode_subtables.is_empty() {
+        return false;
+    }
+    for &ch in sample_chars {
+        let mapped = unicode_subtables.iter().any(|st| {
+            st.glyph_index(ch as u32)
+                .is_some_and(|gid| gid.0 != 0 && gid.0 < num_glyphs)
+        });
+        if !mapped {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_postscript_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(63)
+        .collect();
+    if cleaned.is_empty() {
+        "HezPdfEmbedded".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn synthesize_minimal_post_v3(italic_angle_deg: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; 32];
+    buf[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    let fixed_italic = italic_angle_deg.saturating_mul(65_536);
+    buf[4..8].copy_from_slice(&fixed_italic.to_be_bytes());
+    buf[8..10].copy_from_slice(&(-100i16).to_be_bytes()); // underlinePosition
+    buf[10..12].copy_from_slice(&50i16.to_be_bytes()); // underlineThickness
+    buf
+}
+
+fn synthesize_minimal_name_table(family: &str, is_bold: bool, is_italic: bool) -> Vec<u8> {
+    let clean_family = {
+        let trimmed = strip_subset_prefix(family.trim()).trim();
+        let filtered: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(63)
+            .collect();
+        if filtered.trim().is_empty() {
+            "HezPdfEmbedded".to_string()
+        } else {
+            filtered.trim().to_string()
+        }
+    };
+    let subfamily = match (is_bold, is_italic) {
+        (true, true) => "Bold Italic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    };
+    let full_name = if subfamily == "Regular" {
+        clean_family.clone()
+    } else {
+        format!("{clean_family} {subfamily}")
+    };
+    let ps_name = sanitize_postscript_name(&full_name);
+
+    // Strictly sorted by (platformID=3, encodingID=1, languageID=0x0409, nameID)
+    let records: [(u16, String); 4] = [
+        (1, clean_family),
+        (2, subfamily.to_string()),
+        (4, full_name),
+        (6, ps_name),
+    ];
+
+    let count = records.len() as u16;
+    let string_offset = 6 + (records.len() * 12);
+    let mut header = Vec::with_capacity(string_offset);
+    header.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    header.extend_from_slice(&count.to_be_bytes());
+    header.extend_from_slice(&(string_offset as u16).to_be_bytes());
+
+    let mut string_storage = Vec::new();
+    for (name_id, text) in records {
+        let utf16_bytes: Vec<u8> = text
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        let off = string_storage.len() as u16;
+        let len = utf16_bytes.len() as u16;
+        string_storage.extend_from_slice(&utf16_bytes);
+
+        header.extend_from_slice(&3u16.to_be_bytes()); // platformID: Windows
+        header.extend_from_slice(&1u16.to_be_bytes()); // encodingID: Unicode BMP
+        header.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID: en-US
+        header.extend_from_slice(&name_id.to_be_bytes());
+        header.extend_from_slice(&len.to_be_bytes());
+        header.extend_from_slice(&off.to_be_bytes());
+    }
+
+    header.extend_from_slice(&string_storage);
+    header
+}
+
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_i16(bytes: &[u8], off: usize) -> Option<i16> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(i16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn synthesize_minimal_os2_v4(
+    head: &[u8],
+    hhea: &[u8],
+    meta: &WorkerFlatEmbeddedFontMeta,
+    cap_height_em: Option<f32>,
+    first_char: u16,
+    last_char: u16,
+) -> Vec<u8> {
+    let upem = read_be_u16(head, 18).filter(|&v| v > 0).unwrap_or(1000);
+    let y_min = read_be_i16(head, 38).unwrap_or(-200);
+    let y_max = read_be_i16(head, 42).unwrap_or((upem as i32 * 4 / 5) as i16);
+
+    let hhea_asc = read_be_i16(hhea, 4).unwrap_or(0);
+    let hhea_desc = read_be_i16(hhea, 6).unwrap_or(0);
+    let hhea_gap = read_be_i16(hhea, 8).unwrap_or(0);
+
+    let s_typo_asc = if hhea_asc > 0 {
+        hhea_asc
+    } else {
+        y_max.max((upem as i32 * 4 / 5) as i16)
+    };
+    let s_typo_desc = if hhea_desc > 0 {
+        -hhea_desc
+    } else if hhea_desc < 0 {
+        hhea_desc
+    } else {
+        y_min.min(-((upem as i32 / 5) as i16))
+    };
+    let s_typo_line_gap = hhea_gap.max(0);
+
+    let us_win_ascent = y_max.max(s_typo_asc).max(0) as u16;
+    let us_win_descent = (-i32::from(y_min.min(s_typo_desc))).max(0).min(u16::MAX as i32) as u16;
+
+    let avg_char_w = (upem / 2) as i16;
+    let weight_class: u16 = if meta.is_bold { 700 } else { 400 };
+    let mut fs_selection: u16 = 0;
+    if meta.is_italic {
+        fs_selection |= 0x0001; // ITALIC
+    }
+    if meta.is_bold {
+        fs_selection |= 0x0020; // BOLD
+    }
+    if fs_selection == 0 {
+        fs_selection = 0x0040; // REGULAR
+    }
+
+    let x_height = (upem as i32 * 5 / 10) as i16;
+    let cap_height = cap_height_em
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v * upem as f32).round().clamp(1.0, upem as f32) as i16)
+        .unwrap_or_else(|| (upem as i32 * 7 / 10) as i16);
+
+    let sub_size = (upem as i32 * 65 / 100) as i16;
+    let sub_x_off = 0i16;
+    let sub_y_off = (upem as i32 * 14 / 100) as i16;
+    let sup_y_off = (upem as i32 * 48 / 100) as i16;
+    let strike_size = (upem as i32 * 5 / 100).max(1) as i16;
+    let strike_pos = (upem as i32 * 25 / 100) as i16;
+
+    let mut buf = vec![0u8; 96];
+    let write_u16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    let write_i16 = |b: &mut [u8], off: usize, v: i16| b[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    let write_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+
+    write_u16(&mut buf, 0, 4); // version = 4
+    write_i16(&mut buf, 2, avg_char_w);
+    write_u16(&mut buf, 4, weight_class);
+    write_u16(&mut buf, 6, 5); // usWidthClass = Medium (normal)
+    write_u16(&mut buf, 8, 0); // fsType = installable
+    write_i16(&mut buf, 10, sub_size);
+    write_i16(&mut buf, 12, sub_size);
+    write_i16(&mut buf, 14, sub_x_off);
+    write_i16(&mut buf, 16, sub_y_off);
+    write_i16(&mut buf, 18, sub_size);
+    write_i16(&mut buf, 20, sub_size);
+    write_i16(&mut buf, 22, sub_x_off);
+    write_i16(&mut buf, 24, sup_y_off);
+    write_i16(&mut buf, 26, strike_size);
+    write_i16(&mut buf, 28, strike_pos);
+    // sFamilyClass (30..32) = 0, panose (32..42) = 0
+    write_u32(&mut buf, 42, 1); // ulUnicodeRange1: Basic Latin
+    buf[58..62].copy_from_slice(b"HEZP"); // achVendID
+    write_u16(&mut buf, 62, fs_selection);
+    write_u16(&mut buf, 64, first_char);
+    write_u16(&mut buf, 66, last_char.max(first_char));
+    write_i16(&mut buf, 68, s_typo_asc);
+    write_i16(&mut buf, 70, s_typo_desc);
+    write_i16(&mut buf, 72, s_typo_line_gap);
+    write_u16(&mut buf, 74, us_win_ascent);
+    write_u16(&mut buf, 76, us_win_descent);
+    write_u32(&mut buf, 78, 1); // ulCodePageRange1: Latin 1
+    write_u32(&mut buf, 82, 0);
+    write_i16(&mut buf, 86, x_height);
+    write_i16(&mut buf, 88, cap_height);
+    write_u16(&mut buf, 90, 0); // usDefaultChar
+    write_u16(&mut buf, 92, 0x0020); // usBreakChar
+    write_u16(&mut buf, 94, 0); // usMaxContext
+
+    buf
+}
+
+fn reconstruct_unicode_cmap_map(
+    face: &Face<'_>,
+    lopdf_info: &LopdfFontDictInfo,
+) -> BTreeMap<char, u16> {
+    let num_glyphs = face.number_of_glyphs();
+    let mut char_to_gid: BTreeMap<char, u16> = BTreeMap::new();
+
+    if lopdf_info.subtype == "Type0" || lopdf_info.cid_to_gid_map.is_some() {
+        for (&src_code, &ch) in &lopdf_info.to_unicode_map {
+            let gid_opt = match &lopdf_info.cid_to_gid_map {
+                Some(CidToGidMap::Stream(map_bytes)) => {
+                    let off = (src_code as usize).checked_mul(2);
+                    off.and_then(|o| read_be_u16(map_bytes, o))
+                }
+                Some(CidToGidMap::Identity) | None => u16::try_from(src_code).ok(),
+            };
+            if let Some(gid) = gid_opt {
+                if gid > 0 && gid < num_glyphs {
+                    char_to_gid.entry(ch).or_insert(gid);
+                }
+            }
+        }
+        return char_to_gid;
+    }
+
+    // Simple /TrueType (non-Type0): build post glyph-name lookup and inspect existing cmap subtables
+    let mut post_name_to_gid: HashMap<String, u16> = HashMap::new();
+    for g in 1..num_glyphs {
+        if let Some(name) = face.glyph_name(ttf_parser::GlyphId(g)) {
+            post_name_to_gid.entry(name.to_string()).or_insert(g);
+        }
+    }
+
+    let existing_subtables: Vec<_> = face
+        .tables()
+        .cmap
+        .map(|c| c.subtables.into_iter().collect())
+        .unwrap_or_default();
+
+    let mut code_entries: Vec<(u32, char, Option<String>)> = Vec::new();
+    if !lopdf_info.to_unicode_map.is_empty() {
+        for (&code, &ch) in &lopdf_info.to_unicode_map {
+            code_entries.push((code, ch, lopdf_info.differences_map.get(&code).cloned()));
+        }
+    } else {
+        let is_ascii_only = matches!(
+            lopdf_info.base_encoding.as_deref(),
+            Some("MacRomanEncoding") | Some("StandardEncoding")
+        );
+        for byte in 0x20u8..=0xFFu8 {
+            let code = u32::from(byte);
+            if let Some(diff_name) = lopdf_info.differences_map.get(&code) {
+                if let Some(ch) = char_for_adobe_glyph_name(diff_name) {
+                    code_entries.push((code, ch, Some(diff_name.clone())));
+                }
+                continue;
+            }
+            let ch_opt = if is_ascii_only {
+                if (0x20..=0x7E).contains(&byte) {
+                    Some(byte as char)
+                } else {
+                    None
+                }
+            } else {
+                winansi_byte_to_char(byte)
+            };
+            if let Some(ch) = ch_opt {
+                code_entries.push((code, ch, None));
+            }
+        }
+    }
+
+    for (src_code, ch, explicit_name) in code_entries {
+        let mut resolved: Option<u16> = None;
+
+        if let Some(ref name) = explicit_name {
+            if let Some(&gid) = post_name_to_gid.get(name) {
+                if gid > 0 && gid < num_glyphs {
+                    resolved = Some(gid);
+                }
+            }
+        }
+
+        if resolved.is_none() {
+            for st in &existing_subtables {
+                let plat = st.platform_id as u16;
+                let enc = st.encoding_id;
+                let gid_opt = if plat == 3 && enc == 0 {
+                    st.glyph_index(0xF000 | src_code)
+                        .or_else(|| st.glyph_index(src_code))
+                } else if plat == 1 && enc == 0 {
+                    st.glyph_index(src_code)
+                } else if st.is_unicode() {
+                    st.glyph_index(ch as u32)
+                } else {
+                    None
+                };
+                if let Some(gid) = gid_opt {
+                    if gid.0 > 0 && gid.0 < num_glyphs {
+                        resolved = Some(gid.0);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if resolved.is_none() {
+            for cand in adobe_glyph_name_candidates_for_char(ch) {
+                if let Some(&gid) = post_name_to_gid.get(&cand) {
+                    if gid > 0 && gid < num_glyphs {
+                        resolved = Some(gid);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(gid) = resolved {
+            char_to_gid.entry(ch).or_insert(gid);
+        }
+    }
+
+    if !char_to_gid.contains_key(&' ') {
+        if let Some(&gid) = post_name_to_gid.get("space") {
+            if gid > 0 && gid < num_glyphs {
+                char_to_gid.insert(' ', gid);
+            }
+        }
+    }
+
+    char_to_gid
+}
+
+fn has_required_core_tables(rf: &RawFace<'_>, is_cff_otf: bool) -> bool {
+    let has = |tag: &[u8; 4]| rf.table(Tag::from_bytes(tag)).is_some();
+    if !has(b"head") || !has(b"hhea") || !has(b"maxp") || !has(b"hmtx") {
+        return false;
+    }
+    if is_cff_otf {
+        has(b"CFF ") || has(b"CFF2")
+    } else {
+        has(b"glyf") && has(b"loca")
+    }
+}
+
+fn extract_sfnt_if_supported(raw_bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if raw_bytes.len() < 12 {
+        return None;
+    }
+    let sfnt = if &raw_bytes[0..4] == b"ttcf" {
+        extract_single_face_sfnt(raw_bytes, 0).ok()?
+    } else {
+        raw_bytes.to_vec()
+    };
+    if sfnt.len() < 12 {
+        return None;
+    }
+    let magic = &sfnt[0..4];
+    let is_cff_otf = if magic == [0x00, 0x01, 0x00, 0x00] || magic == b"true" {
+        false
+    } else if magic == b"OTTO" {
+        true
+    } else {
+        return None;
+    };
+    let rf = RawFace::parse(&sfnt, 0).ok()?;
+    if !has_required_core_tables(&rf, is_cff_otf) {
+        return None;
+    }
+    Some((sfnt, is_cff_otf))
+}
+
+fn repair_embedded_sfnt_bytes(
+    raw_bytes: &[u8],
+    meta: &WorkerFlatEmbeddedFontMeta,
+    lopdf_info: Option<&LopdfFontDictInfo>,
+) -> Option<Vec<u8>> {
+    let (sfnt, _is_cff_otf) = extract_sfnt_if_supported(raw_bytes)?;
+    let sample_chars = collect_unique_non_ws_chars(&meta.sample_text);
+
+    let rf = RawFace::parse(&sfnt, 0).ok()?;
+    let head_bytes = rf.table(Tag::from_bytes(b"head"))?.to_vec();
+    let hhea_bytes = rf.table(Tag::from_bytes(b"hhea"))?.to_vec();
+    let needs_post = rf
+        .table(Tag::from_bytes(b"post"))
+        .is_none_or(|b| b.len() < 32);
+    let needs_name = rf
+        .table(Tag::from_bytes(b"name"))
+        .is_none_or(|b| b.len() < 6);
+    let needs_os2 = rf
+        .table(Tag::from_bytes(b"OS/2"))
+        .is_none_or(|b| b.len() < 78);
+
+    let parsed_face = Face::parse(&sfnt, 0).ok()?;
+    if parsed_face.number_of_glyphs() == 0 {
+        return None;
+    }
+    let cmap_ok = has_valid_unicode_cmap_for_sample(&parsed_face, &sample_chars);
+
+    let mut updates: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut rebuilt_cmap_range: Option<(u16, u16)> = None;
+
+    if !cmap_ok {
+        let info = lopdf_info?;
+        let char_to_gid = reconstruct_unicode_cmap_map(&parsed_face, info);
+        if char_to_gid.is_empty() {
+            return None;
+        }
+        let mut first_bmp: Option<u16> = None;
+        let mut last_bmp: Option<u16> = None;
+        for &ch in char_to_gid.keys() {
+            let cp = ch as u32;
+            if cp <= 0xFFFF {
+                let c16 = cp as u16;
+                first_bmp = Some(first_bmp.map_or(c16, |cur| cur.min(c16)));
+                last_bmp = Some(last_bmp.map_or(c16, |cur| cur.max(c16)));
+            }
+        }
+        if let (Some(lo), Some(hi)) = (first_bmp, last_bmp) {
+            rebuilt_cmap_range = Some((lo, hi));
+        }
+        let pairs: Vec<(char, u16)> = char_to_gid.into_iter().collect();
+        let cmap_table = build_minimal_cmap_table(&pairs).ok()?;
+        updates.push((*b"cmap", cmap_table));
+    }
+
+    if needs_post {
+        updates.push((*b"post", synthesize_minimal_post_v3(meta.italic_angle)));
+    }
+    if needs_name {
+        let display_base = if !meta.font_name.trim().is_empty() {
+            meta.font_name.as_str()
+        } else {
+            meta.raw_font_name.as_str()
+        };
+        updates.push((
+            *b"name",
+            synthesize_minimal_name_table(display_base, meta.is_bold, meta.is_italic),
+        ));
+    }
+    if needs_os2 {
+        let (first_ch, last_ch) = rebuilt_cmap_range.unwrap_or((0x0020, 0x007E));
+        let cap_h = lopdf_info.and_then(|i| i.cap_height);
+        updates.push((
+            *b"OS/2",
+            synthesize_minimal_os2_v4(&head_bytes, &hhea_bytes, meta, cap_h, first_ch, last_ch),
+        ));
+    }
+
+    let out = if updates.is_empty() {
+        sfnt
+    } else {
+        inject_tables_into_sfnt(&sfnt, updates).ok()?
+    };
+
+    // Final validation gate: ensure all OTS-required tables exist and sample text resolves
+    let out_rf = RawFace::parse(&out, 0).ok()?;
+    for req_tag in [b"OS/2", b"name", b"post", b"cmap"] {
+        if out_rf.table(Tag::from_bytes(req_tag)).is_none() {
+            return None;
+        }
+    }
+    let out_face = Face::parse(&out, 0).ok()?;
+    if out_face.number_of_glyphs() == 0 {
+        return None;
+    }
+    if !has_valid_unicode_cmap_for_sample(&out_face, &sample_chars) {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn repair_embedded_pdf_font_for_webview(
+    source: &DocSource,
+    page_index: usize,
+    meta: &WorkerFlatEmbeddedFontMeta,
+    raw_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    let (sfnt, _is_cff_otf) = extract_sfnt_if_supported(raw_bytes)?;
+    let rf = RawFace::parse(&sfnt, 0).ok()?;
+    let needs_os2 = rf
+        .table(Tag::from_bytes(b"OS/2"))
+        .is_none_or(|b| b.len() < 78);
+    let sample_chars = collect_unique_non_ws_chars(&meta.sample_text);
+    let cmap_ok = Face::parse(&sfnt, 0)
+        .ok()
+        .is_some_and(|face| has_valid_unicode_cmap_for_sample(&face, &sample_chars));
+
+    // Only parse the full PDF with lopdf when cmap needs reconstruction or OS/2 wants /CapHeight
+    let lopdf_info = if !cmap_ok || needs_os2 {
+        inspect_lopdf_page_font(source, page_index, &meta.raw_font_name, &meta.font_name)
+    } else {
+        None
+    };
+
+    repair_embedded_sfnt_bytes(&sfnt, meta, lopdf_info.as_ref())
+}
+
+#[tauri::command]
+pub async fn desktop_flat_edit_extract_embedded_font(
+    state: State<'_, RenderEngineState>,
+    doc_key: String,
+    page_index: usize,
+    object_path: Vec<usize>,
+) -> Result<tauri::ipc::Response, String> {
+    let page_idx_u32 = u32::try_from(page_index)
+        .map_err(|_| format!("Page index {page_index} exceeds u32 range"))?;
+    let (source, revision) = state.get_doc_source_and_revision(&doc_key)?;
+
+    let req = WorkerRequest::FlatEditExtractEmbeddedFont {
+        doc_key: doc_key.clone(),
+        revision,
+        page_index: page_idx_u32,
+        object_path,
+    };
+    let rx = state.enqueue_query(doc_key, revision, 0, req)?;
+    let raw_payload = rx
+        .await
+        .map_err(|_| "Worker dropped FlatEditExtractEmbeddedFont channel".to_string())??;
+    let Some((meta, raw_slice)) = unpack_worker_embedded_font_payload(&raw_payload)? else {
+        return Ok(tauri::ipc::Response::new(Vec::new()));
+    };
+    let raw_bytes = raw_slice.to_vec();
+
+    let repaired = tauri::async_runtime::spawn_blocking(move || {
+        repair_embedded_pdf_font_for_webview(&source, page_index, &meta, &raw_bytes)
+    })
+    .await
+    .map_err(|e| format!("Embedded font repair task failed: {e}"))?;
+
+    Ok(tauri::ipc::Response::new(repaired.unwrap_or_default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3683,6 +4557,7 @@ endcmap
             has_to_unicode: false,
             to_unicode_chars: HashSet::new(),
             cap_height: None,
+            ..Default::default()
         };
         let ok_chars = collect_unique_non_ws_chars("Hello 123");
         let missing_ok = evaluate_embedded_font_coverage(&meta, Some(&lopdf_info), &[], &ok_chars);
@@ -3911,6 +4786,7 @@ endcmap
             has_to_unicode: false,
             to_unicode_chars: HashSet::new(),
             cap_height: None,
+            ..Default::default()
         };
         let punct_chars = collect_unique_non_ws_chars("Morgan’s “quote” — test");
         let missing = evaluate_embedded_font_coverage(&meta, Some(&winansi_full), &[], &punct_chars);
@@ -3937,6 +4813,7 @@ endcmap
             has_to_unicode: false,
             to_unicode_chars: HashSet::new(),
             cap_height: None,
+            ..Default::default()
         };
         let missing_cjk = evaluate_embedded_font_coverage(
             &meta,
@@ -4389,6 +5266,7 @@ endcmap
             has_to_unicode: false,
             to_unicode_chars: HashSet::new(),
             cap_height: None,
+            ..Default::default()
         };
 
         let winansi_missing =
@@ -4586,6 +5464,144 @@ endcmap
         assert!(
             typo_plan.subset_font_bytes.is_empty(),
             "In-place typo fix must NOT eagerly subset OS fonts"
+        );
+    }
+
+    #[test]
+    fn ots_repair_rebuilds_stripped_ttf_with_tounicode_and_identity_cid_map() {
+        let arial_path = Path::new(r"C:\Windows\Fonts\arial.ttf");
+        let raw_orig = if arial_path.is_file() {
+            std::fs::read(arial_path).expect("read arial.ttf")
+        } else {
+            let mut db = Database::new();
+            db.load_system_fonts();
+            let mut found = None;
+            for info in db.faces() {
+                if let Some(bytes) = db.with_face_data(info.id, |b, idx| {
+                    extract_single_face_sfnt(b, idx).ok()
+                }).flatten() {
+                    if bytes.len() >= 12 && bytes[0..4] == [0x00, 0x01, 0x00, 0x00] {
+                        found = Some(bytes);
+                        break;
+                    }
+                }
+            }
+            found.expect("system TrueType font")
+        };
+
+        let sample = "Hello 123";
+        let orig_face = Face::parse(&raw_orig, 0).expect("parse original TTF");
+        let mut expected_gids: Vec<(char, u16)> = Vec::new();
+        let mut seen = HashSet::new();
+        for ch in sample.chars() {
+            if seen.insert(ch) {
+                let gid = orig_face
+                    .glyph_index(ch)
+                    .expect("expected glyph in original TTF")
+                    .0;
+                assert!(gid > 0, "expected non-zero gid for '{ch}'");
+                expected_gids.push((ch, gid));
+            }
+        }
+
+        // Strip cmap, OS/2, name, and post from the SFNT
+        assert!(raw_orig.len() >= 12);
+        let sfnt_version = &raw_orig[0..4];
+        let num_tables = u16::from_be_bytes([raw_orig[4], raw_orig[5]]) as usize;
+        let mut tables: BTreeMap<[u8; 4], Vec<u8>> = BTreeMap::new();
+        for i in 0..num_tables {
+            let base = 12 + i * 16;
+            let tag: [u8; 4] = raw_orig[base..base + 4].try_into().unwrap();
+            if matches!(&tag, b"cmap" | b"OS/2" | b"name" | b"post") {
+                continue;
+            }
+            let off = u32::from_be_bytes(raw_orig[base + 8..base + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(raw_orig[base + 12..base + 16].try_into().unwrap()) as usize;
+            tables.insert(tag, raw_orig[off..off + len].to_vec());
+        }
+        let stripped = rebuild_sfnt_from_tables(sfnt_version, tables).expect("rebuild stripped SFNT");
+        let stripped_rf = RawFace::parse(&stripped, 0).expect("parse stripped RawFace");
+        for missing_tag in [b"cmap", b"OS/2", b"name", b"post"] {
+            assert!(
+                stripped_rf.table(Tag::from_bytes(missing_tag)).is_none(),
+                "Expected table {:?} to be stripped",
+                std::str::from_utf8(missing_tag)
+            );
+        }
+
+        // Build synthetic /ToUnicode mapping each recorded GID -> its char
+        let mut cmap_text = String::from(
+            "/CIDInit /ProcSet findresource begin\nbegincmap\nbeginbfchar\n",
+        );
+        for &(ch, gid) in &expected_gids {
+            cmap_text.push_str(&format!("<{gid:04X}> <{:04X}>\n", ch as u32));
+        }
+        cmap_text.push_str("endbfchar\nendcmap\n");
+        let to_unicode_map = parse_to_unicode_cmap_map(cmap_text.as_bytes());
+        let to_unicode_chars: HashSet<char> = to_unicode_map.values().copied().collect();
+
+        let info = LopdfFontDictInfo {
+            subtype: "Type0".to_string(),
+            has_to_unicode: true,
+            to_unicode_chars,
+            to_unicode_map,
+            cid_to_gid_map: Some(CidToGidMap::Identity),
+            cap_height: Some(0.716),
+            ..Default::default()
+        };
+        let meta = WorkerFlatEmbeddedFontMeta {
+            raw_font_name: "ABCDEF+TestSans".to_string(),
+            font_name: "TestSans".to_string(),
+            is_embedded: true,
+            is_bold: false,
+            is_italic: false,
+            weight: 400,
+            italic_angle: 0,
+            sample_text: sample.to_string(),
+        };
+
+        let repaired = repair_embedded_sfnt_bytes(&stripped, &meta, Some(&info))
+            .expect("OTS repair should succeed");
+        let rep_rf = RawFace::parse(&repaired, 0).expect("parse repaired RawFace");
+        for req_tag in [b"OS/2", b"name", b"post", b"cmap"] {
+            assert!(
+                rep_rf.table(Tag::from_bytes(req_tag)).is_some(),
+                "Expected repaired SFNT to contain {:?}",
+                std::str::from_utf8(req_tag)
+            );
+        }
+        assert_eq!(
+            rep_rf.table(Tag::from_bytes(b"OS/2")).unwrap().len(),
+            96,
+            "Expected OS/2 v4 table to be 96 bytes"
+        );
+        assert_eq!(
+            rep_rf.table(Tag::from_bytes(b"post")).unwrap().len(),
+            32,
+            "Expected post v3.0 table to be 32 bytes"
+        );
+        assert_eq!(
+            sfnt_checksum(&repaired),
+            0xB1B0_AFBA,
+            "Expected valid head.checkSumAdjustment invariant"
+        );
+
+        let rep_face = Face::parse(&repaired, 0).expect("parse repaired Face");
+        assert!(rep_face.number_of_glyphs() > 0);
+        for (ch, expected_gid) in expected_gids {
+            let actual = rep_face.glyph_index(ch).map(|g| g.0);
+            assert_eq!(
+                actual,
+                Some(expected_gid),
+                "Char '{ch}' resolved to {actual:?}, expected Some({expected_gid})"
+            );
+        }
+
+        // Bare Type 1 font must return None cleanly
+        assert!(
+            repair_embedded_sfnt_bytes(b"%!PS-AdobeFont-1.0: TestFont 001.000", &meta, None)
+                .is_none(),
+            "Bare Type 1 font should be rejected cleanly"
         );
     }
 }

@@ -131,6 +131,13 @@ pub enum WorkerRequest {
         page_index: u32,
         object_path: Vec<usize>,
     },
+    #[serde(rename = "FlatEditExtractEmbeddedFont", rename_all = "camelCase")]
+    FlatEditExtractEmbeddedFont {
+        doc_key: String,
+        revision: u32,
+        page_index: u32,
+        object_path: Vec<usize>,
+    },
     #[serde(rename = "FlatEditUpdateTextLine", rename_all = "camelCase")]
     FlatEditUpdateTextLine {
         doc_key: String,
@@ -314,6 +321,20 @@ pub struct WorkerFlatFontInspection {
     pub existing_text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerFlatEmbeddedFontMeta {
+    pub raw_font_name: String,
+    pub font_name: String,
+    pub is_embedded: bool,
+    pub is_bold: bool,
+    pub is_italic: bool,
+    pub weight: i32,
+    pub italic_angle: i32,
+    #[serde(default)]
+    pub sample_text: String,
+}
+
 fn default_scale_one() -> f64 {
     1.0
 }
@@ -349,6 +370,8 @@ pub struct FlatTextLineObject {
     #[serde(rename = "inFormXObject")]
     pub in_form_x_object: bool,
     pub is_shared_form: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5213,6 +5236,7 @@ struct RawFlatTextFragment {
     text: String,
     raw_font_name: String,
     font_name: String,
+    font_key: Option<String>,
     is_embedded: bool,
     is_bold: bool,
     is_italic: bool,
@@ -5410,6 +5434,7 @@ fn merge_flat_text_fragments(
         text: String,
         raw_font_name: String,
         font_name: String,
+        font_key: Option<String>,
         is_embedded: bool,
         is_bold: bool,
         is_italic: bool,
@@ -5491,6 +5516,7 @@ fn merge_flat_text_fragments(
             text: cur.text,
             raw_font_name: cur.raw_font_name,
             font_name: cur.font_name,
+            font_key: cur.font_key,
             is_embedded: cur.is_embedded,
             is_bold: cur.is_bold,
             is_italic: cur.is_italic,
@@ -5529,6 +5555,7 @@ fn merge_flat_text_fragments(
                 letter_spacing_pt: compute_consistent_letter_spacing_pt(&m.glyph_steps, m.u_base),
                 in_form_x_object: m.in_form_x_object,
                 is_shared_form: false,
+                font_key: m.font_key,
             },
             form_ordinal_paths: m.form_ordinal_paths,
         })
@@ -5549,6 +5576,7 @@ struct FlatInspectAccum {
     text_page_chars: HashMap<usize, Vec<TextPageCharEntry>>,
     glyph_width_cache: HashMap<(usize, u32, u32), f64>,
     empty_widths_em: HashMap<char, f32>,
+    font_ptr_to_ordinal: HashMap<usize, usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5649,6 +5677,17 @@ fn walk_page_object_for_flat_inspect(
                 raw_font_name = read_font_utf8_name(bindings, font, true);
             }
             let font_name = strip_font_subset_prefix(&raw_font_name).to_string();
+            let font_ptr = font as usize;
+            let font_key = if !font.is_null() {
+                let next_ord = accum.font_ptr_to_ordinal.len();
+                let ord = *accum
+                    .font_ptr_to_ordinal
+                    .entry(font_ptr)
+                    .or_insert(next_ord);
+                Some(format!("f{ord}:{raw_font_name}"))
+            } else {
+                None
+            };
             let is_embedded = !font.is_null() && bindings.FPDFFont_GetIsEmbedded(font) == 1;
             let font_weight = if !font.is_null() {
                 bindings.FPDFFont_GetWeight(font)
@@ -5720,12 +5759,11 @@ fn walk_page_object_for_flat_inspect(
             let sy = eff_mat.m_yx.hypot(eff_mat.m_yy).max(1e-4);
             let aspect_x = (sx / sy).clamp(0.25, 4.0);
             let u_base = (eff_mat.m_xx / sx, eff_mat.m_xy / sx);
-            let font_key = font as usize;
             let fs_bits = font_size_pt.to_bits();
             let empty_widths_em = &accum.empty_widths_em;
             let glyph_width_cache = &mut accum.glyph_width_cache;
             let mut lookup_natural_advance = |ch: char| -> f64 {
-                let cache_key = (font_key, ch as u32, fs_bits);
+                let cache_key = (font_ptr, ch as u32, fs_bits);
                 let base_adv = if let Some(&cached) = glyph_width_cache.get(&cache_key) {
                     cached
                 } else {
@@ -5775,6 +5813,7 @@ fn walk_page_object_for_flat_inspect(
                 text,
                 raw_font_name,
                 font_name,
+                font_key,
                 is_embedded,
                 is_bold,
                 is_italic,
@@ -6006,6 +6045,7 @@ fn flat_edit_inspect_page_internal<'a>(
         text_page_chars: collect_text_page_chars_by_object(bindings, text_page),
         glyph_width_cache: HashMap::new(),
         empty_widths_em: HashMap::new(),
+        font_ptr_to_ordinal: HashMap::new(),
     };
 
     let obj_count = bindings.FPDFPage_CountObjects(page_handle);
@@ -6531,6 +6571,118 @@ fn flat_edit_inspect_font_internal<'a>(
         },
         font_bytes,
     ))
+}
+
+fn flat_edit_extract_embedded_font_internal<'a>(
+    bindings: &'a dyn PdfiumLibraryBindings,
+    entry: &mut CachedDoc<'a>,
+    page_index: u32,
+    object_path: &[usize],
+) -> Result<Option<(WorkerFlatEmbeddedFontMeta, Vec<u8>)>, String> {
+    let raw_doc = entry.ensure_raw_doc(bindings)?;
+    let page_count = bindings.FPDF_GetPageCount(raw_doc);
+    if page_count <= 0 || page_index as c_int >= page_count {
+        return Err(format!(
+            "Page index {page_index} out of range (count={page_count})"
+        ));
+    }
+
+    let page_handle = bindings.FPDF_LoadPage(raw_doc, page_index as c_int);
+    if page_handle.is_null() {
+        return Err(format!(
+            "Failed to load page {page_index} for embedded font extraction"
+        ));
+    }
+    let _page_guard = RawPdfPageGuard {
+        bindings,
+        handle: page_handle,
+    };
+
+    let (obj, _, _) = resolve_object_path(bindings, page_handle, object_path)?;
+    if bindings.FPDFPageObj_GetType(obj) != FPDF_PAGEOBJ_TEXT_TYPE {
+        return Err(format!(
+            "Page object at path {:?} is not a text object",
+            object_path
+        ));
+    }
+
+    let font = bindings.FPDFTextObj_GetFont(obj);
+    if font.is_null() {
+        return Ok(None);
+    }
+
+    let is_embedded = bindings.FPDFFont_GetIsEmbedded(font) == 1;
+    if !is_embedded {
+        return Ok(None);
+    }
+
+    let mut needed: usize = 0;
+    let ok1 = bindings.is_true(bindings.FPDFFont_GetFontData(
+        font,
+        std::ptr::null_mut(),
+        0,
+        &mut needed,
+    ));
+    if !ok1 || needed == 0 || needed > 32 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let mut font_bytes = vec![0u8; needed];
+    let mut written: usize = 0;
+    let ok2 = bindings.is_true(bindings.FPDFFont_GetFontData(
+        font,
+        font_bytes.as_mut_ptr(),
+        needed,
+        &mut written,
+    ));
+    if !ok2 || written == 0 {
+        return Ok(None);
+    }
+    font_bytes.truncate(written.min(font_bytes.len()));
+    if font_bytes.is_empty() {
+        return Ok(None);
+    }
+
+    let family_name = read_font_utf8_name(bindings, font, true);
+    let mut raw_font_name = read_font_utf8_name(bindings, font, false);
+    if raw_font_name.is_empty() {
+        raw_font_name = family_name;
+    }
+    let font_name = strip_font_subset_prefix(&raw_font_name).to_string();
+    let flags = bindings.FPDFFont_GetFlags(font);
+    let weight = bindings.FPDFFont_GetWeight(font);
+    let mut italic_angle: c_int = 0;
+    if !bindings.is_true(bindings.FPDFFont_GetItalicAngle(font, &mut italic_angle)) {
+        italic_angle = 0;
+    }
+    let (is_bold, is_italic) =
+        classify_font_bold_italic(&raw_font_name, flags, weight, italic_angle);
+
+    let sample_text = {
+        let tp = bindings.FPDFText_LoadPage(page_handle);
+        if !tp.is_null() {
+            let _tp_guard = RawPdfTextPageGuard {
+                bindings,
+                handle: tp,
+            };
+            read_text_obj_string(bindings, obj, tp)
+        } else {
+            String::new()
+        }
+    };
+
+    Ok(Some((
+        WorkerFlatEmbeddedFontMeta {
+            raw_font_name,
+            font_name,
+            is_embedded,
+            is_bold,
+            is_italic,
+            weight,
+            italic_angle,
+            sample_text,
+        },
+        font_bytes,
+    )))
 }
 
 struct RawPdfFontGuard<'a> {
@@ -10374,6 +10526,49 @@ pub fn run_pdfium_worker() -> i32 {
                     Vec::new(),
                 ),
             },
+            WorkerRequest::FlatEditExtractEmbeddedFont {
+                doc_key,
+                revision,
+                page_index,
+                object_path,
+            } => match open_docs.get_mut(&doc_key) {
+                Some(entry) if entry.revision == revision => {
+                    access_counter = access_counter.wrapping_add(1);
+                    entry.last_used = access_counter;
+                    match flat_edit_extract_embedded_font_internal(
+                        pdfium.bindings(),
+                        entry,
+                        page_index,
+                        &object_path,
+                    ) {
+                        Ok(None) => (WorkerResponse::ok(), Vec::new()),
+                        Ok(Some((meta, font_bytes))) => match serde_json::to_vec(&meta) {
+                            Ok(json_bytes) => {
+                                let mut payload =
+                                    Vec::with_capacity(4 + json_bytes.len() + font_bytes.len());
+                                payload.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+                                payload.extend_from_slice(&json_bytes);
+                                payload.extend_from_slice(&font_bytes);
+                                (WorkerResponse::ok(), payload)
+                            }
+                            Err(e) => (
+                                WorkerResponse::err(format!(
+                                    "Failed to serialize FlatEditExtractEmbeddedFont payload: {e}"
+                                )),
+                                Vec::new(),
+                            ),
+                        },
+                        Err(e) => (WorkerResponse::err(e), Vec::new()),
+                    }
+                }
+                _ => (
+                    WorkerResponse::err_with_code(
+                        "DOC_NOT_OPEN",
+                        format!("Document '{doc_key}' rev {revision} is not open in worker"),
+                    ),
+                    Vec::new(),
+                ),
+            },
             WorkerRequest::FlatEditUpdateTextLine {
                 doc_key,
                 revision,
@@ -11667,6 +11862,7 @@ mod tests {
             text: text.to_string(),
             raw_font_name: format!("ABCDEF+{font}"),
             font_name: font.to_string(),
+            font_key: None,
             is_embedded: true,
             is_bold: false,
             is_italic: false,
@@ -11798,6 +11994,7 @@ mod tests {
                 letter_spacing_pt: None,
                 in_form_x_object: false,
                 is_shared_form: false,
+                font_key: None,
             },
             form_ordinal_paths: vec![vec![]],
         };
@@ -13584,5 +13781,200 @@ mod tests {
                 .expect("flatten native annots without annots");
         assert!(!changed, "expected changed=false when no annotations exist");
         assert_eq!(out_bytes, input_bytes, "expected byte-for-byte identical output");
+    }
+
+    #[test]
+    fn flat_edit_extract_embedded_font_and_font_key_behavior() {
+        use crate::desktop_flat_edit_fonts::{
+            compute_char_widths_em_from_bytes, repair_embedded_pdf_font_for_webview,
+            subset_font_for_text,
+        };
+        use crate::desktop_render::DocSource;
+        use lopdf::{dictionary, Document, Object, Stream};
+        use std::sync::Arc;
+        use ttf_parser::Face;
+
+        let arial_path = std::path::Path::new(r"C:\Windows\Fonts\arial.ttf");
+        if !arial_path.is_file() {
+            return;
+        }
+        let arial_bytes = std::fs::read(arial_path).expect("read arial.ttf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_bytes = concat!(
+            "BT /F1 12 Tf 72 720 Td (First Std Line) Tj ET\n",
+            "BT /F1 12 Tf 72 690 Td (Second Std Line) Tj ET\n",
+            "BT /F1 12 Tf 72 650 Td (Placeholder) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_helv },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut base_pdf_bytes = Vec::new();
+        doc.save_to(&mut base_pdf_bytes).expect("save base PDF");
+
+        let _guard = TEST_PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_worker_pdfium().expect("bind pdfium");
+        let bindings = pdfium.bindings();
+
+        fn make_entry<'a>(pdfium: &'a Pdfium, bytes: &'a [u8], rev: u32) -> CachedDoc<'a> {
+            let raw_bytes: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+            let pdf_doc = pdfium.load_pdf_from_byte_slice(bytes, None).expect("load PDF");
+            CachedDoc {
+                revision: rev,
+                _doc: pdf_doc,
+                raw_doc: None,
+                raw_source: RawDocSource::Bytes(raw_bytes),
+                page_text_cache: Vec::new(),
+                last_used: rev as u64,
+            }
+        }
+
+        // Check unembedded Helvetica lines share the exact same font_key and return None on extract
+        let mut entry1 = make_entry(&pdfium, &base_pdf_bytes, 1);
+        let insp1 = flat_edit_inspect_page_internal(bindings, &mut entry1, 0).expect("inspect 1");
+        let std1 = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "First Std Line")
+            .expect("first std line")
+            .item
+            .clone();
+        let std2 = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Second Std Line")
+            .expect("second std line")
+            .item
+            .clone();
+        let placeholder = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Placeholder")
+            .expect("placeholder line")
+            .item
+            .clone();
+
+        assert!(std1.font_key.is_some());
+        assert_eq!(std1.font_key, std2.font_key, "same Helvetica handle must share font_key");
+        assert!(
+            std1.font_key.as_deref().unwrap().starts_with("f0:"),
+            "unexpected font_key format: {:?}",
+            std1.font_key
+        );
+        let ext_std =
+            flat_edit_extract_embedded_font_internal(bindings, &mut entry1, 0, &std1.object_paths[0])
+                .expect("extract std14 font");
+        assert!(ext_std.is_none(), "unembedded Standard 14 font must return None");
+
+        // Embed a real subset TrueType font on the third line via flat_edit_update_text_line_internal
+        let embedded_text = "Embedded Subset";
+        let subset_bytes =
+            subset_font_for_text(&arial_bytes, 0, embedded_text).expect("subset arial");
+        let rep_widths = compute_char_widths_em_from_bytes(&arial_bytes, 0, embedded_text);
+        let orig_widths = HashMap::new();
+        let (embedded_pdf_bytes, _) = flat_edit_update_text_line_internal(
+            bindings,
+            &entry1,
+            0,
+            &placeholder.object_paths,
+            embedded_text,
+            "left",
+            false,
+            &[FlatTextRunSpec {
+                text: embedded_text.to_string(),
+                use_replacement_font: true,
+            }],
+            None,
+            None,
+            None,
+            &rep_widths,
+            &orig_widths,
+            &subset_bytes,
+            None,
+            None,
+            None,
+        )
+        .expect("embed subset font into PDF");
+
+        let mut entry2 = make_entry(&pdfium, &embedded_pdf_bytes, 2);
+        let insp2 = flat_edit_inspect_page_internal(bindings, &mut entry2, 0).expect("inspect 2");
+        let std_after = insp2
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "First Std Line")
+            .expect("first std line after")
+            .item
+            .clone();
+        let emb_line = insp2
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == embedded_text)
+            .expect("embedded line")
+            .item
+            .clone();
+
+        assert!(emb_line.is_embedded, "updated line must be embedded");
+        assert!(emb_line.font_key.is_some());
+        assert_ne!(
+            emb_line.font_key, std_after.font_key,
+            "embedded font must have distinct font_key from Helvetica"
+        );
+
+        let (meta, raw_font_bytes) = flat_edit_extract_embedded_font_internal(
+            bindings,
+            &mut entry2,
+            0,
+            &emb_line.object_paths[0],
+        )
+        .expect("extract embedded font call")
+        .expect("expected Some(meta, bytes) for embedded subset");
+        assert!(!raw_font_bytes.is_empty());
+        assert!(meta.is_embedded);
+
+        let repaired = repair_embedded_pdf_font_for_webview(
+            &DocSource::InlineBytes(Arc::new(embedded_pdf_bytes.clone())),
+            0,
+            &meta,
+            &raw_font_bytes,
+        )
+        .expect("repaired embedded SFNT bytes");
+        let face = Face::parse(&repaired, 0).expect("parse repaired embedded Face");
+        assert!(face.number_of_glyphs() > 0);
+        for ch in meta.sample_text.chars().filter(|c| !c.is_whitespace()) {
+            assert!(
+                face.glyph_index(ch).is_some_and(|g| g.0 != 0),
+                "Expected sample char '{ch}' to resolve to non-zero GID"
+            );
+        }
     }
 }
