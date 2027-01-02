@@ -147,12 +147,16 @@ export interface FlatInlineParagraphSession {
   draftText: string;
   originalText: string;
   maxWidthPt: number;
+  originalMaxWidthPt?: number;
   lineHeightPt: number;
   align: 'left' | 'center' | 'right';
+  originalAlign?: 'left' | 'center' | 'right';
   fontId: string | null;
   fontName: string;
   fontSizePt: number;
+  originalFontSizePt?: number;
   fillColorHex: string;
+  originalFillColorHex?: string;
   isBold: boolean;
   isItalic: boolean;
   letterSpacingPt: number;
@@ -254,6 +258,49 @@ function measureTextareaScrollHeightPreservingScroll(ta: HTMLTextAreaElement): {
     scroller.scrollTop = prevScrollTop;
   }
   return { scrollHeight, scroller, prevScrollTop };
+}
+
+const INTERACTIVE_CLICK_AWAY_SELECTOR =
+  'button, input, textarea, select, a, label, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="listbox"], [contenteditable="true"], [data-ribbon-toolbar="true"], [data-ribbon-popover="true"], [role="dialog"], [data-flat-inline-helper="true"]';
+
+/**
+ * Focuses an inline <textarea> and optionally moves its caret to the end while snapshotting
+ * and restoring the enclosing PDF viewport's scrollTop/scrollLeft synchronously, on the next
+ * microtask, and on the next animation frame so Blink/WebView2 never jumps scroll on focus or
+ * setSelectionRange.
+ */
+function focusTextareaPreservingViewportScroll(
+  ta: HTMLTextAreaElement,
+  moveCaretToEnd: boolean
+): void {
+  const scroller =
+    (ta.closest('[data-pdf-viewport="true"]') as HTMLElement | null) ??
+    findEnclosingScrollContainer(ta);
+  const prevScrollTop = scroller ? scroller.scrollTop : null;
+  const prevScrollLeft = scroller ? scroller.scrollLeft : null;
+
+  ta.focus({ preventScroll: true });
+  if (moveCaretToEnd) {
+    const len = ta.value.length;
+    try {
+      ta.setSelectionRange(len, len);
+    } catch {
+      // Ignore selection errors if detached
+    }
+  }
+
+  const restoreScroll = () => {
+    if (!scroller) return;
+    if (prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop;
+    }
+    if (prevScrollLeft !== null && scroller.scrollLeft !== prevScrollLeft) {
+      scroller.scrollLeft = prevScrollLeft;
+    }
+  };
+  restoreScroll();
+  queueMicrotask(restoreScroll);
+  window.requestAnimationFrame(restoreScroll);
 }
 
 // ============================================================================
@@ -925,9 +972,14 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
   const getPersistedParagraphLineItems = useCallback(
     (para: PersistedFlatJoinedParagraph): Array<Extract<FlatEditableItem, { kind: 'text' }>> => {
+      // Apply a small 0.0008 lookup tolerance strictly at query time so stored unionBoundsNorm
+      // remains exact and never creeps across saves.
+      const tol = 0.0008;
       const ub = para.unionBoundsNorm;
-      const ubRight = ub.x + ub.width;
-      const ubBottom = ub.y + ub.height;
+      const ubLeft = Math.max(0, ub.x - tol);
+      const ubTop = Math.max(0, ub.y - tol);
+      const ubRight = Math.min(1, ub.x + ub.width + tol);
+      const ubBottom = Math.min(1, ub.y + ub.height + tol);
       const scored: Array<{
         item: Extract<FlatEditableItem, { kind: 'text' }>;
         overlapScore: number;
@@ -938,15 +990,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const b = it.boundsNorm;
         const cx = b.x + b.width * 0.5;
         const cy = b.y + b.height * 0.5;
-        if (cx < ub.x || cx > ubRight || cy < ub.y || cy > ubBottom) continue;
+        if (cx < ubLeft || cx > ubRight || cy < ubTop || cy > ubBottom) continue;
 
-        const vOverlap = Math.max(0, Math.min(b.y + b.height, ubBottom) - Math.max(b.y, ub.y));
+        const vOverlap = Math.max(0, Math.min(b.y + b.height, ubBottom) - Math.max(b.y, ubTop));
         const vOverlapRatio = vOverlap / Math.max(1e-6, b.height);
         if (vOverlapRatio < 0.35) continue;
 
-        const hOverlap = Math.max(0, Math.min(b.x + b.width, ubRight) - Math.max(b.x, ub.x));
+        const hOverlap = Math.max(0, Math.min(b.x + b.width, ubRight) - Math.max(b.x, ubLeft));
         const hOverlapRatio = hOverlap / Math.max(1e-6, b.width);
-        const edgeMargin = Math.min(cx - ub.x, ubRight - cx, cy - ub.y, ubBottom - cy);
+        const edgeMargin = Math.min(cx - ubLeft, ubRight - cx, cy - ubTop, ubBottom - cy);
         scored.push({
           item: it,
           overlapScore: vOverlapRatio * 2 + hOverlapRatio,
@@ -1030,9 +1082,14 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         linesInPara: Array<Extract<FlatEditableItem, { kind: 'text' }>>;
         area: number;
       } | null = null;
+      const tol = 0.0008;
       for (const para of pagePersistedParagraphs) {
         const ub = para.unionBoundsNorm;
-        if (cx < ub.x || cx > ub.x + ub.width || cy < ub.y || cy > ub.y + ub.height) {
+        const ubLeft = Math.max(0, ub.x - tol);
+        const ubTop = Math.max(0, ub.y - tol);
+        const ubRight = Math.min(1, ub.x + ub.width + tol);
+        const ubBottom = Math.min(1, ub.y + ub.height + tol);
+        if (cx < ubLeft || cx > ubRight || cy < ubTop || cy > ubBottom) {
           continue;
         }
         const linesInPara = getPersistedParagraphLineItems(para);
@@ -1469,7 +1526,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       setInlineEdit((prev) => (prev ? { ...prev, align: nextAlign } : null));
       window.requestAnimationFrame(() => {
         if (textareaRef.current && document.activeElement !== textareaRef.current) {
-          textareaRef.current.focus({ preventScroll: true });
+          focusTextareaPreservingViewportScroll(textareaRef.current, false);
         }
       });
       return true;
@@ -1523,9 +1580,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!inlineEdit) return;
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.focus({ preventScroll: true });
-    const len = ta.value.length;
-    ta.setSelectionRange(len, len);
+    focusTextareaPreservingViewportScroll(ta, true);
   }, [inlineEdit?.line.id]);
 
   // Auto-size single-line inline textarea height cleanly & detect non-blocking overflow when Auto Grow Height is off
@@ -1609,9 +1664,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!isParagraphEditingOnPage) return;
     const ta = paragraphTextareaRef.current;
     if (!ta) return;
-    ta.focus({ preventScroll: true });
-    const len = ta.value.length;
-    ta.setSelectionRange(len, len);
+    focusTextareaPreservingViewportScroll(ta, true);
   }, [isParagraphEditingOnPage]);
 
   // Auto-size inline paragraph textarea height cleanly & detect non-blocking overflow when Auto Grow Height is off
@@ -1701,6 +1754,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       ) {
         return;
       }
+      // Prevent WebView2 from natively mouse-focusing <div data-pdf-viewport="true" tabIndex={-1}>
+      // when clicking non-interactive paper/viewport background to blur an inline edit.
+      if (!target.closest(INTERACTIVE_CLICK_AWAY_SELECTOR)) {
+        e.preventDefault();
+      }
       void commitInlineTextEdit({ exitToHand: false });
     };
     window.addEventListener('pointerdown', onWindowPointerDown, true);
@@ -1723,6 +1781,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         )
       ) {
         return;
+      }
+      // Prevent WebView2 from natively mouse-focusing <div data-pdf-viewport="true" tabIndex={-1}>
+      // when clicking non-interactive paper/viewport background to blur a paragraph edit.
+      if (!target.closest(INTERACTIVE_CLICK_AWAY_SELECTOR)) {
+        e.preventDefault();
       }
       void onCommitInlineParagraph({
         exitToHand: false,
@@ -2391,7 +2454,10 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const handleOverlayPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isActive || e.button !== 0) return;
-      if (inlineEditRef.current || isParagraphEditingOnPage) return;
+      if (inlineEditRef.current || isParagraphEditingOnPage) {
+        e.preventDefault();
+        return;
+      }
 
       const pt = clientToNorm(e.clientX, e.clientY);
       if (!pt) return;
@@ -2887,13 +2953,14 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             ? line.letterSpacingPt * scale
             : 0;
 
+        const activeAlign = inlineEdit.align;
         const fontMetrics = measureFlatCssFontMetrics(cssFontSpec, fontSizePx);
         const inkMetrics = measureFlatHorizontalInkMetrics(
           inlineEdit.originalText,
           cssFontSpec,
-          fontSizePx
+          fontSizePx,
+          activeAlign
         );
-        const activeAlign = inlineEdit.align;
         const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
 
         const previewScaleX = computeFlatPreviewScaleX({
@@ -2977,10 +3044,14 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           desiredVisualWidthPx,
         });
 
-        // Track active visual width & line-height for soft-wrap paragraph commit
+        // Track true visual/box width (excluding preview side-bearing & metricTolerancePx padding)
+        // so promoting a single-line edit to a paragraph never compounds padding into maxWidthPt.
+        const trueSingleBoxWidthPx = autoGrowRight
+          ? Math.max(origWidthPx, finalWidthPx - leftCompPx - rightCompPx - metricTolerancePx)
+          : origWidthPx;
         singleEffectiveMaxWidthPtRef.current = Math.max(
           24,
-          Math.round((finalWidthPx / Math.max(0.01, scale)) * 10) / 10
+          Math.round((trueSingleBoxWidthPx / Math.max(0.01, scale)) * 10) / 10
         );
         singleLineHeightPtRef.current = Math.max(
           6,
@@ -3167,10 +3238,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const primaryRotation = primaryLine?.rotationDeg ?? 0;
 
         const fontMetrics = measureFlatCssFontMetrics(cssFontSpec, fontSizePx);
+        const paraOriginalVisualLinesText =
+          s.lines.length > 0 ? s.lines.map((l) => l.text).join('\n') : s.originalText;
         const paraInkMetrics = measureFlatHorizontalInkMetrics(
-          s.originalText,
+          paraOriginalVisualLinesText,
           cssFontSpec,
-          fontSizePx
+          fontSizePx,
+          s.align
         );
         const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
 
@@ -3279,10 +3353,18 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           desiredVisualWidthPx: desiredWidthPx,
         });
 
-        // Track widened paragraph width in PDF points so both click-away/Escape and external flushes commit it
+        // Track widened paragraph width in PDF points (excluding preview padding) so both
+        // click-away/Escape and external flushes commit exact width without padding creep.
+        const trueWidenedParaWidthPx = Math.max(
+          origWidthPx,
+          finalWidthPx - leftCompPx - rightCompPx - metricTolerancePx
+        );
         const effectiveMaxWidthPt =
           autoGrowRight && paraHasUserEdited && finalWidthPx > baseAnchorWidthPx + 0.5
-            ? Math.max(s.maxWidthPt, Math.round((finalWidthPx / Math.max(0.01, scale)) * 10) / 10)
+            ? Math.max(
+                s.maxWidthPt,
+                Math.round((trueWidenedParaWidthPx / Math.max(0.01, scale)) * 10) / 10
+              )
             : null;
         paraEffectiveMaxWidthPtRef.current = effectiveMaxWidthPt;
         setActiveFlatParagraphEffectiveWidthPt(docKey, pageNumber, effectiveMaxWidthPt);

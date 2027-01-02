@@ -927,6 +927,8 @@ export function useViewportZoomAndPan({
     return () => ro.disconnect();
   }, [fitMode, numPages, activeDocTabId, recalculateFitScale]);
 
+  const pendingScrollRestoreRafIdRef = useRef<number | null>(null);
+
   const prevFitAutoRecalcRef = useRef<{
     fitMode: FitMode;
     pdfDoc: PDFDocumentProxy | null;
@@ -947,8 +949,31 @@ export function useViewportZoomAndPan({
       currentPage,
       pageDimensions,
     };
-    // Do NOT reset pan or re-run fit recalculation when pdfDoc merely drops to null (or lazily reloads)
-    // during an in-place desktop revision refresh while the same active document remains open.
+    const areDimsStructurallyEqual = (
+      a: Record<number, PageDimension>,
+      b: Record<number, PageDimension>
+    ): boolean => {
+      if (a === b) return true;
+      const aKeys = Object.keys(a);
+      const bKeys = Object.keys(b);
+      if (aKeys.length !== bKeys.length) return false;
+      for (let i = 0; i < aKeys.length; i++) {
+        const key = Number(aKeys[i]);
+        const da = a[key];
+        const db = b[key];
+        if (!da || !db) return false;
+        if (
+          Math.abs(da.width - db.width) > 0.01 ||
+          Math.abs(da.height - db.height) > 0.01 ||
+          (da.rotation || 0) !== (db.rotation || 0)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    // Do NOT reset pan or re-run fit recalculation during an in-place desktop revision refresh
+    // or referential pageDimensions churn when the same active document & dimensions remain unchanged.
     const isInPlaceDesktopDocSwap =
       prev !== null &&
       numPages > 0 &&
@@ -956,8 +981,7 @@ export function useViewportZoomAndPan({
       prev.numPages === numPages &&
       prev.fitMode === fitMode &&
       prev.currentPage === currentPage &&
-      prev.pageDimensions === pageDimensions &&
-      prev.pdfDoc !== pdfDoc;
+      areDimsStructurallyEqual(prev.pageDimensions, pageDimensions);
     if (isInPlaceDesktopDocSwap) {
       return;
     }
@@ -985,6 +1009,13 @@ export function useViewportZoomAndPan({
 
     const handleWheel = (e: WheelEvent) => {
       if (!e.ctrlKey) {
+        // Any user-initiated wheel scroll supersedes stale pending zoom anchors or scroll restores
+        pendingZoomAnchorRef.current = null;
+        pendingScrollRestoreRef.current = null;
+        if (pendingScrollRestoreRafIdRef.current !== null) {
+          cancelAnimationFrame(pendingScrollRestoreRafIdRef.current);
+          pendingScrollRestoreRafIdRef.current = null;
+        }
         if (e.shiftKey || Math.abs(e.deltaX) > 0) {
           const deltaX = e.deltaX !== 0 ? e.deltaX : e.shiftKey ? e.deltaY : 0;
           if (deltaX !== 0) {
@@ -1228,6 +1259,11 @@ export function useViewportZoomAndPan({
         ));
     if (anchor && vp) {
       pendingZoomAnchorRef.current = null;
+      pendingScrollRestoreRef.current = null;
+      if (pendingScrollRestoreRafIdRef.current !== null) {
+        cancelAnimationFrame(pendingScrollRestoreRafIdRef.current);
+        pendingScrollRestoreRafIdRef.current = null;
+      }
       if (fitMode === 'fit-width' || fitMode === 'fit-page') {
         programmaticZoomSettleRef.current = performance.now() + 120;
       } else {
@@ -1354,7 +1390,12 @@ export function useViewportZoomAndPan({
       setGlobalPanX(pendingRestore.scrollLeft);
       pendingScrollRestoreRef.current = null;
       syncCurrentPageToViewportCenter(savedPrevPage);
+      if (pendingScrollRestoreRafIdRef.current !== null) {
+        cancelAnimationFrame(pendingScrollRestoreRafIdRef.current);
+        pendingScrollRestoreRafIdRef.current = null;
+      }
       const rafId = requestAnimationFrame(() => {
+        pendingScrollRestoreRafIdRef.current = null;
         if (viewportRef.current) {
           viewportRef.current.scrollTop = pendingRestore.scrollTop;
           viewportRef.current.scrollLeft = 0;
@@ -1365,7 +1406,13 @@ export function useViewportZoomAndPan({
           syncCurrentPageToViewportCenter(savedPrevPage);
         }
       });
-      return () => cancelAnimationFrame(rafId);
+      pendingScrollRestoreRafIdRef.current = rafId;
+      return () => {
+        cancelAnimationFrame(rafId);
+        if (pendingScrollRestoreRafIdRef.current === rafId) {
+          pendingScrollRestoreRafIdRef.current = null;
+        }
+      };
     }
 
     if (
@@ -1437,13 +1484,7 @@ export function useViewportZoomAndPan({
       pdfDoc ||
         (activeDocTabId && pageRenderCache.isPdfiumDocRegistered(activeDocTabId, pdfDocRevision))
     );
-    if (
-      !vp ||
-      numPages === 0 ||
-      !hasRenderableDoc ||
-      !activeDocTabId ||
-      pendingScrollRestoreRef.current
-    ) {
+    if (!vp || numPages === 0 || !hasRenderableDoc || !activeDocTabId) {
       return;
     }
     if (jumpProgrammaticScrollTopRef.current !== null) {
@@ -1457,8 +1498,14 @@ export function useViewportZoomAndPan({
         return;
       }
     }
-    // Any user-initiated viewport scroll supersedes stale pending zoom anchors
+    // Any user-initiated viewport scroll supersedes stale pending zoom anchors and scroll restores
+    // so an unconsumed restore ref can never hijack a later pdfDocRevision bump.
     pendingZoomAnchorRef.current = null;
+    pendingScrollRestoreRef.current = null;
+    if (pendingScrollRestoreRafIdRef.current !== null) {
+      cancelAnimationFrame(pendingScrollRestoreRafIdRef.current);
+      pendingScrollRestoreRafIdRef.current = null;
+    }
     if (pendingJumpTargetRef.current !== null || jumpExpandTimer2Ref.current !== null) {
       clearJumpExpandTimers();
     }
