@@ -10,6 +10,9 @@ function getMeasureCtx(): CanvasRenderingContext2D | null {
   if (!measureCtx) {
     const c = document.createElement('canvas');
     measureCtx = c.getContext('2d');
+    if (measureCtx) {
+      (measureCtx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
+    }
   }
   return measureCtx;
 }

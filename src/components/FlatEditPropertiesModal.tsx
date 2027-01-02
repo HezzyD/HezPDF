@@ -21,8 +21,16 @@ import {
   measureFlatHorizontalInkMetrics,
   measureTrackedTextVisualWidthPx,
 } from '../utils/flatEditLayout';
+import {
+  ensureEmbeddedFlatFontLoaded,
+  getEmbeddedFlatFontsVersion,
+  getLoadedEmbeddedFlatFontFamily,
+  subscribeEmbeddedFlatFonts,
+} from '../utils/flatEditEmbeddedFonts';
 
 export interface FlatEditPropertiesModalPayload {
+  docKey?: string;
+  docRevision?: number;
   pageNumber: number;
   pageWidthPt: number;
   pageHeightPt: number;
@@ -87,6 +95,47 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
   onClose,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [embeddedFontVersion, setEmbeddedFontVersion] = useState<number>(() =>
+    getEmbeddedFlatFontsVersion()
+  );
+
+  useEffect(() => {
+    return subscribeEmbeddedFlatFonts(() => {
+      setEmbeddedFontVersion((v) => v + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    const { docKey, docRevision, pageNumber, hitItem, selectedObjects, persistedParagraph } =
+      payload;
+    if (!docKey) return;
+    const textItems = selectedObjects.filter(
+      (o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text'
+    );
+    const isParagraphTarget =
+      textItems.length >= 2 &&
+      selectedObjects.length === textItems.length &&
+      (persistedParagraph !== null || hitItem.kind === 'text');
+    const primaryLine = isParagraphTarget
+      ? sortFlatTextLinesTopToBottom(textItems.map((t) => t.line))[0] ?? null
+      : hitItem.kind === 'text'
+      ? hitItem.line
+      : null;
+    if (!primaryLine || !primaryLine.isEmbedded) return;
+    const objectPath = primaryLine.objectPaths[0];
+    if (!objectPath || objectPath.length === 0) return;
+    void ensureEmbeddedFlatFontLoaded({
+      docKey,
+      docRevision: docRevision ?? 0,
+      pageIndex: pageNumber - 1,
+      objectPath,
+      fontKey: primaryLine.fontKey,
+      rawFontName: primaryLine.rawFontName,
+      isBold: primaryLine.isBold,
+      isItalic: primaryLine.isItalic,
+      isEmbedded: primaryLine.isEmbedded,
+    });
+  }, [payload]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -142,6 +191,8 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
     let webViewLayout: {
       mode: 'single-line' | 'paragraph';
       cssFontFamily: string;
+      embeddedWebViewFontLoaded: boolean;
+      embeddedCssFamily: string | null;
       fontKerning: 'none';
       fontVariantLigatures: 'none';
       previewScaleX: number;
@@ -187,7 +238,23 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
         const displayFontFamily = formatFlatFontFamilyDisplayName(
           primaryLine.fontName || primaryLine.rawFontName
         );
-        const cssFontFamily = buildWysiwygCssFontFamily(displayFontFamily, null);
+        const embeddedCssFamily =
+          primaryLine.isEmbedded && payload.docKey
+            ? getLoadedEmbeddedFlatFontFamily({
+                docKey: payload.docKey,
+                docRevision: payload.docRevision ?? 0,
+                pageIndex: pageNumber - 1,
+                fontKey: primaryLine.fontKey,
+                rawFontName: primaryLine.rawFontName,
+                isBold: primaryLine.isBold,
+                isItalic: primaryLine.isItalic,
+              })
+            : null;
+        const cssFontFamily = buildWysiwygCssFontFamily(
+          displayFontFamily,
+          null,
+          embeddedCssFamily
+        );
         const fontWeight = primaryLine.isBold ? 700 : 400;
         const fontStyle = primaryLine.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
@@ -253,6 +320,8 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
         webViewLayout = {
           mode: 'paragraph',
           cssFontFamily,
+          embeddedWebViewFontLoaded: Boolean(embeddedCssFamily),
+          embeddedCssFamily,
           fontKerning: 'none',
           fontVariantLigatures: 'none',
           previewScaleX,
@@ -287,7 +356,23 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
         const origWidthPx = hasWiderCustomBox ? customBoxWidthPx : origPdfWidthPx;
         const fontSizePx = Math.max(6, line.fontSizePt * safeScale);
         const lineHeightPx = Math.max(fontSizePx * 1.15, line.boundsNorm.height * heightPx);
-        const cssFontFamily = buildWysiwygCssFontFamily(line.fontName || line.rawFontName);
+        const embeddedCssFamily =
+          line.isEmbedded && payload.docKey
+            ? getLoadedEmbeddedFlatFontFamily({
+                docKey: payload.docKey,
+                docRevision: payload.docRevision ?? 0,
+                pageIndex: pageNumber - 1,
+                fontKey: line.fontKey,
+                rawFontName: line.rawFontName,
+                isBold: line.isBold,
+                isItalic: line.isItalic,
+              })
+            : null;
+        const cssFontFamily = buildWysiwygCssFontFamily(
+          line.fontName || line.rawFontName,
+          null,
+          embeddedCssFamily
+        );
         const fontWeight = line.isBold ? 700 : 400;
         const fontStyle = line.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
@@ -348,6 +433,8 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
         webViewLayout = {
           mode: 'single-line',
           cssFontFamily,
+          embeddedWebViewFontLoaded: Boolean(embeddedCssFamily),
+          embeddedCssFamily,
           fontKerning: 'none',
           fontVariantLigatures: 'none',
           previewScaleX,
@@ -449,6 +536,8 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
             webViewInlineEditLayout: {
               mode: webViewLayout.mode,
               cssFontFamily: webViewLayout.cssFontFamily,
+              embeddedWebViewFontLoaded: webViewLayout.embeddedWebViewFontLoaded,
+              embeddedCssFamily: webViewLayout.embeddedCssFamily,
               fontKerning: webViewLayout.fontKerning,
               fontVariantLigatures: webViewLayout.fontVariantLigatures,
               align: webViewLayout.align,
@@ -502,7 +591,7 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
       webViewLayout,
       specsJson: JSON.stringify(specsObject, null, 2),
     };
-  }, [payload]);
+  }, [payload, embeddedFontVersion]);
 
   const handleCopySpecs = async () => {
     try {
@@ -585,23 +674,6 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
             </h2>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleCopySpecs()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
-            >
-              {copied ? (
-                <>
-                  <Check className="w-3.5 h-3.5 shrink-0" />
-                  <span>Copied!</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5 shrink-0" />
-                  <span>Copy Specs</span>
-                </>
-              )}
-            </button>
             <button
               type="button"
               aria-label="Close properties dialog"
@@ -767,6 +839,32 @@ export const FlatEditPropertiesModal: React.FC<FlatEditPropertiesModalProps> = (
                 </span>
               </div>
               <div className="px-3 py-1.5">
+                <SpecRow
+                  label="Embedded Font"
+                  mono={false}
+                  value={
+                    computed.webViewLayout.embeddedWebViewFontLoaded ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                        <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                          Loaded
+                        </span>
+                        <span className="font-mono text-slate-500 dark:text-neutral-400">
+                          ({computed.webViewLayout.embeddedCssFamily})
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 text-slate-500 dark:text-neutral-400">
+                        <span className="inline-block w-2 h-2 rounded-full bg-slate-400 dark:bg-neutral-500 shrink-0" />
+                        <span>
+                          {computed.primaryLine?.isEmbedded
+                            ? 'Fallback stack (not loaded)'
+                            : 'Fallback stack (external font)'}
+                        </span>
+                      </span>
+                    )
+                  }
+                />
                 <SpecRow label="cssFontFamily" value={computed.webViewLayout.cssFontFamily} />
                 <SpecRow
                   label="Kerning / Ligatures"

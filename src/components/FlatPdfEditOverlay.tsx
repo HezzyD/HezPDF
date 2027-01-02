@@ -57,6 +57,12 @@ import {
   measureFlatHorizontalInkMetrics,
   measureTrackedTextVisualWidthPx,
 } from '../utils/flatEditLayout';
+import {
+  ensureEmbeddedFlatFontLoaded,
+  getEmbeddedFlatFontsVersion,
+  getLoadedEmbeddedFlatFontFamily,
+  subscribeEmbeddedFlatFonts,
+} from '../utils/flatEditEmbeddedFonts';
 
 export { getRegisteredCustomFontCssFamily, registerCustomFlatEditFontFace };
 
@@ -309,7 +315,8 @@ function focusTextareaPreservingViewportScroll(
 
 export function buildWysiwygCssFontFamily(
   fontName: string | null | undefined,
-  fontId?: string | null
+  fontId?: string | null,
+  embeddedCssFamily?: string | null
 ): string {
   const customLoaded = getRegisteredCustomFontCssFamily(fontId);
   const raw = (fontName || '').trim();
@@ -346,6 +353,9 @@ export function buildWysiwygCssFontFamily(
   }
 
   const stack: string[] = [];
+  if (embeddedCssFamily) {
+    stack.push(`"${embeddedCssFamily.replace(/"/g, '')}"`);
+  }
   if (customLoaded) {
     stack.push(`"${customLoaded}"`);
   }
@@ -631,6 +641,8 @@ function extractMissingGlyphsHint(errorMessage: string): string | null {
 export interface FlatEditContextMenuRequest {
   clientX: number;
   clientY: number;
+  docKey: string;
+  docRevision: number;
   pageNumber: number;
   pageWidthPt: number;
   pageHeightPt: number;
@@ -771,6 +783,35 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const [singleFitHeightPx, setSingleFitHeightPx] = useState<number | null>(null);
   const [paraFitHeightPx, setParaFitHeightPx] = useState<number | null>(null);
   const [paraHasUserEdited, setParaHasUserEdited] = useState<boolean>(false);
+  const [embeddedFontVersion, setEmbeddedFontVersion] = useState<number>(() =>
+    getEmbeddedFlatFontsVersion()
+  );
+
+  useEffect(() => {
+    return subscribeEmbeddedFlatFonts(() => {
+      setEmbeddedFontVersion((v) => v + 1);
+    });
+  }, []);
+
+  const prewarmEmbeddedFontForLine = useCallback(
+    (line: FlatTextLineObject | null | undefined) => {
+      if (!docKey || !line || !line.isEmbedded) return;
+      const objectPath = line.objectPaths[0];
+      if (!objectPath || objectPath.length === 0) return;
+      void ensureEmbeddedFlatFontLoaded({
+        docKey,
+        docRevision,
+        pageIndex: pageNumber - 1,
+        objectPath,
+        fontKey: line.fontKey,
+        rawFontName: line.rawFontName,
+        isBold: line.isBold,
+        isItalic: line.isItalic,
+        isEmbedded: line.isEmbedded,
+      });
+    },
+    [docKey, docRevision, pageNumber]
+  );
 
   const isActive = activeTool === 'flat-edit' && !isReadOnly && !isFormMode;
   const isParagraphEditingOnPage = Boolean(
@@ -972,6 +1013,35 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     () => items.filter((it) => selectedSet.has(it.id)),
     [items, selectedSet]
   );
+
+  // Pre-warm embedded PDF fonts for selected flat text items & active inline editors
+  useEffect(() => {
+    if (!isActive || selectedItems.length === 0) return;
+    const seen = new Set<string>();
+    for (const it of selectedItems) {
+      if (it.kind !== 'text' || !it.line.isEmbedded) continue;
+      const sig = `${it.line.fontKey || it.line.rawFontName}|${it.line.isBold ? 1 : 0}|${
+        it.line.isItalic ? 1 : 0
+      }`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      prewarmEmbeddedFontForLine(it.line);
+      if (seen.size >= 8) break;
+    }
+  }, [isActive, selectedItems, prewarmEmbeddedFontForLine]);
+
+  useEffect(() => {
+    if (!inlineEdit?.line?.isEmbedded) return;
+    prewarmEmbeddedFontForLine(inlineEdit.line);
+  }, [inlineEdit?.line, prewarmEmbeddedFontForLine]);
+
+  useEffect(() => {
+    if (!isParagraphEditingOnPage || !inlineParagraphSession) return;
+    const primary = inlineParagraphSession.lines[0];
+    if (primary?.isEmbedded) {
+      prewarmEmbeddedFontForLine(primary);
+    }
+  }, [isParagraphEditingOnPage, inlineParagraphSession?.lines[0], prewarmEmbeddedFontForLine]);
 
   const pagePersistedParagraphs = useMemo<PersistedFlatJoinedParagraph[]>(
     () => (persistedJoinedParagraphs ?? []).filter((p) => p.pageNumber === pageNumber),
@@ -1646,6 +1716,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     heightPx,
     widthPx,
     customFontVersion,
+    embeddedFontVersion,
   ]);
 
   const handleFitSingleHeightOnce = useCallback(() => {
@@ -1728,6 +1799,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     heightPx,
     widthPx,
     customFontVersion,
+    embeddedFontVersion,
   ]);
 
   const handleFitParaHeightOnce = useCallback(() => {
@@ -2458,8 +2530,11 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       }
       const hit = hitTestPoint(pt.normX, pt.normY);
       setHoveredItemId(hit ? hit.id : null);
+      if (hit && hit.kind === 'text' && hit.line.isEmbedded) {
+        prewarmEmbeddedFontForLine(hit.line);
+      }
     },
-    [clientToNorm, hitTestPoint, isParagraphEditingOnPage]
+    [clientToNorm, hitTestPoint, isParagraphEditingOnPage, prewarmEmbeddedFontForLine]
   );
 
   const handleOverlayPointerLeave = useCallback(() => {
@@ -2614,6 +2689,10 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         return;
       }
 
+      if (hit.line.isEmbedded) {
+        prewarmEmbeddedFontForLine(hit.line);
+      }
+
       // Check tab-persisted joined paragraphs / resized text boxes on this page:
       // - If 2+ live text lines match, reopen inline paragraph mode.
       // - If 1 live text line matches (e.g., user enlarged or aligned a single-line box), open single-line inline edit at that box size & alignment.
@@ -2622,6 +2701,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       if (paraMatch) {
         const matchingLines = paraMatch.linesInPara.map((it) => it.line);
         if (matchingLines.length >= 2 && onOpenPersistedParagraph) {
+          if (matchingLines[0]?.isEmbedded) {
+            prewarmEmbeddedFontForLine(matchingLines[0]);
+          }
           setPointerOp(null);
           const matchingIds = matchingLines.map((l) => l.id);
           selectIdsWithObjects(matchingIds);
@@ -2661,6 +2743,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     [
       findPersistedParagraphForLine,
       onOpenPersistedParagraph,
+      prewarmEmbeddedFontForLine,
       resolvePageCanvas,
       selectIdsWithObjects,
       onShowModal,
@@ -2736,6 +2819,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       onContextMenu({
         clientX: e.clientX,
         clientY: e.clientY,
+        docKey,
+        docRevision,
         pageNumber,
         pageWidthPt,
         pageHeightPt,
@@ -2767,6 +2852,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       widthPx,
       heightPx,
       scale,
+      docKey,
+      docRevision,
       pageNumber,
       openInlineEditForTextItem,
     ]
@@ -3054,7 +3141,22 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           line.boundsNorm.height * heightPx,
           customBoxHeightPx
         );
-        const cssFontFamily = buildWysiwygCssFontFamily(line.fontName || line.rawFontName);
+        const embeddedCssFamily = line.isEmbedded
+          ? getLoadedEmbeddedFlatFontFamily({
+              docKey,
+              docRevision,
+              pageIndex: pageNumber - 1,
+              fontKey: line.fontKey,
+              rawFontName: line.rawFontName,
+              isBold: line.isBold,
+              isItalic: line.isItalic,
+            })
+          : null;
+        const cssFontFamily = buildWysiwygCssFontFamily(
+          line.fontName || line.rawFontName,
+          null,
+          embeddedCssFamily
+        );
         const fontWeight = line.isBold ? 700 : 400;
         const fontStyle = line.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
@@ -3339,7 +3441,31 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const fontSizePx = Math.max(6, s.fontSizePt * scale);
         const lineHeightPx = Math.max(fontSizePx * 0.9, s.lineHeightPt * scale);
         const origHeightPx = Math.max(lineHeightPx, s.unionBoundsNorm.height * heightPx);
-        const cssFontFamily = buildWysiwygCssFontFamily(s.fontName, s.fontId);
+        const originalIsBold = Boolean(primaryLine?.isBold);
+        const originalIsItalic = Boolean(primaryLine?.isItalic);
+        const canUseEmbeddedParaFont = Boolean(
+          primaryLine?.isEmbedded &&
+            !s.fontId &&
+            s.isBold === originalIsBold &&
+            s.isItalic === originalIsItalic
+        );
+        const embeddedParaCssFamily =
+          canUseEmbeddedParaFont && primaryLine
+            ? getLoadedEmbeddedFlatFontFamily({
+                docKey,
+                docRevision,
+                pageIndex: pageNumber - 1,
+                fontKey: primaryLine.fontKey,
+                rawFontName: primaryLine.rawFontName,
+                isBold: originalIsBold,
+                isItalic: originalIsItalic,
+              })
+            : null;
+        const cssFontFamily = buildWysiwygCssFontFamily(
+          s.fontName,
+          s.fontId,
+          embeddedParaCssFamily
+        );
         const fontWeight = s.isBold ? 700 : 400;
         const fontStyle = s.isItalic ? 'italic' : 'normal';
         const cssFontSpec = `${fontStyle} ${fontWeight} ${fontSizePx}px ${cssFontFamily}`;
