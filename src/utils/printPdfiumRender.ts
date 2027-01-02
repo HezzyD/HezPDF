@@ -26,6 +26,7 @@ export interface RenderPrintPageViaPdfiumParams {
   canvasH?: number;
   willReadFrequently?: boolean;
   tier?: 'fg' | 'l2';
+  printing?: boolean;
   isCancelled?: () => boolean;
 }
 
@@ -104,6 +105,7 @@ export async function renderPrintPageViaPdfiumToCanvas(
         ? { clipX, clipY, clipW, clipH }
         : {}),
       tier: params.tier ?? 'fg',
+      printing: params.printing ?? true,
     });
     pageRenderCache.recordPdfiumRender();
 

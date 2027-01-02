@@ -84,6 +84,7 @@ import {
   extractPrimaryFontFamilyName,
   getPdfDashArray,
   isStandardPdfFontFamily,
+  resolveStandardPdfUnicodeFallbackFamily,
 } from './styleCapabilities';
 import { mergeAnnotFlags, mergeFieldFlags } from './formFieldFlags';
 import { sortFormFieldsByMode } from './formTabOrder';
@@ -99,6 +100,7 @@ import { computeInnerBoxSize, getCheckboxRadioMarkRatio } from './formFieldLayou
 import { getStampSymbolById, rasterizeStampSymbolToPngBytes } from './stampSymbols';
 import {
   buildPdfDefaultStyleString,
+  canEncodeWinAnsi,
   collectCustomFontFallbackChars,
   computeNextTabX,
   findWinAnsiUnsupportedChars,
@@ -1833,7 +1835,7 @@ export async function applyFlattenedAnnotationsToDoc(
   defaultMeasureSettings?: MeasureSettings,
   stepLogs?: string[],
   exportSanitizationOut?: ExportSanitizationSummary,
-  options?: { tagAsHezOverlay?: boolean }
+  options?: { tagAsHezOverlay?: boolean; defaultDistanceScale?: DistanceScale }
 ): Promise<void> {
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);
@@ -1841,6 +1843,7 @@ export async function applyFlattenedAnnotationsToDoc(
 
   log(`Flattening ${annotations.length} annotation(s) onto loaded PDFDocument`);
   const tagAsHezOverlay = Boolean(options?.tagAsHezOverlay);
+  const defaultDistanceScale = options?.defaultDistanceScale;
 
   const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -1872,6 +1875,8 @@ export async function applyFlattenedAnnotationsToDoc(
     { missingChars: ReadonlySet<string>; isSubset: boolean; subsetChars: ReadonlySet<string> }
   >();
 
+  const canResolveDesktopFontSubset = Boolean(getDesktopBridge()?.resolveAnnotationFontSubset);
+
   const makeCustomFontFaceKey = (
     fontFamily?: string,
     fontWeight?: 'normal' | 'bold',
@@ -1881,6 +1886,18 @@ export async function applyFlattenedAnnotationsToDoc(
     const primary = extractPrimaryFontFamilyName(fontFamily);
     if (!primary) return null;
     return `${primary.toLowerCase()}|${fontWeight === 'bold' ? '1' : '0'}|${
+      fontStyle === 'italic' ? '1' : '0'
+    }`;
+  };
+
+  const makeStandardUnicodeUpgradeKey = (
+    fontFamily?: string,
+    fontWeight?: 'normal' | 'bold',
+    fontStyle?: 'normal' | 'italic'
+  ): string | null => {
+    if (!isStandardPdfFontFamily(fontFamily)) return null;
+    const mapped = resolveStandardPdfUnicodeFallbackFamily(fontFamily);
+    return `__std_unicode__|${mapped.toLowerCase()}|${fontWeight === 'bold' ? '1' : '0'}|${
       fontStyle === 'italic' ? '1' : '0'
     }`;
   };
@@ -1898,10 +1915,18 @@ export async function applyFlattenedAnnotationsToDoc(
     rawText: string | null | undefined
   ) => {
     if (!rawText) return;
-    const faceKey = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
-    if (!faceKey) return;
-    const primary = extractPrimaryFontFamilyName(style.fontFamily);
-    if (!primary) return;
+    let faceKey = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
+    let primary = faceKey ? extractPrimaryFontFamilyName(style.fontFamily) : '';
+    if (
+      !faceKey &&
+      isStandardPdfFontFamily(style.fontFamily) &&
+      canResolveDesktopFontSubset &&
+      !canEncodeWinAnsi(rawText)
+    ) {
+      faceKey = makeStandardUnicodeUpgradeKey(style.fontFamily, style.fontWeight, style.fontStyle);
+      primary = resolveStandardPdfUnicodeFallbackFamily(style.fontFamily);
+    }
+    if (!faceKey || !primary) return;
     let entry = pendingCustomFaces.get(faceKey);
     if (!entry) {
       entry = {
@@ -2031,13 +2056,28 @@ export async function applyFlattenedAnnotationsToDoc(
   const pickPdfFont = (
     fontFamily?: string,
     fontWeight?: 'normal' | 'bold',
-    fontStyle?: 'normal' | 'italic'
+    fontStyle?: 'normal' | 'italic',
+    textForRun?: string
   ): PDFFont => {
     const customKey = makeCustomFontFaceKey(fontFamily, fontWeight, fontStyle);
     if (customKey) {
       const customEntry = customEmbeddedFonts.get(customKey);
       if (customEntry) {
         return customEntry.font;
+      }
+    }
+
+    if (
+      textForRun &&
+      isStandardPdfFontFamily(fontFamily) &&
+      !canEncodeWinAnsi(textForRun)
+    ) {
+      const upgradeKey = makeStandardUnicodeUpgradeKey(fontFamily, fontWeight, fontStyle);
+      if (upgradeKey) {
+        const upgradeEntry = customEmbeddedFonts.get(upgradeKey);
+        if (upgradeEntry) {
+          return upgradeEntry.font;
+        }
       }
     }
 
@@ -2074,10 +2114,29 @@ export async function applyFlattenedAnnotationsToDoc(
     return helvetica;
   };
 
-  const getCustomFontMeta = (style: AnnotationStyle): EmbeddedCustomFontMeta | null => {
+  const getCustomFontMeta = (
+    style: AnnotationStyle,
+    textForRun?: string
+  ): EmbeddedCustomFontMeta | null => {
     const key = makeCustomFontFaceKey(style.fontFamily, style.fontWeight, style.fontStyle);
-    if (!key) return null;
-    return customEmbeddedFonts.get(key) ?? null;
+    if (key) {
+      return customEmbeddedFonts.get(key) ?? null;
+    }
+    if (
+      textForRun &&
+      isStandardPdfFontFamily(style.fontFamily) &&
+      !canEncodeWinAnsi(textForRun)
+    ) {
+      const upgradeKey = makeStandardUnicodeUpgradeKey(
+        style.fontFamily,
+        style.fontWeight,
+        style.fontStyle
+      );
+      if (upgradeKey) {
+        return customEmbeddedFonts.get(upgradeKey) ?? null;
+      }
+    }
+    return null;
   };
 
   const sanitizeFlattenedText = (
@@ -2185,14 +2244,54 @@ export async function applyFlattenedAnnotationsToDoc(
     }
 
     try {
-      const { width: pw, height: ph } = page.getSize();
+      const mediaBox = page.getMediaBox();
+      const fallbackSize = page.getSize();
+      const mediaX = Number.isFinite(mediaBox.x) ? mediaBox.x : 0;
+      const mediaY = Number.isFinite(mediaBox.y) ? mediaBox.y : 0;
+      const mediaW =
+        Number.isFinite(mediaBox.width) && mediaBox.width > 0
+          ? mediaBox.width
+          : fallbackSize.width;
+      const mediaH =
+        Number.isFinite(mediaBox.height) && mediaBox.height > 0
+          ? mediaBox.height
+          : fallbackSize.height;
+      let cropX = mediaX;
+      let cropY = mediaY;
+      let pw = mediaW;
+      let ph = mediaH;
+      try {
+        const rawCrop = page.getCropBox();
+        if (
+          rawCrop &&
+          Number.isFinite(rawCrop.x) &&
+          Number.isFinite(rawCrop.y) &&
+          Number.isFinite(rawCrop.width) &&
+          Number.isFinite(rawCrop.height) &&
+          rawCrop.width > 0 &&
+          rawCrop.height > 0
+        ) {
+          const cMinX = Math.max(mediaX, rawCrop.x);
+          const cMinY = Math.max(mediaY, rawCrop.y);
+          const cMaxX = Math.min(mediaX + mediaW, rawCrop.x + rawCrop.width);
+          const cMaxY = Math.min(mediaY + mediaH, rawCrop.y + rawCrop.height);
+          if (cMaxX - cMinX > 0.5 && cMaxY - cMinY > 0.5) {
+            cropX = cMinX;
+            cropY = cMinY;
+            pw = cMaxX - cMinX;
+            ph = cMaxY - cMinY;
+          }
+        }
+      } catch {
+        // Fall back safely to MediaBox when CropBox is missing/invalid
+      }
       const pageRot = normalizeDeg(page.getRotation().angle);
       const rawCwRot = normalizeAngleDeg(rawAnnot.rotation || 0);
-      // Relative CW rotation vs raw MediaBox, converted to pdf-lib CCW degrees
+      // Relative CW rotation vs raw CropBox/MediaBox, converted to pdf-lib CCW degrees
       const relCw = normalizeAngleDeg(rawCwRot - pageRot);
       const ccwDeg = normalizeAngleDeg(-relCw);
 
-      // Map displayed rotated-viewport normalized coords back to raw MediaBox coords if rotated
+      // Map displayed rotated-viewport normalized coords back to raw unrotated CropBox coords if rotated
       let annot =
         pageRot === 0
           ? rawAnnot
@@ -2203,7 +2302,7 @@ export async function applyFlattenedAnnotationsToDoc(
         const origPreview = (annot.text || annot.formField?.defaultValue || '').slice(0, 120);
         const contentSan = sanitizeAnnotationContent(
           annot,
-          (st) => pickPdfFont(st.fontFamily, st.fontWeight, st.fontStyle),
+          (st, txt) => pickPdfFont(st.fontFamily, st.fontWeight, st.fontStyle, txt),
           getCustomFontMeta
         );
         let defaultValSanReport: ReturnType<typeof sanitizeTextForWinAnsiDetailed> | null = null;
@@ -2215,7 +2314,7 @@ export async function applyFlattenedAnnotationsToDoc(
           !annot.text &&
           annot.formField?.defaultValue
         ) {
-          const baseCustomMeta = getCustomFontMeta(annot.style);
+          const baseCustomMeta = getCustomFontMeta(annot.style, annot.formField.defaultValue);
           if (baseCustomMeta) {
             defaultValSanReport = sanitizeTextForCustomFontDetailed(annot.formField.defaultValue, {
               font: baseCustomMeta.font,
@@ -2228,7 +2327,8 @@ export async function applyFlattenedAnnotationsToDoc(
             const baseFont = pickPdfFont(
               annot.style.fontFamily,
               annot.style.fontWeight,
-              annot.style.fontStyle
+              annot.style.fontStyle,
+              annot.formField.defaultValue
             );
             defaultValSanReport = sanitizeTextForWinAnsiDetailed(annot.formField.defaultValue, {
               font: baseFont,
@@ -2307,11 +2407,11 @@ export async function applyFlattenedAnnotationsToDoc(
         }
       }
 
-      const x = annot.x * pw;
+      const x = cropX + annot.x * pw;
       const w = annot.width * pw;
       const h = annot.height * ph;
-      // Top-left normalized y -> PDF bottom-left y
-      const topY = ph - annot.y * ph;
+      // Top-left normalized y -> PDF bottom-left y inside visible CropBox
+      const topY = cropY + ph - annot.y * ph;
       const bottomY = topY - h;
 
     const hasStroke = Boolean(annot.style.strokeColor && annot.style.strokeColor !== 'transparent');
@@ -2385,10 +2485,10 @@ export async function applyFlattenedAnnotationsToDoc(
         };
         if (annot.rects && annot.rects.length > 0) {
           annot.rects.forEach((r) => {
-            const rx = r.x * pw;
+            const rx = cropX + r.x * pw;
             const rw = r.width * pw;
             const rh = r.height * ph;
-            const rBottomY = ph - r.y * ph - rh;
+            const rBottomY = cropY + ph - r.y * ph - rh;
             drawHighlightRect(rx, rBottomY, rw, rh);
           });
         } else {
@@ -2433,10 +2533,10 @@ export async function applyFlattenedAnnotationsToDoc(
       case 'line':
       case 'arrow':
       case 'distance': {
-        const x1 = annot.x * pw;
-        const y1 = ph - annot.y * ph;
-        const x2 = (annot.x2 ?? annot.x + annot.width) * pw;
-        const y2 = ph - (annot.y2 ?? annot.y + annot.height) * ph;
+        const x1 = cropX + annot.x * pw;
+        const y1 = cropY + ph - annot.y * ph;
+        const x2 = cropX + (annot.x2 ?? annot.x + annot.width) * pw;
+        const y2 = cropY + ph - (annot.y2 ?? annot.y + annot.height) * ph;
 
         const startCap: LineCapStyle = annot.style.lineStartCap || (annot.type === 'distance' ? 'half-stroke' : 'none');
         const endCap: LineCapStyle =
@@ -2477,7 +2577,7 @@ export async function applyFlattenedAnnotationsToDoc(
             y1,
             x2,
             y2,
-            annot.distanceScale,
+            annot.distanceScale || defaultDistanceScale,
             annot.distanceUnit,
             mSettings
           );
@@ -2621,7 +2721,8 @@ export async function applyFlattenedAnnotationsToDoc(
             const segPdfFont = pickPdfFont(
               segStyle.fontFamily,
               segStyle.fontWeight,
-              segStyle.fontStyle
+              segStyle.fontStyle,
+              seg.text
             );
             const segBaseUnscaled = segStyle.fontSize || 12;
             const segBaseSize = segBaseUnscaled * fitScale;
@@ -2837,7 +2938,12 @@ export async function applyFlattenedAnnotationsToDoc(
             const baseLineY = topY - cursorFromTop - baselineOff;
             cursorFromTop += lineH + spaceAfterPt;
 
-            if (baseLineY < 0 || baseLineY > ph || baseX < -1 || baseX + totalLineW > pw + 1) {
+            if (
+              baseLineY < cropY ||
+              baseLineY > cropY + ph ||
+              baseX < cropX - 1 ||
+              baseX + totalLineW > cropX + pw + 1
+            ) {
               anyPageOverflow = true;
             }
 
@@ -2989,14 +3095,14 @@ export async function applyFlattenedAnnotationsToDoc(
             const txEnd = tx0 + ux * totalLineW;
             const tyEnd = ty0 + uy * totalLineW;
             if (
-              tx0 < -1 ||
-              tx0 > pw + 1 ||
-              ty0 < -1 ||
-              ty0 > ph + 1 ||
-              txEnd < -1 ||
-              txEnd > pw + 1 ||
-              tyEnd < -1 ||
-              tyEnd > ph + 1
+              tx0 < cropX - 1 ||
+              tx0 > cropX + pw + 1 ||
+              ty0 < cropY - 1 ||
+              ty0 > cropY + ph + 1 ||
+              txEnd < cropX - 1 ||
+              txEnd > cropX + pw + 1 ||
+              tyEnd < cropY - 1 ||
+              tyEnd > cropY + ph + 1
             ) {
               anyPageOverflow = true;
             }
@@ -3154,13 +3260,103 @@ export async function applyFlattenedAnnotationsToDoc(
           boxBorderPt > 0
             ? Math.min(boxBorderPt / 2, Math.min(drawBoxW, drawBoxH) / 4)
             : 0;
-        const rectOrigin = localBoxPointToPdf(
+        if (
+          annot.type === 'callout' &&
+          rawAnnot.pointerX !== undefined &&
+          rawAnnot.pointerY !== undefined
+        ) {
+          // Match canvas/screen 3-point bent leader geometry (nearest box edge midpoint -> 14pt horizontal knee -> pointer tip + closed arrowhead)
+          // and draw it BEFORE the box fill/border so the leader never cuts across the box fill or text.
+          const visW = pageRot === 90 || pageRot === 270 ? ph : pw;
+          const visH = pageRot === 90 || pageRot === 270 ? pw : ph;
+          const visBoxX = rawAnnot.x * visW;
+          const visBoxY = rawAnnot.y * visH;
+          const visBoxW = rawAnnot.width * visW;
+          const visBoxH = rawAnnot.height * visH;
+          const visPx = rawAnnot.pointerX * visW;
+          const visPy = rawAnnot.pointerY * visH;
+          const visMidX = visBoxX + visBoxW / 2;
+          const visMidY = visBoxY + visBoxH / 2;
+          const visAnchorX = visPx < visMidX ? visBoxX : visBoxX + visBoxW;
+          const visAnchorY = visMidY;
+          const visKneeX = visAnchorX + (visPx < visMidX ? -14 : 14);
+          const visKneeY = visAnchorY;
+
+          const visPtToPdf = (vx: number, vy: number): { x: number; y: number } => {
+            const normX = visW > 0 ? vx / visW : 0;
+            const normY = visH > 0 ? vy / visH : 0;
+            const unrot =
+              pageRot === 0
+                ? { x: normX, y: normY }
+                : rotateNormalizedPoint(normX, normY, -pageRot);
+            return {
+              x: cropX + unrot.x * pw,
+              y: cropY + ph - unrot.y * ph,
+            };
+          };
+
+          const anchorPt = visPtToPdf(visAnchorX, visAnchorY);
+          const kneePt = visPtToPdf(visKneeX, visKneeY);
+          const ptrPt = visPtToPdf(visPx, visPy);
+          const leaderColor = hasStroke ? strokeColor : hexToRgb('#DC2626');
+          const leaderSw = Math.max(0.25, annot.style.strokeWidth ?? 1.5);
+          const leaderOp = Math.max(0, Math.min(1, borderOp));
+
+          page.drawLine({
+            start: anchorPt,
+            end: kneePt,
+            thickness: leaderSw,
+            dashArray: borderDashArray,
+            color: leaderColor,
+            opacity: leaderOp,
+          });
+
+          const clippedLeg = computeClippedLineEndpoints(
+            kneePt.x,
+            kneePt.y,
+            ptrPt.x,
+            ptrPt.y,
+            'none',
+            undefined,
+            'closed-arrow',
+            'edge',
+            leaderSw
+          );
+          page.drawLine({
+            start: { x: clippedLeg.sx1, y: clippedLeg.sy1 },
+            end: { x: clippedLeg.sx2, y: clippedLeg.sy2 },
+            thickness: leaderSw,
+            dashArray: borderDashArray,
+            color: leaderColor,
+            opacity: leaderOp,
+          });
+
+          const leaderAngle = Math.atan2(ptrPt.y - kneePt.y, ptrPt.x - kneePt.x);
+          drawPdfLineCap(
+            page,
+            ptrPt.x,
+            ptrPt.y,
+            leaderAngle,
+            'closed-arrow',
+            'edge',
+            leaderColor,
+            leaderSw,
+            leaderOp,
+            pageRot
+          );
+        }
+
+        const rawRectOrigin = localBoxPointToPdf(
           borderInset,
           drawBoxH - borderInset,
           boxGeom,
           ccwDeg,
           ph
         );
+        const rectOrigin = {
+          x: cropX + rawRectOrigin.x,
+          y: cropY + rawRectOrigin.y,
+        };
 
         page.drawRectangle({
           x: rectOrigin.x,
@@ -3175,19 +3371,6 @@ export async function applyFlattenedAnnotationsToDoc(
           borderDashArray,
           borderOpacity: boxBorderPt > 0 ? borderOp : 0,
         });
-
-        if (annot.type === 'callout' && annot.pointerX !== undefined && annot.pointerY !== undefined) {
-          const px = annot.pointerX * pw;
-          const py = ph - annot.pointerY * ph;
-          page.drawLine({
-            start: { x: x + w / 2, y: bottomY + h / 2 },
-            end: { x: px, y: py },
-            thickness: Math.max(0.25, strokeWidth),
-            dashArray: borderDashArray,
-            color: strokeColor,
-            opacity: borderOp,
-          });
-        }
 
         const content = annot.text || '';
         if (content) {
@@ -3457,7 +3640,8 @@ export async function applyFlattenedAnnotationsToDoc(
               const segFont = pickPdfFont(
                 segStyle.fontFamily,
                 segStyle.fontWeight,
-                segStyle.fontStyle
+                segStyle.fontStyle,
+                seg.text
               );
               const segBaseSize = segStyle.fontSize || 12;
               const segSize = resolveTextboxEffectiveFontSizePt(
@@ -3662,7 +3846,11 @@ export async function applyFlattenedAnnotationsToDoc(
             const distFromTop = cursorFromTop + baselineOff;
             cursorFromTop += lineH + (isParaEnd ? spaceAfterPt : 0);
 
-            const lineOrigin = localBoxPointToPdf(offsetX, distFromTop, boxGeom, ccwDeg, ph);
+            const rawLineOrigin = localBoxPointToPdf(offsetX, distFromTop, boxGeom, ccwDeg, ph);
+            const lineOrigin = {
+              x: cropX + rawLineOrigin.x,
+              y: cropY + rawLineOrigin.y,
+            };
             const drawnLineW =
               justifyExtraPerSpace > 0 ? Math.max(totalLineW, innerW - indentPt) : totalLineW;
             const lineEnd = {
@@ -3671,14 +3859,14 @@ export async function applyFlattenedAnnotationsToDoc(
             };
 
             if (
-              lineOrigin.x < -1 ||
-              lineOrigin.x > pw + 1 ||
-              lineOrigin.y < -1 ||
-              lineOrigin.y > ph + 1 ||
-              lineEnd.x < -1 ||
-              lineEnd.x > pw + 1 ||
-              lineEnd.y < -1 ||
-              lineEnd.y > ph + 1
+              lineOrigin.x < cropX - 1 ||
+              lineOrigin.x > cropX + pw + 1 ||
+              lineOrigin.y < cropY - 1 ||
+              lineOrigin.y > cropY + ph + 1 ||
+              lineEnd.x < cropX - 1 ||
+              lineEnd.x > cropX + pw + 1 ||
+              lineEnd.y < cropY - 1 ||
+              lineEnd.y > cropY + ph + 1
             ) {
               anyPageOverflow = true;
             }
@@ -3993,7 +4181,8 @@ export async function applyFlattenedAnnotationsToDoc(
             const segFont = pickPdfFont(
               run.style?.fontFamily ?? annot.style.fontFamily,
               run.style?.fontWeight ?? annot.style.fontWeight,
-              run.style?.fontStyle ?? annot.style.fontStyle
+              run.style?.fontStyle ?? annot.style.fontStyle,
+              rawRunText
             );
             const cleanText = sanitizeFlattenedText(rawRunText, segFont, true);
             if (cleanText.length > 0) {
@@ -4013,7 +4202,8 @@ export async function applyFlattenedAnnotationsToDoc(
                 font: pickPdfFont(
                   run.style?.fontFamily ?? annot.style.fontFamily,
                   run.style?.fontWeight ?? annot.style.fontWeight,
-                  run.style?.fontStyle ?? annot.style.fontStyle
+                  run.style?.fontStyle ?? annot.style.fontStyle,
+                  run.text
                 ),
                 baseSize: run.style?.fontSize ?? baseFormFontSize,
               }))
@@ -4266,7 +4456,8 @@ export async function applyFlattenedAnnotationsToDoc(
                 const segFont = pickPdfFont(
                   run.style?.fontFamily ?? annot.style.fontFamily,
                   run.style?.fontWeight ?? annot.style.fontWeight,
-                  run.style?.fontStyle ?? annot.style.fontStyle
+                  run.style?.fontStyle ?? annot.style.fontStyle,
+                  run.text
                 );
                 const segSize = Math.max(4, (run.style?.fontSize ?? baseFormFontSize) * fontScale);
                 const segColor = hexToRgb(run.style?.textColor ?? annot.style.textColor ?? '#000000');
@@ -4480,12 +4671,18 @@ export async function applyFlattenedAnnotationsToDoc(
         ) {
           content = formatFormFieldValue(content, annot.formField.formatRule);
         }
-        content = sanitizeFlattenedText(content, activePdfFont, false);
+        const fieldPdfFont = pickPdfFont(
+          annot.style.fontFamily,
+          annot.style.fontWeight,
+          annot.style.fontStyle,
+          content
+        );
+        content = sanitizeFlattenedText(content, fieldPdfFont, false);
         if (content) {
           const measureFormStr = (s: string, sz: number): number => {
-            const tWidth = Math.max(1, activePdfFont.widthOfTextAtSize(' ', sz) * 4);
+            const tWidth = Math.max(1, fieldPdfFont.widthOfTextAtSize(' ', sz) * 4);
             return measureSingleLineWithTabs(s, tWidth, (chunk) =>
-              activePdfFont.widthOfTextAtSize(chunk, sz)
+              fieldPdfFont.widthOfTextAtSize(chunk, sz)
             );
           };
           const maxFormFontSize = annot.style.fontSize ?? 12;
@@ -4502,7 +4699,7 @@ export async function applyFlattenedAnnotationsToDoc(
           });
           const formTabStopWidth = Math.max(
             1,
-            activePdfFont.widthOfTextAtSize(' ', effectiveFontSize) * 4
+            fieldPdfFont.widthOfTextAtSize(' ', effectiveFontSize) * 4
           );
           const align =
             annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
@@ -4524,14 +4721,14 @@ export async function applyFlattenedAnnotationsToDoc(
               for (let idx = 0; idx < singleContent.length; idx++) {
                 const ch = singleContent[idx];
                 if (!ch || ch === ' ') continue;
-                const chW = activePdfFont.widthOfTextAtSize(ch, effectiveFontSize);
+                const chW = fieldPdfFont.widthOfTextAtSize(ch, effectiveFontSize);
                 const cellX = x + idx * cellW;
                 const tx = cellX + Math.max(0, (cellW - chW) / 2);
                 page.drawText(ch, {
                   x: tx,
                   y: singleBaselineY,
                   size: effectiveFontSize,
-                  font: activePdfFont,
+                  font: fieldPdfFont,
                   color: textColor,
                   opacity,
                 });
@@ -4570,11 +4767,11 @@ export async function applyFlattenedAnnotationsToDoc(
                         x: curX,
                         y: finalTy,
                         size: effectiveFontSize,
-                        font: activePdfFont,
+                        font: fieldPdfFont,
                         color: textColor,
                         opacity,
                       });
-                      curX += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+                      curX += fieldPdfFont.widthOfTextAtSize(part, effectiveFontSize);
                     }
                   }
                 }
@@ -4628,12 +4825,12 @@ export async function applyFlattenedAnnotationsToDoc(
                     x: tx0 + ux * relAlong,
                     y: ty0 + uy * relAlong,
                     size: effectiveFontSize,
-                    font: activePdfFont,
+                    font: fieldPdfFont,
                     color: textColor,
                     rotate: degrees(ccwDeg),
                     opacity,
                   });
-                  relAlong += activePdfFont.widthOfTextAtSize(part, effectiveFontSize);
+                  relAlong += fieldPdfFont.widthOfTextAtSize(part, effectiveFontSize);
                 }
               }
             });
@@ -4971,7 +5168,13 @@ export async function applyFlattenedAnnotationsToDoc(
           (o) => (o.exportValue ?? o.label) === rawVal || o.label === rawVal
         );
         let content = matchedOpt ? matchedOpt.label : rawVal;
-        content = sanitizeFlattenedText(content.replace(/\r?\n/g, ' '), activePdfFont, false);
+        const dropdownFont = pickPdfFont(
+          annot.style.fontFamily,
+          annot.style.fontWeight,
+          annot.style.fontStyle,
+          content
+        );
+        content = sanitizeFlattenedText(content.replace(/\r?\n/g, ' '), dropdownFont, false);
         if (content) {
           const maxFormFontSize = annot.style.fontSize ?? 11;
           const effectiveFontSize = computeFormFieldFontSizePt({
@@ -4982,14 +5185,14 @@ export async function applyFlattenedAnnotationsToDoc(
             shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
             multiline: false,
             lineHeight: 1.15,
-            customMeasureWidth: (s, sz) => activePdfFont.widthOfTextAtSize(s, sz),
+            customMeasureWidth: (s, sz) => dropdownFont.widthOfTextAtSize(s, sz),
           });
           const padXPt = 2;
           const align =
             annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
               ? annot.style.textAlign
               : 'left';
-          const lineW = activePdfFont.widthOfTextAtSize(content, effectiveFontSize);
+          const lineW = dropdownFont.widthOfTextAtSize(content, effectiveFontSize);
           let offsetX = padXPt;
           if (align === 'center') offsetX = Math.max(padXPt, (w - lineW) / 2);
           else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
@@ -4998,7 +5201,7 @@ export async function applyFlattenedAnnotationsToDoc(
             x: x + offsetX,
             y: singleBaselineY,
             size: effectiveFontSize,
-            font: activePdfFont,
+            font: dropdownFont,
             color: textColor,
             opacity,
           });
@@ -5153,13 +5356,20 @@ export async function applyFlattenedAnnotationsToDoc(
               });
             }
 
+            const rawOptLabel = (opt.label || optVal).replace(/\r?\n/g, ' ');
+            const optFont = pickPdfFont(
+              annot.style.fontFamily,
+              annot.style.fontWeight,
+              annot.style.fontStyle,
+              rawOptLabel
+            );
             const cleanLabel = sanitizeFlattenedText(
-              (opt.label || optVal).replace(/\r?\n/g, ' '),
-              activePdfFont,
+              rawOptLabel,
+              optFont,
               false
             );
             if (!cleanLabel) continue;
-            const lineW = activePdfFont.widthOfTextAtSize(cleanLabel, effectiveFontSize);
+            const lineW = optFont.widthOfTextAtSize(cleanLabel, effectiveFontSize);
             let offsetX = padXPt;
             if (align === 'center') offsetX = Math.max(padXPt, (w - lineW) / 2);
             else if (align === 'right') offsetX = Math.max(padXPt, w - lineW - padXPt);
@@ -5168,7 +5378,7 @@ export async function applyFlattenedAnnotationsToDoc(
               x: x + offsetX,
               y: baselineY,
               size: effectiveFontSize,
-              font: activePdfFont,
+              font: optFont,
               color: textColor,
               opacity,
             });
@@ -5276,7 +5486,13 @@ export async function applyFlattenedAnnotationsToDoc(
         }
 
         const rawCaption = (annot.formField?.buttonCaption ?? '').replace(/\r?\n/g, ' ').trim();
-        const caption = sanitizeFlattenedText(rawCaption, activePdfFont, false);
+        const btnFont = pickPdfFont(
+          annot.style.fontFamily,
+          annot.style.fontWeight,
+          annot.style.fontStyle,
+          rawCaption
+        );
+        const caption = sanitizeFlattenedText(rawCaption, btnFont, false);
         if (caption.length > 0) {
           const padXPt = 2;
           const availW = Math.max(4, w - padXPt * 2);
@@ -5287,12 +5503,12 @@ export async function applyFlattenedAnnotationsToDoc(
           let effectiveFontSize = requestedSize;
           if (isAutoSize) {
             effectiveFontSize = Math.min(requestedSize, Math.max(6, availH * 0.65));
-            const measured = activePdfFont.widthOfTextAtSize(caption, effectiveFontSize);
+            const measured = btnFont.widthOfTextAtSize(caption, effectiveFontSize);
             if (measured > availW && measured > 0) {
               effectiveFontSize = Math.max(6, effectiveFontSize * (availW / measured));
             }
           }
-          const lineW = activePdfFont.widthOfTextAtSize(caption, effectiveFontSize);
+          const lineW = btnFont.widthOfTextAtSize(caption, effectiveFontSize);
           const align =
             annot.style.textAlign === 'left' || annot.style.textAlign === 'right'
               ? annot.style.textAlign
@@ -5305,7 +5521,7 @@ export async function applyFlattenedAnnotationsToDoc(
             x: x + Math.max(2, offsetX),
             y: baselineY,
             size: effectiveFontSize,
-            font: activePdfFont,
+            font: btnFont,
             color: textColor,
             opacity,
           });
@@ -5614,8 +5830,8 @@ export async function applyFlattenedAnnotationsToDoc(
               const p1 = path[i];
               const p2 = path[i + 1];
               page.drawLine({
-                start: { x: p1.x * pw, y: ph - p1.y * ph },
-                end: { x: p2.x * pw, y: ph - p2.y * ph },
+                start: { x: cropX + p1.x * pw, y: cropY + ph - p1.y * ph },
+                end: { x: cropX + p2.x * pw, y: cropY + ph - p2.y * ph },
                 thickness: strokeWidth,
                 dashArray: borderDashArray,
                 color: strokeColor,
@@ -5681,7 +5897,7 @@ export async function flattenAnnotationsToPdf(
   defaultMeasureSettings?: MeasureSettings,
   stepLogs?: string[],
   exportSanitizationOut?: ExportSanitizationSummary,
-  options?: { tagAsHezOverlay?: boolean }
+  options?: { tagAsHezOverlay?: boolean; defaultDistanceScale?: DistanceScale }
 ): Promise<Uint8Array> {
   const log = (msg: string) => {
     if (stepLogs) stepLogs.push(`[${new Date().toISOString()}] ${msg}`);

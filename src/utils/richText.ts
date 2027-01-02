@@ -818,6 +818,32 @@ export function isCharSupportedByWinAnsi(ch: string, font?: PDFFont): boolean {
   return true;
 }
 
+/**
+ * Returns true when every printable character in `text` can be encoded directly
+ * with WinAnsiEncoding (Standard 14 PDF fonts) without lossy fallback or stripping.
+ */
+export function canEncodeWinAnsi(text: string): boolean {
+  if (!text) return true;
+  const s = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').normalize('NFC');
+  const graphemes = segmentGraphemes(s);
+  for (const g of graphemes) {
+    if (g === '\n' || g === '\t' || SILENT_STRIP_FORMAT_CHARS.has(g)) {
+      continue;
+    }
+    const firstCode = g.codePointAt(0);
+    if (
+      firstCode !== undefined &&
+      ((firstCode < 0x20 && g !== '\n' && g !== '\t') || firstCode === 0x7f)
+    ) {
+      continue;
+    }
+    if (!isCharSupportedByWinAnsi(g)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function segmentGraphemes(text: string): string[] {
   const IntlObj = Intl as unknown as {
     Segmenter?: new (
@@ -1216,9 +1242,10 @@ export function sanitizeTextForCustomFontDetailed(
  */
 export function sanitizeAnnotationContent(
   annot: PdfAnnotation,
-  pickFontFn?: (style: AnnotationStyle) => PDFFont | undefined,
+  pickFontFn?: (style: AnnotationStyle, text?: string) => PDFFont | undefined,
   getCustomFontMeta?: (
-    style: AnnotationStyle
+    style: AnnotationStyle,
+    text?: string
   ) => {
     font: PDFFont;
     missingChars: ReadonlySet<string>;
@@ -1257,7 +1284,7 @@ export function sanitizeAnnotationContent(
   };
 
   const sanitizeForStyle = (raw: string, style: AnnotationStyle): SanitizeWinAnsiResult => {
-    const customMeta = getCustomFontMeta ? getCustomFontMeta(style) : null;
+    const customMeta = getCustomFontMeta ? getCustomFontMeta(style, raw) : null;
     if (customMeta) {
       return sanitizeTextForCustomFontDetailed(raw, {
         font: customMeta.font,
@@ -1267,7 +1294,7 @@ export function sanitizeAnnotationContent(
         preserveTabs: true,
       });
     }
-    const font = pickFontFn ? pickFontFn(style) : undefined;
+    const font = pickFontFn ? pickFontFn(style, raw) : undefined;
     return sanitizeTextForWinAnsiDetailed(raw, { font, preserveTabs: true });
   };
 

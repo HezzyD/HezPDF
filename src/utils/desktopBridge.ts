@@ -514,6 +514,7 @@ export interface HezPdfDesktopBridge {
     clipW?: number;
     clipH?: number;
     tier: 'fg' | 'l2' | 'prefetch' | 'prefetch-low';
+    printing?: boolean;
   }) => Promise<ArrayBuffer>;
   prefetchPageRegion?: (params: {
     docKey: string;
@@ -649,6 +650,7 @@ export interface HezPdfDesktopBridge {
   resolveAnnotationFontSubset?: (
     req: AnnotationFontSubsetRequest
   ) => Promise<AnnotationFontSubsetResult>;
+  flattenNativeAnnotsForPrint?: (pdfBytes: Uint8Array) => Promise<Uint8Array>;
 }
 
 export interface FlatBoundsNorm {
@@ -1580,6 +1582,34 @@ export async function resolveAnnotationFontSubset(
   return invoke<AnnotationFontSubsetResult>('desktop_resolve_annotation_font_subset', { req });
 }
 
+export async function flattenNativeAnnotsForPrint(
+  pdfBytes: Uint8Array
+): Promise<Uint8Array> {
+  if (!pdfBytes || pdfBytes.byteLength === 0) {
+    return pdfBytes;
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    return pdfBytes;
+  }
+  try {
+    const raw = await invoke<ArrayBuffer | Uint8Array | number[]>(
+      'desktop_flatten_native_annots_for_print',
+      pdfBytes
+    );
+    if (raw instanceof Uint8Array && raw.byteLength > 0) return raw;
+    if (raw instanceof ArrayBuffer && raw.byteLength > 0) return new Uint8Array(raw);
+    if (Array.isArray(raw) && raw.length > 0) return new Uint8Array(raw);
+    return pdfBytes;
+  } catch (err) {
+    console.warn(
+      '[HezPDF] flattenNativeAnnotsForPrint unavailable or failed; continuing with original bytes:',
+      err
+    );
+    return pdfBytes;
+  }
+}
+
 export const desktopBridge: {
   getClipboardSequenceNumber?: () => Promise<number | null>;
   showTabDetachGhost?: (fileName: string) => Promise<void>;
@@ -1673,6 +1703,7 @@ export const desktopBridge: {
   resolveAnnotationFontSubset?: (
     req: AnnotationFontSubsetRequest
   ) => Promise<AnnotationFontSubsetResult>;
+  flattenNativeAnnotsForPrint?: (pdfBytes: Uint8Array) => Promise<Uint8Array>;
 } = {
   getClipboardSequenceNumber,
   showTabDetachGhost,
@@ -1711,6 +1742,7 @@ export const desktopBridge: {
   pickImageFileDialog,
   saveDocSourceToPath,
   resolveAnnotationFontSubset,
+  flattenNativeAnnotsForPrint,
 };
 
 export function getDesktopBridge(): HezPdfDesktopBridge | null {
@@ -1827,6 +1859,9 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.resolveAnnotationFontSubset !== 'function') {
       bridge.resolveAnnotationFontSubset = resolveAnnotationFontSubset;
+    }
+    if (typeof bridge.flattenNativeAnnotsForPrint !== 'function') {
+      bridge.flattenNativeAnnotsForPrint = flattenNativeAnnotsForPrint;
     }
     return bridge;
   }

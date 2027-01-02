@@ -1875,6 +1875,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                   baseHeightPt,
                   measureSettings,
                   distanceScale,
+                  forPrint: true,
                 });
               }
             }
@@ -1933,6 +1934,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                   baseHeightPt,
                   measureSettings,
                   distanceScale,
+                  forPrint: true,
                 });
               }
             } else {
@@ -1952,6 +1954,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                   baseHeightPt,
                   measureSettings,
                   distanceScale,
+                  forPrint: true,
                 });
               }
               renderedRegionBase = true;
@@ -1977,7 +1980,12 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
               if (!ctx) return;
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
-              baseRenderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              baseRenderTask = page.render({
+                canvas,
+                canvasContext: ctx,
+                viewport: vp,
+                intent: 'print',
+              });
               await baseRenderTask.promise;
               baseRenderTask = null;
               if (cancelled) return;
@@ -1991,6 +1999,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                   baseHeightPt,
                   measureSettings,
                   distanceScale,
+                  forPrint: true,
                 });
               }
             } else {
@@ -2010,6 +2019,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                   baseHeightPt,
                   measureSettings,
                   distanceScale,
+                  forPrint: true,
                 });
               }
             }
@@ -2222,7 +2232,12 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
                 offsetX: -originPtX * renderScale,
                 offsetY: -originPtY * renderScale,
               });
-              const task = page.render({ canvas: tempCanvas, canvasContext: ctx, viewport: vp });
+              const task = page.render({
+                canvas: tempCanvas,
+                canvasContext: ctx,
+                viewport: vp,
+                intent: 'print',
+              });
               activeHiResTaskRef.current = task;
               await task.promise;
               if (activeHiResTaskRef.current === task) {
@@ -2244,6 +2259,7 @@ const PrintRegionPickerOverlay: React.FC<PrintRegionPickerOverlayProps> = ({
               baseHeightPt: baseH,
               measureSettings,
               distanceScale,
+              forPrint: true,
             });
             ctx.restore();
             if (cancelled) return;
@@ -5160,6 +5176,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                     baseHeightPt,
                     measureSettings,
                     distanceScale,
+                    forPrint: true,
                   });
                 }
               }
@@ -5205,7 +5222,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               canvas.height = Math.max(1, Math.round(vp.height));
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
-              await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+              await page.render({
+                canvas,
+                canvasContext: ctx,
+                viewport: vp,
+                intent: 'print',
+              }).promise;
             }
             if (filteredAnnotations.length > 0) {
               await drawAnnotationsOnThumbnailCanvas({
@@ -5217,6 +5239,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 baseHeightPt,
                 measureSettings,
                 distanceScale,
+                forPrint: true,
               });
             }
           } else {
@@ -5236,6 +5259,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 baseHeightPt,
                 measureSettings,
                 distanceScale,
+                forPrint: true,
               });
             }
           }
@@ -5380,6 +5404,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               baseHeightPt: drawOpts.baseHeightPt,
               measureSettings,
               distanceScale,
+              forPrint: true,
             });
             if (drawOpts.offsetX || drawOpts.offsetY) {
               annotCtx.restore();
@@ -5408,6 +5433,7 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
           baseHeightPt: drawOpts.baseHeightPt,
           measureSettings,
           distanceScale,
+          forPrint: true,
         });
         if (drawOpts.offsetX || drawOpts.offsetY) {
           targetCtx.restore();
@@ -5540,7 +5566,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
                 offsetX: -originXPx,
                 offsetY: -originYPx,
               });
-              const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              const renderTask = page.render({
+                canvas,
+                canvasContext: ctx,
+                viewport: vp,
+                intent: 'print',
+              });
               try {
                 await renderTask.promise;
               } catch (err: unknown) {
@@ -5646,7 +5677,12 @@ export const PrintStudioModal: React.FC<PrintStudioModalProps> = ({
               ctx.fillStyle = '#ffffff';
               ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-              const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+              const renderTask = page.render({
+                canvas,
+                canvasContext: ctx,
+                viewport: vp,
+                intent: 'print',
+              });
               try {
                 await renderTask.promise;
               } catch (err: unknown) {

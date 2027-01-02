@@ -804,6 +804,7 @@ export function usePrintStudio({
                     canvas: detectCanvas,
                     canvasContext: dCtx,
                     viewport: detectVp,
+                    intent: 'print',
                   });
                   await dTask.promise;
                 }
@@ -817,6 +818,7 @@ export function usePrintStudio({
                     baseHeightPt: baseVp.height,
                     measureSettings,
                     distanceScale,
+                    forPrint: true,
                   });
                 }
                 if (!signal.aborted) {
@@ -902,7 +904,12 @@ export function usePrintStudio({
           ctx.fillRect(0, 0, canvas.width, canvas.height);
 
           if (shouldRenderPdfPage) {
-            const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
+            const renderTask = page.render({
+              canvas,
+              canvasContext: ctx,
+              viewport: vp,
+              intent: 'print',
+            });
             const onAbortRender = () => {
               try {
                 renderTask.cancel();
@@ -941,6 +948,7 @@ export function usePrintStudio({
                 baseHeightPt: baseVp.height,
                 measureSettings,
                 distanceScale,
+                forPrint: true,
               });
               ctx.restore();
             } else {
@@ -953,6 +961,7 @@ export function usePrintStudio({
                 baseHeightPt: baseVp.height,
                 measureSettings,
                 distanceScale,
+                forPrint: true,
               });
             }
           }
