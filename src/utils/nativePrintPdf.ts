@@ -11,6 +11,7 @@ import type {
 } from '../types/pdf';
 import { getDesktopBridge } from './desktopBridge';
 import { pageRenderCache } from './pageRenderCache';
+import { createPdfJsLoadingTask } from './pdfJsConfig';
 import { ensurePdfJsDoc } from './pdfJsLazyLoader';
 import { flattenAnnotationsToPdf } from './pdfOperations';
 import { normalizePrintMarginSidesIn } from './printMarginSettings';
@@ -290,6 +291,7 @@ export async function buildNativePrintPdfBytes(
                 canvas: detectCanvas,
                 canvasContext: dCtx,
                 viewport: detectVp,
+                intent: 'print',
               });
               await dTask.promise;
             }
@@ -305,6 +307,7 @@ export async function buildNativePrintPdfBytes(
             baseHeightPt: baseVp.height,
             measureSettings,
             distanceScale,
+            forPrint: true,
           });
         }
         if (!signal.aborted) {
@@ -333,8 +336,9 @@ export async function buildNativePrintPdfBytes(
   let firstPageScalePct = computeEffectiveScalePct(settings);
   let producedSheetCount = 0;
 
-  if (!useRasterPipeline) {
-    // TRUE VECTOR PIPELINE
+  const desktop = getDesktopBridge();
+
+  const buildFlattenedSubsetPdfBytes = async (): Promise<Uint8Array | null> => {
     const remappedAnnots: PdfAnnotation[] = [];
     const perPageFlags: boolean[] = [];
 
@@ -357,9 +361,8 @@ export async function buildNativePrintPdfBytes(
     const allRenderPdf = perPageFlags.every(Boolean);
     const noneRenderPdf = perPageFlags.every((v) => !v);
     const hasUniquePages = new Set(targetPages).size === targetPages.length;
-    const desktop = getDesktopBridge();
 
-    let vectorSourceBytes: Uint8Array | null = null;
+    let subsetBytes: Uint8Array | null = null;
 
     // Fast Path A: Rust-resident subset extraction (zero 101 MB IPC, zero PDFDocument.load)
     if (
@@ -377,7 +380,7 @@ export async function buildNativePrintPdfBytes(
         });
         if (signal.aborted) return null;
         if (extracted && extracted.byteLength > 0) {
-          vectorSourceBytes = extracted;
+          subsetBytes = extracted;
         }
       } catch (err) {
         console.warn('[HezPDF] Native print structuralExtractDoc fallback:', err);
@@ -386,7 +389,7 @@ export async function buildNativePrintPdfBytes(
 
     // Fast Path B: annotations-only / form-fields-only without loading the full PDF
     if (
-      !vectorSourceBytes &&
+      !subsetBytes &&
       noneRenderPdf &&
       pageDimensions &&
       targetPages.every((p) => {
@@ -415,11 +418,11 @@ export async function buildNativePrintPdfBytes(
         });
       }
       if (signal.aborted) return null;
-      vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
+      subsetBytes = await subsetPdf.save({ updateFieldAppearances: false });
     }
 
     // Fallback Path: load full working PDF in pdf-lib and copy requested pages
-    if (!vectorSourceBytes) {
+    if (!subsetBytes) {
       const resolvedWorkingBytes = workingPdfBytes ?? (await getWorkingPdfBytes?.()) ?? null;
       if (!resolvedWorkingBytes || signal.aborted) return null;
 
@@ -442,22 +445,32 @@ export async function buildNativePrintPdfBytes(
       }
 
       if (signal.aborted) return null;
-      vectorSourceBytes = await subsetPdf.save({ updateFieldAppearances: false });
+      subsetBytes = await subsetPdf.save({ updateFieldAppearances: false });
     }
 
     if (signal.aborted) return null;
 
     if (remappedAnnots.length > 0) {
-      vectorSourceBytes = await flattenAnnotationsToPdf(
-        vectorSourceBytes,
+      subsetBytes = await flattenAnnotationsToPdf(
+        subsetBytes,
         remappedAnnots,
-        measureSettings
+        measureSettings,
+        undefined,
+        undefined,
+        { defaultDistanceScale: distanceScale }
       );
     }
 
     if (signal.aborted) return null;
+    return subsetBytes;
+  };
 
-    const readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
+  if (!useRasterPipeline) {
+    // TRUE VECTOR PIPELINE
+    let vectorSourceBytes = await buildFlattenedSubsetPdfBytes();
+    if (!vectorSourceBytes || signal.aborted) return null;
+
+    let readySrcPdf = await PDFDocument.load(vectorSourceBytes, { ignoreEncryption: true });
 
     const vectorPageMetas = targetPages.map((_, idx) => {
       const srcPage = readySrcPdf.getPage(idx);
@@ -518,6 +531,25 @@ export async function buildNativePrintPdfBytes(
         resolvedNumericDpi,
         usedRaster: false,
       };
+    }
+
+    // Imposition will run via pdf-lib's embedPage(), which drops surviving native /Annots
+    // (signed digital signatures, print-only watermarks, unmanaged AcroForm widgets).
+    // Bake printable native /Annots into page contents via PDFium before embedPage().
+    if (desktop?.flattenNativeAnnotsForPrint) {
+      try {
+        const bakedBytes = await desktop.flattenNativeAnnotsForPrint(vectorSourceBytes);
+        if (signal.aborted) return null;
+        if (bakedBytes && bakedBytes.byteLength > 0 && bakedBytes !== vectorSourceBytes) {
+          const reloadedBaked = await PDFDocument.load(bakedBytes, { ignoreEncryption: true });
+          if (reloadedBaked.getPageCount() === targetPages.length) {
+            vectorSourceBytes = bakedBytes;
+            readySrcPdf = reloadedBaked;
+          }
+        }
+      } catch (err) {
+        console.warn('[HezPDF] flattenNativeAnnotsForPrint before imposition failed:', err);
+      }
     }
 
     const vectorRangeSamples = vectorPageMetas.map((m) => ({
@@ -870,38 +902,51 @@ export async function buildNativePrintPdfBytes(
   }
 
   // RASTER NATIVE PRINT PIPELINE (Black & White or Grayscale pixel-filtered output)
-  if (!pdfDoc) return null;
-  const rasterRangeSamples: Array<{ widthIn: number; heightIn: number }> = [];
-  for (let i = 0; i < targetPages.length; i++) {
-    if (signal.aborted) return null;
-    const pNum = targetPages[i];
-    let probePage: PDFPageProxy | null = null;
+  // Flatten annotations (+ printable native /Annots) into the subset PDF first, then render
+  // that flattened PDF via PDFium (printing: true) or PDF.js (intent: 'print') before applying
+  // the B&W/Grayscale pixel filter — guaranteeing 100% rich-text, superscript/subscript, vector
+  // callout, embedded Unicode font, and FPDF_PRINTING parity with vector prints.
+  let flattenedRasterSourceBytes = await buildFlattenedSubsetPdfBytes();
+  if (!flattenedRasterSourceBytes || signal.aborted) return null;
+
+  if (desktop?.flattenNativeAnnotsForPrint) {
     try {
-      probePage = await pdfDoc.getPage(pNum);
+      const bakedBytes = await desktop.flattenNativeAnnotsForPrint(flattenedRasterSourceBytes);
       if (signal.aborted) return null;
-      const probeVp = probePage.getViewport({ scale: 1 });
-      const baseWIn = Math.max(0.1, probeVp.width / 72);
-      const baseHIn = Math.max(0.1, probeVp.height / 72);
-      rasterRangeSamples.push({
-        widthIn:
-          isRegionMode && settings.printRegion
-            ? Math.max(0.05, baseWIn * settings.printRegion.width)
-            : baseWIn,
-        heightIn:
-          isRegionMode && settings.printRegion
-            ? Math.max(0.05, baseHIn * settings.printRegion.height)
-            : baseHIn,
-      });
-    } finally {
-      if (probePage && (pNum < virtualWindow.start || pNum > virtualWindow.end)) {
-        try {
-          probePage.cleanup();
-        } catch {
-          // ignore cleanup errors
+      if (bakedBytes && bakedBytes.byteLength > 0 && bakedBytes !== flattenedRasterSourceBytes) {
+        const probeBaked = await PDFDocument.load(bakedBytes, { ignoreEncryption: true });
+        if (probeBaked.getPageCount() === targetPages.length) {
+          flattenedRasterSourceBytes = bakedBytes;
         }
       }
+    } catch (err) {
+      console.warn('[HezPDF] flattenNativeAnnotsForPrint in raster pipeline failed:', err);
     }
   }
+
+  const flattenedMetaPdf = await PDFDocument.load(flattenedRasterSourceBytes, {
+    ignoreEncryption: true,
+  });
+  const rasterPageMetas = targetPages.map((_, idx) => {
+    const srcPage = flattenedMetaPdf.getPage(idx);
+    const info = getPageCropAndVisualSize(srcPage);
+    return {
+      ...info,
+      fullDocWIn: Math.max(0.1, info.visW / 72),
+      fullDocHIn: Math.max(0.1, info.visH / 72),
+    };
+  });
+
+  const rasterRangeSamples = rasterPageMetas.map((m) => ({
+    widthIn:
+      isRegionMode && settings.printRegion
+        ? Math.max(0.05, m.fullDocWIn * settings.printRegion.width)
+        : m.fullDocWIn,
+    heightIn:
+      isRegionMode && settings.printRegion
+        ? Math.max(0.05, m.fullDocHIn * settings.printRegion.height)
+        : m.fullDocHIn,
+  }));
   const rasterLargestRangePageSizeIn = computeLargestRangePageSizeIn(
     rasterRangeSamples,
     settings.orientation,
@@ -931,345 +976,499 @@ export async function buildNativePrintPdfBytes(
     );
   }
 
+  const tempFlatDocKey = `__hez_print_flat_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let flatPdfiumRegistered = false;
+  let tempFlatPdfJsTask: ReturnType<typeof createPdfJsLoadingTask> | null = null;
+  let tempFlatPdfJsDoc: PDFDocumentProxy | null = null;
+
+  const ensureTempFlatPdfJsDoc = async (): Promise<PDFDocumentProxy | null> => {
+    if (tempFlatPdfJsDoc) return tempFlatPdfJsDoc;
+    if (signal.aborted) return null;
+    tempFlatPdfJsTask = createPdfJsLoadingTask(flattenedRasterSourceBytes);
+    tempFlatPdfJsDoc = await tempFlatPdfJsTask.promise;
+    return tempFlatPdfJsDoc;
+  };
+
+  const detectNormCropForFlattenedPage = async (
+    flatPageNum: number,
+    visW: number,
+    visH: number,
+    fullDocWIn: number,
+    fullDocHIn: number
+  ): Promise<NormRect> => {
+    if (isRegionMode && settings.printRegion) {
+      return {
+        x: settings.printRegion.x,
+        y: settings.printRegion.y,
+        width: settings.printRegion.width,
+        height: settings.printRegion.height,
+      };
+    }
+    if (!settings.fitToContent) {
+      return { x: 0, y: 0, width: 1, height: 1 };
+    }
+    const detectCanvas = document.createElement('canvas');
+    let ownedFlatPage: PDFPageProxy | null = null;
+    try {
+      const detectScale = Math.min(2.0, 1600 / Math.max(1, visW, visH));
+      const targetW = Math.max(1, Math.round(visW * detectScale));
+      const targetH = Math.max(1, Math.round(visH * detectScale));
+      detectCanvas.width = targetW;
+      detectCanvas.height = targetH;
+      const dCtx = detectCanvas.getContext('2d', { willReadFrequently: true });
+      if (dCtx) {
+        dCtx.fillStyle = '#ffffff';
+        dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+
+        const renderedViaPdfium = flatPdfiumRegistered
+          ? Boolean(
+              await renderPrintPageViaPdfiumToCanvas({
+                docKey: tempFlatDocKey,
+                docRevision: 1,
+                pageNumber: flatPageNum,
+                fullWidthPx: targetW,
+                fullHeightPx: targetH,
+                targetCanvas: detectCanvas,
+                targetCtx: dCtx,
+                canvasW: detectCanvas.width,
+                canvasH: detectCanvas.height,
+                willReadFrequently: true,
+                tier: 'l2',
+                printing: true,
+                isCancelled: () => signal.aborted,
+              })
+            )
+          : false;
+
+        if (!renderedViaPdfium && !signal.aborted) {
+          const fallbackDoc = await ensureTempFlatPdfJsDoc();
+          if (fallbackDoc && !signal.aborted) {
+            ownedFlatPage = await fallbackDoc.getPage(flatPageNum);
+            if (!signal.aborted) {
+              const detectVp = ownedFlatPage.getViewport({ scale: detectScale });
+              detectCanvas.width = Math.max(1, Math.round(detectVp.width));
+              detectCanvas.height = Math.max(1, Math.round(detectVp.height));
+              dCtx.fillStyle = '#ffffff';
+              dCtx.fillRect(0, 0, detectCanvas.width, detectCanvas.height);
+              const dTask = ownedFlatPage.render({
+                canvas: detectCanvas,
+                canvasContext: dCtx,
+                viewport: detectVp,
+                intent: 'print',
+              });
+              await dTask.promise;
+            }
+          }
+        }
+
+        if (!signal.aborted) {
+          const detected = detectInkBoundingBoxNorm(detectCanvas, fullDocWIn, fullDocHIn);
+          if (detected) {
+            return detected;
+          }
+        }
+      }
+    } finally {
+      detectCanvas.width = 0;
+      detectCanvas.height = 0;
+      if (ownedFlatPage) {
+        try {
+          ownedFlatPage.cleanup();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+    return { x: 0, y: 0, width: 1, height: 1 };
+  };
+
   const rasterDesiredScale = resolvedNumericDpi / 72;
   const outPdf = await PDFDocument.create();
   const tileLabelFont = settings.tileLargePages
     ? await outPdf.embedFont(StandardFonts.Courier)
     : null;
 
-  for (let i = 0; i < targetPages.length; i++) {
-    if (signal.aborted) return null;
-    const pageNum = targetPages[i];
-    onProgress?.({ current: i + 1, total: targetPages.length });
+  try {
+    if (pageRenderCache.isPdfiumAvailable() && desktop?.registerPdfDocBytes) {
+      flatPdfiumRegistered = await pageRenderCache.registerPdfiumDocument({
+        docKey: tempFlatDocKey,
+        revision: 1,
+        bytes: flattenedRasterSourceBytes,
+        useDiskPath: false,
+      });
+    }
 
-    let page: PDFPageProxy | null = null;
-    const canvas = document.createElement('canvas');
-    try {
-      page = await pdfDoc.getPage(pageNum);
+    for (let i = 0; i < targetPages.length; i++) {
       if (signal.aborted) return null;
+      const pageNum = targetPages[i];
+      const flatPageNum = i + 1;
+      onProgress?.({ current: i + 1, total: targetPages.length });
 
-      const baseVp = page.getViewport({ scale: 1 });
-      const fullDocWIn = Math.max(0.1, baseVp.width / 72);
-      const fullDocHIn = Math.max(0.1, baseVp.height / 72);
+      const { visW, visH, fullDocWIn, fullDocHIn } = rasterPageMetas[i];
+      let flatPdfJsPage: PDFPageProxy | null = null;
+      const canvas = document.createElement('canvas');
+      try {
+        const normCrop = await detectNormCropForFlattenedPage(
+          flatPageNum,
+          visW,
+          visH,
+          fullDocWIn,
+          fullDocHIn
+        );
+        if (signal.aborted) return null;
 
-      const pageAnnots = annotations.filter((a) => a.pageNumber === pageNum);
-      const { shouldRenderPdfPage, filteredAnnotations } = filterAnnotationsForPrintWhat(
-        pageAnnots,
-        settings.printWhat
-      );
+        const isCropped =
+          normCrop.x > 0.001 ||
+          normCrop.y > 0.001 ||
+          normCrop.width < 0.999 ||
+          normCrop.height < 0.999;
 
-      const normCrop = await detectNormCropForPage(
-        pageNum,
-        page,
-        baseVp,
-        fullDocWIn,
-        fullDocHIn,
-        shouldRenderPdfPage,
-        filteredAnnotations
-      );
-      if (signal.aborted) return null;
+        const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
+        const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
+        const cropWidthPt = Math.max(1, visW * normCrop.width);
+        const cropHeightPt = Math.max(1, visH * normCrop.height);
 
-      const isCropped =
-        normCrop.x > 0.001 ||
-        normCrop.y > 0.001 ||
-        normCrop.width < 0.999 ||
-        normCrop.height < 0.999;
+        const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
+          cropWIn,
+          cropHIn,
+          settings,
+          customPaperSizes,
+          rasterLargestRangePageSizeIn
+        );
+        const pageScalePct = resolvePageEffectiveScalePct(
+          cropWIn,
+          cropHIn,
+          paperWIn,
+          paperHIn,
+          settings,
+          effectiveMarginsIn,
+          rasterUniformFitScalePct
+        );
 
-      const cropWIn = Math.max(0.05, fullDocWIn * normCrop.width);
-      const cropHIn = Math.max(0.05, fullDocHIn * normCrop.height);
-      const cropWidthPt = Math.max(1, baseVp.width * normCrop.width);
-      const cropHeightPt = Math.max(1, baseVp.height * normCrop.height);
-
-      const { paperWIn, paperHIn } = resolveSheetDimensionsForPageIn(
-        cropWIn,
-        cropHIn,
-        settings,
-        customPaperSizes,
-        rasterLargestRangePageSizeIn
-      );
-      const pageScalePct = resolvePageEffectiveScalePct(
-        cropWIn,
-        cropHIn,
-        paperWIn,
-        paperHIn,
-        settings,
-        effectiveMarginsIn,
-        rasterUniformFitScalePct
-      );
-
-      if (producedSheetCount === 0) {
-        firstPaperWIn = paperWIn;
-        firstPaperHIn = paperHIn;
-        firstPageScalePct = pageScalePct;
-      }
-
-      const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
-      const cropAreaPt = Math.max(1, cropWidthPt * cropHeightPt);
-      const renderScale = Math.min(
-        rasterDesiredScale,
-        MAX_SIDE_PX / maxCropSidePt,
-        Math.sqrt(MAX_CANVAS_PIXELS / cropAreaPt)
-      );
-
-      const fullScaledW = baseVp.width * renderScale;
-      const fullScaledH = baseVp.height * renderScale;
-      const originXPx = isCropped ? normCrop.x * fullScaledW : 0;
-      const originYPx = isCropped ? normCrop.y * fullScaledH : 0;
-
-      const vp = isCropped
-        ? page.getViewport({
-            scale: renderScale,
-            offsetX: -originXPx,
-            offsetY: -originYPx,
-          })
-        : page.getViewport({ scale: renderScale });
-
-      canvas.width = Math.max(1, Math.round(isCropped ? cropWidthPt * renderScale : vp.width));
-      canvas.height = Math.max(1, Math.round(isCropped ? cropHeightPt * renderScale : vp.height));
-      const ctx = canvas.getContext('2d', { willReadFrequently: settings.blackAndWhite });
-      if (!ctx) continue;
-
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      if (shouldRenderPdfPage) {
-        const renderTask = page.render({ canvas, canvasContext: ctx, viewport: vp });
-        const onAbortRender = () => {
-          try {
-            renderTask.cancel();
-          } catch {
-            // ignore
-          }
-        };
-        signal.addEventListener('abort', onAbortRender, { once: true });
-        try {
-          await renderTask.promise;
-        } catch (renderErr: unknown) {
-          if (
-            signal.aborted ||
-            (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException')
-          ) {
-            return null;
-          }
-          throw renderErr;
-        } finally {
-          signal.removeEventListener('abort', onAbortRender);
+        if (producedSheetCount === 0) {
+          firstPaperWIn = paperWIn;
+          firstPaperHIn = paperHIn;
+          firstPageScalePct = pageScalePct;
         }
-      }
 
-      if (signal.aborted) return null;
+        const maxCropSidePt = Math.max(1, cropWidthPt, cropHeightPt);
+        const cropAreaPt = Math.max(1, cropWidthPt * cropHeightPt);
+        const renderScale = Math.min(
+          rasterDesiredScale,
+          MAX_SIDE_PX / maxCropSidePt,
+          Math.sqrt(MAX_CANVAS_PIXELS / cropAreaPt)
+        );
 
-      if (filteredAnnotations.length > 0) {
-        if (isCropped) {
-          ctx.save();
-          ctx.translate(-originXPx, -originYPx);
-          await drawAnnotationsOnThumbnailCanvas({
-            ctx,
-            pageAnnotations: filteredAnnotations,
-            canvasWidth: fullScaledW,
-            canvasHeight: fullScaledH,
-            baseWidthPt: baseVp.width,
-            baseHeightPt: baseVp.height,
-            measureSettings,
-            distanceScale,
-          });
-          ctx.restore();
-        } else {
-          await drawAnnotationsOnThumbnailCanvas({
-            ctx,
-            pageAnnotations: filteredAnnotations,
-            canvasWidth: canvas.width,
-            canvasHeight: canvas.height,
-            baseWidthPt: baseVp.width,
-            baseHeightPt: baseVp.height,
-            measureSettings,
-            distanceScale,
-          });
-        }
-      }
+        const fullScaledW = visW * renderScale;
+        const fullScaledH = visH * renderScale;
+        const originXPx = isCropped ? normCrop.x * fullScaledW : 0;
+        const originYPx = isCropped ? normCrop.y * fullScaledH : 0;
 
-      if (signal.aborted) return null;
+        canvas.width = Math.max(1, Math.round(isCropped ? cropWidthPt * renderScale : fullScaledW));
+        canvas.height = Math.max(1, Math.round(isCropped ? cropHeightPt * renderScale : fullScaledH));
+        const ctx = canvas.getContext('2d', { willReadFrequently: settings.blackAndWhite });
+        if (!ctx) continue;
 
-      if (settings.blackAndWhite) {
-        applyHighContrastBlackAndWhitePass(canvas, 228);
-      } else if (settings.grayscale) {
-        ctx.save();
-        ctx.globalCompositeOperation = 'saturation';
-        ctx.fillStyle = '#808080';
+        ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.restore();
-      }
 
-      const scaledDocWIn = cropWIn * (pageScalePct / 100);
-      const scaledDocHIn = cropHIn * (pageScalePct / 100);
-      const tileGrid = settings.tileLargePages
-        ? computeTileGrid(
+        let renderedFlattenedPage = false;
+        if (flatPdfiumRegistered) {
+          const fullW = Math.max(1, Math.round(fullScaledW));
+          const fullH = Math.max(1, Math.round(fullScaledH));
+          const clipX = isCropped ? Math.max(0, Math.min(fullW - 1, Math.floor(originXPx))) : 0;
+          const clipY = isCropped ? Math.max(0, Math.min(fullH - 1, Math.floor(originYPx))) : 0;
+          const clipRight = isCropped ? Math.min(fullW, Math.ceil(originXPx + canvas.width)) : fullW;
+          const clipBottom = isCropped
+            ? Math.min(fullH, Math.ceil(originYPx + canvas.height))
+            : fullH;
+          const clipW = Math.max(1, clipRight - clipX);
+          const clipH = Math.max(1, clipBottom - clipY);
+
+          renderedFlattenedPage = Boolean(
+            await renderPrintPageViaPdfiumToCanvas({
+              docKey: tempFlatDocKey,
+              docRevision: 1,
+              pageNumber: flatPageNum,
+              fullWidthPx: fullW,
+              fullHeightPx: fullH,
+              ...(isCropped
+                ? {
+                    clip: {
+                      x: clipX,
+                      y: clipY,
+                      w: clipW,
+                      h: clipH,
+                      dstX: clipX - originXPx,
+                      dstY: clipY - originYPx,
+                      dstW: clipW,
+                      dstH: clipH,
+                    },
+                  }
+                : {}),
+              targetCanvas: canvas,
+              targetCtx: ctx,
+              canvasW: canvas.width,
+              canvasH: canvas.height,
+              willReadFrequently: settings.blackAndWhite,
+              tier: 'fg',
+              printing: true,
+              isCancelled: () => signal.aborted,
+            })
+          );
+        }
+
+        if (!renderedFlattenedPage && !signal.aborted) {
+          const fallbackDoc = await ensureTempFlatPdfJsDoc();
+          if (!fallbackDoc || signal.aborted) return null;
+          flatPdfJsPage = await fallbackDoc.getPage(flatPageNum);
+          if (signal.aborted) return null;
+
+          const vp = isCropped
+            ? flatPdfJsPage.getViewport({
+                scale: renderScale,
+                offsetX: -originXPx,
+                offsetY: -originYPx,
+              })
+            : flatPdfJsPage.getViewport({ scale: renderScale });
+
+          if (!isCropped) {
+            canvas.width = Math.max(1, Math.round(vp.width));
+            canvas.height = Math.max(1, Math.round(vp.height));
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
+
+          const renderTask = flatPdfJsPage.render({
+            canvas,
+            canvasContext: ctx,
+            viewport: vp,
+            intent: 'print',
+          });
+          const onAbortRender = () => {
+            try {
+              renderTask.cancel();
+            } catch {
+              // ignore
+            }
+          };
+          signal.addEventListener('abort', onAbortRender, { once: true });
+          try {
+            await renderTask.promise;
+          } catch (renderErr: unknown) {
+            if (
+              signal.aborted ||
+              (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException')
+            ) {
+              return null;
+            }
+            throw renderErr;
+          } finally {
+            signal.removeEventListener('abort', onAbortRender);
+          }
+        }
+
+        if (signal.aborted) return null;
+
+        if (settings.blackAndWhite) {
+          applyHighContrastBlackAndWhitePass(canvas, 228);
+        } else if (settings.grayscale) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'saturation';
+          ctx.fillStyle = '#808080';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.restore();
+        }
+
+        const scaledDocWIn = cropWIn * (pageScalePct / 100);
+        const scaledDocHIn = cropHIn * (pageScalePct / 100);
+        const tileGrid = settings.tileLargePages
+          ? computeTileGrid(
+              scaledDocWIn,
+              scaledDocHIn,
+              paperWIn,
+              paperHIn,
+              settings.tileOverlapIn,
+              effectiveMarginsIn
+            )
+          : null;
+        const paperWPt = paperWIn * 72;
+        const paperHPt = paperHIn * 72;
+
+        if (tileGrid && tileGrid.totalTiles > 1) {
+          for (let r = 0; r < tileGrid.rows; r++) {
+            if (signal.aborted) return null;
+            for (let c = 0; c < tileGrid.cols; c++) {
+              if (signal.aborted) return null;
+              const tileOriginXIn = c * tileGrid.stepW;
+              const tileOriginYIn = r * tileGrid.stepH;
+              const tileSliceWIn = Math.min(
+                tileGrid.printableW,
+                Math.max(0.01, scaledDocWIn - tileOriginXIn)
+              );
+              const tileSliceHIn = Math.min(
+                tileGrid.printableH,
+                Math.max(0.01, scaledDocHIn - tileOriginYIn)
+              );
+              const sx = Math.max(
+                0,
+                Math.min(
+                  canvas.width - 1,
+                  Math.round((tileOriginXIn / scaledDocWIn) * canvas.width)
+                )
+              );
+              const sy = Math.max(
+                0,
+                Math.min(
+                  canvas.height - 1,
+                  Math.round((tileOriginYIn / scaledDocHIn) * canvas.height)
+                )
+              );
+              const sw = Math.max(
+                1,
+                Math.min(
+                  canvas.width - sx,
+                  Math.round((tileSliceWIn / scaledDocWIn) * canvas.width)
+                )
+              );
+              const sh = Math.max(
+                1,
+                Math.min(
+                  canvas.height - sy,
+                  Math.round((tileSliceHIn / scaledDocHIn) * canvas.height)
+                )
+              );
+
+              const tileCanvas = document.createElement('canvas');
+              try {
+                tileCanvas.width = sw;
+                tileCanvas.height = sh;
+                const tCtx = tileCanvas.getContext('2d');
+                if (!tCtx) continue;
+                tCtx.fillStyle = '#ffffff';
+                tCtx.fillRect(0, 0, sw, sh);
+                tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+                const tileBlob = await new Promise<Blob | null>((res) =>
+                  tileCanvas.toBlob(res, 'image/png')
+                );
+                if (signal.aborted || !tileBlob) return null;
+                const pngBytes = new Uint8Array(await tileBlob.arrayBuffer());
+                const embeddedPng = await outPdf.embedPng(pngBytes);
+                const sheet = outPdf.addPage([paperWPt, paperHPt]);
+                const drawWPt = tileSliceWIn * 72;
+                const drawHPt = tileSliceHIn * 72;
+                const drawXPt = effectiveMarginsIn.left * 72;
+                const drawYPt = paperHPt - effectiveMarginsIn.top * 72 - drawHPt;
+                sheet.drawImage(embeddedPng, {
+                  x: drawXPt,
+                  y: drawYPt,
+                  width: drawWPt,
+                  height: drawHPt,
+                });
+                drawCornerMarksOnPdfPage(
+                  sheet,
+                  paperWIn,
+                  paperHIn,
+                  drawXPt,
+                  drawYPt,
+                  drawWPt,
+                  drawHPt,
+                  effectiveMarginsIn,
+                  true
+                );
+                if (tileLabelFont) {
+                  const tileIndex = r * tileGrid.cols + c + 1;
+                  sheet.drawText(
+                    `Page ${pageNum} - Tile ${tileIndex}/${tileGrid.totalTiles} (R${r + 1}/C${c + 1})`,
+                    {
+                      x: Math.max(0.12, effectiveMarginsIn.left) * 72,
+                      y: Math.max(4, paperHPt - 0.14 * 72),
+                      size: 7,
+                      font: tileLabelFont,
+                      color: rgb(0.39, 0.455, 0.545),
+                    }
+                  );
+                }
+                producedSheetCount += 1;
+              } finally {
+                tileCanvas.width = 0;
+                tileCanvas.height = 0;
+              }
+            }
+          }
+        } else {
+          const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
+          if (signal.aborted || !blob) return null;
+          const pngBytes = new Uint8Array(await blob.arrayBuffer());
+          const embeddedPng = await outPdf.embedPng(pngBytes);
+          const sheet = outPdf.addPage([paperWPt, paperHPt]);
+          const drawWPt = scaledDocWIn * 72;
+          const drawHPt = scaledDocHIn * 72;
+          const { leftIn, topIn } = computePagePlacementOffsetIn(
             scaledDocWIn,
             scaledDocHIn,
             paperWIn,
             paperHIn,
-            settings.tileOverlapIn,
+            pagePlacement,
             effectiveMarginsIn
-          )
-        : null;
-      const paperWPt = paperWIn * 72;
-      const paperHPt = paperHIn * 72;
-
-      if (tileGrid && tileGrid.totalTiles > 1) {
-        for (let r = 0; r < tileGrid.rows; r++) {
-          if (signal.aborted) return null;
-          for (let c = 0; c < tileGrid.cols; c++) {
-            if (signal.aborted) return null;
-            const tileOriginXIn = c * tileGrid.stepW;
-            const tileOriginYIn = r * tileGrid.stepH;
-            const tileSliceWIn = Math.min(
-              tileGrid.printableW,
-              Math.max(0.01, scaledDocWIn - tileOriginXIn)
+          );
+          const drawXPt = leftIn * 72;
+          const drawYPt = paperHPt - topIn * 72 - drawHPt;
+          sheet.drawImage(embeddedPng, {
+            x: drawXPt,
+            y: drawYPt,
+            width: drawWPt,
+            height: drawHPt,
+          });
+          if (settings.bleedMarks) {
+            drawCornerMarksOnPdfPage(
+              sheet,
+              paperWIn,
+              paperHIn,
+              drawXPt,
+              drawYPt,
+              drawWPt,
+              drawHPt,
+              effectiveMarginsIn,
+              false
             );
-            const tileSliceHIn = Math.min(
-              tileGrid.printableH,
-              Math.max(0.01, scaledDocHIn - tileOriginYIn)
-            );
-            const sx = Math.max(
-              0,
-              Math.min(
-                canvas.width - 1,
-                Math.round((tileOriginXIn / scaledDocWIn) * canvas.width)
-              )
-            );
-            const sy = Math.max(
-              0,
-              Math.min(
-                canvas.height - 1,
-                Math.round((tileOriginYIn / scaledDocHIn) * canvas.height)
-              )
-            );
-            const sw = Math.max(
-              1,
-              Math.min(
-                canvas.width - sx,
-                Math.round((tileSliceWIn / scaledDocWIn) * canvas.width)
-              )
-            );
-            const sh = Math.max(
-              1,
-              Math.min(
-                canvas.height - sy,
-                Math.round((tileSliceHIn / scaledDocHIn) * canvas.height)
-              )
-            );
-
-            const tileCanvas = document.createElement('canvas');
-            try {
-              tileCanvas.width = sw;
-              tileCanvas.height = sh;
-              const tCtx = tileCanvas.getContext('2d');
-              if (!tCtx) continue;
-              tCtx.fillStyle = '#ffffff';
-              tCtx.fillRect(0, 0, sw, sh);
-              tCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-
-              const tileBlob = await new Promise<Blob | null>((res) =>
-                tileCanvas.toBlob(res, 'image/png')
-              );
-              if (signal.aborted || !tileBlob) return null;
-              const pngBytes = new Uint8Array(await tileBlob.arrayBuffer());
-              const embeddedPng = await outPdf.embedPng(pngBytes);
-              const sheet = outPdf.addPage([paperWPt, paperHPt]);
-              const drawWPt = tileSliceWIn * 72;
-              const drawHPt = tileSliceHIn * 72;
-              const drawXPt = effectiveMarginsIn.left * 72;
-              const drawYPt = paperHPt - effectiveMarginsIn.top * 72 - drawHPt;
-              sheet.drawImage(embeddedPng, {
-                x: drawXPt,
-                y: drawYPt,
-                width: drawWPt,
-                height: drawHPt,
-              });
-              drawCornerMarksOnPdfPage(
-                sheet,
-                paperWIn,
-                paperHIn,
-                drawXPt,
-                drawYPt,
-                drawWPt,
-                drawHPt,
-                effectiveMarginsIn,
-                true
-              );
-              if (tileLabelFont) {
-                const tileIndex = r * tileGrid.cols + c + 1;
-                sheet.drawText(
-                  `Page ${pageNum} - Tile ${tileIndex}/${tileGrid.totalTiles} (R${r + 1}/C${c + 1})`,
-                  {
-                    x: Math.max(0.12, effectiveMarginsIn.left) * 72,
-                    y: Math.max(4, paperHPt - 0.14 * 72),
-                    size: 7,
-                    font: tileLabelFont,
-                    color: rgb(0.39, 0.455, 0.545),
-                  }
-                );
-              }
-              producedSheetCount += 1;
-            } finally {
-              tileCanvas.width = 0;
-              tileCanvas.height = 0;
-            }
+          }
+          producedSheetCount += 1;
+        }
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+        if (flatPdfJsPage) {
+          try {
+            flatPdfJsPage.cleanup();
+          } catch {
+            // ignore cleanup errors
           }
         }
-      } else {
-        const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/png'));
-        if (signal.aborted || !blob) return null;
-        const pngBytes = new Uint8Array(await blob.arrayBuffer());
-        const embeddedPng = await outPdf.embedPng(pngBytes);
-        const sheet = outPdf.addPage([paperWPt, paperHPt]);
-        const drawWPt = scaledDocWIn * 72;
-        const drawHPt = scaledDocHIn * 72;
-        const { leftIn, topIn } = computePagePlacementOffsetIn(
-          scaledDocWIn,
-          scaledDocHIn,
-          paperWIn,
-          paperHIn,
-          pagePlacement,
-          effectiveMarginsIn
-        );
-        const drawXPt = leftIn * 72;
-        const drawYPt = paperHPt - topIn * 72 - drawHPt;
-        sheet.drawImage(embeddedPng, {
-          x: drawXPt,
-          y: drawYPt,
-          width: drawWPt,
-          height: drawHPt,
-        });
-        if (settings.bleedMarks) {
-          drawCornerMarksOnPdfPage(
-            sheet,
-            paperWIn,
-            paperHIn,
-            drawXPt,
-            drawYPt,
-            drawWPt,
-            drawHPt,
-            effectiveMarginsIn,
-            false
-          );
-        }
-        producedSheetCount += 1;
       }
-    } finally {
-      canvas.width = 0;
-      canvas.height = 0;
-      if (page && (pageNum < virtualWindow.start || pageNum > virtualWindow.end)) {
-        try {
-          page.cleanup();
-        } catch {
-          // ignore cleanup errors
-        }
+
+      if (signal.aborted) return null;
+      await new Promise<void>((r) => window.setTimeout(r, 0));
+    }
+  } finally {
+    if (flatPdfiumRegistered) {
+      pageRenderCache.unregisterPdfiumDocument(tempFlatDocKey);
+    }
+    if (tempFlatPdfJsDoc) {
+      try {
+        await tempFlatPdfJsDoc.destroy();
+      } catch {
+        // ignore
       }
     }
-
-    if (signal.aborted) return null;
-    await new Promise<void>((r) => window.setTimeout(r, 0));
+    if (tempFlatPdfJsTask) {
+      try {
+        await tempFlatPdfJsTask.destroy();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   if (signal.aborted) return null;

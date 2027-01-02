@@ -58,6 +58,18 @@ export function isStandardPdfFontFamily(fontFamily?: string): boolean {
   );
 }
 
+/**
+ * Maps a Standard 14 PDF font family (WinAnsi-only) to its metric-compatible
+ * system TrueType family for desktop Unicode subset embedding when a run contains
+ * non-WinAnsi characters (e.g. >=, <=, arrows, checkmarks, Greek, Cyrillic, CJK).
+ */
+export function resolveStandardPdfUnicodeFallbackFamily(fontFamily?: string): string {
+  const norm = normalizeToStandardPdfFontFamily(fontFamily);
+  if (norm === STANDARD_PDF_FONT_TIMES) return 'Times New Roman';
+  if (norm === STANDARD_PDF_FONT_COURIER) return 'Courier New';
+  return 'Arial';
+}
+
 export function resolveAnnotationCssFontFamily(fontFamily?: string): string {
   const raw = (fontFamily || '').trim();
   if (!raw) return STANDARD_PDF_FONT_HELVETICA;

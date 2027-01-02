@@ -497,6 +497,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
   measureSettings: MeasureSettings;
   distanceScale: DistanceScale;
   tempFormFieldColor?: string;
+  forPrint?: boolean;
 }): Promise<void> {
   const {
     ctx,
@@ -508,6 +509,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     measureSettings,
     distanceScale,
     tempFormFieldColor,
+    forPrint = false,
   } = params;
   const resolvedTempFormFieldColor = tempFormFieldColor || loadTempFormFieldColor();
 
@@ -924,6 +926,13 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
     }
 
     if (isFormFieldType(annot.type)) {
+      if (
+        forPrint &&
+        (annot.formField?.hidden || annot.formField?.noPrint || annot.type === 'form-signature')
+      ) {
+        continue;
+      }
+
       const borderColor = stampColorToRgba(
         resolvedTempFormFieldColor,
         0.72 * opacity,
@@ -952,9 +961,13 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         (annot.style.lineStyle === 'dashed' ? 'dashed' : 'solid');
       const resolvedFillStyle = hasAuthorFill
         ? stampColorToRgba(annot.style.fillColor, fillOp, fillBg)
+        : forPrint
+        ? null
         : fillBg;
       const resolvedStrokeStyle = hasAuthorBorder
         ? stampColorToRgba(annot.style.strokeColor, borderOp, borderColor)
+        : forPrint
+        ? null
         : borderColor;
       const resolvedLineWidth = hasAuthorBorder
         ? Math.max(0.75, effBorderW * scale)
@@ -968,7 +981,9 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
       };
 
       ctx.save();
-      ctx.fillStyle = resolvedFillStyle;
+      if (resolvedFillStyle) {
+        ctx.fillStyle = resolvedFillStyle;
+      }
       ctx.globalAlpha = 1;
       const drawThumbCheckOrRadioMark = (isRadio: boolean) => {
         const markStyle: FormCheckMarkStyle =
@@ -1046,58 +1061,150 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         const cx = x + w / 2;
         const cy = y + h / 2;
         const r = Math.max(1, Math.min(w, h) / 2);
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = resolvedStrokeStyle;
-        ctx.lineWidth = resolvedLineWidth;
-        applyBorderDash();
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (resolvedFillStyle || resolvedStrokeStyle) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          if (resolvedFillStyle) {
+            ctx.fill();
+          }
+          if (resolvedStrokeStyle) {
+            ctx.strokeStyle = resolvedStrokeStyle;
+            ctx.lineWidth = resolvedLineWidth;
+            applyBorderDash();
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
         if (annot.formField?.checked) {
           drawThumbCheckOrRadioMark(true);
         }
       } else if (annot.type === 'form-checkbox') {
-        ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = resolvedStrokeStyle;
-        ctx.lineWidth = resolvedLineWidth;
-        if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.moveTo(x, y + h - resolvedLineWidth / 2);
-          ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
-          ctx.stroke();
-        } else {
-          applyBorderDash();
-          ctx.strokeRect(x, y, w, h);
-          ctx.setLineDash([]);
+        if (resolvedFillStyle) {
+          ctx.fillRect(x, y, w, h);
+        }
+        if (resolvedStrokeStyle) {
+          ctx.strokeStyle = resolvedStrokeStyle;
+          ctx.lineWidth = resolvedLineWidth;
+          if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(x, y + h - resolvedLineWidth / 2);
+            ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
+            ctx.stroke();
+          } else {
+            applyBorderDash();
+            ctx.strokeRect(x, y, w, h);
+            ctx.setLineDash([]);
+          }
         }
         if (annot.formField?.checked) {
           drawThumbCheckOrRadioMark(false);
         }
-      } else {
-        ctx.fillRect(x, y, w, h);
-        ctx.strokeStyle = resolvedStrokeStyle;
-        ctx.lineWidth = resolvedLineWidth;
-        if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
-          ctx.setLineDash([]);
+      } else if (annot.type === 'form-listbox') {
+        if (resolvedFillStyle) {
+          ctx.fillRect(x, y, w, h);
+        }
+        if (resolvedStrokeStyle) {
+          ctx.strokeStyle = resolvedStrokeStyle;
+          ctx.lineWidth = resolvedLineWidth;
+          if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(x, y + h - resolvedLineWidth / 2);
+            ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
+            ctx.stroke();
+          } else {
+            applyBorderDash();
+            ctx.strokeRect(x, y, w, h);
+            ctx.setLineDash([]);
+          }
+        }
+        const options = annot.formField?.options || [];
+        if (options.length > 0) {
+          const isMulti = Boolean(annot.formField?.multiSelect);
+          const selectedList =
+            isMulti &&
+            Array.isArray(annot.formField?.selectedValues) &&
+            annot.formField.selectedValues.length > 0
+              ? annot.formField.selectedValues
+              : isMulti &&
+                Array.isArray(annot.formField?.defaultSelectedValues) &&
+                annot.formField.defaultSelectedValues.length > 0
+              ? annot.formField.defaultSelectedValues
+              : annot.text || annot.formField?.defaultValue
+              ? [annot.text || annot.formField?.defaultValue || '']
+              : [];
+          const selectedSet = new Set(selectedList);
+
+          const boxHPt = annot.height * safeBaseH;
+          const isAutoSz = Boolean(annot.formField?.shrinkToFit) || !annot.style.fontSize;
+          const effectiveFontPt = isAutoSz
+            ? Math.max(6, Math.min(11, (boxHPt - 4) / Math.max(1, options.length * 1.25)))
+            : Math.max(4, Math.min(72, annot.style.fontSize));
+          const fontPx = Math.max(2, effectiveFontPt * scale);
+          const rowHPx = fontPx * 1.25;
+          const padXPx = 2 * scale;
+          const padYPx = 1.5 * scale;
+          const align =
+            annot.style.textAlign === 'center' || annot.style.textAlign === 'right'
+              ? annot.style.textAlign
+              : 'left';
+          const fontWeight = annot.style.fontWeight === 'bold' ? '700' : '400';
+          const fontStyle = annot.style.fontStyle === 'italic' ? 'italic' : 'normal';
+          const cssFont = resolveCanvasFontFamily(annot.style.fontFamily);
+
+          ctx.save();
           ctx.beginPath();
-          ctx.moveTo(x, y + h - resolvedLineWidth / 2);
-          ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
-          ctx.stroke();
-        } else {
-          applyBorderDash();
-          ctx.strokeRect(x, y, w, h);
-          ctx.setLineDash([]);
+          ctx.rect(x, y, w, h);
+          ctx.clip();
+          ctx.font = `${fontStyle} ${fontWeight} ${fontPx}px ${cssFont}`;
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = align;
+          const textX =
+            align === 'center' ? x + w / 2 : align === 'right' ? x + w - padXPx : x + padXPx;
+
+          for (let idx = 0; idx < options.length; idx++) {
+            const opt = options[idx];
+            const rowTopY = y + padYPx + idx * rowHPx;
+            if (rowTopY + rowHPx > y + h + 0.5) break;
+            const optVal = opt.exportValue ?? opt.label;
+            const isRowSelected = selectedSet.has(optVal) || selectedSet.has(opt.label);
+            if (isRowSelected) {
+              ctx.fillStyle = 'rgba(59, 130, 246, 0.16)';
+              ctx.globalAlpha = 1;
+              ctx.fillRect(x + 1, rowTopY, Math.max(1, w - 2), rowHPx);
+            }
+            const cleanLabel = (opt.label || optVal || '').replace(/\r?\n/g, ' ');
+            if (cleanLabel) {
+              ctx.fillStyle = annot.style.textColor || '#0F172A';
+              ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
+              ctx.fillText(cleanLabel, textX, rowTopY + rowHPx / 2);
+            }
+          }
+          ctx.restore();
+        }
+      } else {
+        if (resolvedFillStyle) {
+          ctx.fillRect(x, y, w, h);
+        }
+        if (resolvedStrokeStyle) {
+          ctx.strokeStyle = resolvedStrokeStyle;
+          ctx.lineWidth = resolvedLineWidth;
+          if (hasAuthorBorder && resolvedBorderStyle === 'underline') {
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(x, y + h - resolvedLineWidth / 2);
+            ctx.lineTo(x + w, y + h - resolvedLineWidth / 2);
+            ctx.stroke();
+          } else {
+            applyBorderDash();
+            ctx.strokeRect(x, y, w, h);
+            ctx.setLineDash([]);
+          }
         }
         const previewText =
           annot.type === 'form-button'
-            ? annot.formField?.buttonCaption || 'Button'
-            : annot.type === 'form-listbox'
-            ? (annot.formField?.options || [])
-                .slice(0, 3)
-                .map((o) => o.label)
-                .join('\n')
+            ? annot.formField?.buttonCaption || (forPrint ? '' : 'Button')
             : annot.type === 'form-dropdown'
             ? (() => {
                 const rawVal = annot.text || annot.formField?.defaultValue || '';
@@ -1106,30 +1213,45 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
                 );
                 return matched ? matched.label : rawVal;
               })()
-            : annot.text || '';
-        const isMultilineForm = Boolean(annot.formField?.multiline) || annot.type === 'form-listbox';
-        const ffFontPt = computeFormFieldFontSizePt({
-          text: previewText,
-          boxWidthPt: annot.width * safeBaseW,
-          boxHeightPt: annot.height * safeBaseH,
-          maxFontSizePt: annot.style.fontSize ?? 12,
-          shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
-          multiline: isMultilineForm,
-          lineHeight: annot.style.lineHeight ?? 1,
-        });
-        drawTextLinesOnCanvas(
-          ctx,
-          { ...annot, text: previewText },
-          x,
-          y,
-          w,
-          h,
-          2 * scale,
-          scale,
-          1,
-          ffFontPt,
-          isMultilineForm ? 1.5 * scale : Math.max(0, (h - Math.max(2, ffFontPt * scale)) / 2)
-        );
+            : (() => {
+                let rawVal = annot.text || annot.formField?.defaultValue || '';
+                if (annot.formField?.maxLength && annot.formField.maxLength > 0) {
+                  rawVal = rawVal.slice(0, annot.formField.maxLength);
+                }
+                if (annot.formField?.password) {
+                  rawVal = rawVal.replace(/[^\n]/g, '*');
+                }
+                return rawVal;
+              })();
+        const isMultilineForm = Boolean(annot.formField?.multiline);
+        if (previewText) {
+          const ffFontPt = computeFormFieldFontSizePt({
+            text: previewText,
+            boxWidthPt: annot.width * safeBaseW,
+            boxHeightPt: annot.height * safeBaseH,
+            maxFontSizePt: annot.style.fontSize ?? 12,
+            shrinkToFit: Boolean(annot.formField?.shrinkToFit) || annot.style.fontSize === 0,
+            multiline: isMultilineForm,
+            lineHeight: annot.style.lineHeight ?? 1,
+          });
+          drawTextLinesOnCanvas(
+            ctx,
+            {
+              ...annot,
+              text: previewText,
+              runs: annot.formField?.password ? undefined : annot.runs,
+            },
+            x,
+            y,
+            w,
+            h,
+            2 * scale,
+            scale,
+            1,
+            ffFontPt,
+            isMultilineForm ? 1.5 * scale : Math.max(0, (h - Math.max(2, ffFontPt * scale)) / 2)
+          );
+        }
       }
       ctx.restore();
       continue;

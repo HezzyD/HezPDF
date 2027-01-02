@@ -30,6 +30,7 @@ export interface PdfiumRenderPageParams {
   clipW?: number;
   clipH?: number;
   tier: 'fg' | 'l2' | 'prefetch' | 'prefetch-low';
+  printing?: boolean;
 }
 
 export interface PdfiumPrefetchRegionParams {
@@ -721,6 +722,7 @@ class PageRenderCacheManager {
       widthPx,
       heightPx,
       tier: params.tier,
+      ...(params.printing ? { printing: true } : {}),
     };
     if (
       params.clipX !== undefined &&
