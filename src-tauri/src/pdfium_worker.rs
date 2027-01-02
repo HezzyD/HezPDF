@@ -52,7 +52,11 @@ pub enum WorkerRequest {
         clip_h: Option<u32>,
         #[serde(default)]
         format: Option<String>,
+        #[serde(default)]
+        printing: bool,
     },
+    #[serde(rename = "FlattenNativeAnnotsForPrint")]
+    FlattenNativeAnnotsForPrint,
     #[serde(rename = "ExtractPageText", rename_all = "camelCase")]
     ExtractPageText {
         doc_key: String,
@@ -1108,6 +1112,7 @@ fn render_region<'a>(
     clip_w: Option<u32>,
     clip_h: Option<u32>,
     format: Option<&str>,
+    printing: bool,
 ) -> Result<Vec<u8>, String> {
     if width_px == 0 || height_px == 0 {
         return Err("Render widthPx and heightPx must be > 0".to_string());
@@ -1115,6 +1120,7 @@ fn render_region<'a>(
 
     const FPDF_ANNOT_FLAG: i32 = 0x01;
     const FPDF_LCD_TEXT_FLAG: i32 = 0x02;
+    const FPDF_PRINTING_FLAG: i32 = 0x0800;
 
     if let (Some(cx), Some(cy), Some(cw), Some(ch)) = (clip_x, clip_y, clip_w, clip_h) {
         if cw == 0 || ch == 0 {
@@ -1138,6 +1144,12 @@ fn render_region<'a>(
             return Err("Clip width and height must be > 0".to_string());
         }
 
+        let clip_flags = if printing {
+            FPDF_ANNOT_FLAG | FPDF_PRINTING_FLAG
+        } else {
+            FPDF_ANNOT_FLAG | FPDF_LCD_TEXT_FLAG
+        };
+
         let rendered = render_page_bitmap_with_form(
             bindings,
             entry,
@@ -1148,7 +1160,7 @@ fn render_region<'a>(
             -top,
             full_w,
             full_h,
-            FPDF_ANNOT_FLAG | FPDF_LCD_TEXT_FLAG,
+            clip_flags,
         )?;
         let buf_ptr = rendered.buf_ptr;
         let stride_usize = rendered.stride_usize;
@@ -1209,7 +1221,11 @@ fn render_region<'a>(
         format,
         Some(f) if f.eq_ignore_ascii_case("jpeg") || f.eq_ignore_ascii_case("webp")
     );
-    let render_flags = FPDF_ANNOT_FLAG | if is_jpeg { 0 } else { FPDF_LCD_TEXT_FLAG };
+    let render_flags = if printing {
+        FPDF_ANNOT_FLAG | FPDF_PRINTING_FLAG
+    } else {
+        FPDF_ANNOT_FLAG | if is_jpeg { 0 } else { FPDF_LCD_TEXT_FLAG }
+    };
 
     let rendered = render_page_bitmap_with_form(
         bindings,
@@ -7478,6 +7494,121 @@ unsafe fn resolve_pdfium_symbol(name: &std::ffi::CStr) -> Option<*mut libc::c_vo
     }
 }
 
+#[cfg(target_os = "windows")]
+type FpdfPageFlattenFn = unsafe extern "system" fn(page: FPDF_PAGE, n_flag: c_int) -> c_int;
+
+#[cfg(unix)]
+type FpdfPageFlattenFn = unsafe extern "C" fn(page: FPDF_PAGE, n_flag: c_int) -> c_int;
+
+fn resolve_fpdf_page_flatten() -> Result<FpdfPageFlattenFn, String> {
+    #[cfg(any(target_os = "windows", unix))]
+    {
+        let proc = unsafe { resolve_pdfium_symbol(c"FPDFPage_Flatten") }.ok_or_else(|| {
+            "pdfium library does not export FPDFPage_Flatten".to_string()
+        })?;
+        Ok(unsafe { std::mem::transmute::<_, FpdfPageFlattenFn>(proc) })
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        Err("FPDFPage_Flatten is not supported on this platform".to_string())
+    }
+}
+
+pub(crate) fn flatten_native_annots_for_print_bytes(
+    bindings: &dyn PdfiumLibraryBindings,
+    pdf_bytes: &[u8],
+) -> Result<(Vec<u8>, bool), String> {
+    const FLAT_PRINT: c_int = 1;
+    const FLATTEN_FAIL: c_int = 0;
+    const FLATTEN_SUCCESS: c_int = 1;
+    const FLATTEN_NOTHINGTODO: c_int = 2;
+
+    if pdf_bytes.is_empty() {
+        return Err("PDF payload is empty".to_string());
+    }
+
+    let doc_handle = bindings.FPDF_LoadMemDocument(pdf_bytes, None);
+    if doc_handle.is_null() {
+        return Err("Failed to load PDF document in PDFium for print annotation flatten".to_string());
+    }
+    let mut form_fill_info: Box<FPDF_FORMFILLINFO> = Box::new(unsafe { std::mem::zeroed() });
+    form_fill_info.version = 1;
+    let form_handle = bindings.FPDFDOC_InitFormFillEnvironment(
+        doc_handle,
+        form_fill_info.as_mut() as *mut FPDF_FORMFILLINFO,
+    );
+    let _doc_guard = RawPdfDocGuard {
+        bindings,
+        handle: doc_handle,
+        form_handle,
+        _form_fill_info: form_fill_info,
+    };
+
+    let fpdf_page_flatten = resolve_fpdf_page_flatten()?;
+    let page_count = bindings.FPDF_GetPageCount(doc_handle);
+    if page_count <= 0 {
+        return Ok((pdf_bytes.to_vec(), false));
+    }
+
+    let mut any_flattened = false;
+    for page_idx in 0..page_count {
+        let page_handle = bindings.FPDF_LoadPage(doc_handle, page_idx);
+        if page_handle.is_null() {
+            return Err(format!(
+                "Failed to load PDF page {} for print annotation flatten",
+                page_idx + 1
+            ));
+        }
+        let _page_guard = RawPdfPageGuard {
+            bindings,
+            handle: page_handle,
+        };
+
+        let annot_count = bindings.FPDFPage_GetAnnotCount(page_handle);
+        if annot_count <= 0 {
+            continue;
+        }
+
+        let _form_page_guard = if !form_handle.is_null() {
+            bindings.FORM_OnAfterLoadPage(page_handle, form_handle);
+            Some(RawFormPageGuard {
+                bindings,
+                page_handle,
+                form_handle,
+            })
+        } else {
+            None
+        };
+
+        let res = unsafe { fpdf_page_flatten(page_handle, FLAT_PRINT) };
+        match res {
+            FLATTEN_SUCCESS => {
+                any_flattened = true;
+            }
+            FLATTEN_NOTHINGTODO => {}
+            FLATTEN_FAIL => {
+                return Err(format!(
+                    "FPDFPage_Flatten failed on page {} (FLATTEN_FAIL)",
+                    page_idx + 1
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "FPDFPage_Flatten failed on page {} (code {other})",
+                    page_idx + 1
+                ));
+            }
+        }
+    }
+
+    if !any_flattened {
+        return Ok((pdf_bytes.to_vec(), false));
+    }
+
+    let flattened_bytes = save_raw_doc_no_incremental(bindings, doc_handle, None)?;
+    Ok((flattened_bytes, true))
+}
+
 fn set_text_obj_font_size(
     bindings: &dyn PdfiumLibraryBindings,
     obj: FPDF_PAGEOBJECT,
@@ -9844,6 +9975,7 @@ pub fn run_pdfium_worker() -> i32 {
                 clip_w,
                 clip_h,
                 format,
+                printing,
             } => match open_docs.get_mut(&doc_key) {
                 Some(entry) if entry.revision == revision => {
                     access_counter = access_counter.wrapping_add(1);
@@ -9859,6 +9991,7 @@ pub fn run_pdfium_worker() -> i32 {
                         clip_w,
                         clip_h,
                         format.as_deref(),
+                        printing,
                     ) {
                         Ok(bytes) => (WorkerResponse::ok(), bytes),
                         Err(e) => (WorkerResponse::err(e), Vec::new()),
@@ -9872,6 +10005,12 @@ pub fn run_pdfium_worker() -> i32 {
                     Vec::new(),
                 ),
             },
+            WorkerRequest::FlattenNativeAnnotsForPrint => {
+                match flatten_native_annots_for_print_bytes(pdfium.bindings(), &payload_bytes) {
+                    Ok((bytes, _changed)) => (WorkerResponse::ok(), bytes),
+                    Err(e) => (WorkerResponse::err(e), Vec::new()),
+                }
+            }
             WorkerRequest::ExtractPageText {
                 doc_key,
                 revision,
@@ -13277,5 +13416,173 @@ mod tests {
                 "replace '{align}' drifted from pre-edit ({pre_b:?}) to cycle 3 ({c3:?})"
             );
         }
+    }
+
+    fn build_shading_page_pdf_for_flatten_test(include_printable_annot_on_page1: bool, two_pages: bool) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let shading_fn_id = doc.add_object(dictionary! {
+            "FunctionType" => 2,
+            "Domain" => vec![0.into(), 1.into()],
+            "C0" => vec![1.0f32.into(), 0.0f32.into(), 0.0f32.into()],
+            "C1" => vec![0.0f32.into(), 0.0f32.into(), 1.0f32.into()],
+            "N" => 1.0f32,
+        });
+        let shading_id = doc.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "Coords" => vec![0.into(), 0.into(), 200.into(), 0.into()],
+            "Function" => shading_fn_id,
+            "Extend" => vec![true.into(), true.into()],
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Shading" => dictionary! {
+                "Sh1" => shading_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 0 0 200 200 re W n /Sh1 sh Q\n".to_vec(),
+        ));
+
+        let mut page1_dict = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        };
+
+        if include_printable_annot_on_page1 {
+            let ap_stream_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 148.into(), 100.into()],
+                    "Resources" => dictionary! {},
+                },
+                b"0.1 0.5 0.9 rg 0 0 148 100 re f\n".to_vec(),
+            ));
+            let annot_id = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Square",
+                "Rect" => vec![72.into(), 600.into(), 220.into(), 700.into()],
+                "F" => 4,
+                "AP" => dictionary! {
+                    "N" => ap_stream_id,
+                },
+            });
+            page1_dict.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+        }
+        let page1_id = doc.add_object(page1_dict);
+
+        let mut kids = vec![Object::Reference(page1_id)];
+        if two_pages {
+            let content2_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"q 0 0 200 200 re W n /Sh1 sh Q\n".to_vec(),
+            ));
+            let page2_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content2_id,
+            });
+            kids.push(Object::Reference(page2_id));
+        }
+
+        let count = kids.len() as i64;
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => count,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out).expect("save synthetic pdf");
+        out
+    }
+
+    fn page_has_shading_and_sh_op(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> (bool, bool) {
+        let mut has_shading_res = false;
+        if let Ok(page_dict) = doc.get_dictionary(page_id) {
+            if let Ok(res_obj) = page_dict.get(b"Resources") {
+                let res_dict = match res_obj {
+                    lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                    lopdf::Object::Dictionary(d) => Some(d),
+                    _ => None,
+                };
+                if let Some(d) = res_dict {
+                    has_shading_res = d.has(b"Shading");
+                }
+            }
+        }
+        let bytes = doc.get_page_content(page_id);
+        let has_sh_op = lopdf::content::Content::decode(&bytes)
+            .map(|content| content.operations.iter().any(|op| op.operator == "sh"))
+            .unwrap_or(false);
+        (has_shading_res, has_sh_op)
+    }
+
+    #[test]
+    fn flatten_native_annots_flattens_annotated_page_and_preserves_shading() {
+        let _guard = TEST_PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_worker_pdfium().expect("bind pdfium for flatten test");
+        let input_bytes = build_shading_page_pdf_for_flatten_test(true, true);
+
+        let (out_bytes, changed) =
+            flatten_native_annots_for_print_bytes(pdfium.bindings(), &input_bytes)
+                .expect("flatten native annots for print");
+        assert!(changed, "expected annotated page to be flattened");
+
+        let out_doc = lopdf::Document::load_mem(&out_bytes).expect("parse flattened pdf");
+        let pages = out_doc.get_pages();
+        let page1_id = *pages.get(&1).expect("page 1");
+        let page2_id = *pages.get(&2).expect("page 2");
+
+        // Page 1 must have no remaining /Annots (or an empty /Annots array)
+        let page1_dict = out_doc.get_dictionary(page1_id).expect("page 1 dict");
+        if let Ok(annots_obj) = page1_dict.get(b"Annots") {
+            let arr = match annots_obj {
+                lopdf::Object::Reference(id) => out_doc.get_object(*id).ok().and_then(|o| o.as_array().ok()),
+                lopdf::Object::Array(a) => Some(a),
+                _ => None,
+            };
+            assert!(
+                arr.map(|a| a.is_empty()).unwrap_or(true),
+                "expected page 1 /Annots to be flattened away"
+            );
+        }
+
+        // Verify /Shading resource and `sh` operator preserved on both pages
+        let (p1_res, p1_sh) = page_has_shading_and_sh_op(&out_doc, page1_id);
+        let (p2_res, p2_sh) = page_has_shading_and_sh_op(&out_doc, page2_id);
+        assert!(p1_res && p1_sh, "page 1 lost shading: res={p1_res}, sh={p1_sh}");
+        assert!(p2_res && p2_sh, "page 2 lost shading: res={p2_res}, sh={p2_sh}");
+    }
+
+    #[test]
+    fn flatten_native_annots_returns_unchanged_bytes_when_no_annots() {
+        let _guard = TEST_PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_worker_pdfium().expect("bind pdfium for no-annot flatten test");
+        let input_bytes = build_shading_page_pdf_for_flatten_test(false, false);
+
+        let (out_bytes, changed) =
+            flatten_native_annots_for_print_bytes(pdfium.bindings(), &input_bytes)
+                .expect("flatten native annots without annots");
+        assert!(!changed, "expected changed=false when no annotations exist");
+        assert_eq!(out_bytes, input_bytes, "expected byte-for-byte identical output");
     }
 }

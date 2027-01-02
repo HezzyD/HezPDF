@@ -2386,6 +2386,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       printAsImage: Boolean(p.printAsImage),
       printAsImageDpi: Number(p.printAsImageDpi) || 300,
       choosePaperSourceByPdfSize: Boolean(p.choosePaperSourceByPdfSize),
+      autoRotate: p.autoRotate !== undefined ? Boolean(p.autoRotate) : true,
       trueBlackScannedText: Boolean(p.trueBlackScannedText),
       trueBlackIncludeBlueprints: Boolean(p.trueBlackIncludeBlueprints),
     };
@@ -2398,6 +2399,13 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
 
   async function cancelPrintPdfNative() {
     return await tauriInvoke('desktop_cancel_print_native');
+  }
+
+  async function flattenNativeAnnotsForPrint(pdfBytes) {
+    const bytes = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes || []);
+    const buf = await tauriInvoke('desktop_flatten_native_annots_for_print', bytes);
+    if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
+    return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   }
 
   async function inspectPrintScanPages(params) {
@@ -3012,6 +3020,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       clipW: p.clipW != null ? (Number(p.clipW) >>> 0) : null,
       clipH: p.clipH != null ? (Number(p.clipH) >>> 0) : null,
       tier: String(p.tier || 'fg'),
+      printing: Boolean(p.printing),
     });
     if (buf instanceof ArrayBuffer) return buf;
     return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -3352,6 +3361,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     openPrinterProperties,
     printPdfNative,
     cancelPrintPdfNative,
+    flattenNativeAnnotsForPrint,
     inspectPrintScanPages,
     onPrintProgress,
     setHasUnsavedChanges,
@@ -3719,6 +3729,7 @@ pub fn run() {
             desktop_print::desktop_open_printer_properties,
             desktop_print::desktop_print_pdf_native,
             desktop_print::desktop_cancel_print_native,
+            desktop_print::desktop_flatten_native_annots_for_print,
             desktop_print_scan::desktop_inspect_print_scan_pages,
             desktop_email::desktop_write_temp_email_file,
             desktop_email::desktop_clear_temp_email_dir,

@@ -435,6 +435,7 @@ struct RenderCacheKey {
     width_px: u32,
     height_px: u32,
     clip: Option<ClipRect>,
+    printing: bool,
 }
 
 struct RenderCacheEntry {
@@ -628,6 +629,7 @@ struct RenderJob {
     height_px: u32,
     clip: Option<ClipRect>,
     format: Option<String>,
+    printing: bool,
     bg_priority: u8,
     delivery: JobDelivery,
 }
@@ -652,6 +654,7 @@ impl RenderJob {
             width_px: self.width_px,
             height_px: self.height_px,
             clip: self.clip.clone(),
+            printing: self.printing,
         }
     }
 
@@ -985,7 +988,12 @@ impl WorkerRuntime {
                     if qj.reply.is_closed() {
                         continue;
                     }
-                    let doc_snapshot = {
+                    let doc_snapshot = if matches!(
+                        qj.request,
+                        WorkerRequest::FlattenNativeAnnotsForPrint
+                    ) {
+                        None
+                    } else {
                         let guard = match self.docs.read() {
                             Ok(g) => g,
                             Err(_) => {
@@ -995,7 +1003,7 @@ impl WorkerRuntime {
                             }
                         };
                         match guard.get(&qj.doc_key) {
-                            Some(d) if d.revision == qj.revision => d.clone(),
+                            Some(d) if d.revision == qj.revision => Some(d.clone()),
                             Some(d) => {
                                 let _ = qj.reply.send(Err(format!(
                                     "Document '{}' revision mismatch (requested {}, registered {})",
@@ -1012,7 +1020,11 @@ impl WorkerRuntime {
                             }
                         }
                     };
-                    let res = self.execute_query_with_respawn(&mut proc_opt, &qj, &doc_snapshot);
+                    let res = self.execute_query_with_respawn(
+                        &mut proc_opt,
+                        &qj,
+                        doc_snapshot.as_ref(),
+                    );
                     let _ = qj.reply.send(res);
                     continue;
                 }
@@ -1258,6 +1270,7 @@ impl WorkerRuntime {
                 clip_w: job.clip.as_ref().map(|c| c.w),
                 clip_h: job.clip.as_ref().map(|c| c.h),
                 format: job.format.clone(),
+                printing: job.printing,
             };
 
             match proc.send_cmd(&req, &[]) {
@@ -1316,7 +1329,7 @@ impl WorkerRuntime {
         &self,
         proc_opt: &mut Option<WorkerProcess>,
         job: &QueryJob,
-        doc: &RegisteredDoc,
+        doc: Option<&RegisteredDoc>,
     ) -> Result<Vec<u8>, String> {
         let mut last_err = String::new();
 
@@ -1354,17 +1367,25 @@ impl WorkerRuntime {
                 None => continue,
             };
 
-            if let Err(e) = proc.ensure_doc_open(&job.doc_key, doc) {
-                last_err = e;
-                if let Some(dead) = proc_opt.take() {
-                    dead.terminate();
+            if let Some(doc) = doc {
+                if let Err(e) = proc.ensure_doc_open(&job.doc_key, doc) {
+                    last_err = e;
+                    if let Some(dead) = proc_opt.take() {
+                        dead.terminate();
+                    }
+                    continue;
                 }
-                continue;
             }
 
             match proc.send_cmd(&job.request, &job.payload) {
                 Ok((resp, payload)) if resp.ok => return Ok(payload),
                 Ok((resp, _)) if resp.code.as_deref() == Some("DOC_NOT_OPEN") => {
+                    let Some(doc) = doc else {
+                        let msg = resp
+                            .error
+                            .unwrap_or_else(|| "PDFium query failed".to_string());
+                        return Err(format_worker_err_with_code(resp.code.as_deref(), msg));
+                    };
                     proc.synced_docs.remove(&job.doc_key);
                     if let Err(e) = proc.ensure_doc_open(&job.doc_key, doc) {
                         last_err = e;
@@ -2417,6 +2438,15 @@ impl RenderEngineState {
         Ok(rx)
     }
 
+    pub(crate) fn enqueue_standalone_query(
+        &self,
+        priority: u8,
+        request: WorkerRequest,
+        payload: Vec<u8>,
+    ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
+        self.enqueue_query_with_payload(String::new(), 0, priority, request, payload)
+    }
+
     pub(crate) fn enqueue_query(
         &self,
         doc_key: String,
@@ -2728,6 +2758,7 @@ impl RenderEngineState {
         height_px: u32,
         clip: Option<ClipRect>,
         format: Option<String>,
+        printing: bool,
         tier: &str,
     ) -> Result<oneshot::Receiver<Result<Vec<u8>, String>>, String> {
         if !self.pdfium_available.load(Ordering::Relaxed) {
@@ -2753,6 +2784,7 @@ impl RenderEngineState {
             height_px,
             clip,
             format,
+            printing,
             bg_priority,
             delivery: JobDelivery::Reply(tx),
         };
@@ -2763,12 +2795,13 @@ impl RenderEngineState {
             .map_err(|_| "Render queue lock poisoned".to_string())?;
 
         if tier.eq_ignore_ascii_case("fg") {
-            // Preempt any queued FG job for the exact same (docKey, pageIndex, clip)
+            // Preempt any queued FG job for the exact same (docKey, pageIndex, clip, printing)
             let mut idx = 0;
             while idx < state.fg_queue.len() {
                 let same_target = state.fg_queue[idx].doc_key == job.doc_key
                     && state.fg_queue[idx].page_index == job.page_index
-                    && state.fg_queue[idx].clip == job.clip;
+                    && state.fg_queue[idx].clip == job.clip
+                    && state.fg_queue[idx].printing == job.printing;
                 if same_target {
                     if let Some(stale) = state.fg_queue.remove(idx) {
                         if let JobDelivery::Reply(reply) = stale.delivery {
@@ -2845,6 +2878,7 @@ impl RenderEngineState {
             width_px,
             height_px,
             clip: clip.clone(),
+            printing: false,
         };
 
         if let Ok(cache) = self.cache.lock() {
@@ -2908,6 +2942,7 @@ impl RenderEngineState {
                 height_px,
                 clip,
                 format: None,
+                printing: false,
                 bg_priority,
                 delivery: JobDelivery::PrefetchIntoCache,
             },
@@ -3085,11 +3120,13 @@ pub async fn desktop_render_page_rgba(
     clip_w: Option<u32>,
     clip_h: Option<u32>,
     tier: String,
+    printing: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let clip = match (clip_x, clip_y, clip_w, clip_h) {
         (Some(x), Some(y), Some(w), Some(h)) => Some(ClipRect { x, y, w, h }),
         _ => None,
     };
+    let printing = printing.unwrap_or(false);
 
     let cache_key = RenderCacheKey {
         doc_key: doc_key.clone(),
@@ -3098,6 +3135,7 @@ pub async fn desktop_render_page_rgba(
         width_px,
         height_px,
         clip: clip.clone(),
+        printing,
     };
 
     if let Ok(mut cache) = state.cache.lock() {
@@ -3114,6 +3152,7 @@ pub async fn desktop_render_page_rgba(
         height_px,
         clip.clone(),
         None,
+        printing,
         &tier,
     )?;
 
@@ -3262,6 +3301,7 @@ pub async fn desktop_render_page_preview_jpeg(
         height_px,
         None,
         Some("jpeg".to_string()),
+        false,
         "l2",
     )?;
 
@@ -5253,10 +5293,10 @@ mod tests {
             .enqueue_prefetch("doc".into(), 1, 31, 512, 512, None, 3)
             .unwrap();
         let _rx_diag_1 = state
-            .enqueue_render("doc".into(), 1, 20, 512, 512, None, None, "prefetch-low")
+            .enqueue_render("doc".into(), 1, 20, 512, 512, None, None, false, "prefetch-low")
             .unwrap();
         let _rx_diag_2 = state
-            .enqueue_render("doc".into(), 1, 21, 512, 512, None, None, "prefetch-low")
+            .enqueue_render("doc".into(), 1, 21, 512, 512, None, None, false, "prefetch-low")
             .unwrap();
         state
             .enqueue_prefetch("doc".into(), 1, 10, 512, 512, None, 1)
@@ -5265,10 +5305,10 @@ mod tests {
             .enqueue_prefetch("doc".into(), 1, 11, 512, 512, None, 1)
             .unwrap();
         let _rx_card_1 = state
-            .enqueue_render("doc".into(), 1, 0, 512, 512, None, None, "prefetch")
+            .enqueue_render("doc".into(), 1, 0, 512, 512, None, None, false, "prefetch")
             .unwrap();
         let _rx_card_2 = state
-            .enqueue_render("doc".into(), 1, 1, 512, 512, None, None, "prefetch")
+            .enqueue_render("doc".into(), 1, 1, 512, 512, None, None, false, "prefetch")
             .unwrap();
 
         let q = state.queues.0.lock().unwrap();
@@ -5302,7 +5342,7 @@ mod tests {
         for p in 0..32 {
             receivers.push(
                 state
-                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, "prefetch")
+                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, false, "prefetch")
                     .unwrap(),
             );
         }
@@ -5316,7 +5356,7 @@ mod tests {
         for p in 200..232 {
             receivers.push(
                 state
-                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, "prefetch-low")
+                    .enqueue_render("doc".into(), 1, p, 512, 512, None, None, false, "prefetch-low")
                     .unwrap(),
             );
         }
@@ -5358,7 +5398,7 @@ mod tests {
 
         // Enqueue a Ring 2 diagonal promotion (prio 2) -> evicts page 126 (back corridor)
         let _rx_diag = state
-            .enqueue_render("doc".into(), 1, 600, 512, 512, None, None, "prefetch-low")
+            .enqueue_render("doc".into(), 1, 600, 512, 512, None, None, false, "prefetch-low")
             .unwrap();
 
         let q = state.queues.0.lock().unwrap();
@@ -5377,7 +5417,7 @@ mod tests {
 
         // Enqueue L2 render (tier 4)
         let _rx_l2 = state
-            .enqueue_render("doc".into(), 1, 99, 256, 256, None, None, "l2")
+            .enqueue_render("doc".into(), 1, 99, 256, 256, None, None, false, "l2")
             .unwrap();
 
         // Enqueue title-block batch query (priority 2, tier 3b)
@@ -6178,6 +6218,7 @@ mod tests {
             width_px: 100,
             height_px: 100,
             clip: None,
+            printing: false,
         };
         cache.insert(mk_key("docA", 1, 0), Arc::new(vec![1u8; 10]));
         cache.insert(mk_key("docA", 1, 1), Arc::new(vec![2u8; 20]));
@@ -6322,6 +6363,7 @@ mod tests {
             width_px: 100,
             height_px: 100,
             clip: None,
+            printing: false,
         };
         {
             let mut cache = state.cache.lock().unwrap();
@@ -6409,5 +6451,29 @@ mod tests {
             DocSource::InlineBytes(bytes) => assert_eq!(bytes.as_slice(), b"%PDF-rev2"),
             _ => panic!("Expected rev2 bytes to remain untouched"),
         }
+    }
+
+    #[test]
+    fn render_cache_key_isolates_printing_flag() {
+        let mut cache = RustRenderCache::new(MIN_CACHE_BUDGET_BYTES);
+        let screen_key = RenderCacheKey {
+            doc_key: "doc-print".to_string(),
+            revision: 1,
+            page_index: 0,
+            width_px: 200,
+            height_px: 200,
+            clip: None,
+            printing: false,
+        };
+        let print_key = RenderCacheKey {
+            printing: true,
+            ..screen_key.clone()
+        };
+        cache.insert(screen_key.clone(), Arc::new(vec![1u8; 8]));
+        cache.insert(print_key.clone(), Arc::new(vec![2u8; 16]));
+
+        assert_eq!(cache.get(&screen_key).unwrap().as_slice(), &[1u8; 8]);
+        assert_eq!(cache.get(&print_key).unwrap().as_slice(), &[2u8; 16]);
+        assert_ne!(screen_key, print_key);
     }
 }

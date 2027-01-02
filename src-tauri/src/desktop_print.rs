@@ -53,6 +53,98 @@ pub struct DesktopPrinterInfo {
     pub paper_sizes: Option<Vec<DesktopPrinterPaperSize>>,
 }
 
+fn default_auto_rotate() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PrintPagePlacement {
+    pub pdfium_rotate: i32,
+    pub eff_page_w_in: f64,
+    pub eff_page_h_in: f64,
+    pub dest_w_in: f64,
+    pub dest_h_in: f64,
+    pub dest_w_px: i32,
+    pub dest_h_px: i32,
+    pub dc_start_x: i32,
+    pub dc_start_y: i32,
+}
+
+pub(crate) fn compute_print_page_placement(
+    page_w_in: f64,
+    page_h_in: f64,
+    phys_w: i32,
+    phys_h: i32,
+    off_x: i32,
+    off_y: i32,
+    dpi_x: i32,
+    dpi_y: i32,
+    auto_rotate: bool,
+) -> PrintPagePlacement {
+    let safe_page_w = if page_w_in.is_finite() {
+        page_w_in.max(0.1)
+    } else {
+        8.5
+    };
+    let safe_page_h = if page_h_in.is_finite() {
+        page_h_in.max(0.1)
+    } else {
+        11.0
+    };
+    let safe_phys_w = phys_w.max(1);
+    let safe_phys_h = phys_h.max(1);
+    let safe_off_x = off_x.max(0);
+    let safe_off_y = off_y.max(0);
+    let safe_dpi_x = if dpi_x > 0 { dpi_x } else { 300 };
+    let safe_dpi_y = if dpi_y > 0 { dpi_y } else { 300 };
+
+    let phys_w_in = safe_phys_w as f64 / safe_dpi_x as f64;
+    let phys_h_in = safe_phys_h as f64 / safe_dpi_y as f64;
+
+    let page_is_landscape = safe_page_w > safe_page_h + 1e-3;
+    let page_is_portrait = safe_page_h > safe_page_w + 1e-3;
+    let sheet_is_landscape = phys_w_in > phys_h_in + 1e-3;
+    let sheet_is_portrait = phys_h_in > phys_w_in + 1e-3;
+    let orientations_disagree =
+        (page_is_landscape && sheet_is_portrait) || (page_is_portrait && sheet_is_landscape);
+    let rotate_90_cw = auto_rotate && orientations_disagree;
+    let pdfium_rotate = if rotate_90_cw { 1 } else { 0 };
+
+    let (eff_page_w_in, eff_page_h_in) = if rotate_90_cw {
+        (safe_page_h, safe_page_w)
+    } else {
+        (safe_page_w, safe_page_h)
+    };
+
+    let scale = (phys_w_in / eff_page_w_in).min(phys_h_in / eff_page_h_in);
+    let dest_w_in = eff_page_w_in * scale;
+    let dest_h_in = eff_page_h_in * scale;
+
+    let dest_w_px = (dest_w_in * safe_dpi_x as f64)
+        .round()
+        .clamp(1.0, safe_phys_w as f64) as i32;
+    let dest_h_px = (dest_h_in * safe_dpi_y as f64)
+        .round()
+        .clamp(1.0, safe_phys_h as f64) as i32;
+
+    let sheet_margin_x_px = ((safe_phys_w - dest_w_px) as f64 / 2.0).round() as i32;
+    let sheet_margin_y_px = ((safe_phys_h - dest_h_px) as f64 / 2.0).round() as i32;
+    let dc_start_x = sheet_margin_x_px - safe_off_x;
+    let dc_start_y = sheet_margin_y_px - safe_off_y;
+
+    PrintPagePlacement {
+        pdfium_rotate,
+        eff_page_w_in,
+        eff_page_h_in,
+        dest_w_in,
+        dest_h_in,
+        dest_w_px,
+        dest_h_px,
+        dc_start_x,
+        dc_start_y,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativePrintMetadata {
@@ -70,6 +162,8 @@ pub struct NativePrintMetadata {
     pub print_as_image_dpi: u32,
     #[serde(default)]
     pub choose_paper_source_by_pdf_size: bool,
+    #[serde(default = "default_auto_rotate")]
+    pub auto_rotate: bool,
     #[serde(default)]
     pub true_black_scanned_text: bool,
     #[serde(default)]
@@ -154,6 +248,35 @@ pub async fn desktop_open_printer_properties(
 pub fn desktop_cancel_print_native() -> Result<(), String> {
     PRINT_CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_flatten_native_annots_for_print(
+    state: tauri::State<'_, crate::desktop_render::RenderEngineState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let pdf_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err(
+                "Expected raw binary PDF body for desktop_flatten_native_annots_for_print"
+                    .to_string(),
+            );
+        }
+    };
+    if pdf_bytes.is_empty() {
+        return Err("PDF payload is empty".to_string());
+    }
+
+    let rx = state.enqueue_standalone_query(
+        0,
+        crate::pdfium_worker::WorkerRequest::FlattenNativeAnnotsForPrint,
+        pdf_bytes,
+    )?;
+    let out_bytes = rx
+        .await
+        .map_err(|_| "Render worker dropped FlattenNativeAnnotsForPrint channel".to_string())??;
+    Ok(tauri::ipc::Response::new(out_bytes))
 }
 
 #[tauri::command]
@@ -1347,6 +1470,21 @@ mod windows_impl {
                 let phys_h = GetDeviceCaps(Some(hdc), PHYSICALHEIGHT).max(vert_res);
                 let off_x = GetDeviceCaps(Some(hdc), PHYSICALOFFSETX).max(0);
                 let off_y = GetDeviceCaps(Some(hdc), PHYSICALOFFSETY).max(0);
+                let raw_dpi_x = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+                let raw_dpi_y = GetDeviceCaps(Some(hdc), LOGPIXELSY);
+                let dpi_x = if raw_dpi_x > 0 { raw_dpi_x } else { 300 };
+                let dpi_y = if raw_dpi_y > 0 { raw_dpi_y } else { 300 };
+                let placement = super::compute_print_page_placement(
+                    page_w_in,
+                    page_h_in,
+                    phys_w,
+                    phys_h,
+                    off_x,
+                    off_y,
+                    dpi_x,
+                    dpi_y,
+                    meta.auto_rotate,
+                );
 
                 let route = true_black_routes
                     .get(page_idx as usize)
@@ -1363,10 +1501,6 @@ mod windows_impl {
                 if !use_raster_for_page {
                     let fpdf_render_page = render_page_fn
                         .ok_or_else(|| "Vector print function unavailable".to_string())?;
-                    let raw_dpi_x = GetDeviceCaps(Some(hdc), LOGPIXELSX);
-                    let raw_dpi_y = GetDeviceCaps(Some(hdc), LOGPIXELSY);
-                    let dpi_x = if raw_dpi_x > 0 { raw_dpi_x } else { 300 };
-                    let dpi_y = if raw_dpi_y > 0 { raw_dpi_y } else { 300 };
                     let max_dim = phys_w.max(phys_h);
                     let min_dpi = dpi_x.min(dpi_y);
                     let max_allowed = (24000 / max_dim.max(1)).max(1);
@@ -1387,23 +1521,35 @@ mod windows_impl {
                     }
 
                     let saved_dc = SaveDC(hdc);
-                    let (log_w, log_h, log_off_x, log_off_y) = if subsample > 1 {
+                    let (log_start_x, log_start_y, log_dest_w, log_dest_h) = if subsample > 1 {
                         match (
                             phys_w.checked_mul(subsample),
                             phys_h.checked_mul(subsample),
-                            off_x.checked_mul(subsample),
-                            off_y.checked_mul(subsample),
+                            placement.dc_start_x.checked_mul(subsample),
+                            placement.dc_start_y.checked_mul(subsample),
+                            placement.dest_w_px.checked_mul(subsample),
+                            placement.dest_h_px.checked_mul(subsample),
                         ) {
-                            (Some(sw), Some(sh), Some(sx), Some(sy)) => {
+                            (Some(sw), Some(sh), Some(sx), Some(sy), Some(dw), Some(dh)) => {
                                 let _ = SetMapMode(hdc, MM_ANISOTROPIC);
                                 let _ = SetWindowExtEx(hdc, sw, sh, None);
                                 let _ = SetViewportExtEx(hdc, phys_w, phys_h, None);
-                                (sw, sh, sx, sy)
+                                (sx, sy, dw, dh)
                             }
-                            _ => (phys_w, phys_h, off_x, off_y),
+                            _ => (
+                                placement.dc_start_x,
+                                placement.dc_start_y,
+                                placement.dest_w_px,
+                                placement.dest_h_px,
+                            ),
                         }
                     } else {
-                        (phys_w, phys_h, off_x, off_y)
+                        (
+                            placement.dc_start_x,
+                            placement.dc_start_y,
+                            placement.dest_w_px,
+                            placement.dest_h_px,
+                        )
                     };
 
                     #[cfg(debug_assertions)]
@@ -1411,11 +1557,11 @@ mod windows_impl {
                     fpdf_render_page(
                         hdc.0 as *mut c_void,
                         page_handle,
-                        -log_off_x,
-                        -log_off_y,
-                        log_w,
-                        log_h,
-                        0,
+                        log_start_x,
+                        log_start_y,
+                        log_dest_w,
+                        log_dest_h,
+                        placement.pdfium_rotate,
                         FPDF_PRINTING_FLAG | FPDF_ANNOT_FLAG,
                     );
                     #[cfg(debug_assertions)]
@@ -1432,17 +1578,17 @@ mod windows_impl {
                     }
                 } else {
                     let (raw_target_w, raw_target_h) = if apply_true_black_dib {
-                        // Render 1:1 at printer physical resolution so GDI does not resample #000000.
-                        (phys_w.max(1), phys_h.max(1))
+                        // Render 1:1 at printer physical destination resolution so GDI does not resample #000000.
+                        (placement.dest_w_px.max(1), placement.dest_h_px.max(1))
                     } else {
-                        let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f32;
+                        let dpi = meta.print_as_image_dpi.clamp(72, 1200) as f64;
                         let target_w_from_dpi =
-                            (page_w_in as f32 * dpi).round().max(1.0) as i32;
+                            (placement.dest_w_in * dpi).round().max(1.0) as i32;
                         let target_h_from_dpi =
-                            (page_h_in as f32 * dpi).round().max(1.0) as i32;
+                            (placement.dest_h_in * dpi).round().max(1.0) as i32;
                         (
-                            target_w_from_dpi.min(phys_w).max(1),
-                            target_h_from_dpi.min(phys_h).max(1),
+                            target_w_from_dpi.min(placement.dest_w_px).max(1),
+                            target_h_from_dpi.min(placement.dest_h_px).max(1),
                         )
                     };
                     let max_dim = raw_target_w.max(raw_target_h);
@@ -1480,7 +1626,7 @@ mod windows_impl {
                         0,
                         target_w,
                         target_h,
-                        0,
+                        placement.pdfium_rotate,
                         render_flags,
                     );
                     if !form_handle.is_null() {
@@ -1492,7 +1638,7 @@ mod windows_impl {
                             0,
                             target_w,
                             target_h,
-                            0,
+                            placement.pdfium_rotate,
                             render_flags,
                         );
                     }
@@ -1576,7 +1722,10 @@ mod windows_impl {
                         bmiColors: [Default::default()],
                     };
 
-                    if apply_true_black_dib && target_w == phys_w && target_h == phys_h {
+                    if apply_true_black_dib
+                        && target_w == placement.dest_w_px
+                        && target_h == placement.dest_h_px
+                    {
                         let _ = SetStretchBltMode(hdc, COLORONCOLOR);
                     } else {
                         let _ = SetStretchBltMode(hdc, HALFTONE);
@@ -1585,10 +1734,10 @@ mod windows_impl {
 
                     let lines = StretchDIBits(
                         hdc,
-                        -off_x,
-                        -off_y,
-                        phys_w,
-                        phys_h,
+                        placement.dc_start_x,
+                        placement.dc_start_y,
+                        placement.dest_w_px,
+                        placement.dest_h_px,
                         0,
                         0,
                         target_w,
@@ -1735,5 +1884,85 @@ mod unix_impl {
             cancelled: None,
             error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_orientation_auto_rotate_rotates_landscape_onto_portrait_sheet() {
+        let p = compute_print_page_placement(11.0, 8.5, 5100, 6600, 150, 150, 600, 600, true);
+        assert_eq!(p.pdfium_rotate, 1);
+        assert_eq!(p.dest_w_px, 5100);
+        assert_eq!(p.dest_h_px, 6600);
+        assert_eq!(p.dc_start_x, -150);
+        assert_eq!(p.dc_start_y, -150);
+        let phys_aspect = (p.dest_w_px as f64 / 600.0) / (p.dest_h_px as f64 / 600.0);
+        assert!((phys_aspect - (8.5 / 11.0)).abs() < 0.002);
+    }
+
+    #[test]
+    fn mixed_orientation_auto_rotate_rotates_portrait_onto_landscape_sheet() {
+        let p = compute_print_page_placement(8.5, 11.0, 6600, 5100, 150, 150, 600, 600, true);
+        assert_eq!(p.pdfium_rotate, 1);
+        assert_eq!(p.dest_w_px, 6600);
+        assert_eq!(p.dest_h_px, 5100);
+        assert_eq!(p.dc_start_x, -150);
+        assert_eq!(p.dc_start_y, -150);
+        let phys_aspect = (p.dest_w_px as f64 / 600.0) / (p.dest_h_px as f64 / 600.0);
+        assert!((phys_aspect - (11.0 / 8.5)).abs() < 0.002);
+    }
+
+    #[test]
+    fn mixed_orientation_auto_rotate_disabled_preserves_aspect_without_squash() {
+        let p = compute_print_page_placement(11.0, 8.5, 5100, 6600, 150, 150, 600, 600, false);
+        assert_eq!(p.pdfium_rotate, 0);
+        assert_eq!(p.dest_w_px, 5100);
+        assert!(p.dest_h_px < 6600);
+        assert!(p.dc_start_y > -150);
+        let phys_aspect = (p.dest_w_px as f64 / 600.0) / (p.dest_h_px as f64 / 600.0);
+        assert!(
+            (phys_aspect - (11.0 / 8.5)).abs() < 0.002,
+            "expected aspect {}, got {}",
+            11.0 / 8.5,
+            phys_aspect
+        );
+    }
+
+    #[test]
+    fn non_square_dpi_and_mismatched_sheet_preserve_exact_physical_aspect() {
+        let dpi_x = 600;
+        let dpi_y = 300;
+        let phys_w = 5100; // 8.5 in at 600 dpi
+        let phys_h = 3300; // 11.0 in at 300 dpi
+
+        // A4 portrait on Letter portrait with non-square DPI
+        let a4 = compute_print_page_placement(8.27, 11.69, phys_w, phys_h, 100, 50, dpi_x, dpi_y, true);
+        assert_eq!(a4.pdfium_rotate, 0);
+        assert!(a4.dest_w_px <= phys_w && a4.dest_h_px <= phys_h);
+        let a4_phys_aspect =
+            (a4.dest_w_px as f64 / dpi_x as f64) / (a4.dest_h_px as f64 / dpi_y as f64);
+        assert!(
+            (a4_phys_aspect - (a4.eff_page_w_in / a4.eff_page_h_in)).abs() < 0.002,
+            "A4 aspect mismatch: expected {}, got {}",
+            a4.eff_page_w_in / a4.eff_page_h_in,
+            a4_phys_aspect
+        );
+
+        // Landscape 11x8.5 on Letter portrait with non-square DPI and auto-rotate enabled
+        let land =
+            compute_print_page_placement(11.0, 8.5, phys_w, phys_h, 100, 50, dpi_x, dpi_y, true);
+        assert_eq!(land.pdfium_rotate, 1);
+        assert!(land.dest_w_px <= phys_w && land.dest_h_px <= phys_h);
+        let land_phys_aspect =
+            (land.dest_w_px as f64 / dpi_x as f64) / (land.dest_h_px as f64 / dpi_y as f64);
+        assert!(
+            (land_phys_aspect - (land.eff_page_w_in / land.eff_page_h_in)).abs() < 0.002,
+            "Landscape aspect mismatch: expected {}, got {}",
+            land.eff_page_w_in / land.eff_page_h_in,
+            land_phys_aspect
+        );
     }
 }
