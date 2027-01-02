@@ -1,4 +1,9 @@
-import { PdfAnnotation, UndoHistoryEntry, isStructuralUndoPayload } from '../types/pdf';
+import {
+  PdfAnnotation,
+  UndoHistoryEntry,
+  isFlatParagraphMetadataUndoPayload,
+  isStructuralUndoPayload,
+} from '../types/pdf';
 import { formatToolOrTypeLabel } from './styleCapabilities';
 
 export interface HistoryActionItem {
@@ -149,8 +154,22 @@ export function describeAnnotationTransition(
   return 'Edit annotations';
 }
 
-function extractEntryAnnotations(entry: UndoHistoryEntry): PdfAnnotation[] {
+function extractEntryAnnotations(entry: UndoHistoryEntry): PdfAnnotation[] | null {
+  if (isFlatParagraphMetadataUndoPayload(entry)) return null;
   return isStructuralUndoPayload(entry) ? entry.annotations : entry;
+}
+
+function resolveNearestAnnotations(
+  stack: UndoHistoryEntry[],
+  startIndex: number,
+  step: 1 | -1,
+  fallback: PdfAnnotation[]
+): PdfAnnotation[] {
+  for (let idx = startIndex; idx >= 0 && idx < stack.length; idx += step) {
+    const annots = extractEntryAnnotations(stack[idx]);
+    if (annots !== null) return annots;
+  }
+  return fallback;
 }
 
 export function buildUndoHistoryItems(
@@ -159,19 +178,23 @@ export function buildUndoHistoryItems(
 ): HistoryActionItem[] {
   const items: HistoryActionItem[] = [];
   for (let i = 0; i < undoStack.length; i += 1) {
-    const entry = undoStack[undoStack.length - 1 - i];
-    if (isStructuralUndoPayload(entry) && entry.label?.trim()) {
+    const entryIndex = undoStack.length - 1 - i;
+    const entry = undoStack[entryIndex];
+    if (
+      (isStructuralUndoPayload(entry) || isFlatParagraphMetadataUndoPayload(entry)) &&
+      entry.label?.trim()
+    ) {
       items.push({
         steps: i + 1,
         label: entry.label,
       });
       continue;
     }
-    const before = extractEntryAnnotations(entry);
+    const before = extractEntryAnnotations(entry) ?? currentAnnotations;
     const after =
       i === 0
         ? currentAnnotations
-        : extractEntryAnnotations(undoStack[undoStack.length - i]);
+        : resolveNearestAnnotations(undoStack, entryIndex + 1, 1, currentAnnotations);
     items.push({
       steps: i + 1,
       label: describeAnnotationTransition(before, after),
@@ -187,7 +210,10 @@ export function buildRedoHistoryItems(
   const items: HistoryActionItem[] = [];
   for (let i = 0; i < redoStack.length; i += 1) {
     const entry = redoStack[i];
-    if (isStructuralUndoPayload(entry) && entry.label?.trim()) {
+    if (
+      (isStructuralUndoPayload(entry) || isFlatParagraphMetadataUndoPayload(entry)) &&
+      entry.label?.trim()
+    ) {
       items.push({
         steps: i + 1,
         label: entry.label,
@@ -195,8 +221,10 @@ export function buildRedoHistoryItems(
       continue;
     }
     const before =
-      i === 0 ? currentAnnotations : extractEntryAnnotations(redoStack[i - 1]);
-    const after = extractEntryAnnotations(entry);
+      i === 0
+        ? currentAnnotations
+        : resolveNearestAnnotations(redoStack, i - 1, -1, currentAnnotations);
+    const after = extractEntryAnnotations(entry) ?? currentAnnotations;
     items.push({
       steps: i + 1,
       label: describeAnnotationTransition(before, after),

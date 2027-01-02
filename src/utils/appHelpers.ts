@@ -297,6 +297,7 @@ export function trimUndoRedoStack(
           }
         }
       } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
+        // Lightweight RAM entries: PdfAnnotation[] snapshots and FlatParagraphMetadataUndoPayload
         ramCount += 1;
         keepIndices.add(i);
       }
@@ -315,6 +316,7 @@ export function trimUndoRedoStack(
           }
         }
       } else if (ramCount < MAX_RAM_UNDO_ENTRIES) {
+        // Lightweight RAM entries: PdfAnnotation[] snapshots and FlatParagraphMetadataUndoPayload
         ramCount += 1;
         keepIndices.add(i);
       }

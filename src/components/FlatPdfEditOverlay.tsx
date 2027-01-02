@@ -307,7 +307,7 @@ function focusTextareaPreservingViewportScroll(
 // WYSIWYG Helpers: Custom FontFace Registry, Canvas BG Sampler & Text Measurer
 // ============================================================================
 
-function buildWysiwygCssFontFamily(
+export function buildWysiwygCssFontFamily(
   fontName: string | null | undefined,
   fontId?: string | null
 ): string {
@@ -628,6 +628,21 @@ function extractMissingGlyphsHint(errorMessage: string): string | null {
   return tail.length > 0 ? tail : null;
 }
 
+export interface FlatEditContextMenuRequest {
+  clientX: number;
+  clientY: number;
+  pageNumber: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  widthPx: number;
+  heightPx: number;
+  scale: number;
+  hitItem: FlatEditableItem;
+  selectedObjects: FlatEditableItem[];
+  persistedParagraph: PersistedFlatJoinedParagraph | null;
+  onEditText?: () => void;
+}
+
 export interface FlatPdfEditOverlayProps {
   docKey: string;
   docRevision: number;
@@ -680,6 +695,7 @@ export interface FlatPdfEditOverlayProps {
     entry: PersistedFlatJoinedParagraph
   ) => void;
   customFontVersion?: number;
+  onContextMenu?: (request: FlatEditContextMenuRequest) => void;
 }
 
 export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
@@ -715,6 +731,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   onOpenPersistedParagraph,
   onPersistJoinedParagraph,
   customFontVersion = 0,
+  onContextMenu,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2590,17 +2607,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     ]
   );
 
-  const handleOverlayDoubleClick = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!isActive || isParagraphEditingOnPage) return;
-      const pt = clientToNorm(e.clientX, e.clientY);
-      if (!pt) return;
-      const hit = hitTestPoint(pt.normX, pt.normY);
-      if (!hit || hit.kind !== 'text') return;
-
-      e.preventDefault();
-      e.stopPropagation();
-
+  const openInlineEditForTextItem = useCallback(
+    (hit: Extract<FlatEditableItem, { kind: 'text' }>) => {
       if (hit.isSharedForm) {
         onShowModal({ kind: 'shared-form', objectLabel: 'text line' });
         return;
@@ -2651,15 +2659,116 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       });
     },
     [
-      isActive,
-      isParagraphEditingOnPage,
-      clientToNorm,
-      hitTestPoint,
       findPersistedParagraphForLine,
       onOpenPersistedParagraph,
       resolvePageCanvas,
       selectIdsWithObjects,
       onShowModal,
+    ]
+  );
+
+  const handleOverlayDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!isActive || isParagraphEditingOnPage) return;
+      const pt = clientToNorm(e.clientX, e.clientY);
+      if (!pt) return;
+      const hit = hitTestPoint(pt.normX, pt.normY);
+      if (!hit || hit.kind !== 'text') return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      openInlineEditForTextItem(hit);
+    },
+    [isActive, isParagraphEditingOnPage, clientToNorm, hitTestPoint, openInlineEditForTextItem]
+  );
+
+  const handleOverlayContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!isActive || isParagraphEditingOnPage || !onContextMenu) return;
+      const target = e.target as HTMLElement | null;
+      // Preserve native browser copy/paste context menu when right-clicking inside an active inline <textarea>
+      if (
+        target?.closest(
+          'textarea, [data-flat-inline-editor="true"], [data-flat-inline-helper="true"]'
+        )
+      ) {
+        return;
+      }
+
+      const pt = clientToNorm(e.clientX, e.clientY);
+      if (!pt) return;
+      const hit = hitTestPoint(pt.normX, pt.normY);
+      if (!hit) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const paraMatch =
+        hit.kind === 'text' && !hit.isSharedForm
+          ? findPersistedParagraphForLine(hit.boundsNorm)
+          : null;
+      const unitItems: FlatEditableItem[] =
+        paraMatch && paraMatch.linesInPara.length > 0 ? paraMatch.linesInPara : [hit];
+      const unitIds = unitItems.map((it) => it.id);
+      const alreadySelected = unitIds.every((id) => selectedSet.has(id));
+
+      let effectiveSelectedObjects: FlatEditableItem[];
+      if (alreadySelected) {
+        effectiveSelectedObjects = selectedItems;
+      } else {
+        selectIdsWithObjects(unitIds);
+        effectiveSelectedObjects = unitItems;
+      }
+
+      let effectivePersistedPara: PersistedFlatJoinedParagraph | null = null;
+      if (paraMatch) {
+        const paraLineIdSet = new Set(paraMatch.linesInPara.map((l) => l.id));
+        if (effectiveSelectedObjects.every((o) => paraLineIdSet.has(o.id))) {
+          effectivePersistedPara = paraMatch.para;
+        }
+      } else if (alreadySelected && matchedSelectedPersistedPara) {
+        effectivePersistedPara = matchedSelectedPersistedPara;
+      }
+
+      const pageWidthPt = inspection?.widthPt || widthPx / Math.max(0.01, scale) || 612;
+      const pageHeightPt = inspection?.heightPt || heightPx / Math.max(0.01, scale) || 792;
+
+      onContextMenu({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        pageNumber,
+        pageWidthPt,
+        pageHeightPt,
+        widthPx,
+        heightPx,
+        scale,
+        hitItem: hit,
+        selectedObjects: effectiveSelectedObjects,
+        persistedParagraph: effectivePersistedPara,
+        onEditText:
+          hit.kind === 'text' && !hit.isSharedForm
+            ? () => openInlineEditForTextItem(hit)
+            : undefined,
+      });
+    },
+    [
+      isActive,
+      isParagraphEditingOnPage,
+      onContextMenu,
+      clientToNorm,
+      hitTestPoint,
+      findPersistedParagraphForLine,
+      selectedSet,
+      selectedItems,
+      selectIdsWithObjects,
+      matchedSelectedPersistedPara,
+      inspection?.widthPt,
+      inspection?.heightPt,
+      widthPx,
+      heightPx,
+      scale,
+      pageNumber,
+      openInlineEditForTextItem,
     ]
   );
 
@@ -2809,6 +2918,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       onPointerLeave={handleOverlayPointerLeave}
       onPointerDown={handleOverlayPointerDown}
       onDoubleClick={handleOverlayDoubleClick}
+      onContextMenu={handleOverlayContextMenu}
       className="absolute inset-0 select-none"
       style={{
         zIndex: overlayZIndex,
@@ -3136,6 +3246,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                 color: line.fillColorHex || '#000000',
                 fontWeight,
                 fontStyle,
+                fontKerning: 'none',
+                fontVariantLigatures: 'none',
                 textAlign: activeAlign,
                 letterSpacing:
                   singleCssLetterSpacingPx !== 0 ? `${singleCssLetterSpacingPx}px` : undefined,
@@ -3438,6 +3550,8 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                 color: s.fillColorHex || '#000000',
                 fontWeight,
                 fontStyle,
+                fontKerning: 'none',
+                fontVariantLigatures: 'none',
                 textAlign: s.align,
                 letterSpacing:
                   paraCssLetterSpacingPx !== 0 ? `${paraCssLetterSpacingPx}px` : undefined,

@@ -25,6 +25,8 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Trash2,
+  Type,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
@@ -426,6 +428,7 @@ import {
   startCurrentWindowDragging,
 } from './utils/desktopBridge';
 import {
+  type FlatEditContextMenuRequest,
   type FlatEditableItem,
   type FlatInlineParagraphSession,
   type FlatMissingGlyphsContext,
@@ -434,6 +437,10 @@ import {
   clearFlatPageInspectionCache,
   registerCustomFlatEditFontFace,
 } from './components/FlatPdfEditOverlay';
+import {
+  FlatEditPropertiesModal,
+  type FlatEditPropertiesModalPayload,
+} from './components/FlatEditPropertiesModal';
 import { registerCustomFontFamilyVariants } from './utils/customFontRegistry';
 import {
   JoinParagraphMixedStyleModal,
@@ -1195,6 +1202,22 @@ export default function App() {
     useState<MissingGlyphFontModalRequest | null>(null);
   const [flatEditMixedStyleConfirmOpen, setFlatEditMixedStyleConfirmOpen] =
     useState<boolean>(false);
+  const [flatEditContextMenu, setFlatEditContextMenu] = useState<{
+    x: number;
+    y: number;
+    pageNumber: number;
+    pageWidthPt: number;
+    pageHeightPt: number;
+    widthPx: number;
+    heightPx: number;
+    scale: number;
+    hitItem: FlatEditableItem;
+    selectedObjects: FlatEditableItem[];
+    persistedParagraph: PersistedFlatJoinedParagraph | null;
+    onEditText?: () => void;
+  } | null>(null);
+  const [flatEditPropertiesModal, setFlatEditPropertiesModal] =
+    useState<FlatEditPropertiesModalPayload | null>(null);
   const [flatEditParagraphSession, setFlatEditParagraphSession] =
     useState<FlatInlineParagraphSession | null>(null);
   const flatEditParagraphSessionRef = useRef<FlatInlineParagraphSession | null>(
@@ -4076,6 +4099,7 @@ export default function App() {
     discardEmptyTypewriter,
     pushStructuralUndoPoint,
     rollbackStructuralUndoPoint,
+    pushFlatParagraphMetadataUndoPoint,
     handleUndoSteps,
     handleRedoSteps,
     handleUndo,
@@ -4195,6 +4219,14 @@ export default function App() {
     markTabRustDocAhead,
     isReadOnlyRef: activeIsReadOnlyRef,
     onRestoreRichTextFocus: handleRestoreRichTextFocus,
+    onFlatParagraphsRestored: (tabId) => {
+      if (activeDocTabIdRef.current === tabId) {
+        setFlatEditParagraphSession(null);
+        flatEditActivePersistedParagraphIdRef.current = null;
+        setFlatEditInlineEditing(false);
+        setFlatEditSelection(null);
+      }
+    },
   });
 
   const hasBlockingModalForInspectZoom =
@@ -4212,6 +4244,7 @@ export default function App() {
     capListModalTool !== null ||
     savedTextModalOpen ||
     Boolean(formFieldPropsAnnotId) ||
+    Boolean(flatEditPropertiesModal) ||
     Boolean(passwordPromptState) ||
     Boolean(exportDiagnostic) ||
     Boolean(exportSanitizationNotice) ||
@@ -15703,11 +15736,27 @@ export default function App() {
     });
   }, []);
 
-  const handleUngroupFlatParagraph = useCallback(() => {
-    const docKey = activeDocTabIdRef.current;
-    if (!docKey || !matchedSelectedFlatPersistedBox) return;
-    removeTabFlatJoinedParagraph(docKey, matchedSelectedFlatPersistedBox.id);
-  }, [activeDocTabIdRef, matchedSelectedFlatPersistedBox, removeTabFlatJoinedParagraph]);
+  const handleUngroupFlatParagraph = useCallback(
+    (paragraphIdOverride?: string) => {
+      const docKey = activeDocTabIdRef.current;
+      const targetId =
+        typeof paragraphIdOverride === 'string' && paragraphIdOverride.length > 0
+          ? paragraphIdOverride
+          : matchedSelectedFlatPersistedBox?.id;
+      if (!docKey || !targetId) return;
+      const prevParagraphs =
+        docTabsRef.current.find((t) => t.id === docKey)?.flatJoinedParagraphs ?? [];
+      pushFlatParagraphMetadataUndoPoint('Ungroup Paragraph', prevParagraphs);
+      removeTabFlatJoinedParagraph(docKey, targetId);
+    },
+    [
+      activeDocTabIdRef,
+      docTabsRef,
+      matchedSelectedFlatPersistedBox,
+      pushFlatParagraphMetadataUndoPoint,
+      removeTabFlatJoinedParagraph,
+    ]
+  );
 
   const handleApplyFlatTextStyle = useCallback(
     async (patch: {
@@ -16249,6 +16298,89 @@ export default function App() {
     [activeDocTabIdRef, flatEditPageMetaByKey, pageDimensionsRef]
   );
 
+  const persistAndOpenFreshJoinedParagraph = useCallback(
+    (pageNumber: number, selectedLines: FlatTextLineObject[]) => {
+      if (selectedLines.length < 2) return;
+      const shared = selectedLines.find((l) => l.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+        return;
+      }
+      const docKey = activeDocTabIdRef.current;
+      if (!docKey) {
+        startFlatInlineParagraphSession(pageNumber, selectedLines);
+        return;
+      }
+
+      const sorted = sortFlatTextLinesTopToBottom(selectedLines);
+      const primary = sorted[0];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const l of sorted) {
+        minX = Math.min(minX, l.boundsNorm.x);
+        minY = Math.min(minY, l.boundsNorm.y);
+        maxX = Math.max(maxX, l.boundsNorm.x + l.boundsNorm.width);
+        maxY = Math.max(maxY, l.boundsNorm.y + l.boundsNorm.height);
+      }
+      const unionBoundsNorm: FlatBoundsNorm = {
+        x: Math.max(0, Math.min(1, minX)),
+        y: Math.max(0, Math.min(1, minY)),
+        width: Math.max(0.02, Math.min(1 - Math.max(0, minX), maxX - minX)),
+        height: Math.max(0.015, Math.min(1 - Math.max(0, minY), maxY - minY)),
+      };
+
+      const metaKey = `${docKey}::${pageNumber}`;
+      const pageWidthPt =
+        flatEditPageMetaByKey[metaKey]?.widthPt ||
+        pageDimensionsRef.current[pageNumber]?.width ||
+        612;
+      const pageHeightPt =
+        flatEditPageMetaByKey[metaKey]?.heightPt ||
+        pageDimensionsRef.current[pageNumber]?.height ||
+        792;
+      const baseFontSizePt = Math.max(
+        6,
+        Math.min(144, Math.round((primary.fontSizePt || 12) * 10) / 10)
+      );
+      const tightInkWidthPt = Math.round(unionBoundsNorm.width * pageWidthPt * 10) / 10;
+      const maxWidthPt = Math.max(48, tightInkWidthPt);
+      const medianStepPt = computeMedianFlatLineStepPt(sorted, pageHeightPt);
+      const lineHeightPt = Math.max(
+        6,
+        Math.min(200, Math.round((medianStepPt ?? Math.max(8, baseFontSizePt * 1.25)) * 10) / 10)
+      );
+
+      // Snapshot current persisted paragraphs onto lightweight RAM undo stack (byte-free Ctrl+Z/Ctrl+Y)
+      const prevParagraphs =
+        docTabsRef.current.find((t) => t.id === docKey)?.flatJoinedParagraphs ?? [];
+      pushFlatParagraphMetadataUndoPoint('Join Paragraph', prevParagraphs);
+
+      const persistedEntry: PersistedFlatJoinedParagraph = {
+        id: `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        pageNumber,
+        unionBoundsNorm,
+        lineHeightPt,
+        align: primary.detectedAlign,
+        maxWidthPt,
+        expectedLineCount: sorted.length,
+      };
+      // Persist immediately with ZERO PDF rewrite so blurring without typing keeps lines grouped
+      upsertTabFlatJoinedParagraph(docKey, persistedEntry);
+      startFlatInlineParagraphSession(pageNumber, sorted, persistedEntry);
+    },
+    [
+      activeDocTabIdRef,
+      docTabsRef,
+      flatEditPageMetaByKey,
+      pageDimensionsRef,
+      pushFlatParagraphMetadataUndoPoint,
+      startFlatInlineParagraphSession,
+      upsertTabFlatJoinedParagraph,
+    ]
+  );
+
   const handleOpenPersistedFlatParagraph = useCallback(
     (paragraph: PersistedFlatJoinedParagraph, matchingLines: FlatTextLineObject[]) => {
       if (matchingLines.length < 2) return;
@@ -16257,23 +16389,34 @@ export default function App() {
     [startFlatInlineParagraphSession]
   );
 
-  const handleTriggerJoinParagraph = useCallback(() => {
-    if (!flatEditSelection) return;
-    const selectedLines = flatEditSelection.objects
-      .filter((o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text')
-      .map((o) => o.line);
-    if (selectedLines.length < 2) return;
-    const shared = selectedLines.find((l) => l.isSharedForm);
-    if (shared) {
-      setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
-      return;
-    }
-    if (!hasMixedFlatTextStyles(selectedLines)) {
-      startFlatInlineParagraphSession(flatEditSelection.pageNumber, selectedLines);
-    } else {
-      setFlatEditMixedStyleConfirmOpen(true);
-    }
-  }, [flatEditSelection, startFlatInlineParagraphSession]);
+  const handleTriggerJoinParagraph = useCallback(
+    (overridePageNumber?: number, overrideLines?: FlatTextLineObject[]) => {
+      const targetPageNumber =
+        typeof overridePageNumber === 'number' && Number.isFinite(overridePageNumber)
+          ? overridePageNumber
+          : flatEditSelection?.pageNumber;
+      const selectedLines =
+        Array.isArray(overrideLines)
+          ? overrideLines
+          : flatEditSelection
+          ? flatEditSelection.objects
+              .filter((o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text')
+              .map((o) => o.line)
+          : [];
+      if (!targetPageNumber || selectedLines.length < 2) return;
+      const shared = selectedLines.find((l) => l.isSharedForm);
+      if (shared) {
+        setFlatEditModal({ kind: 'shared-form', objectLabel: 'text line' });
+        return;
+      }
+      if (!hasMixedFlatTextStyles(selectedLines)) {
+        persistAndOpenFreshJoinedParagraph(targetPageNumber, selectedLines);
+      } else {
+        setFlatEditMixedStyleConfirmOpen(true);
+      }
+    },
+    [flatEditSelection, persistAndOpenFreshJoinedParagraph]
+  );
 
   const handleUpdateFlatEditParagraphText = useCallback((nextText: string) => {
     setFlatEditParagraphSession((prev) => (prev ? { ...prev, draftText: nextText } : null));
@@ -18162,11 +18305,12 @@ export default function App() {
 
   // Close right-click context menus on outside click, resize, Escape, or tab switch
   useEffect(() => {
-    if (!contextMenu && !pageContextMenu && !linkContextMenu) return;
+    if (!contextMenu && !pageContextMenu && !linkContextMenu && !flatEditContextMenu) return;
     const close = () => {
       setContextMenu(null);
       setPageContextMenu(null);
       setLinkContextMenu(null);
+      setFlatEditContextMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
@@ -18179,11 +18323,13 @@ export default function App() {
       window.removeEventListener('resize', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [contextMenu, pageContextMenu, linkContextMenu]);
+  }, [contextMenu, pageContextMenu, linkContextMenu, flatEditContextMenu]);
 
   useEffect(() => {
     setPageContextMenu(null);
     setLinkContextMenu(null);
+    setFlatEditContextMenu(null);
+    setFlatEditPropertiesModal(null);
     dismissPreviousViewSpotlight();
   }, [activeDocTabId, dismissPreviousViewSpotlight]);
 
@@ -18201,6 +18347,7 @@ export default function App() {
       if (!canShowPaste && !canGoBack) return;
       setContextMenu(null);
       setLinkContextMenu(null);
+      setFlatEditContextMenu(null);
       const menuWidth = 240;
       const pasteHeight = canShowPaste && clipboard ? (clipboard.kind === 'annotation' ? 64 : 32) : 0;
       const backHeight = canGoBack ? 64 : 0;
@@ -18218,6 +18365,30 @@ export default function App() {
     },
     [canGoBack, clipboard]
   );
+
+  const handleFlatEditContextMenu = useCallback((req: FlatEditContextMenuRequest) => {
+    setContextMenu(null);
+    setPageContextMenu(null);
+    setLinkContextMenu(null);
+    const menuWidth = 208;
+    const menuHeight = 196;
+    const clampedX = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, req.clientX));
+    const clampedY = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, req.clientY));
+    setFlatEditContextMenu({
+      x: clampedX,
+      y: clampedY,
+      pageNumber: req.pageNumber,
+      pageWidthPt: req.pageWidthPt,
+      pageHeightPt: req.pageHeightPt,
+      widthPx: req.widthPx,
+      heightPx: req.heightPx,
+      scale: req.scale,
+      hitItem: req.hitItem,
+      selectedObjects: req.selectedObjects,
+      persistedParagraph: req.persistedParagraph,
+      onEditText: req.onEditText,
+    });
+  }, []);
 
   const openReadOnlyCloneOfTab = useCallback(
     (sourceTabId: string, jumpOverride?: { pageNumber: number; targetYNorm?: number }) => {
@@ -24373,6 +24544,7 @@ export default function App() {
                                   flatEditModal ||
                                     flatEditMissingGlyphRequest ||
                                     flatEditMixedStyleConfirmOpen ||
+                                    flatEditPropertiesModal ||
                                     commandPaletteOpen
                                 )}
                                 flatEditParagraphSession={flatEditParagraphSession}
@@ -24385,6 +24557,7 @@ export default function App() {
                                 onOpenPersistedFlatParagraph={handleOpenPersistedFlatParagraph}
                                 onPersistFlatJoinedParagraph={upsertTabFlatJoinedParagraph}
                                 flatEditCustomFontVersion={flatEditCustomFontVersion}
+                                onFlatEditContextMenu={handleFlatEditContextMenu}
                                 onSelectFlatEditItems={handleSelectFlatEditItems}
                                 onCommitFlatEditMutation={commitFlatEditMutation}
                                 onFlatEditInspectionLoaded={handleFlatEditInspectionLoaded}
@@ -25198,6 +25371,160 @@ export default function App() {
           }}
         </OverlayPortal>
       )}
+
+      {/* RIGHT-CLICK FLAT PDF OBJECT CONTEXT MENU */}
+      {flatEditContextMenu && (
+        <OverlayPortal id="flat-edit-context-menu">
+          {({ zIndex, bringToFront }) => {
+            const {
+              hitItem,
+              selectedObjects,
+              persistedParagraph,
+              pageNumber: ctxPageNumber,
+            } = flatEditContextMenu;
+            const textObjects = selectedObjects.filter(
+              (o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text'
+            );
+            const allText =
+              selectedObjects.length > 0 && textObjects.length === selectedObjects.length;
+            const hasSharedForm = selectedObjects.some((o) => o.isSharedForm);
+            const isPersistedMultiLinePara = Boolean(
+              persistedParagraph && allText && textObjects.length >= 2
+            );
+            const canEditText = Boolean(
+              flatEditContextMenu.onEditText && hitItem.kind === 'text' && !hitItem.isSharedForm
+            );
+            const canJoinParagraph = Boolean(
+              allText && textObjects.length >= 2 && !isPersistedMultiLinePara && !hasSharedForm
+            );
+            const canUngroupParagraph = isPersistedMultiLinePara;
+            const headerLabel = isPersistedMultiLinePara
+              ? `Paragraph (${textObjects.length} lines)`
+              : selectedObjects.length > 1
+              ? `${selectedObjects.length} Flat Objects`
+              : hitItem.kind === 'text'
+              ? 'Flat Text'
+              : hitItem.kind === 'image'
+              ? 'Flat Image'
+              : 'Flat Path';
+
+            return (
+              <div
+                onPointerDownCapture={bringToFront}
+                onMouseDown={(e) => e.stopPropagation()}
+                style={{ left: flatEditContextMenu.x, top: flatEditContextMenu.y, zIndex }}
+                className="fixed w-52 bg-white dark:bg-neutral-900 border border-slate-200 dark:border-neutral-700 rounded-md shadow-xl py-1 text-xs text-slate-800 dark:text-neutral-100 select-none"
+              >
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400 dark:text-neutral-400 border-b border-slate-100 dark:border-neutral-800 truncate">
+                  {headerLabel}
+                </div>
+
+                {canEditText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const editFn = flatEditContextMenu.onEditText;
+                      setFlatEditContextMenu(null);
+                      editFn?.();
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-left font-medium"
+                  >
+                    <Type className="w-3.5 h-3.5 shrink-0" />
+                    <span>Edit Text</span>
+                  </button>
+                )}
+
+                {canJoinParagraph && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const linesToJoin = textObjects.map((o) => o.line);
+                      setFlatEditContextMenu(null);
+                      handleTriggerJoinParagraph(ctxPageNumber, linesToJoin);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-left font-medium"
+                  >
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span>Join into Paragraph</span>
+                  </button>
+                )}
+
+                {canUngroupParagraph && persistedParagraph && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const paraId = persistedParagraph.id;
+                      setFlatEditContextMenu(null);
+                      handleUngroupFlatParagraph(paraId);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-left font-medium"
+                  >
+                    <Unlink className="w-3.5 h-3.5 shrink-0" />
+                    <span>Ungroup Paragraph</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={hasSharedForm}
+                  onClick={() => {
+                    if (hasSharedForm) return;
+                    setFlatEditContextMenu(null);
+                    void handleDeleteSelectedFlatObjects();
+                  }}
+                  className={`w-full px-3 py-1.5 flex items-center gap-2 text-left font-medium ${
+                    hasSharedForm
+                      ? 'opacity-40 cursor-not-allowed'
+                      : 'hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:hover:text-rose-300 text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Delete</span>
+                </button>
+
+                <div className="my-1 border-t border-slate-100 dark:border-neutral-800" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const snapshot = flatEditContextMenu;
+                    setFlatEditContextMenu(null);
+                    setFlatEditPropertiesModal({
+                      pageNumber: snapshot.pageNumber,
+                      pageWidthPt: snapshot.pageWidthPt,
+                      pageHeightPt: snapshot.pageHeightPt,
+                      widthPx: snapshot.widthPx,
+                      heightPx: snapshot.heightPx,
+                      scale: snapshot.scale,
+                      hitItem: snapshot.hitItem,
+                      selectedObjects: snapshot.selectedObjects,
+                      persistedParagraph: snapshot.persistedParagraph,
+                    });
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 text-left font-medium"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Properties...</span>
+                </button>
+              </div>
+            );
+          }}
+        </OverlayPortal>
+      )}
+
+      {/* FLAT PDF OBJECT PROPERTIES INSPECTOR MODAL */}
+      <OverlayPortal id="flat-edit-properties-modal" open={flatEditPropertiesModal !== null}>
+        {({ zIndex, bringToFront }) =>
+          flatEditPropertiesModal !== null ? (
+            <FlatEditPropertiesModal
+              payload={flatEditPropertiesModal}
+              zIndex={zIndex}
+              bringToFront={bringToFront}
+              onClose={() => setFlatEditPropertiesModal(null)}
+            />
+          ) : null
+        }
+      </OverlayPortal>
 
       {/* SAFE BLOCKED EXTERNAL LINK MODAL (strictly plain-text URI rendering) */}
       <OverlayPortal id="blocked-link-modal" open={blockedLinkModalUri !== null}>
@@ -26729,7 +27056,7 @@ export default function App() {
           const lines = flatEditSelection.objects
             .filter((o): o is Extract<FlatEditableItem, { kind: 'text' }> => o.kind === 'text')
             .map((o) => o.line);
-          startFlatInlineParagraphSession(flatEditSelection.pageNumber, lines);
+          persistAndOpenFreshJoinedParagraph(flatEditSelection.pageNumber, lines);
         }}
         onConvertToRichTextbox={async (pageNumber, lines) => {
           await handleConvertFlatLinesToAnnotation('textbox', pageNumber, lines);
