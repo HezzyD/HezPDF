@@ -1069,7 +1069,16 @@ export interface StructuralUndoPayload {
   flatJoinedParagraphs?: PersistedFlatJoinedParagraph[];
 }
 
-export type UndoHistoryEntry = PdfAnnotation[] | StructuralUndoPayload;
+export interface FlatParagraphMetadataUndoPayload {
+  kind: 'flat-paragraphs';
+  label: string;
+  flatJoinedParagraphs: PersistedFlatJoinedParagraph[];
+}
+
+export type UndoHistoryEntry =
+  | PdfAnnotation[]
+  | StructuralUndoPayload
+  | FlatParagraphMetadataUndoPayload;
 
 export function isStructuralUndoPayload(
   entry: UndoHistoryEntry | null | undefined
@@ -1078,6 +1087,16 @@ export function isStructuralUndoPayload(
     Boolean(entry) &&
     !Array.isArray(entry) &&
     (entry as StructuralUndoPayload).kind === 'structural'
+  );
+}
+
+export function isFlatParagraphMetadataUndoPayload(
+  entry: UndoHistoryEntry | null | undefined
+): entry is FlatParagraphMetadataUndoPayload {
+  return (
+    Boolean(entry) &&
+    !Array.isArray(entry) &&
+    (entry as FlatParagraphMetadataUndoPayload).kind === 'flat-paragraphs'
   );
 }
 
@@ -1159,6 +1178,7 @@ export function sanitizeUndoStackForHandoff(
     if (!entry) continue;
     if (isStructuralUndoPayload(entry)) continue;
     if (containsBinarySnapshot(entry)) continue;
+    // Preserves both PdfAnnotation[] snapshots and lightweight FlatParagraphMetadataUndoPayload entries
     sanitized.push(entry);
   }
   return sanitized;

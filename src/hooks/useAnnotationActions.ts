@@ -7,6 +7,7 @@ import {
   ClipboardPayload,
   DetachedSourceRestoreInfo,
   DocumentViewMode,
+  FlatParagraphMetadataUndoPayload,
   FormFieldConfig,
   ImportedPageGroup,
   LayerDirection,
@@ -35,6 +36,7 @@ import {
   ToolStyleMap,
   UndoHistoryEntry,
   VectorLineSnapTarget,
+  isFlatParagraphMetadataUndoPayload,
   isStructuralUndoPayload,
 } from '../types/pdf';
 import { getOcrGeometryEngine } from '../utils/ocrEngine';
@@ -241,6 +243,10 @@ export interface UseAnnotationActionsParams {
   markTabRustDocAhead?: (tabId: string) => void;
   isReadOnlyRef?: React.MutableRefObject<boolean>;
   onRestoreRichTextFocus?: () => void;
+  onFlatParagraphsRestored?: (
+    tabId: string,
+    nextParagraphs: PersistedFlatJoinedParagraph[]
+  ) => void;
 }
 
 export function useAnnotationActions(params: UseAnnotationActionsParams) {
@@ -311,6 +317,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     showToast,
     delegatesRef,
     onRestoreRichTextFocus,
+    onFlatParagraphsRestored,
     ensureTabBytesSyncedFromRust,
     markTabRustDocAhead,
     isReadOnlyRef,
@@ -382,7 +389,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     const current = annotationsRef.current;
     const prevUndo = undoStackRef.current;
     const last = prevUndo[prevUndo.length - 1];
-    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(current)) {
+    if (last && Array.isArray(last) && JSON.stringify(last) === JSON.stringify(current)) {
       return;
     }
     const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
@@ -420,7 +427,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     setAnnotationsState(next);
     const prevUndo = undoStackRef.current;
     const last = prevUndo[prevUndo.length - 1];
-    if (last && !isStructuralUndoPayload(last) && JSON.stringify(last) === JSON.stringify(next)) {
+    if (last && Array.isArray(last) && JSON.stringify(last) === JSON.stringify(next)) {
       const popped = prevUndo.slice(0, -1);
       undoStackRef.current = popped;
       setUndoStackState(popped);
@@ -794,6 +801,68 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     [activeDocTabIdRef, setDocTabs]
   );
 
+  const cloneFlatJoinedParagraphs = useCallback(
+    (list?: PersistedFlatJoinedParagraph[] | null): PersistedFlatJoinedParagraph[] =>
+      Array.isArray(list)
+        ? list.map((p) => ({
+            ...p,
+            unionBoundsNorm: { ...p.unionBoundsNorm },
+          }))
+        : [],
+    []
+  );
+
+  const pushFlatParagraphMetadataUndoPoint = useCallback(
+    (label: string, prevParagraphs: PersistedFlatJoinedParagraph[]) => {
+      const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
+      if (discardedRedoKeys.length > 0) {
+        void deleteUndoBlobs(discardedRedoKeys);
+      }
+      const entry: FlatParagraphMetadataUndoPayload = {
+        kind: 'flat-paragraphs',
+        label,
+        flatJoinedParagraphs: cloneFlatJoinedParagraphs(prevParagraphs),
+      };
+      const { nextStack, evictedBlobKeys } = trimUndoRedoStack(
+        [...undoStackRef.current, entry],
+        'oldest'
+      );
+      if (evictedBlobKeys.length > 0) {
+        void deleteUndoBlobs(evictedBlobKeys);
+      }
+      undoStackRef.current = nextStack;
+      redoStackRef.current = [];
+      setUndoStackState(nextStack);
+      setRedoStackState([]);
+    },
+    [cloneFlatJoinedParagraphs]
+  );
+
+  const applyFlatParagraphMetadataRestore = useCallback(
+    (restoredParagraphs: PersistedFlatJoinedParagraph[]) => {
+      const tabId = activeDocTabIdRef.current;
+      if (!tabId) return;
+      const cloned = cloneFlatJoinedParagraphs(restoredParagraphs);
+      const applyToTabs = (prevTabs: PdfDocumentTab[]): PdfDocumentTab[] =>
+        prevTabs.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                flatJoinedParagraphs: cloned.length > 0 ? cloned : undefined,
+              }
+            : t
+        );
+      docTabsRef.current = applyToTabs(docTabsRef.current);
+      setDocTabs((prevTabs) => {
+        const nextTabs = applyToTabs(prevTabs);
+        docTabsRef.current = nextTabs;
+        return nextTabs;
+      });
+      onFlatParagraphsRestored?.(tabId, cloned);
+    },
+    [activeDocTabIdRef, cloneFlatJoinedParagraphs, docTabsRef, onFlatParagraphsRestored, setDocTabs]
+  );
+
   const applySingleRamStep = useCallback(
     (direction: 'undo' | 'redo', options?: { suppressAutoScroll?: boolean }): boolean => {
       if (direction === 'undo') {
@@ -801,6 +870,32 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         if (prevUndo.length === 0) return false;
         const entry = prevUndo[prevUndo.length - 1];
         if (isStructuralUndoPayload(entry)) return false;
+
+        if (isFlatParagraphMetadataUndoPayload(entry)) {
+          const tabId = activeDocTabIdRef.current;
+          const currentParagraphs = tabId
+            ? docTabsRef.current.find((t) => t.id === tabId)?.flatJoinedParagraphs ?? []
+            : [];
+          const oppositeEntry: FlatParagraphMetadataUndoPayload = {
+            kind: 'flat-paragraphs',
+            label: entry.label,
+            flatJoinedParagraphs: cloneFlatJoinedParagraphs(currentParagraphs),
+          };
+          const nextUndo = prevUndo.slice(0, -1);
+          const { nextStack: nextRedo, evictedBlobKeys } = trimUndoRedoStack(
+            [oppositeEntry, ...redoStackRef.current],
+            'newest'
+          );
+          if (evictedBlobKeys.length > 0) {
+            void deleteUndoBlobs(evictedBlobKeys);
+          }
+          undoStackRef.current = nextUndo;
+          redoStackRef.current = nextRedo;
+          setUndoStackState(nextUndo);
+          setRedoStackState(nextRedo);
+          applyFlatParagraphMetadataRestore(entry.flatJoinedParagraphs);
+          return true;
+        }
 
         const prevAnnots = annotationsRef.current;
         const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
@@ -829,6 +924,32 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         const entry = prevRedo[0];
         if (isStructuralUndoPayload(entry)) return false;
 
+        if (isFlatParagraphMetadataUndoPayload(entry)) {
+          const tabId = activeDocTabIdRef.current;
+          const currentParagraphs = tabId
+            ? docTabsRef.current.find((t) => t.id === tabId)?.flatJoinedParagraphs ?? []
+            : [];
+          const oppositeEntry: FlatParagraphMetadataUndoPayload = {
+            kind: 'flat-paragraphs',
+            label: entry.label,
+            flatJoinedParagraphs: cloneFlatJoinedParagraphs(currentParagraphs),
+          };
+          const nextRedo = prevRedo.slice(1);
+          const { nextStack: nextUndo, evictedBlobKeys } = trimUndoRedoStack(
+            [...undoStackRef.current, oppositeEntry],
+            'oldest'
+          );
+          if (evictedBlobKeys.length > 0) {
+            void deleteUndoBlobs(evictedBlobKeys);
+          }
+          undoStackRef.current = nextUndo;
+          redoStackRef.current = nextRedo;
+          setUndoStackState(nextUndo);
+          setRedoStackState(nextRedo);
+          applyFlatParagraphMetadataRestore(entry.flatJoinedParagraphs);
+          return true;
+        }
+
         const prevAnnots = annotationsRef.current;
         const currentSnapshot = prevAnnots.map(cloneAnnotationDeep);
         const nextRedo = prevRedo.slice(1);
@@ -852,7 +973,14 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
         return true;
       }
     },
-    [applyRestoredAnnotationsState, scrollToAffectedTargetIfOffscreen]
+    [
+      activeDocTabIdRef,
+      applyFlatParagraphMetadataRestore,
+      applyRestoredAnnotationsState,
+      cloneFlatJoinedParagraphs,
+      docTabsRef,
+      scrollToAffectedTargetIfOffscreen,
+    ]
   );
 
   const applySingleStructuralStep = useCallback(
@@ -2757,7 +2885,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
           const last = prevUndo[prevUndo.length - 1];
           if (
             !last ||
-            isStructuralUndoPayload(last) ||
+            !Array.isArray(last) ||
             JSON.stringify(last) !== JSON.stringify(before)
           ) {
             const discardedRedoKeys = collectStructuralBlobKeys(redoStackRef.current);
@@ -3796,6 +3924,7 @@ export function useAnnotationActions(params: UseAnnotationActionsParams) {
     discardEmptyTypewriter,
     pushStructuralUndoPoint,
     rollbackStructuralUndoPoint,
+    pushFlatParagraphMetadataUndoPoint,
     handleUndoSteps,
     handleRedoSteps,
     handleUndo,

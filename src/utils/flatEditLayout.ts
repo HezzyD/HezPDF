@@ -69,6 +69,7 @@ export interface FlatInlineHorizontalLayoutResult {
 }
 
 let cachedMeasureCanvas: HTMLCanvasElement | null = null;
+let cachedMeasureCtx: CanvasRenderingContext2D | null = null;
 const MAX_FONT_METRICS_CACHE = 256;
 const cssFontMetricsCache = new Map<string, FlatCssFontMetrics>();
 const horizontalInkMetricsCache = new Map<string, FlatHorizontalInkMetrics>();
@@ -77,8 +78,14 @@ function getMeasureCtx(): CanvasRenderingContext2D | null {
   if (typeof document === 'undefined') return null;
   if (!cachedMeasureCanvas) {
     cachedMeasureCanvas = document.createElement('canvas');
+    cachedMeasureCtx = cachedMeasureCanvas.getContext('2d');
+    if (cachedMeasureCtx) {
+      // PDFium's Tj text rendering applies no OpenType kerning pairs; disable Canvas 2D
+      // kerning once on context creation so all TextMetrics measurements match unkerned PDF ink.
+      (cachedMeasureCtx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
+    }
   }
-  return cachedMeasureCanvas.getContext('2d');
+  return cachedMeasureCtx;
 }
 
 function countGraphemeUnits(line: string): number {

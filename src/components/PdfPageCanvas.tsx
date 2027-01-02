@@ -321,6 +321,7 @@ import {
 } from '../utils/hoverGlow';
 import { StampSymbolSvg } from './StampSymbolSvg';
 import {
+  FlatEditContextMenuRequest,
   FlatEditableItem,
   FlatInlineParagraphSession,
   FlatMissingGlyphsContext,
@@ -653,6 +654,7 @@ export interface PdfPageCanvasProps {
     entry: PersistedFlatJoinedParagraph
   ) => void;
   flatEditCustomFontVersion?: number;
+  onFlatEditContextMenu?: (request: FlatEditContextMenuRequest) => void;
 }
 
 interface TextSpanItem {
@@ -6442,6 +6444,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onOpenPersistedFlatParagraph,
   onPersistFlatJoinedParagraph,
   flatEditCustomFontVersion = 0,
+  onFlatEditContextMenu,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -25337,6 +25340,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onOpenPersistedParagraph={onOpenPersistedFlatParagraph}
             onPersistJoinedParagraph={onPersistFlatJoinedParagraph}
             customFontVersion={flatEditCustomFontVersion}
+            onContextMenu={onFlatEditContextMenu}
           />
         )}
       {showNearTextAltHint &&
