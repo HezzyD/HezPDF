@@ -54,6 +54,7 @@ import {
   computeFlatInlineTopPx,
   computeFlatPreviewScaleX,
   measureFlatCssFontMetrics,
+  measureFlatHorizontalInkMetrics,
   measureTrackedTextVisualWidthPx,
 } from '../utils/flatEditLayout';
 
@@ -217,9 +218,42 @@ interface InlineTextEditState {
   sampledBgColor: string;
   align: 'left' | 'center' | 'right';
   initialAlign: 'left' | 'center' | 'right';
+  customBoxXNorm?: number;
   customBoxWidthPt?: number;
   customBoxHeightPt?: number;
   persistedBoxId?: string;
+}
+
+function findEnclosingScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  let cur = el?.parentElement ?? null;
+  while (cur) {
+    const style = window.getComputedStyle(cur);
+    if (
+      (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+      cur.scrollHeight > cur.clientHeight + 1
+    ) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function measureTextareaScrollHeightPreservingScroll(ta: HTMLTextAreaElement): {
+  scrollHeight: number;
+  scroller: HTMLElement | null;
+  prevScrollTop: number | null;
+} {
+  const scroller = findEnclosingScrollContainer(ta);
+  const prevScrollTop = scroller ? scroller.scrollTop : null;
+  const prevHeight = ta.style.height;
+  ta.style.height = '0px';
+  const scrollHeight = ta.scrollHeight;
+  ta.style.height = prevHeight;
+  if (scroller && prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+    scroller.scrollTop = prevScrollTop;
+  }
+  return { scrollHeight, scroller, prevScrollTop };
 }
 
 // ============================================================================
@@ -892,11 +926,54 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
   const getPersistedParagraphLineItems = useCallback(
     (para: PersistedFlatJoinedParagraph): Array<Extract<FlatEditableItem, { kind: 'text' }>> => {
       const ub = para.unionBoundsNorm;
-      return nonSharedTextItems.filter((it) => {
-        const cx = it.boundsNorm.x + it.boundsNorm.width * 0.5;
-        const cy = it.boundsNorm.y + it.boundsNorm.height * 0.5;
-        return cx >= ub.x && cx <= ub.x + ub.width && cy >= ub.y && cy <= ub.y + ub.height;
-      });
+      const ubRight = ub.x + ub.width;
+      const ubBottom = ub.y + ub.height;
+      const scored: Array<{
+        item: Extract<FlatEditableItem, { kind: 'text' }>;
+        overlapScore: number;
+        edgeMargin: number;
+      }> = [];
+
+      for (const it of nonSharedTextItems) {
+        const b = it.boundsNorm;
+        const cx = b.x + b.width * 0.5;
+        const cy = b.y + b.height * 0.5;
+        if (cx < ub.x || cx > ubRight || cy < ub.y || cy > ubBottom) continue;
+
+        const vOverlap = Math.max(0, Math.min(b.y + b.height, ubBottom) - Math.max(b.y, ub.y));
+        const vOverlapRatio = vOverlap / Math.max(1e-6, b.height);
+        if (vOverlapRatio < 0.35) continue;
+
+        const hOverlap = Math.max(0, Math.min(b.x + b.width, ubRight) - Math.max(b.x, ub.x));
+        const hOverlapRatio = hOverlap / Math.max(1e-6, b.width);
+        const edgeMargin = Math.min(cx - ub.x, ubRight - cx, cy - ub.y, ubBottom - cy);
+        scored.push({
+          item: it,
+          overlapScore: vOverlapRatio * 2 + hOverlapRatio,
+          edgeMargin,
+        });
+      }
+
+      if (
+        typeof para.expectedLineCount === 'number' &&
+        para.expectedLineCount > 0 &&
+        scored.length > para.expectedLineCount
+      ) {
+        scored.sort(
+          (a, b) =>
+            b.overlapScore - a.overlapScore ||
+            b.edgeMargin - a.edgeMargin ||
+            a.item.boundsNorm.y - b.item.boundsNorm.y
+        );
+        return scored
+          .slice(0, para.expectedLineCount)
+          .map((s) => s.item)
+          .sort(
+            (a, b) => a.boundsNorm.y - b.boundsNorm.y || a.boundsNorm.x - b.boundsNorm.x
+          );
+      }
+
+      return scored.map((s) => s.item);
     },
     [nonSharedTextItems]
   );
@@ -1181,6 +1258,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
               lineHeightPt: effectiveLineHeightPt,
               align,
               maxWidthPt: Math.max(24, Math.round(lineInkWidthPt * 10) / 10),
+              expectedLineCount: 1,
               ...(cur.customBoxHeightPt && cur.customBoxHeightPt > 8
                 ? { customHeightPt: cur.customBoxHeightPt }
                 : {}),
@@ -1240,56 +1318,83 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             const boxWidthPt = shouldUseParagraphJoin
               ? effectiveMaxWidthPt
               : Math.max(24, Math.round(lineInkWidthPt * 10) / 10);
-            const widthNorm = Math.min(
-              1,
-              Math.max(line.boundsNorm.width, boxWidthPt / Math.max(1, pageW))
-            );
-            let x = line.boundsNorm.x;
-            if (align === 'right') {
-              x = Math.max(0, line.boundsNorm.x + line.boundsNorm.width - widthNorm);
-            } else if (align === 'center') {
-              x = Math.max(
-                0,
-                Math.min(
-                  1 - widthNorm,
-                  line.boundsNorm.x + line.boundsNorm.width * 0.5 - widthNorm * 0.5
-                )
-              );
-            }
-            const clampedW = Math.min(1 - x, widthNorm);
-            const avgCharW = Math.max(3, (line.fontSizePt || 12) * 0.52);
+            const hasRustBounds =
+              result.createdBoundsNorm != null &&
+              Number.isFinite(result.createdBoundsNorm.x) &&
+              Number.isFinite(result.createdBoundsNorm.y) &&
+              Number.isFinite(result.createdBoundsNorm.width) &&
+              Number.isFinite(result.createdBoundsNorm.height) &&
+              result.createdBoundsNorm.width > 0 &&
+              result.createdBoundsNorm.height > 0;
+
+            const avgCharW = Math.max(3, (line.fontSizePt || 12) * 0.45);
             const charsPerLine = Math.max(8, Math.floor(boxWidthPt / avgCharW));
             const estLines = draftText
               .split(/\r?\n/)
               .reduce((acc, rawLine) => acc + Math.max(1, Math.ceil(rawLine.length / charsPerLine)), 0);
-            const estHeightNorm =
-              (estLines * effectiveLineHeightPt + (line.fontSizePt || 12) * 0.4) /
-              Math.max(1, pageH);
-            const measuredHeightNorm =
-              capturedScrollHeightPx > 0 && heightPx > 0 ? capturedScrollHeightPx / heightPx : 0;
-            const customHNorm = cur.customBoxHeightPt
-              ? cur.customBoxHeightPt / Math.max(1, pageH)
-              : 0;
-            const heightNorm = shouldUseParagraphJoin
-              ? Math.min(
-                  1 - line.boundsNorm.y,
-                  Math.max(line.boundsNorm.height, estHeightNorm, measuredHeightNorm, customHNorm)
-                )
-              : Math.min(1 - line.boundsNorm.y, Math.max(line.boundsNorm.height, customHNorm));
+
+            let tightBoundsNorm: FlatBoundsNorm;
+            if (hasRustBounds) {
+              tightBoundsNorm = { ...result.createdBoundsNorm! };
+            } else {
+              const widthNorm = Math.min(
+                1,
+                Math.max(line.boundsNorm.width, boxWidthPt / Math.max(1, pageW))
+              );
+              let x =
+                hasWiderCustomBox && typeof cur.customBoxXNorm === 'number'
+                  ? cur.customBoxXNorm
+                  : line.boundsNorm.x;
+              if (!hasWiderCustomBox) {
+                if (align === 'right') {
+                  x = Math.max(0, line.boundsNorm.x + line.boundsNorm.width - widthNorm);
+                } else if (align === 'center') {
+                  x = Math.max(
+                    0,
+                    Math.min(
+                      1 - widthNorm,
+                      line.boundsNorm.x + line.boundsNorm.width * 0.5 - widthNorm * 0.5
+                    )
+                  );
+                }
+              }
+              const clampedW = Math.min(1 - x, widthNorm);
+              const estHeightNorm =
+                (estLines * effectiveLineHeightPt) / Math.max(1, pageH);
+              const measuredHeightNorm =
+                capturedScrollHeightPx > 0 && heightPx > 0 ? capturedScrollHeightPx / heightPx : 0;
+              // Keep tight line-matching bounds strictly to actual text height (never inflated by customHeightPt)
+              const heightNorm = shouldUseParagraphJoin
+                ? Math.min(
+                    1 - line.boundsNorm.y,
+                    Math.max(line.boundsNorm.height, Math.min(estHeightNorm, measuredHeightNorm || estHeightNorm))
+                  )
+                : Math.min(1 - line.boundsNorm.y, line.boundsNorm.height);
+              tightBoundsNorm = {
+                x,
+                y: line.boundsNorm.y,
+                width: clampedW,
+                height: heightNorm,
+              };
+            }
+
+            const expectedLineCount =
+              typeof result.createdLineCount === 'number' && result.createdLineCount > 0
+                ? result.createdLineCount
+                : shouldUseParagraphJoin
+                ? estLines
+                : 1;
+
             onPersistJoinedParagraph(capturedDocKey, {
               id:
                 cur.persistedBoxId ??
                 `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               pageNumber: capturedPageNumber,
-              unionBoundsNorm: {
-                x,
-                y: line.boundsNorm.y,
-                width: clampedW,
-                height: heightNorm,
-              },
+              unionBoundsNorm: tightBoundsNorm,
               lineHeightPt: effectiveLineHeightPt,
               align,
               maxWidthPt: boxWidthPt,
+              expectedLineCount,
               ...(cur.customBoxHeightPt && cur.customBoxHeightPt > 8
                 ? { customHeightPt: cur.customBoxHeightPt }
                 : {}),
@@ -1364,7 +1469,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       setInlineEdit((prev) => (prev ? { ...prev, align: nextAlign } : null));
       window.requestAnimationFrame(() => {
         if (textareaRef.current && document.activeElement !== textareaRef.current) {
-          textareaRef.current.focus();
+          textareaRef.current.focus({ preventScroll: true });
         }
       });
       return true;
@@ -1418,7 +1523,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!inlineEdit) return;
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.focus();
+    ta.focus({ preventScroll: true });
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
   }, [inlineEdit?.line.id]);
@@ -1435,8 +1540,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         ? inlineEdit.customBoxHeightPt * scale
         : 0;
     const baseH = Math.max(lineHeightPx, inlineEdit.line.boundsNorm.height * heightPx, customBoxH);
-    ta.style.height = '0px';
-    let neededH = ta.scrollHeight;
+    const { scrollHeight, scroller, prevScrollTop } =
+      measureTextareaScrollHeightPreservingScroll(ta);
+    let neededH = scrollHeight;
     if (inlineEdit.draftText.endsWith('\n')) {
       const explicitLines = inlineEdit.draftText.split('\n').length;
       neededH = Math.max(neededH, explicitLines * lineHeightPx);
@@ -1450,6 +1556,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       ta.style.height = `${lockedH}px`;
       ta.scrollTop = 0;
       setSingleOverflowing(neededH > lockedH + 1.5);
+    }
+    if (scroller && prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop;
     }
   }, [
     inlineEdit?.line.id,
@@ -1478,8 +1587,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         ? inlineEdit.customBoxHeightPt * scale
         : 0;
     const baseH = Math.max(lineHeightPx, inlineEdit.line.boundsNorm.height * heightPx, customBoxH);
-    ta.style.height = '0px';
-    let neededH = ta.scrollHeight;
+    const { scrollHeight, scroller, prevScrollTop } =
+      measureTextareaScrollHeightPreservingScroll(ta);
+    let neededH = scrollHeight;
     if (inlineEdit.draftText.endsWith('\n')) {
       const explicitLines = inlineEdit.draftText.split('\n').length;
       neededH = Math.max(neededH, explicitLines * lineHeightPx);
@@ -1487,6 +1597,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fittedH = Math.max(baseH, Math.ceil(neededH));
     ta.style.height = `${fittedH}px`;
     ta.scrollTop = 0;
+    if (scroller && prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop;
+    }
     setSingleFitHeightPx(fittedH);
     setSingleOverflowing(false);
   }, [inlineEdit, scale, heightPx]);
@@ -1496,7 +1609,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     if (!isParagraphEditingOnPage) return;
     const ta = paragraphTextareaRef.current;
     if (!ta) return;
-    ta.focus();
+    ta.focus({ preventScroll: true });
     const len = ta.value.length;
     ta.setSelectionRange(len, len);
   }, [isParagraphEditingOnPage]);
@@ -1509,8 +1622,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fontSizePx = Math.max(6, inlineParagraphSession.fontSizePt * scale);
     const lineHeightPx = Math.max(fontSizePx * 0.9, inlineParagraphSession.lineHeightPt * scale);
     const baseH = Math.max(lineHeightPx, inlineParagraphSession.unionBoundsNorm.height * heightPx);
-    ta.style.height = '0px';
-    let neededH = ta.scrollHeight;
+    const { scrollHeight, scroller, prevScrollTop } =
+      measureTextareaScrollHeightPreservingScroll(ta);
+    let neededH = scrollHeight;
     if (inlineParagraphSession.draftText.endsWith('\n')) {
       const explicitLines = inlineParagraphSession.draftText.split('\n').length;
       neededH = Math.max(neededH, explicitLines * lineHeightPx);
@@ -1524,6 +1638,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       ta.style.height = `${lockedH}px`;
       ta.scrollTop = 0;
       setParaOverflowing(neededH > lockedH + 1.5);
+    }
+    if (scroller && prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop;
     }
   }, [
     isParagraphEditingOnPage,
@@ -1550,8 +1667,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fontSizePx = Math.max(6, inlineParagraphSession.fontSizePt * scale);
     const lineHeightPx = Math.max(fontSizePx * 0.9, inlineParagraphSession.lineHeightPt * scale);
     const baseH = Math.max(lineHeightPx, inlineParagraphSession.unionBoundsNorm.height * heightPx);
-    ta.style.height = '0px';
-    let neededH = ta.scrollHeight;
+    const { scrollHeight, scroller, prevScrollTop } =
+      measureTextareaScrollHeightPreservingScroll(ta);
+    let neededH = scrollHeight;
     if (inlineParagraphSession.draftText.endsWith('\n')) {
       const explicitLines = inlineParagraphSession.draftText.split('\n').length;
       neededH = Math.max(neededH, explicitLines * lineHeightPx);
@@ -1559,6 +1677,9 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
     const fittedH = Math.max(baseH, Math.ceil(neededH));
     ta.style.height = `${fittedH}px`;
     ta.scrollTop = 0;
+    if (scroller && prevScrollTop !== null && scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop;
+    }
     setParaFitHeightPx(fittedH);
     setParaOverflowing(false);
   }, [isParagraphEditingOnPage, inlineParagraphSession, scale, heightPx]);
@@ -2012,34 +2133,84 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           const isMultiLineOrParagraph = sortedLines.length >= 2 || Boolean(matchedPara);
           const shouldReflow = widthChanged && (isNarrowed || isMultiLineOrParagraph);
 
-          const persistResizedBox = (estimatedTextHeightNorm = 0) => {
+          const persistResizedBox = (
+            mutationResult?: FlatEditMutationResult | null,
+            estimatedTextHeightNorm = 0,
+            fallbackLineCount?: number
+          ) => {
             if (!onPersistJoinedParagraph) return;
-            const finalHeightNorm = Math.min(
-              1 - newRect.y,
-              Math.max(newRect.height, estimatedTextHeightNorm)
+            const hasRustBounds =
+              mutationResult?.createdBoundsNorm != null &&
+              Number.isFinite(mutationResult.createdBoundsNorm.x) &&
+              Number.isFinite(mutationResult.createdBoundsNorm.y) &&
+              Number.isFinite(mutationResult.createdBoundsNorm.width) &&
+              Number.isFinite(mutationResult.createdBoundsNorm.height) &&
+              mutationResult.createdBoundsNorm.width > 0 &&
+              mutationResult.createdBoundsNorm.height > 0;
+
+            let tightBoundsNorm: FlatBoundsNorm;
+            if (hasRustBounds) {
+              tightBoundsNorm = { ...mutationResult!.createdBoundsNorm! };
+            } else {
+              // Keep line-matching bounds tight to actual text lines so empty customHeightPt space never swallows lines below
+              let tMinX = Infinity;
+              let tMinY = Infinity;
+              let tMaxX = -Infinity;
+              let tMaxY = -Infinity;
+              for (const l of sortedLines) {
+                tMinX = Math.min(tMinX, l.boundsNorm.x + dxNorm);
+                tMinY = Math.min(tMinY, l.boundsNorm.y + dyNorm);
+                tMaxX = Math.max(tMaxX, l.boundsNorm.x + l.boundsNorm.width + dxNorm);
+                tMaxY = Math.max(tMaxY, l.boundsNorm.y + l.boundsNorm.height + dyNorm);
+              }
+              const tightX = Math.max(0, Math.min(1, Number.isFinite(tMinX) ? tMinX : newRect.x));
+              const tightY = Math.max(0, Math.min(1, Number.isFinite(tMinY) ? tMinY : newRect.y));
+              const tightW = Math.min(
+                1 - tightX,
+                Math.max(0.005, Number.isFinite(tMaxX - tMinX) ? tMaxX - tMinX : newRect.width)
+              );
+              const naturalH = Number.isFinite(tMaxY - tMinY) ? Math.max(0.005, tMaxY - tMinY) : newRect.height;
+              const tightH = Math.min(
+                1 - tightY,
+                estimatedTextHeightNorm > 0 ? estimatedTextHeightNorm : naturalH
+              );
+              tightBoundsNorm = {
+                x: tightX,
+                y: tightY,
+                width: tightW,
+                height: tightH,
+              };
+            }
+
+            const expectedLineCount =
+              typeof mutationResult?.createdLineCount === 'number' &&
+              mutationResult.createdLineCount > 0
+                ? mutationResult.createdLineCount
+                : fallbackLineCount ?? matchedPara?.expectedLineCount ?? sortedLines.length;
+            const boxHeightPt = Math.max(
+              newHeightPt,
+              Math.round(tightBoundsNorm.height * pageH * 10) / 10
             );
-            const finalHeightPt = Math.round(finalHeightNorm * pageH * 10) / 10;
+
             onPersistJoinedParagraph(docKey, {
               id:
                 matchedPara?.id ??
                 `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               pageNumber,
-              unionBoundsNorm: {
-                x: newRect.x,
-                y: newRect.y,
-                width: Math.min(1 - newRect.x, newRect.width),
-                height: finalHeightNorm,
-              },
+              unionBoundsNorm: tightBoundsNorm,
               lineHeightPt,
               align,
               maxWidthPt: newWidthPt,
-              customHeightPt: Math.max(newHeightPt, finalHeightPt),
+              expectedLineCount,
+              ...(boxHeightPt > tightBoundsNorm.height * pageH + 1.5
+                ? { customHeightPt: boxHeightPt }
+                : {}),
             });
           };
 
           if (!originShifted && !shouldReflow) {
             // Pure box enlargement (wider or taller single-line box): persist enlarged bounds with zero glyph stretching
-            persistResizedBox(0);
+            persistResizedBox(null, 0, sortedLines.length);
             return;
           }
 
@@ -2067,6 +2238,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
 
             let finalResult: FlatEditMutationResult | null = translateResult;
             let estimatedHeightNorm = 0;
+            let estimatedLineCount = sortedLines.length;
 
             if (shouldReflow && desktop.flatEditJoinParagraph) {
               const joinedText =
@@ -2093,16 +2265,15 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                     undoSnapshotKey: translateResult.undoSnapshotKey ?? joinResult.undoSnapshotKey,
                   }
                 : joinResult;
-              const avgCharW = Math.max(3, baseFontSizePt * 0.52);
+              const avgCharW = Math.max(3, baseFontSizePt * 0.45);
               const charsPerLine = Math.max(6, Math.floor(newWidthPt / avgCharW));
-              const estLines = joinedText
+              estimatedLineCount = joinedText
                 .split(/\r?\n/)
                 .reduce(
                   (acc, rawLine) => acc + Math.max(1, Math.ceil(rawLine.length / charsPerLine)),
                   0
                 );
-              estimatedHeightNorm =
-                (estLines * lineHeightPt + baseFontSizePt * 0.4) / Math.max(1, pageH);
+              estimatedHeightNorm = (estimatedLineCount * lineHeightPt) / Math.max(1, pageH);
             }
 
             if (finalResult) {
@@ -2112,7 +2283,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
                 shouldReflow ? 'Reflow flat PDF text box' : 'Resize flat PDF text box',
                 docKey
               );
-              persistResizedBox(estimatedHeightNorm);
+              persistResizedBox(finalResult, estimatedHeightNorm, estimatedLineCount);
             }
           })
             .catch((err) => {
@@ -2405,6 +2576,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         initialAlign,
         ...(matchedSinglePersistedBox
           ? {
+              customBoxXNorm: matchedSinglePersistedBox.unionBoundsNorm.x,
               customBoxWidthPt: matchedSinglePersistedBox.maxWidthPt,
               customBoxHeightPt: matchedSinglePersistedBox.customHeightPt,
               persistedBoxId: matchedSinglePersistedBox.id,
@@ -2682,7 +2854,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
       {/* WYSIWYG inline text editor (single line) */}
       {inlineEdit && !isParagraphEditingOnPage && (() => {
         const line = inlineEdit.line;
-        const origLeftPx = line.boundsNorm.x * widthPx;
+        const lineInkLeftPx = line.boundsNorm.x * widthPx;
         const origTopPx = line.boundsNorm.y * heightPx;
         const origPdfWidthPx = Math.max(12, line.boundsNorm.width * widthPx);
         const customBoxWidthPx =
@@ -2693,7 +2865,12 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           typeof inlineEdit.customBoxHeightPt === 'number' && inlineEdit.customBoxHeightPt > 0
             ? inlineEdit.customBoxHeightPt * scale
             : 0;
-        const origWidthPx = Math.max(origPdfWidthPx, customBoxWidthPx);
+        const hasWiderCustomBox = customBoxWidthPx > origPdfWidthPx + 2;
+        const anchorLeftPx =
+          hasWiderCustomBox && typeof inlineEdit.customBoxXNorm === 'number'
+            ? inlineEdit.customBoxXNorm * widthPx
+            : lineInkLeftPx;
+        const origWidthPx = hasWiderCustomBox ? customBoxWidthPx : origPdfWidthPx;
         const fontSizePx = Math.max(6, line.fontSizePt * scale);
         const lineHeightPx = Math.max(fontSizePx * 1.15, line.boundsNorm.height * heightPx);
         const origHeightPx = Math.max(
@@ -2711,22 +2888,36 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             : 0;
 
         const fontMetrics = measureFlatCssFontMetrics(cssFontSpec, fontSizePx);
+        const inkMetrics = measureFlatHorizontalInkMetrics(
+          inlineEdit.originalText,
+          cssFontSpec,
+          fontSizePx
+        );
         const activeAlign = inlineEdit.align;
-        const leftCompPx = activeAlign === 'left' ? fontMetrics.leftSideBearingPx : 0;
         const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
-        const baseFixedVisualWidthPx = origWidthPx + leftCompPx + metricTolerancePx;
 
         const previewScaleX = computeFlatPreviewScaleX({
           originalText: inlineEdit.originalText,
           origWidthPx: origPdfWidthPx,
           cssFontSpec,
           letterSpacingPx: lineLetterSpacingPx,
-          availableVisualWidthPx: baseFixedVisualWidthPx,
+          availableVisualWidthPx: origWidthPx + metricTolerancePx,
         });
         const singleCssLetterSpacingPx = computeFlatCssLetterSpacingPx(
           lineLetterSpacingPx,
           previewScaleX
         );
+
+        const leftCompPx =
+          activeAlign === 'left'
+            ? (inkMetrics.lsbPx + inkMetrics.leadingSpacePx) * previewScaleX
+            : 0;
+        const rightCompPx =
+          activeAlign === 'right'
+            ? (inkMetrics.rsbPx + Math.max(0, singleCssLetterSpacingPx)) * previewScaleX
+            : 0;
+        const baseFixedVisualWidthPx =
+          origWidthPx + leftCompPx + rightCompPx + metricTolerancePx;
 
         // Preserve AV=2 no-wrap guarantee even when previewScaleX === 1.0 and autoGrowRight === false:
         // ensure initial single-line visual width accommodates full measured CSS advance + trailing tracking.
@@ -2740,7 +2931,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           Math.max(0, singleCssLetterSpacingPx) * previewScaleX;
         const safeInitialVisualWidthPx = Math.max(
           baseFixedVisualWidthPx,
-          origMeasuredWithTrailingTrackingPx + leftCompPx + 2
+          origMeasuredWithTrailingTrackingPx + leftCompPx + rightCompPx + 2
         );
 
         const finalTopPx = computeFlatInlineTopPx({
@@ -2764,7 +2955,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           desiredVisualWidthPx =
             activeAlign === 'left'
               ? Math.max(safeInitialVisualWidthPx, origWidthPx + leftCompPx + growBufferPx, draftMeasuredW)
-              : Math.max(safeInitialVisualWidthPx, origWidthPx, draftMeasuredW);
+              : Math.max(safeInitialVisualWidthPx, origWidthPx + rightCompPx, draftMeasuredW);
         }
 
         const {
@@ -2774,12 +2965,13 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           layoutWidthPx,
           transformOrigin,
         } = computeFlatInlineHorizontalLayout({
-          origLeftPx,
+          origLeftPx: anchorLeftPx,
           origWidthPx,
           pageWidthPx: widthPx,
           align: activeAlign,
           fontSizePx,
           leftSideBearingPx: fontMetrics.leftSideBearingPx,
+          inkMetrics,
           previewScaleX,
           cssLetterSpacingPx: singleCssLetterSpacingPx,
           desiredVisualWidthPx,
@@ -2975,16 +3167,12 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
         const primaryRotation = primaryLine?.rotationDeg ?? 0;
 
         const fontMetrics = measureFlatCssFontMetrics(cssFontSpec, fontSizePx);
-        const leftCompPx = s.align === 'left' ? fontMetrics.leftSideBearingPx : 0;
+        const paraInkMetrics = measureFlatHorizontalInkMetrics(
+          s.originalText,
+          cssFontSpec,
+          fontSizePx
+        );
         const metricTolerancePx = Math.max(6, fontSizePx * 0.35);
-
-        // Always anchor to the paragraph's true WYSIWYG union width (+ small metric tolerance) on open.
-        // Only widen horizontally if Auto Grow Sides is enabled AND the user actively types text exceeding width
-        // (matching Textbox auto-grow behavior and preventing unwrapped multi-line paragraphs from blowing to page width).
-        let baseAnchorWidthPx = origWidthPx + metricTolerancePx;
-        if (s.align === 'left') {
-          baseAnchorWidthPx = origWidthPx + leftCompPx + metricTolerancePx;
-        }
 
         // Match fallback CSS font width to original PDF ink width; reset to 1.0 when user picks a new font
         let paraPreviewScaleX = 1;
@@ -3005,7 +3193,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
             origWidthPx: bestOrigWidthPx,
             cssFontSpec,
             letterSpacingPx: bestLineLetterSpacingPx,
-            availableVisualWidthPx: baseAnchorWidthPx,
+            availableVisualWidthPx: origWidthPx + metricTolerancePx,
             resetScaleX: Boolean(s.fontId),
           });
         }
@@ -3013,6 +3201,20 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           paraLetterSpacingPx,
           paraPreviewScaleX
         );
+
+        const leftCompPx =
+          s.align === 'left'
+            ? (paraInkMetrics.lsbPx + paraInkMetrics.leadingSpacePx) * paraPreviewScaleX
+            : 0;
+        const rightCompPx =
+          s.align === 'right'
+            ? (paraInkMetrics.rsbPx + Math.max(0, paraCssLetterSpacingPx)) * paraPreviewScaleX
+            : 0;
+
+        // Always anchor to the paragraph's true WYSIWYG union width (+ small metric tolerance) on open.
+        // Only widen horizontally if Auto Grow Sides is enabled AND the user actively types text exceeding width
+        // (matching Textbox auto-grow behavior and preventing unwrapped multi-line paragraphs from blowing to page width).
+        const baseAnchorWidthPx = origWidthPx + leftCompPx + rightCompPx + metricTolerancePx;
 
         const finalTopPx = computeFlatInlineTopPx({
           baselineYNorm: primaryLine?.baselineYNorm,
@@ -3071,6 +3273,7 @@ export const FlatPdfEditOverlay: React.FC<FlatPdfEditOverlayProps> = ({
           align: s.align,
           fontSizePx,
           leftSideBearingPx: fontMetrics.leftSideBearingPx,
+          inkMetrics: paraInkMetrics,
           previewScaleX: paraPreviewScaleX,
           cssLetterSpacingPx: paraCssLetterSpacingPx,
           desiredVisualWidthPx: desiredWidthPx,

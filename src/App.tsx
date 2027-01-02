@@ -15600,7 +15600,7 @@ export default function App() {
 
   const upsertTabFlatJoinedParagraph = useCallback(
     (tabId: string, entry: PersistedFlatJoinedParagraph) => {
-      const margin = 0.004;
+      const margin = 0.0008;
       const x1 = Math.max(0, entry.unionBoundsNorm.x - margin);
       const y1 = Math.max(0, entry.unionBoundsNorm.y - margin);
       const x2 = Math.min(1, entry.unionBoundsNorm.x + entry.unionBoundsNorm.width + margin);
@@ -15865,8 +15865,21 @@ export default function App() {
             await runFlatEditSerialized(docKey, async () => {
               const result = await desktop.flatEditJoinParagraph!(docKey, pageNumber - 1, req);
               await commitFlatEditMutation(pageNumber, result, 'Align flat PDF text', docKey);
+              const hasRustBounds =
+                result.createdBoundsNorm != null &&
+                Number.isFinite(result.createdBoundsNorm.x) &&
+                Number.isFinite(result.createdBoundsNorm.y) &&
+                Number.isFinite(result.createdBoundsNorm.width) &&
+                Number.isFinite(result.createdBoundsNorm.height) &&
+                result.createdBoundsNorm.width > 0 &&
+                result.createdBoundsNorm.height > 0;
               upsertTabFlatJoinedParagraph(docKey, {
                 ...matchedPara,
+                ...(hasRustBounds ? { unionBoundsNorm: { ...result.createdBoundsNorm! } } : {}),
+                expectedLineCount:
+                  typeof result.createdLineCount === 'number' && result.createdLineCount > 0
+                    ? result.createdLineCount
+                    : matchedPara.expectedLineCount ?? sortedLines.length,
                 align: patch.align!,
               });
             });
@@ -15901,6 +15914,7 @@ export default function App() {
               matchedPara?.lineHeightPt ?? Math.round(Math.max(8, baseFontPt * 1.25) * 10) / 10,
             align: patch.align,
             maxWidthPt: boxWidthPt,
+            expectedLineCount: 1,
             ...(matchedPara?.customHeightPt ? { customHeightPt: matchedPara.customHeightPt } : {}),
           });
           return;
@@ -16115,13 +16129,21 @@ export default function App() {
         pageWidthPt,
         pageHeightPt
       );
+      const baseFontSizePt = Math.max(
+        6,
+        Math.min(144, Math.round((primary.fontSizePt || 12) * 10) / 10)
+      );
+      const tightInkWidthPt = Math.round(unionBoundsNorm.width * pageWidthPt * 10) / 10;
+      const metricPadPt = Math.min(4, baseFontSizePt * 0.25);
       const computedMaxWidthPt = Math.max(
         48,
-        Math.round(unionBoundsNorm.width * pageWidthPt * 10) / 10
+        Math.round((tightInkWidthPt + metricPadPt) * 10) / 10
       );
+      // Respect explicit persisted width (including user resize narrowing); only apply metric pad
+      // when initializing fresh from tight PDF ink bounds so untouched lines never falsely wrap.
       const maxWidthPt =
         persisted && Number.isFinite(persisted.maxWidthPt) && persisted.maxWidthPt >= 24
-          ? Math.max(computedMaxWidthPt, persisted.maxWidthPt)
+          ? Math.max(persisted.maxWidthPt, tightInkWidthPt)
           : computedMaxWidthPt;
       const effectiveAlign = persisted?.align ?? primary.detectedAlign;
       const persistedWidthNorm =
@@ -16153,10 +16175,6 @@ export default function App() {
         unionBoundsNorm.height = Math.min(1 - unionBoundsNorm.y, persistedHeightNorm);
       }
       const medianStepPt = computeMedianFlatLineStepPt(sorted, pageHeightPt);
-      const baseFontSizePt = Math.max(
-        6,
-        Math.min(144, Math.round((primary.fontSizePt || 12) * 10) / 10)
-      );
       const lineHeightPt =
         persisted && Number.isFinite(persisted.lineHeightPt) && persisted.lineHeightPt >= 6
           ? Math.max(6, Math.min(200, Math.round(persisted.lineHeightPt * 10) / 10))
@@ -16533,7 +16551,9 @@ export default function App() {
         noWrap: false,
       };
 
-      const buildPersistedParagraphEntry = (): PersistedFlatJoinedParagraph => {
+      const buildPersistedParagraphEntry = (
+        mutationResult?: FlatEditMutationResult | null
+      ): PersistedFlatJoinedParagraph => {
         const metaKey = `${docKey}::${session.pageNumber}`;
         const pageWidthPt =
           flatEditPageMetaByKey[metaKey]?.widthPt ||
@@ -16543,39 +16563,59 @@ export default function App() {
           flatEditPageMetaByKey[metaKey]?.heightPt ||
           pageDimensionsRef.current[session.pageNumber]?.height ||
           792;
-        const avgCharWidthPt = Math.max(3, session.fontSizePt * 0.52);
+        const hasRustBounds =
+          mutationResult?.createdBoundsNorm != null &&
+          Number.isFinite(mutationResult.createdBoundsNorm.x) &&
+          Number.isFinite(mutationResult.createdBoundsNorm.y) &&
+          Number.isFinite(mutationResult.createdBoundsNorm.width) &&
+          Number.isFinite(mutationResult.createdBoundsNorm.height) &&
+          mutationResult.createdBoundsNorm.width > 0 &&
+          mutationResult.createdBoundsNorm.height > 0;
+
+        const avgCharWidthPt = Math.max(3, session.fontSizePt * 0.45);
         const charsPerLine = Math.max(8, Math.floor(effectiveMaxWidthPt / avgCharWidthPt));
         const estimatedVisualLines = session.draftText
           .split(/\r?\n/)
           .reduce((acc, rawLine) => acc + Math.max(1, Math.ceil(rawLine.length / charsPerLine)), 0);
         const estimatedHeightNorm = Math.min(
           1 - session.unionBoundsNorm.y,
-          ((estimatedVisualLines * session.lineHeightPt) + session.fontSizePt * 0.4) /
-            Math.max(1, pageHeightPt)
+          (estimatedVisualLines * session.lineHeightPt) / Math.max(1, pageHeightPt)
         );
         const widthNorm = Math.min(
           1 - session.unionBoundsNorm.x,
           Math.max(session.unionBoundsNorm.width, effectiveMaxWidthPt / Math.max(1, pageWidthPt))
         );
-        const finalHeightNorm = Math.max(session.unionBoundsNorm.height, estimatedHeightNorm);
-        const finalHeightPt = Math.round(finalHeightNorm * pageHeightPt * 10) / 10;
+        // Prefer exact Rust createdBoundsNorm; keep customHeightPt strictly as metadata so
+        // line-matching bounds never inflate vertically into adjacent lines below.
+        const tightBoundsNorm = hasRustBounds
+          ? { ...mutationResult!.createdBoundsNorm! }
+          : {
+              x: session.unionBoundsNorm.x,
+              y: session.unionBoundsNorm.y,
+              width: widthNorm,
+              height: estimatedHeightNorm,
+            };
+        const expectedLineCount =
+          typeof mutationResult?.createdLineCount === 'number' &&
+          mutationResult.createdLineCount > 0
+            ? mutationResult.createdLineCount
+            : estimatedVisualLines;
+        const preservedCustomHeightPt =
+          session.unionBoundsNorm.height > tightBoundsNorm.height + 0.002
+            ? Math.round(session.unionBoundsNorm.height * pageHeightPt * 10) / 10
+            : undefined;
+
         return {
           id:
             flatEditActivePersistedParagraphIdRef.current ??
             `fpara-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           pageNumber: session.pageNumber,
-          unionBoundsNorm: {
-            x: session.unionBoundsNorm.x,
-            y: session.unionBoundsNorm.y,
-            width: widthNorm,
-            height: finalHeightNorm,
-          },
+          unionBoundsNorm: tightBoundsNorm,
           lineHeightPt: session.lineHeightPt,
           align: session.align,
           maxWidthPt: effectiveMaxWidthPt,
-          ...(session.unionBoundsNorm.height > estimatedHeightNorm + 0.002
-            ? { customHeightPt: finalHeightPt }
-            : {}),
+          expectedLineCount,
+          ...(preservedCustomHeightPt ? { customHeightPt: preservedCustomHeightPt } : {}),
         };
       };
 
@@ -16583,7 +16623,7 @@ export default function App() {
       try {
         await runFlatEditSerialized(docKey, async () => {
           const result = await desktop.flatEditJoinParagraph!(docKey, session.pageNumber - 1, req);
-          const persistedEntry = buildPersistedParagraphEntry();
+          const persistedEntry = buildPersistedParagraphEntry(result);
           // Push structural undo point BEFORE updating flatJoinedParagraphs so Undo restores pre-join state
           await commitFlatEditMutation(
             session.pageNumber,
