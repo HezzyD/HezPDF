@@ -7006,6 +7006,37 @@ fn measure_single_obj_span_along_axis(
     }
 }
 
+fn measure_raw_objs_interval_along_axis(
+    bindings: &dyn PdfiumLibraryBindings,
+    objs: &[FPDF_PAGEOBJECT],
+    axis_x: f64,
+    axis_y: f64,
+) -> Option<(f64, f64)> {
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for &obj in objs {
+        if obj.is_null() {
+            continue;
+        }
+        let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        if !bindings.is_true(bindings.FPDFPageObj_GetBounds(obj, &mut l, &mut b, &mut r, &mut t)) {
+            continue;
+        }
+        for (px, py) in [(l as f64, b as f64), (r as f64, b as f64), (l as f64, t as f64), (r as f64, t as f64)] {
+            let proj = px * axis_x + py * axis_y;
+            if proj.is_finite() {
+                min_p = min_p.min(proj);
+                max_p = max_p.max(proj);
+            }
+        }
+    }
+    if min_p.is_finite() && max_p.is_finite() {
+        Some((min_p, max_p))
+    } else {
+        None
+    }
+}
+
 fn char_advance_pt(
     bindings: &dyn PdfiumLibraryBindings,
     font: FPDF_FONT,
@@ -8284,14 +8315,16 @@ fn flat_edit_update_text_line_internal<'a>(
         )
         .unwrap_or(0.0),
     };
-    let orig_width_pt = measure_objects_span_along_axis(
+    let orig_ink_interval = measure_objects_interval_along_axis(
         bindings,
         page_handle,
         object_paths,
         style.u_base.0,
         style.u_base.1,
-    )
-    .unwrap_or(0.0);
+    );
+    let orig_width_pt = orig_ink_interval
+        .map(|(min_p, max_p)| (max_p - min_p).max(0.0))
+        .unwrap_or(0.0);
 
     let effective_runs: Vec<FlatTextRunSpec> = if runs.is_empty() {
         vec![FlatTextRunSpec {
@@ -8626,13 +8659,40 @@ fn flat_edit_update_text_line_internal<'a>(
         } else {
             cursor
         };
-    let (sx, sy) = compute_alignment_anchor_shift(
-        align,
-        orig_width_pt,
-        line_visual_width,
+    let new_ink_interval = measure_raw_objs_interval_along_axis(
+        bindings,
+        new_objs_guard.as_slice(),
         style.u_base.0,
         style.u_base.1,
     );
+    let (sx, sy) = match (align, orig_ink_interval, new_ink_interval) {
+        ("center" | "right", Some((orig_min, orig_max)), Some((new_min, new_max))) => {
+            let extra_track = if new_objs_guard.as_slice().len() == 1 {
+                let non_nl_chars = new_text
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n'))
+                    .count();
+                non_nl_chars.saturating_sub(1) as f64 * effective_letter_spacing_pt as f64
+            } else {
+                0.0
+            };
+            let eff_new_max = new_max + extra_track;
+            let eff_new_center = 0.5 * (new_min + eff_new_max);
+            let shift_along = if align == "center" {
+                0.5 * (orig_min + orig_max) - eff_new_center
+            } else {
+                orig_max - eff_new_max
+            };
+            (shift_along * style.u_base.0, shift_along * style.u_base.1)
+        }
+        _ => compute_alignment_anchor_shift(
+            align,
+            orig_width_pt,
+            line_visual_width,
+            style.u_base.0,
+            style.u_base.1,
+        ),
+    };
     if sx.hypot(sy) > 1e-4 {
         for &obj in new_objs_guard.as_slice() {
             bindings.FPDFPageObj_Transform(obj, 1.0, 0.0, 0.0, 1.0, sx, sy);
@@ -8757,15 +8817,28 @@ fn flat_edit_join_paragraph_internal<'a>(
     };
 
     let line0_base_proj = style.eff_mat.tx * style.u_base.0 + style.eff_mat.ty * style.u_base.1;
-    let (block_left_base, measured_block_w) = measure_objects_interval_along_axis(
+    let mut block_origin_left = line0_base_proj;
+    for path in &all_paths {
+        if let Ok((obj, _, ctm)) = resolve_object_path(bindings, page_handle, path) {
+            let mat = mul_matrix(ctm, read_page_obj_matrix(bindings, obj));
+            let proj = mat.tx * style.u_base.0 + mat.ty * style.u_base.1;
+            if proj.is_finite() && proj < block_origin_left {
+                block_origin_left = proj;
+            }
+        }
+    }
+    let block_ink_interval = measure_objects_interval_along_axis(
         bindings,
         page_handle,
         &all_paths,
         style.u_base.0,
         style.u_base.1,
-    )
-    .map(|(min_p, max_p)| (min_p, (max_p - min_p).max(0.0)))
-    .unwrap_or((line0_base_proj, style.eff_font_size_pt as f64 * 20.0));
+    );
+    let block_ink_center = block_ink_interval.map(|(l, r)| 0.5 * (l + r));
+    let block_ink_right = block_ink_interval.map(|(_, r)| r);
+    let measured_block_w = block_ink_interval
+        .map(|(min_p, max_p)| (max_p - min_p).max(0.0))
+        .unwrap_or(style.eff_font_size_pt as f64 * 20.0);
 
     let max_width_pt = if no_wrap {
         measured_block_w as f32
@@ -8855,7 +8928,7 @@ fn flat_edit_join_paragraph_internal<'a>(
             let (ox, oy) = compute_paragraph_line_origin(
                 (style.eff_mat.tx, style.eff_mat.ty),
                 line0_base_proj,
-                block_left_base,
+                block_origin_left,
                 align_ref_width,
                 line_w_pt,
                 align,
@@ -8874,7 +8947,46 @@ fn flat_edit_join_paragraph_internal<'a>(
                 effective_letter_spacing_pt,
                 char_widths_em,
             ) {
-                Ok((objs, _)) => built.extend(objs),
+                Ok((objs, _)) => {
+                    if align == "center" || align == "right" {
+                        let raw_handles: Vec<FPDF_PAGEOBJECT> =
+                            objs.iter().map(|(o, _)| *o).collect();
+                        if let Some((line_ink_min, line_ink_max)) =
+                            measure_raw_objs_interval_along_axis(
+                                bindings,
+                                &raw_handles,
+                                style.u_base.0,
+                                style.u_base.1,
+                            )
+                        {
+                            let non_nl_chars = line_str
+                                .chars()
+                                .filter(|c| !matches!(c, '\r' | '\n'))
+                                .count();
+                            let extra_track = non_nl_chars.saturating_sub(1) as f64
+                                * effective_letter_spacing_pt as f64;
+                            let eff_ink_max = line_ink_max + extra_track;
+                            let eff_ink_center = 0.5 * (line_ink_min + eff_ink_max);
+                            let shift_along_opt = if align == "center" {
+                                block_ink_center.map(|target_c| target_c - eff_ink_center)
+                            } else {
+                                block_ink_right.map(|target_r| target_r - eff_ink_max)
+                            };
+                            if let Some(shift_along) = shift_along_opt {
+                                if shift_along.abs() > 1e-4 {
+                                    let sx = shift_along * style.u_base.0;
+                                    let sy = shift_along * style.u_base.1;
+                                    for (obj, _) in &objs {
+                                        bindings.FPDFPageObj_Transform(
+                                            *obj, 1.0, 0.0, 0.0, 1.0, sx, sy,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    built.extend(objs);
+                }
                 Err(e) => {
                     for (obj, _) in built {
                         bindings.FPDFPageObj_Destroy(obj);
@@ -12925,5 +13037,194 @@ mod tests {
             created_b.y + created_b.height,
             line3_cy
         );
+    }
+
+    #[test]
+    fn flat_edit_3_cycle_idempotency_zero_horizontal_drift() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        // 3 separate 2-line paragraphs (left, center, right) using glyphs with noticeable LSB/RSB
+        let content_bytes = concat!(
+            "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Left Anchor One) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 684 Tm (Left Anchor Two) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 250 600 Tm (Center Line One) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 258 584 Tm (Center Two) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 440 500 Tm (Right Line One) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 460 484 Tm (Right Two) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 260 400 Tm (Single Center Line) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 430 350 Tm (Single Right Line) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_helv },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut cur_bytes = Vec::new();
+        doc.save_to(&mut cur_bytes).expect("save idempotency PDF");
+
+        let _pdfium_test_guard = TEST_PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_worker_pdfium().expect("bind pdfium");
+        let bindings = pdfium.bindings();
+        let empty_widths = HashMap::new();
+
+        let inspect = |bytes: &[u8], rev: u64| {
+            let raw: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+            let loaded = pdfium.load_pdf_from_byte_slice(bytes, None).expect("load");
+            let mut entry = CachedDoc {
+                revision: rev,
+                _doc: loaded,
+                raw_doc: None,
+                raw_source: RawDocSource::Bytes(raw),
+                page_text_cache: Vec::new(),
+                last_used: rev,
+            };
+            let insp = flat_edit_inspect_page_internal(bindings, &mut entry, 0).expect("inspect");
+            (entry, insp)
+        };
+
+        // Part A: Join Paragraph 3 consecutive cycles for left, center (wide box), right (wide box)
+        let cases: &[(&str, &str, &str, Option<f32>)] = &[
+            ("Left Anchor One", "Left Anchor Two", "left", Some(260.0)),
+            ("Center Line One", "Center Two", "center", Some(260.0)),
+            ("Right Line One", "Right Two", "right", Some(260.0)),
+        ];
+
+        for &(t1, t2, align, max_w) in cases {
+            let mut cycle_bounds: Vec<FlatBoundsNorm> = Vec::new();
+            let (_, init_insp) = inspect(&cur_bytes, 0);
+            let i1 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
+            let i2 = init_insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
+            let pre_union = union_bounds_norm(i1.item.bounds_norm, i2.item.bounds_norm);
+
+            for cycle in 1..=3u64 {
+                let (entry, insp) = inspect(&cur_bytes, cycle);
+                let l1 = insp.text_lines.iter().find(|l| l.item.text.trim() == t1).unwrap();
+                let l2 = insp.text_lines.iter().find(|l| l.item.text.trim() == t2).unwrap();
+                let text = format!("{t1}\n{t2}");
+                let (next_bytes, meta) = flat_edit_join_paragraph_internal(
+                    bindings,
+                    &entry,
+                    0,
+                    &[l1.item.object_paths.clone(), l2.item.object_paths.clone()],
+                    &text,
+                    max_w,
+                    false,
+                    Some(16.0),
+                    align,
+                    true,
+                    None,
+                    None,
+                    None,
+                    &empty_widths,
+                    &[],
+                    Some("Helvetica"),
+                    None,
+                    None,
+                )
+                .expect("join cycle");
+                cur_bytes = next_bytes;
+                let cb = meta.created_bounds_norm.expect("created bounds");
+                cycle_bounds.push(cb);
+            }
+
+            let c1 = cycle_bounds[0];
+            let c3 = cycle_bounds[2];
+            assert!(
+                (c1.x - c3.x).abs() < 0.0001 && (c1.width - c3.width).abs() < 0.0001,
+                "join '{align}' drifted between cycle 1 ({c1:?}) and cycle 3 ({c3:?})"
+            );
+            assert!(
+                (pre_union.x - c3.x).abs() < 0.0001 && (pre_union.width - c3.width).abs() < 0.0001,
+                "join '{align}' drifted from pre-edit ({pre_union:?}) to cycle 3 ({c3:?})"
+            );
+        }
+
+        // Part B: flat_edit_update_text_line_internal replacement path 3 cycles for center & right
+        for &(text, align) in &[("Single Center Line", "center"), ("Single Right Line", "right")] {
+            let mut cycle_bounds: Vec<FlatBoundsNorm> = Vec::new();
+            let (_, init_insp) = inspect(&cur_bytes, 10);
+            let pre_b = init_insp
+                .text_lines
+                .iter()
+                .find(|l| l.item.text.trim() == text)
+                .unwrap()
+                .item
+                .bounds_norm;
+
+            for cycle in 1..=3u64 {
+                let (entry, insp) = inspect(&cur_bytes, 10 + cycle);
+                let l = insp.text_lines.iter().find(|l| l.item.text.trim() == text).unwrap();
+                let (next_bytes, _) = flat_edit_update_text_line_internal(
+                    bindings,
+                    &entry,
+                    0,
+                    &l.item.object_paths,
+                    text,
+                    align,
+                    false, // force replacement path
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &empty_widths,
+                    &empty_widths,
+                    &[],
+                    Some("Helvetica"),
+                    None,
+                    None,
+                )
+                .expect("update line replacement cycle");
+                cur_bytes = next_bytes;
+                let (_, post_insp) = inspect(&cur_bytes, 20 + cycle);
+                let post_b = post_insp
+                    .text_lines
+                    .iter()
+                    .find(|l| l.item.text.trim() == text)
+                    .unwrap()
+                    .item
+                    .bounds_norm;
+                cycle_bounds.push(post_b);
+            }
+
+            let c1 = cycle_bounds[0];
+            let c3 = cycle_bounds[2];
+            assert!(
+                (c1.x - c3.x).abs() < 0.0001 && (c1.width - c3.width).abs() < 0.0001,
+                "replace '{align}' drifted between cycle 1 ({c1:?}) and cycle 3 ({c3:?})"
+            );
+            assert!(
+                (pre_b.x - c3.x).abs() < 0.0001 && (pre_b.width - c3.width).abs() < 0.0001,
+                "replace '{align}' drifted from pre-edit ({pre_b:?}) to cycle 3 ({c3:?})"
+            );
+        }
     }
 }
