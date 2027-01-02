@@ -8,7 +8,7 @@ use crate::desktop_flat_edit_preserve::{
 };
 use crate::desktop_render::{temp_render_dir, DocSource, RenderEngineState, INLINE_BYTES_THRESHOLD, NEXT_TEMP_DOC_ID};
 pub use crate::pdfium_worker::{
-    FlatImageObject, FlatObjectTransformOp, FlatPageClassification, FlatPathObject,
+    FlatBoundsNorm, FlatImageObject, FlatObjectTransformOp, FlatPageClassification, FlatPathObject,
     FlatTextLineObject,
 };
 use crate::pdfium_worker::{split_text_runs_by_scope, WorkerFlatPageInspection, WorkerRequest};
@@ -42,6 +42,10 @@ pub struct FlatPageInspectionResult {
 pub struct FlatEditMutationResult {
     pub next_revision: u64,
     pub undo_snapshot_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_bounds_norm: Option<FlatBoundsNorm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_line_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -931,6 +935,8 @@ pub async fn desktop_flat_edit_transform_objects(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1010,6 +1016,8 @@ pub async fn desktop_flat_edit_delete_objects(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1153,6 +1161,8 @@ async fn run_delete_objects_internal(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1400,6 +1410,8 @@ pub async fn desktop_flat_edit_update_text_line(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1586,6 +1598,8 @@ pub async fn desktop_flat_edit_join_paragraph(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: edit_meta.created_bounds_norm,
+        created_line_count: edit_meta.created_line_count,
     })
 }
 
@@ -1694,6 +1708,8 @@ pub async fn desktop_flat_edit_update_path_style(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1801,6 +1817,8 @@ pub async fn desktop_flat_edit_replace_image(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 
@@ -1888,6 +1906,8 @@ pub async fn desktop_flat_edit_reorder_objects(
     Ok(FlatEditMutationResult {
         next_revision,
         undo_snapshot_key,
+        created_bounds_norm: None,
+        created_line_count: None,
     })
 }
 

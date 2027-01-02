@@ -255,6 +255,10 @@ pub(crate) struct FlatTextEditMutationMeta {
     pub excluded_pre_origins: Vec<(f64, f64)>,
     #[serde(default)]
     pub edited_origin_pairs: Vec<((f64, f64), (f64, f64))>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_bounds_norm: Option<FlatBoundsNorm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_line_count: Option<usize>,
 }
 
 fn pack_text_edit_mutation_payload(
@@ -6603,11 +6607,18 @@ pub(crate) fn wrap_paragraph_lines(
     max_width_pt: f32,
     font_size_pt: f32,
     letter_spacing_pt: f32,
+    aspect_x: f32,
     char_width_em: impl Fn(char) -> f32,
 ) -> Vec<String> {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-    let max_w = max_width_pt.max(font_size_pt.max(1.0));
     let fs = font_size_pt.max(1.0);
+    let ax = if aspect_x.is_finite() {
+        aspect_x.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let edge_tol_pt = (fs * ax * 0.22).min(4.0);
+    let max_w = (max_width_pt + edge_tol_pt).max(fs);
     let track = if letter_spacing_pt.is_finite() {
         letter_spacing_pt
     } else {
@@ -8078,6 +8089,8 @@ fn flat_edit_update_text_line_internal<'a>(
                                 injected_tracking,
                                 excluded_pre_origins,
                                 edited_origin_pairs,
+                                created_bounds_norm: None,
+                                created_line_count: None,
                             },
                         ));
                     }
@@ -8203,6 +8216,8 @@ fn flat_edit_update_text_line_internal<'a>(
                                     injected_tracking,
                                     excluded_pre_origins,
                                     edited_origin_pairs,
+                                    created_bounds_norm: None,
+                                    created_line_count: None,
                                 },
                             ));
                         }
@@ -8659,6 +8674,8 @@ fn flat_edit_update_text_line_internal<'a>(
             injected_tracking,
             excluded_pre_origins,
             edited_origin_pairs,
+            created_bounds_norm: None,
+            created_line_count: None,
         },
     ))
 }
@@ -8801,6 +8818,7 @@ fn flat_edit_join_paragraph_internal<'a>(
                 max_width_pt,
                 style.eff_font_size_pt,
                 effective_letter_spacing_pt,
+                aspect_x as f32,
                 |ch| {
                     (char_advance_pt(bindings, font_handle, char_widths_em, ch, style.eff_font_size_pt)
                         * aspect_x) as f32
@@ -8974,13 +8992,33 @@ fn flat_edit_join_paragraph_internal<'a>(
 
     let cur_count = bindings.FPDFPage_CountObjects(page_handle).max(0) as usize;
     let base_idx = insert_z_index.min(cur_count);
-    for (idx, obj) in new_objs_guard.take_all().into_iter().enumerate() {
+    let inserted_objs = new_objs_guard.take_all();
+    for (idx, &obj) in inserted_objs.iter().enumerate() {
         insert_page_object_at_index(bindings, page_handle, obj, base_idx + idx);
     }
 
     if !bindings.is_true(bindings.FPDFPage_GenerateContent(page_handle)) {
         return Err("FPDFPage_GenerateContent failed after Join into Paragraph".to_string());
     }
+
+    let page_w = bindings.FPDF_GetPageWidthF(page_handle);
+    let page_h = bindings.FPDF_GetPageHeightF(page_handle);
+    let safe_w = (page_w as f64).max(1.0);
+    let safe_h = (page_h as f64).max(1.0);
+    let display = PageDisplayTransform::from_page(bindings, page_handle, page_w, page_h);
+    let mut created_bounds_norm: Option<FlatBoundsNorm> = None;
+    for &obj in &inserted_objs {
+        if let Some((b, _, _, _, _)) =
+            compute_obj_display_bounds(bindings, obj, Affine2D::IDENTITY, &display, safe_w, safe_h)
+        {
+            created_bounds_norm = Some(match created_bounds_norm {
+                Some(acc) => union_bounds_norm(acc, b),
+                None => b,
+            });
+        }
+    }
+    let created_line_count = Some(inserted_objs.len());
+
     drop(page_guard);
     drop(repl_font_guard);
     let out_bytes = save_raw_doc_no_incremental(bindings, doc_guard.handle, output_path)?;
@@ -8990,6 +9028,8 @@ fn flat_edit_join_paragraph_internal<'a>(
             injected_tracking,
             excluded_pre_origins,
             edited_origin_pairs,
+            created_bounds_norm,
+            created_line_count,
         },
     ))
 }
@@ -11563,19 +11603,38 @@ mod tests {
     #[test]
     fn flat_edit_wrap_paragraph_handles_newlines_long_words_and_tracking() {
         let fixed_half_em = |ch: char| if ch == ' ' { 0.3 } else { 0.5 };
-        // At 10pt, each char is 5pt, space is 3pt. max_width = 40pt.
+        // At 10pt, each char is 5pt, space is 3pt. max_width = 40pt (+ 2.2pt tol = 42.2pt).
         let lines = wrap_paragraph_lines(
             "One Two Three\n\nABCDEFGHIJK",
             40.0,
             10.0,
             0.0,
+            1.0,
             fixed_half_em,
         );
         assert_eq!(lines, vec!["One Two", "Three", "", "ABCDEFGH", "IJK"]);
 
-        // With +2pt tracking, "AB CD" = (5+2+5) + (2+3+2) + (5+2+5) = 31pt > 28pt -> wraps
-        let tracked = wrap_paragraph_lines("AB CD", 28.0, 10.0, 2.0, fixed_half_em);
+        // With +2pt tracking, "AB CD" = (5+2+5) + (2+3+2) + (5+2+5) = 31pt > 28pt (+2.2pt = 30.2pt) -> wraps
+        let tracked = wrap_paragraph_lines("AB CD", 28.0, 10.0, 2.0, 1.0, fixed_half_em);
         assert_eq!(tracked, vec!["AB", "CD"]);
+
+        // Side-bearing edge tolerance at 12pt (aspect_x=1.0): tol = min(12*1.0*0.22, 4.0) = 2.64pt.
+        // "AA BB" with 10pt glyphs and 12pt space = 52pt total advance:
+        let exact_12 = |ch: char| if ch == ' ' { 1.0 } else { 10.0 / 12.0 };
+        let no_wrap = wrap_paragraph_lines("AA BB", 50.0, 12.0, 0.0, 1.0, exact_12);
+        assert_eq!(no_wrap, vec!["AA BB"], "Advance within side-bearing tolerance should not wrap");
+
+        // Narrowing max_width_pt by a word's width wraps promptly
+        let narrowed = wrap_paragraph_lines("AA BB", 42.0, 12.0, 0.0, 1.0, exact_12);
+        assert_eq!(narrowed, vec!["AA", "BB"], "Narrowing box must still wrap promptly");
+
+        // Condensed aspect_x = 0.5 scales tolerance proportionally: min(12*0.5*0.22, 4.0) = 1.32pt
+        let condensed_wrap = wrap_paragraph_lines("AA BB", 50.0, 12.0, 0.0, 0.5, exact_12);
+        assert_eq!(
+            condensed_wrap,
+            vec!["AA", "BB"],
+            "Condensed aspect_x=0.5 tolerance (1.32pt) should wrap 52pt > 51.32pt"
+        );
     }
 
     #[test]
@@ -12715,6 +12774,156 @@ mod tests {
         assert!(
             insp3.text_lines.iter().any(|l| l.item.text.trim() == "Hello Worlds"),
             "Expected exact 'Hello Worlds' after typo fix"
+        );
+    }
+
+    #[test]
+    fn flat_edit_join_paragraph_returns_exact_created_bounds_and_line_count() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_helv = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        // Two paragraph lines at y=700, y=684 plus an adjacent unrelated line below at y=664.
+        let content_bytes = concat!(
+            "BT /F1 12 Tf 1 0 0 1 72 700 Tm (Hello World Line One) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 684 Tm (Second Line Here) Tj ET\n",
+            "BT /F1 12 Tf 1 0 0 1 72 664 Tm (Adjacent Below Line) Tj ET\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_helv },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).expect("save join test PDF");
+
+        let _pdfium_test_guard = TEST_PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = bind_worker_pdfium().expect("bind pdfium");
+        let bindings = pdfium.bindings();
+
+        let raw1: Box<[u8]> = pdf_bytes.clone().into_boxed_slice();
+        let doc1 = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).expect("load 1");
+        let mut entry1 = CachedDoc {
+            revision: 1,
+            _doc: doc1,
+            raw_doc: None,
+            raw_source: RawDocSource::Bytes(raw1),
+            page_text_cache: Vec::new(),
+            last_used: 1,
+        };
+        let insp1 = flat_edit_inspect_page_internal(bindings, &mut entry1, 0).expect("inspect 1");
+        let line1 = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Hello World Line One")
+            .expect("find line 1");
+        let line2 = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Second Line Here")
+            .expect("find line 2");
+        let line3 = insp1
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Adjacent Below Line")
+            .expect("find line 3");
+        let line3_cy = line3.item.bounds_norm.y + line3.item.bounds_norm.height * 0.5;
+
+        // Pass exact tight-ink width of the 2 lines as max_width_pt (zero extra padding).
+        let tight_union = union_bounds_norm(line1.item.bounds_norm, line2.item.bounds_norm);
+        let tight_max_width_pt = (tight_union.width * insp1.width_pt as f64) as f32;
+
+        let empty_widths = HashMap::new();
+        let (out_bytes, meta) = flat_edit_join_paragraph_internal(
+            bindings,
+            &entry1,
+            0,
+            &[line1.item.object_paths.clone(), line2.item.object_paths.clone()],
+            "Hello World Line One\nSecond Line Here",
+            Some(tight_max_width_pt),
+            false,
+            Some(16.0),
+            "left",
+            true,
+            None,
+            None,
+            None,
+            &empty_widths,
+            &[],
+            Some("Helvetica"),
+            None,
+            None,
+        )
+        .expect("join paragraph");
+
+        assert_eq!(meta.created_line_count, Some(2), "Neither line should prematurely wrap");
+        let created_b = meta
+            .created_bounds_norm
+            .expect("Expected created_bounds_norm to be populated");
+
+        // Re-inspect post-commit PDF and confirm exact tight union match and no bleed into line 3.
+        let raw2: Box<[u8]> = out_bytes.clone().into_boxed_slice();
+        let doc2 = pdfium.load_pdf_from_byte_slice(&out_bytes, None).expect("load 2");
+        let mut entry2 = CachedDoc {
+            revision: 2,
+            _doc: doc2,
+            raw_doc: None,
+            raw_source: RawDocSource::Bytes(raw2),
+            page_text_cache: Vec::new(),
+            last_used: 2,
+        };
+        let insp2 = flat_edit_inspect_page_internal(bindings, &mut entry2, 0).expect("inspect 2");
+        let new1 = insp2
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Hello World Line One")
+            .expect("find new line 1");
+        let new2 = insp2
+            .text_lines
+            .iter()
+            .find(|l| l.item.text.trim() == "Second Line Here")
+            .expect("find new line 2");
+        let expected_union = union_bounds_norm(new1.item.bounds_norm, new2.item.bounds_norm);
+
+        assert!(
+            (created_b.x - expected_union.x).abs() < 1e-4
+                && (created_b.y - expected_union.y).abs() < 1e-4
+                && (created_b.width - expected_union.width).abs() < 1e-4
+                && (created_b.height - expected_union.height).abs() < 1e-4,
+            "created_bounds_norm {created_b:?} != expected union {expected_union:?}"
+        );
+        assert!(
+            created_b.y + created_b.height < line3_cy,
+            "Paragraph bottom ({}) must stay strictly above adjacent line 3 center ({})",
+            created_b.y + created_b.height,
+            line3_cy
         );
     }
 }
