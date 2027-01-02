@@ -627,6 +627,11 @@ export interface HezPdfDesktopBridge {
     req: FlatJoinParagraphRequest
   ) => Promise<FlatEditMutationResult>;
   flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
+  flatEditExtractEmbeddedFont?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[]
+  ) => Promise<Uint8Array | null>;
   pickFontFileDialog?: () => Promise<string | null>;
   flatEditUpdatePathStyle?: (
     docKey: string,
@@ -666,6 +671,7 @@ export interface FlatTextLineObject {
   text: string;
   rawFontName: string;
   fontName: string;
+  fontKey?: string;
   isEmbedded: boolean;
   fontSizePt: number;
   fillColorHex: string | null;
@@ -1459,6 +1465,32 @@ export async function flatEditGetSubsetFontBytes(
   return new Uint8Array();
 }
 
+export async function flatEditExtractEmbeddedFont(
+  docKey: string,
+  pageIndex: number,
+  objectPath: number[]
+): Promise<Uint8Array | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const raw = await invoke<ArrayBuffer | Uint8Array | number[] | null>(
+      'desktop_flat_edit_extract_embedded_font',
+      { docKey, pageIndex, objectPath }
+    );
+    if (!raw) return null;
+    if (raw instanceof Uint8Array) return raw.byteLength > 0 ? raw : null;
+    if (raw instanceof ArrayBuffer) {
+      return raw.byteLength > 0 ? new Uint8Array(raw) : null;
+    }
+    if (Array.isArray(raw)) {
+      return raw.length > 0 ? new Uint8Array(raw) : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pickFontFileDialog(): Promise<string | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;
@@ -1680,6 +1712,11 @@ export const desktopBridge: {
     req: FlatJoinParagraphRequest
   ) => Promise<FlatEditMutationResult>;
   flatEditGetSubsetFontBytes?: (fontId: string, text: string) => Promise<Uint8Array>;
+  flatEditExtractEmbeddedFont?: (
+    docKey: string,
+    pageIndex: number,
+    objectPath: number[]
+  ) => Promise<Uint8Array | null>;
   pickFontFileDialog?: () => Promise<string | null>;
   flatEditUpdatePathStyle?: (
     docKey: string,
@@ -1735,6 +1772,7 @@ export const desktopBridge: {
   flatEditUpdateTextLine,
   flatEditJoinParagraph,
   flatEditGetSubsetFontBytes,
+  flatEditExtractEmbeddedFont,
   pickFontFileDialog,
   flatEditUpdatePathStyle,
   flatEditReplaceImage,
@@ -1838,6 +1876,9 @@ export function getDesktopBridge(): HezPdfDesktopBridge | null {
     }
     if (typeof bridge.flatEditGetSubsetFontBytes !== 'function') {
       bridge.flatEditGetSubsetFontBytes = flatEditGetSubsetFontBytes;
+    }
+    if (typeof bridge.flatEditExtractEmbeddedFont !== 'function') {
+      bridge.flatEditExtractEmbeddedFont = flatEditExtractEmbeddedFont;
     }
     if (typeof bridge.pickFontFileDialog !== 'function') {
       bridge.pickFontFileDialog = pickFontFileDialog;

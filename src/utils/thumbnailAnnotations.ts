@@ -386,6 +386,7 @@ function drawTextLinesOnCanvas(
   if (textOpacity <= 0) return;
 
   ctx.save();
+  (ctx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
   if (!options?.noClip) {
     ctx.beginPath();
     ctx.rect(leftPx, topPx, widthPx, Math.max(4, heightPx));
@@ -756,6 +757,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         ctx.fillRect(-boxW / 2, -boxH / 2, boxW, boxH);
         ctx.strokeRect(-boxW / 2, -boxH / 2, boxW, boxH);
         ctx.fillStyle = strokeColor;
+        (ctx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
         ctx.font = `bold ${labelFs}px monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -1154,6 +1156,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
           const cssFont = resolveCanvasFontFamily(annot.style.fontFamily);
 
           ctx.save();
+          (ctx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
           ctx.beginPath();
           ctx.rect(x, y, w, h);
           ctx.clip();
@@ -1333,6 +1336,7 @@ export async function drawAnnotationsOnThumbnailCanvas(params: {
         const label = (annot.text || 'STAMP').toUpperCase();
         const fs = Math.max(3.5, (annot.style.fontSize || 12) * scale);
         ctx.fillStyle = textRgba;
+        (ctx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
         ctx.font = `bold ${fs}px Helvetica, Arial, sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';

@@ -259,6 +259,9 @@ function getSharedCanvasCtx(): CanvasRenderingContext2D | null {
   if (!sharedCanvasCtx) {
     const canvas = document.createElement('canvas');
     sharedCanvasCtx = canvas.getContext('2d');
+    if (sharedCanvasCtx) {
+      (sharedCanvasCtx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
+    }
   }
   return sharedCanvasCtx;
 }
@@ -336,6 +339,8 @@ function populateMeasureDom(
   inner.style.fontSize = `${baseStrutPt}px`;
   inner.style.fontWeight = style.fontWeight || 'normal';
   inner.style.fontStyle = style.fontStyle || 'normal';
+  inner.style.fontKerning = 'none';
+  inner.style.fontVariantLigatures = 'none';
   inner.style.lineHeight = String(lh);
   inner.style.paddingLeft = `${indentPt}px`;
   inner.style.paddingRight = '0px';
@@ -375,6 +380,8 @@ function populateMeasureDom(
         span.style.fontSize = `${effSz}px`;
         span.style.fontWeight = eff.fontWeight || 'normal';
         span.style.fontStyle = eff.fontStyle || 'normal';
+        span.style.fontKerning = 'none';
+        span.style.fontVariantLigatures = 'none';
         if (eff.letterSpacing) {
           span.style.letterSpacing = `${eff.letterSpacing}px`;
         }

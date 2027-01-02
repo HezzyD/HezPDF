@@ -442,6 +442,7 @@ import {
   type FlatEditPropertiesModalPayload,
 } from './components/FlatEditPropertiesModal';
 import { registerCustomFontFamilyVariants } from './utils/customFontRegistry';
+import { evictEmbeddedFlatFontsForDoc } from './utils/flatEditEmbeddedFonts';
 import {
   JoinParagraphMixedStyleModal,
   MissingGlyphFontModal,
@@ -1205,6 +1206,8 @@ export default function App() {
   const [flatEditContextMenu, setFlatEditContextMenu] = useState<{
     x: number;
     y: number;
+    docKey: string;
+    docRevision: number;
     pageNumber: number;
     pageWidthPt: number;
     pageHeightPt: number;
@@ -7692,10 +7695,11 @@ export default function App() {
     }
   }, [getPreviewAspectRatio, getTabPreviewRevision]);
 
-  // Evict stale hover previews whenever active tab's pdfDocRevision changes
+  // Evict stale hover previews and embedded flat-edit FontFaces whenever active tab's pdfDocRevision changes
   useEffect(() => {
     if (!activeDocTabId) return;
     evictStaleTabPreviewRevision(activeDocTabId, getTabPreviewRevision(activeDocTabId));
+    evictEmbeddedFlatFontsForDoc(activeDocTabId, pdfDocRevision);
   }, [activeDocTabId, pdfDocRevision, getTabPreviewRevision]);
 
   // Immediate on-demand preview trigger when a user hovers a tab whose idle pre-render hasn't finished
@@ -8759,6 +8763,7 @@ export default function App() {
         pageRenderCache.destroyTabPdfDoc(tabId);
         pageRenderCache.invalidateTab(tabId);
         evictTabPreviews(tabId);
+        evictEmbeddedFlatFontsForDoc(tabId);
         pageRenderCache.unregisterPdfiumDocument(tabId);
         delete diskSyncedBytesByTabRef.current[tabId];
         delete deferredDiskHydrationByTabRef.current[tabId];
@@ -18377,6 +18382,8 @@ export default function App() {
     setFlatEditContextMenu({
       x: clampedX,
       y: clampedY,
+      docKey: req.docKey,
+      docRevision: req.docRevision,
       pageNumber: req.pageNumber,
       pageWidthPt: req.pageWidthPt,
       pageHeightPt: req.pageHeightPt,
@@ -25490,6 +25497,8 @@ export default function App() {
                     const snapshot = flatEditContextMenu;
                     setFlatEditContextMenu(null);
                     setFlatEditPropertiesModal({
+                      docKey: snapshot.docKey,
+                      docRevision: snapshot.docRevision,
                       pageNumber: snapshot.pageNumber,
                       pageWidthPt: snapshot.pageWidthPt,
                       pageHeightPt: snapshot.pageHeightPt,

@@ -25,6 +25,9 @@ function getTwCanvasCtx(): CanvasRenderingContext2D | null {
   if (!twCanvasCtx) {
     const canvas = document.createElement('canvas');
     twCanvasCtx = canvas.getContext('2d');
+    if (twCanvasCtx) {
+      (twCanvasCtx as CanvasRenderingContext2D & { fontKerning?: string }).fontKerning = 'none';
+    }
   }
   return twCanvasCtx;
 }
@@ -343,6 +346,8 @@ function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
   inner.style.fontSize = `${effBasePt}px`;
   inner.style.fontWeight = style.fontWeight || 'normal';
   inner.style.fontStyle = style.fontStyle || 'normal';
+  inner.style.fontKerning = 'none';
+  inner.style.fontVariantLigatures = 'none';
   inner.style.lineHeight = String(lh);
   inner.style.paddingLeft = `${indentPt}px`;
   inner.style.whiteSpace = 'pre';
@@ -374,6 +379,8 @@ function measureContentWidthDomPt(annot: PdfAnnotation): number | null {
         span.style.fontSize = `${effSz}px`;
         span.style.fontWeight = eff.fontWeight || 'normal';
         span.style.fontStyle = eff.fontStyle || 'normal';
+        span.style.fontKerning = 'none';
+        span.style.fontVariantLigatures = 'none';
         if (eff.letterSpacing) {
           span.style.letterSpacing = `${eff.letterSpacing}px`;
         }

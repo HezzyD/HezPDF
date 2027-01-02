@@ -74,6 +74,15 @@ const MAX_FONT_METRICS_CACHE = 256;
 const cssFontMetricsCache = new Map<string, FlatCssFontMetrics>();
 const horizontalInkMetricsCache = new Map<string, FlatHorizontalInkMetrics>();
 
+/**
+ * Clears cached Canvas 2D font box and horizontal ink metrics so newly registered
+ * embedded PDF FontFace instances are re-measured immediately.
+ */
+export function clearFlatFontMetricsCache(): void {
+  cssFontMetricsCache.clear();
+  horizontalInkMetricsCache.clear();
+}
+
 function getMeasureCtx(): CanvasRenderingContext2D | null {
   if (typeof document === 'undefined') return null;
   if (!cachedMeasureCanvas) {
