@@ -73,16 +73,20 @@ export function mergePageDimensionsWithTolerance(
   existingDims: Record<number, PageDimension> | undefined | null,
   incomingDims: Record<number, PageDimension> | undefined | null
 ): Record<number, PageDimension> {
-  const merged: Record<number, PageDimension> = { ...(existingDims || {}) };
-  if (!incomingDims) return merged;
-  for (const [kStr, next] of Object.entries(incomingDims)) {
+  if (!incomingDims) return existingDims || {};
+  let next: Record<number, PageDimension> | null = null;
+  for (const [kStr, dim] of Object.entries(incomingDims)) {
     const pNum = Number(kStr);
-    if (!next || next.width <= 0 || next.height <= 0) continue;
-    if (shouldOverwritePageDimension(merged[pNum], next)) {
-      merged[pNum] = next;
+    if (!dim || dim.width <= 0 || dim.height <= 0) continue;
+    const current = next ? next[pNum] : existingDims?.[pNum];
+    if (shouldOverwritePageDimension(current, dim)) {
+      if (!next) {
+        next = { ...(existingDims || {}) };
+      }
+      next[pNum] = dim;
     }
   }
-  return merged;
+  return next ?? (existingDims || {});
 }
 
 /**

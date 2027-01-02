@@ -1223,6 +1223,19 @@ export default function App() {
       !committingFlatParagraphRef.current
     ) {
       const primaryLine = activePara.lines[0];
+      const origAlign = activePara.originalAlign ?? primaryLine?.detectedAlign ?? activePara.align;
+      const origFontSizePt = activePara.originalFontSizePt ?? (primaryLine?.fontSizePt || 12);
+      const origFillColorHex = (
+        activePara.originalFillColorHex ??
+        primaryLine?.fillColorHex ??
+        '#0F172A'
+      ).toUpperCase();
+      const origMaxWidthPt = activePara.originalMaxWidthPt ?? activePara.maxWidthPt;
+      const trackedWidthPt = getActiveFlatParagraphEffectiveWidthPt(docKey, activePara.pageNumber);
+      const effectiveWidthPt =
+        trackedWidthPt && Number.isFinite(trackedWidthPt) && trackedWidthPt > activePara.maxWidthPt
+          ? Math.round(trackedWidthPt * 10) / 10
+          : activePara.maxWidthPt;
       const isDirty =
         activePara.draftText !== activePara.originalText ||
         activePara.fontId !== null ||
@@ -1230,11 +1243,10 @@ export default function App() {
         Boolean(activePara.italicEdited) ||
         Boolean(activePara.lineHeightEdited) ||
         Boolean(activePara.letterSpacingEdited) ||
-        (primaryLine !== undefined &&
-          (activePara.align !== primaryLine.detectedAlign ||
-            Math.abs(activePara.fontSizePt - (primaryLine.fontSizePt || 12)) > 0.05 ||
-            activePara.fillColorHex.toUpperCase() !==
-              (primaryLine.fillColorHex || '#0F172A').toUpperCase()));
+        activePara.align !== origAlign ||
+        Math.abs(activePara.fontSizePt - origFontSizePt) > 0.05 ||
+        activePara.fillColorHex.toUpperCase() !== origFillColorHex ||
+        Math.abs(effectiveWidthPt - origMaxWidthPt) > 0.5;
       if (isDirty) {
         void handleCommitFlatEditParagraphRef.current?.({
           exitToHand: false,
@@ -1256,13 +1268,18 @@ export default function App() {
     );
     if (pageParas.length === 0) return null;
     const textObjs = flatEditSelection.objects;
+    const tol = 0.0008;
     let best: { para: PersistedFlatJoinedParagraph; area: number } | null = null;
     for (const para of pageParas) {
       const ub = para.unionBoundsNorm;
+      const ubLeft = Math.max(0, ub.x - tol);
+      const ubTop = Math.max(0, ub.y - tol);
+      const ubRight = Math.min(1, ub.x + ub.width + tol);
+      const ubBottom = Math.min(1, ub.y + ub.height + tol);
       const allInside = textObjs.every((obj) => {
         const cx = obj.boundsNorm.x + obj.boundsNorm.width * 0.5;
         const cy = obj.boundsNorm.y + obj.boundsNorm.height * 0.5;
-        return cx >= ub.x && cx <= ub.x + ub.width && cy >= ub.y && cy <= ub.y + ub.height;
+        return cx >= ubLeft && cx <= ubRight && cy >= ubTop && cy <= ubBottom;
       });
       if (!allInside) continue;
       const area = ub.width * ub.height;
@@ -15600,11 +15617,12 @@ export default function App() {
 
   const upsertTabFlatJoinedParagraph = useCallback(
     (tabId: string, entry: PersistedFlatJoinedParagraph) => {
-      const margin = 0.0008;
-      const x1 = Math.max(0, entry.unionBoundsNorm.x - margin);
-      const y1 = Math.max(0, entry.unionBoundsNorm.y - margin);
-      const x2 = Math.min(1, entry.unionBoundsNorm.x + entry.unionBoundsNorm.width + margin);
-      const y2 = Math.min(1, entry.unionBoundsNorm.y + entry.unionBoundsNorm.height + margin);
+      // Store exact, un-inflated unionBoundsNorm so persisted box coordinates never creep
+      // across saves; lookup tolerance (0.0008) is applied strictly during hit/line queries.
+      const x1 = Math.max(0, Math.min(1, entry.unionBoundsNorm.x));
+      const y1 = Math.max(0, Math.min(1, entry.unionBoundsNorm.y));
+      const x2 = Math.max(x1, Math.min(1, entry.unionBoundsNorm.x + entry.unionBoundsNorm.width));
+      const y2 = Math.max(y1, Math.min(1, entry.unionBoundsNorm.y + entry.unionBoundsNorm.height));
       const expanded: PersistedFlatJoinedParagraph = {
         ...entry,
         unionBoundsNorm: {
@@ -16134,13 +16152,9 @@ export default function App() {
         Math.min(144, Math.round((primary.fontSizePt || 12) * 10) / 10)
       );
       const tightInkWidthPt = Math.round(unionBoundsNorm.width * pageWidthPt * 10) / 10;
-      const metricPadPt = Math.min(4, baseFontSizePt * 0.25);
-      const computedMaxWidthPt = Math.max(
-        48,
-        Math.round((tightInkWidthPt + metricPadPt) * 10) / 10
-      );
-      // Respect explicit persisted width (including user resize narrowing); only apply metric pad
-      // when initializing fresh from tight PDF ink bounds so untouched lines never falsely wrap.
+      // Rust's wrap_paragraph_lines already has its own tight wrap tolerance while pinning
+      // align_ref_width to exact max_width_pt; do not add metricPadPt inflation here.
+      const computedMaxWidthPt = Math.max(48, tightInkWidthPt);
       const maxWidthPt =
         persisted && Number.isFinite(persisted.maxWidthPt) && persisted.maxWidthPt >= 24
           ? Math.max(persisted.maxWidthPt, tightInkWidthPt)
@@ -16204,6 +16218,7 @@ export default function App() {
       flatEditActivePersistedParagraphIdRef.current = persisted?.id ?? null;
       setFlatEditMixedStyleConfirmOpen(false);
       setFlatEditInlineEditing(true);
+      const initialFillColorHex = (primary.fillColorHex || '#0F172A').toUpperCase();
       setFlatEditParagraphSession({
         docKey: docKey ?? undefined,
         pageNumber,
@@ -16212,12 +16227,16 @@ export default function App() {
         draftText,
         originalText: draftText,
         maxWidthPt,
+        originalMaxWidthPt: maxWidthPt,
         lineHeightPt,
-        align: persisted?.align ?? primary.detectedAlign,
+        align: effectiveAlign,
+        originalAlign: effectiveAlign,
         fontId: null,
         fontName: formatFlatFontFamilyDisplayName(primary.fontName || primary.rawFontName),
         fontSizePt: baseFontSizePt,
-        fillColorHex: (primary.fillColorHex || '#0F172A').toUpperCase(),
+        originalFontSizePt: baseFontSizePt,
+        fillColorHex: initialFillColorHex,
+        originalFillColorHex: initialFillColorHex,
         isBold: Boolean(primary.isBold),
         isItalic: Boolean(primary.isItalic),
         letterSpacingPt: initialLetterSpacingPt,
@@ -16536,6 +16555,37 @@ export default function App() {
           : session.maxWidthPt;
 
       const primary = session.lines[0];
+      const origAlign = session.originalAlign ?? primary?.detectedAlign ?? session.align;
+      const origFontSizePt = session.originalFontSizePt ?? (primary?.fontSizePt || 12);
+      const origFillColorHex = (
+        session.originalFillColorHex ??
+        primary?.fillColorHex ??
+        '#0F172A'
+      ).toUpperCase();
+      const origMaxWidthPt = session.originalMaxWidthPt ?? session.maxWidthPt;
+      const hasParagraphChanges =
+        session.draftText !== session.originalText ||
+        session.fontId !== null ||
+        Boolean(session.boldEdited) ||
+        Boolean(session.italicEdited) ||
+        Boolean(session.lineHeightEdited) ||
+        Boolean(session.letterSpacingEdited) ||
+        session.align !== origAlign ||
+        Math.abs(session.fontSizePt - origFontSizePt) > 0.05 ||
+        session.fillColorHex.toUpperCase() !== origFillColorHex ||
+        Math.abs(effectiveMaxWidthPt - origMaxWidthPt) > 0.5;
+
+      // Mirror commitInlineTextEdit's strict no-op guard: blurring an unchanged paragraph
+      // closes cleanly without rewriting the PDF or bumping pdfDocRevision.
+      if (!hasParagraphChanges) {
+        if (activeDocTabIdRef.current === docKey) {
+          setFlatEditParagraphSession(null);
+          flatEditActivePersistedParagraphIdRef.current = null;
+          setFlatEditInlineEditing(false);
+          if (exitToHand) handleExitFlatEditToHand();
+        }
+        return;
+      }
       const req: FlatJoinParagraphRequest = {
         lineObjectPaths: session.lines.map((l) => l.objectPaths),
         newText: session.draftText,

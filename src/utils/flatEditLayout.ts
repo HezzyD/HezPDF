@@ -167,34 +167,45 @@ export function measureFlatCssFontMetrics(
 }
 
 /**
- * Measures the actual first visible line's leading whitespace advance and real first/last
- * non-whitespace glyph side-bearings from the frozen original PDF text so horizontal ink
- * anchoring matches PDFium ink 1:1 without jitter while typing.
+ * Measures actual leading whitespace advance and real first/last non-whitespace glyph
+ * side-bearings from the frozen original PDF text (supporting single-line and multi-line
+ * paragraph blocks) so horizontal ink anchoring matches PDFium ink 1:1 without jitter.
+ * Preserves signed italic/serif overhangs (negative LSB/RSB) rather than clamping to 0.
  */
 export function measureFlatHorizontalInkMetrics(
   originalText: string,
   cssFont: string,
-  fontSizePx: number
+  fontSizePx: number,
+  align: 'left' | 'center' | 'right' = 'left'
 ): FlatHorizontalInkMetrics {
   const rawLines = originalText.split('\n');
-  const firstVisibleLine = rawLines.find((l) => l.trim().length > 0) ?? rawLines[0] ?? '';
-  const leadingWs = firstVisibleLine.match(/^[\t ]+/)?.[0] ?? '';
-  const trimmedStart = firstVisibleLine.trimStart();
-  const trimmedEnd = firstVisibleLine.trimEnd();
-  const firstChar = Array.from(trimmedStart)[0] ?? '';
-  const endChars = Array.from(trimmedEnd);
-  const lastChar = endChars.length > 0 ? endChars[endChars.length - 1] : '';
+  const visibleLines = rawLines.filter((l) => l.trim().length > 0);
+  const linesToMeasure = visibleLines.length > 0 ? visibleLines : [rawLines[0] ?? ''];
 
-  const cacheKey = `${cssFont}|${Math.round(fontSizePx * 4) / 4}|${leadingWs.length}:${firstChar}:${lastChar}`;
+  const lineKeySig =
+    linesToMeasure.length === 1
+      ? (() => {
+          const l = linesToMeasure[0];
+          const ws = l.match(/^[\t ]+/)?.[0] ?? '';
+          const first = Array.from(l.trimStart())[0] ?? '';
+          const endChars = Array.from(l.trimEnd());
+          const last = endChars.length > 0 ? endChars[endChars.length - 1] : '';
+          return `1:${ws.length}:${first}:${last}`;
+        })()
+      : `${linesToMeasure.length}:${align}:${originalText.slice(0, 240)}`;
+
+  const cacheKey = `${cssFont}|${Math.round(fontSizePx * 4) / 4}|${lineKeySig}`;
   const cached = horizontalInkMetricsCache.get(cacheKey);
   if (cached) return cached;
 
+  const minBearingPx = -Math.max(0, fontSizePx * 0.25);
   const maxBearingPx = Math.max(0, fontSizePx * 0.45);
   const fallbackBearing = Math.min(maxBearingPx, Math.max(0, fontSizePx * 0.06));
+
   let result: FlatHorizontalInkMetrics = {
     leadingSpacePx: 0,
-    lsbPx: firstChar ? fallbackBearing : 0,
-    rsbPx: lastChar ? fallbackBearing : 0,
+    lsbPx: linesToMeasure[0]?.trim().length ? fallbackBearing : 0,
+    rsbPx: linesToMeasure[0]?.trim().length ? fallbackBearing : 0,
   };
 
   const ctx = getMeasureCtx();
@@ -202,38 +213,97 @@ export function measureFlatHorizontalInkMetrics(
     ctx.font = cssFont;
     ctx.textAlign = 'left';
 
-    const leadingSpacePx = leadingWs.length > 0 ? Math.max(0, ctx.measureText(leadingWs).width) : 0;
+    const measuredLines = linesToMeasure.map((lineText) => {
+      const leadingWs = lineText.match(/^[\t ]+/)?.[0] ?? '';
+      const trimmedStart = lineText.trimStart();
+      const trimmedEnd = lineText.trimEnd();
+      const firstChar = Array.from(trimmedStart)[0] ?? '';
+      const endChars = Array.from(trimmedEnd);
+      const lastChar = endChars.length > 0 ? endChars[endChars.length - 1] : '';
 
-    let lsbPx = 0;
-    if (firstChar) {
-      const mFirst = ctx.measureText(firstChar);
-      if (
-        typeof mFirst.actualBoundingBoxLeft === 'number' &&
-        Number.isFinite(mFirst.actualBoundingBoxLeft)
-      ) {
-        // For textAlign = 'left', actualBoundingBoxLeft is negative when ink starts right of origin.
-        const rawLsb = mFirst.actualBoundingBoxLeft < 0 ? -mFirst.actualBoundingBoxLeft : 0;
-        lsbPx = Math.max(0, Math.min(maxBearingPx, rawLsb));
-      } else {
-        lsbPx = fallbackBearing;
+      const leadingSpacePx =
+        leadingWs.length > 0 ? Math.max(0, ctx.measureText(leadingWs).width) : 0;
+
+      let lsbPx = 0;
+      if (firstChar) {
+        const mFirst = ctx.measureText(firstChar);
+        if (
+          typeof mFirst.actualBoundingBoxLeft === 'number' &&
+          Number.isFinite(mFirst.actualBoundingBoxLeft)
+        ) {
+          // For textAlign = 'left': actualBoundingBoxLeft is negative when ink starts right
+          // of origin (positive LSB) and positive when italic/serif ink overhangs left (negative LSB).
+          const rawLsb = -mFirst.actualBoundingBoxLeft;
+          lsbPx = Math.max(minBearingPx, Math.min(maxBearingPx, rawLsb));
+        } else {
+          lsbPx = fallbackBearing;
+        }
       }
-    }
 
-    let rsbPx = 0;
-    if (lastChar) {
-      const mLast = ctx.measureText(lastChar);
-      if (
-        typeof mLast.actualBoundingBoxRight === 'number' &&
-        Number.isFinite(mLast.actualBoundingBoxRight)
-      ) {
-        const rawRsb = Math.max(0, mLast.width - mLast.actualBoundingBoxRight);
-        rsbPx = Math.max(0, Math.min(maxBearingPx, rawRsb));
-      } else {
-        rsbPx = fallbackBearing;
+      let rsbPx = 0;
+      if (lastChar) {
+        const mLast = ctx.measureText(lastChar);
+        if (
+          typeof mLast.actualBoundingBoxRight === 'number' &&
+          Number.isFinite(mLast.actualBoundingBoxRight)
+        ) {
+          const rawRsb = mLast.width - mLast.actualBoundingBoxRight;
+          rsbPx = Math.max(minBearingPx, Math.min(maxBearingPx, rawRsb));
+        } else {
+          rsbPx = fallbackBearing;
+        }
       }
-    }
 
-    result = { leadingSpacePx, lsbPx, rsbPx };
+      const advanceWidthPx = linesToMeasure.length > 1 ? ctx.measureText(trimmedEnd).width : 0;
+      return { leadingSpacePx, lsbPx, rsbPx, advanceWidthPx };
+    });
+
+    if (measuredLines.length === 1) {
+      result = {
+        leadingSpacePx: measuredLines[0].leadingSpacePx,
+        lsbPx: measuredLines[0].lsbPx,
+        rsbPx: measuredLines[0].rsbPx,
+      };
+    } else {
+      let maxAdvancePx = 0;
+      for (const m of measuredLines) {
+        if (m.advanceWidthPx > maxAdvancePx) maxAdvancePx = m.advanceWidthPx;
+      }
+      const widestThreshold = Math.max(0, maxAdvancePx - 2);
+      const widestLines = measuredLines.filter((m) => m.advanceWidthPx >= widestThreshold);
+      const edgeCandidatesForWidest = widestLines.length > 0 ? widestLines : measuredLines;
+
+      // Leftmost edge: for left-aligned blocks every line flushes left, so the minimum
+      // effective (leadingSpacePx + lsbPx) across all lines defines the block's left ink edge;
+      // for center/right-aligned blocks, the widest line(s) define the leftmost edge.
+      const leftPool = align === 'left' ? measuredLines : edgeCandidatesForWidest;
+      let bestLeft = leftPool[0];
+      for (let i = 1; i < leftPool.length; i++) {
+        if (
+          leftPool[i].leadingSpacePx + leftPool[i].lsbPx <
+          bestLeft.leadingSpacePx + bestLeft.lsbPx
+        ) {
+          bestLeft = leftPool[i];
+        }
+      }
+
+      // Rightmost edge: for right-aligned blocks every line flushes right, so the minimum
+      // rsbPx across all lines defines the block's right ink edge;
+      // for left/center-aligned blocks, the widest line(s) define the rightmost edge.
+      const rightPool = align === 'right' ? measuredLines : edgeCandidatesForWidest;
+      let bestRsbPx = rightPool[0].rsbPx;
+      for (let i = 1; i < rightPool.length; i++) {
+        if (rightPool[i].rsbPx < bestRsbPx) {
+          bestRsbPx = rightPool[i].rsbPx;
+        }
+      }
+
+      result = {
+        leadingSpacePx: bestLeft.leadingSpacePx,
+        lsbPx: bestLeft.lsbPx,
+        rsbPx: bestRsbPx,
+      };
+    }
   }
 
   if (horizontalInkMetricsCache.size >= MAX_FONT_METRICS_CACHE) {
@@ -450,6 +520,7 @@ export function computeFlatInlineHorizontalLayout(
 
   let finalLeftPx = anchorLeftPx - lsbTotalVisualPx;
   let finalWidthPx = params.origWidthPx;
+  const compensatedCenterX = anchorCenterX + (rsbTotalVisualPx - lsbTotalVisualPx) * 0.5;
 
   if (params.align === 'right') {
     // Pin last-glyph ink right edge to anchorRightPx by shifting box right edge outward by RSB + trailing letter-spacing
@@ -459,7 +530,6 @@ export function computeFlatInlineHorizontalLayout(
     finalLeftPx = visualRightPx - finalWidthPx;
   } else if (params.align === 'center') {
     // Pin visual ink midpoint to anchorCenterX; shrink symmetrically near edges rather than clamping left to 0
-    const compensatedCenterX = anchorCenterX + (rsbTotalVisualPx - lsbTotalVisualPx) * 0.5;
     const minHalfWidth = Math.max(
       params.origWidthPx * 0.5,
       (params.origWidthPx + Math.abs(rsbTotalVisualPx - lsbTotalVisualPx)) * 0.5
@@ -480,13 +550,19 @@ export function computeFlatInlineHorizontalLayout(
   }
 
   const horizontalChromePx = borderLeftPx + borderRightPx + paddingLeftPx + paddingRightPx;
+  // Avoid double-counting trailingCssLetterSpacingPx when finalWidthPx already includes
+  // metricTolerancePx / trailing tracking, while still guaranteeing enough unscaled width
+  // so heavily tracked headings never wrap onto a second line.
+  const minUnscaledWidthForTrackingPx =
+    params.origWidthPx / params.previewScaleX + trailingCssLetterSpacingPx;
   const layoutWidthPx =
-    finalWidthPx / params.previewScaleX + trailingCssLetterSpacingPx + horizontalChromePx;
+    Math.max(finalWidthPx / params.previewScaleX, minUnscaledWidthForTrackingPx) +
+    horizontalChromePx;
   const layoutLeftPx =
     params.align === 'right'
       ? finalLeftPx + finalWidthPx - layoutWidthPx
       : params.align === 'center'
-      ? finalLeftPx + (finalWidthPx - layoutWidthPx) * 0.5
+      ? compensatedCenterX - layoutWidthPx * 0.5
       : finalLeftPx;
 
   const transformOrigin: 'left top' | 'center top' | 'right top' =
